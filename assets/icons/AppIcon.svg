@@ -1,0 +1,304 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Outer macOS icon drop shadow -->
+    <filter id="tileShadow" x="-15%" y="-12%" width="130%" height="134%">
+      <feDropShadow dx="0" dy="22" stdDeviation="28" flood-color="#000000" flood-opacity="0.48"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#000000" flood-opacity="0.32"/>
+    </filter>
+
+    <!-- Soft neon prompt glow -->
+    <filter id="mintGlow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="16" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <filter id="amberGlow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="14" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+
+    <filter id="softRimBlur" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="8"/>
+    </filter>
+
+    <filter id="emuShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="-8" dy="14" stdDeviation="18" flood-color="#05060a" flood-opacity="0.55"/>
+    </filter>
+
+    <!-- Squircle background gradient -->
+    <linearGradient id="bgGrad" x1="12%" y1="6%" x2="88%" y2="94%">
+      <stop offset="0%" stop-color="#232838"/>
+      <stop offset="48%" stop-color="#141720"/>
+      <stop offset="100%" stop-color="#0c0e14"/>
+    </linearGradient>
+
+    <!-- Ambient glows inside tile -->
+    <radialGradient id="topLeftAmbient" cx="26%" cy="28%" r="52%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+
+    <radialGradient id="bottomRightAmbient" cx="76%" cy="74%" r="55%">
+      <stop offset="0%" stop-color="#818cf8" stop-opacity="0.24"/>
+      <stop offset="60%" stop-color="#f59e0b" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#818cf8" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Glass top sheen -->
+    <linearGradient id="glassSheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.16"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Rim stroke -->
+    <linearGradient id="rimStroke" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.34"/>
+      <stop offset="40%" stop-color="#ffffff" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.04"/>
+    </linearGradient>
+
+    <!-- Prompt chevron gradient -->
+    <linearGradient id="chevronGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="55%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+
+    <!-- Cursor block gradient -->
+    <linearGradient id="cursorGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="50%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+
+    <!-- Unified Emu feather body gradient -->
+    <linearGradient id="emuBodyGrad" x1="20%" y1="5%" x2="88%" y2="95%">
+      <stop offset="0%" stop-color="#5d6e9e"/>
+      <stop offset="38%" stop-color="#3b466a"/>
+      <stop offset="78%" stop-color="#272f49"/>
+      <stop offset="100%" stop-color="#1b2033"/>
+    </linearGradient>
+
+    <!-- Soft emerald bounce rim along neck -->
+    <linearGradient id="emuBounceGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#5eead4" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#34d399" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.06"/>
+    </linearGradient>
+
+    <!-- Emu cheek lighter patch -->
+    <linearGradient id="emuCheekGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7c8db8"/>
+      <stop offset="100%" stop-color="#435075"/>
+    </linearGradient>
+
+    <!-- Seamless Emu tuft gradient blending into head crown -->
+    <linearGradient id="tuftGrad" x1="25%" y1="0%" x2="60%" y2="100%">
+      <stop offset="0%" stop-color="#a5b4fc"/>
+      <stop offset="48%" stop-color="#6874d8"/>
+      <stop offset="100%" stop-color="#4e5c87"/>
+    </linearGradient>
+
+    <linearGradient id="tuftLeftGrad" x1="25%" y1="0%" x2="65%" y2="100%">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="55%" stop-color="#5b6b96"/>
+      <stop offset="100%" stop-color="#4a5882"/>
+    </linearGradient>
+
+    <!-- Beak gradients -->
+    <linearGradient id="beakTopGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="42%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#ea580c"/>
+    </linearGradient>
+
+    <linearGradient id="beakBottomGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f97316"/>
+      <stop offset="100%" stop-color="#c2410c"/>
+    </linearGradient>
+
+    <!-- Glasses rim gradient -->
+    <linearGradient id="glassesGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#a7f3d0"/>
+      <stop offset="45%" stop-color="#5eead4"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+
+    <!-- Lens tint -->
+    <linearGradient id="lensGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.34"/>
+    </linearGradient>
+
+    <!-- Clip to squircle interior -->
+    <clipPath id="squircleClip">
+      <rect x="96" y="96" width="832" height="832" rx="188" ry="188"/>
+    </clipPath>
+
+    <!-- Clip to emu body for smooth inner rim glow -->
+    <clipPath id="emuBodyClip">
+      <path d="M 488 948
+               C 492 812, 548 724, 588 648
+               C 618 590, 622 544, 612 496
+               C 602 448, 654 398, 728 416
+               C 788 430, 826 490, 824 576
+               C 822 686, 868 794, 948 948 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Main macOS Squircle Base -->
+  <g filter="url(#tileShadow)">
+    <rect x="96" y="96" width="832" height="832" rx="188" ry="188" fill="url(#bgGrad)"/>
+  </g>
+
+  <!-- Clipped Interior Content -->
+  <g clip-path="url(#squircleClip)">
+    <!-- Ambient Lighting Pools -->
+    <rect x="96" y="96" width="832" height="832" fill="url(#topLeftAmbient)"/>
+    <rect x="96" y="96" width="832" height="832" fill="url(#bottomRightAmbient)"/>
+
+    <!-- Subtle terminal grid texture -->
+    <g stroke="#ffffff" stroke-opacity="0.025" stroke-width="1.5">
+      <line x1="96" y1="220" x2="928" y2="220"/>
+      <line x1="96" y1="360" x2="928" y2="360"/>
+      <line x1="96" y1="500" x2="928" y2="500"/>
+      <line x1="96" y1="640" x2="928" y2="640"/>
+      <line x1="96" y1="780" x2="928" y2="780"/>
+    </g>
+
+    <!-- Subtle top bar glass sheen -->
+    <rect x="96" y="96" width="832" height="290" fill="url(#glassSheen)"/>
+
+    <!-- Minimal macOS Terminal Traffic Lights (top-left) -->
+    <g opacity="0.86">
+      <circle cx="198" cy="176" r="14" fill="#ff5f57"/>
+      <circle cx="244" cy="176" r="14" fill="#febc2e"/>
+      <circle cx="290" cy="176" r="14" fill="#28c840"/>
+    </g>
+
+    <!-- Faint ghost code lines in background -->
+    <g opacity="0.22" stroke-linecap="round">
+      <rect x="184" y="544" width="150" height="15" rx="7.5" fill="#64748b"/>
+      <rect x="184" y="584" width="210" height="15" rx="7.5" fill="#475569"/>
+      <rect x="184" y="624" width="116" height="15" rx="7.5" fill="#34d399" opacity="0.65"/>
+      <rect x="316" y="624" width="90" height="15" rx="7.5" fill="#64748b"/>
+      <rect x="184" y="664" width="166" height="15" rx="7.5" fill="#475569"/>
+    </g>
+
+    <!-- Glowing Terminal Prompt `>_` (upper-left) -->
+    <g filter="url(#mintGlow)">
+      <path d="M 192 276 L 302 356 L 192 436"
+            fill="none"
+            stroke="url(#chevronGrad)"
+            stroke-width="46"
+            stroke-linecap="round"
+            stroke-linejoin="round"/>
+    </g>
+    <g filter="url(#amberGlow)">
+      <rect x="336" y="408" width="96" height="34" rx="14" fill="url(#cursorGrad)"/>
+    </g>
+
+    <!-- PLAYFUL EMU MASCOT ("TermEmu") emerging from bottom-right -->
+    <g filter="url(#emuShadow)">
+      <!-- Jaunty Emu Crown Feather Tuft (deeply rooted into head crown so zero seam!) -->
+      <path d="M 596 346 C 562 278, 578 214, 626 196 C 608 242, 616 288, 646 346 Z" fill="url(#tuftLeftGrad)"/>
+      <path d="M 624 342 C 608 248, 650 184, 706 174 C 668 218, 660 274, 676 342 Z" fill="url(#tuftGrad)"/>
+      <path d="M 656 342 C 664 238, 728 190, 778 202 C 728 232, 704 280, 706 346 Z" fill="url(#tuftGrad)" opacity="0.92"/>
+
+      <!-- Sweeping Curved Neck & Shoulders rising from bottom-right -->
+      <path d="M 488 948
+               C 492 812, 548 724, 588 648
+               C 618 590, 622 544, 612 496
+               C 602 448, 654 398, 728 416
+               C 788 430, 826 490, 824 576
+               C 822 686, 868 794, 948 948 Z"
+            fill="url(#emuBodyGrad)"/>
+
+      <!-- Soft blurred mint-cyan terminal bounce glow clipped neatly along neck edge -->
+      <g clip-path="url(#emuBodyClip)">
+        <path d="M 494 948 C 498 814, 554 726, 594 650 C 622 594, 626 548, 616 500"
+              fill="none"
+              stroke="url(#emuBounceGrad)"
+              stroke-width="26"
+              stroke-linecap="round"
+              filter="url(#softRimBlur)"/>
+        <!-- Soft organic layered chest feather scallops -->
+        <path d="M 548 808 Q 618 764, 694 810 Q 624 832, 548 808 Z" fill="#4b5a85" opacity="0.34"/>
+        <path d="M 584 868 Q 664 824, 750 874 Q 670 896, 584 868 Z" fill="#4b5a85" opacity="0.28"/>
+        <path d="M 632 924 Q 716 882, 804 934 Q 722 954, 632 924 Z" fill="#4b5a85" opacity="0.22"/>
+      </g>
+
+      <!-- Round Sculpted Emu Head -->
+      <ellipse cx="668" cy="436" rx="132" ry="122" fill="url(#emuBodyGrad)"/>
+
+      <!-- Soft Lighter Cheek Patch -->
+      <ellipse cx="642" cy="462" rx="76" ry="56" fill="url(#emuCheekGrad)" opacity="0.48"/>
+
+      <!-- Specular Head Crown Highlight -->
+      <path d="M 594 348 C 632 322, 704 322, 746 354 C 700 338, 642 340, 594 348 Z"
+            fill="#a5b4fc" opacity="0.32"/>
+
+      <!-- Warm Glowing Amber-Coral Beak (pointing happily toward the `>_` prompt!) -->
+      <!-- Upper Beak -->
+      <path d="M 562 448
+               C 492 454, 424 476, 396 504
+               C 444 514, 506 516, 566 504
+               C 582 488, 582 462, 562 448 Z"
+            fill="url(#beakTopGrad)"/>
+      <!-- Glossy Beak Highlight -->
+      <path d="M 548 458 C 498 464, 452 478, 426 494 C 468 486, 514 480, 554 472 Z"
+            fill="#fef08a" opacity="0.54"/>
+      <!-- Lower Beak (happy smiling curve) -->
+      <path d="M 562 504
+               C 508 514, 458 514, 426 508
+               C 454 538, 512 548, 568 532
+               C 580 522, 578 510, 562 504 Z"
+            fill="url(#beakBottomGrad)"/>
+      <!-- Nostril dot -->
+      <ellipse cx="508" cy="478" rx="7" ry="4.5" transform="rotate(-12 508 478)" fill="#9a3412" opacity="0.62"/>
+
+      <!-- Expressive Curious Eyes + Sleek Round Terminal Glasses -->
+      <!-- Left Glass Lens -->
+      <circle cx="574" cy="414" r="46" fill="url(#lensGrad)"/>
+      <!-- Left Eye -->
+      <circle cx="572" cy="414" r="30" fill="#f8fafc"/>
+      <circle cx="562" cy="408" r="17" fill="#0f172a"/>
+      <circle cx="556" cy="400" r="6.5" fill="#ffffff"/>
+      <circle cx="570" cy="418" r="3" fill="#5eead4" opacity="0.9"/>
+
+      <!-- Right Glass Lens -->
+      <circle cx="690" cy="422" r="54" fill="url(#lensGrad)"/>
+      <!-- Right Eye -->
+      <circle cx="688" cy="422" r="35" fill="#f8fafc"/>
+      <circle cx="676" cy="415" r="20" fill="#0f172a"/>
+      <circle cx="668" cy="405" r="7.5" fill="#ffffff"/>
+      <circle cx="686" cy="426" r="3.5" fill="#5eead4" opacity="0.9"/>
+
+      <!-- Glasses Frames & Bridge -->
+      <circle cx="574" cy="414" r="46" fill="none" stroke="url(#glassesGrad)" stroke-width="11"/>
+      <circle cx="690" cy="422" r="54" fill="none" stroke="url(#glassesGrad)" stroke-width="12"/>
+      <path d="M 620 416 Q 628 408 636 418" fill="none" stroke="url(#glassesGrad)" stroke-width="10" stroke-linecap="round"/>
+      <!-- Glasses Temple Arm -->
+      <path d="M 744 420 L 798 408" fill="none" stroke="url(#glassesGrad)" stroke-width="10" stroke-linecap="round" opacity="0.88"/>
+
+      <!-- Subtle lens reflection streaks -->
+      <path d="M 552 388 L 568 378" stroke="#ffffff" stroke-width="5" stroke-linecap="round" opacity="0.45"/>
+      <path d="M 664 388 L 686 376" stroke="#ffffff" stroke-width="6" stroke-linecap="round" opacity="0.45"/>
+
+      <!-- Tiny playful rosy cheek dot -->
+      <ellipse cx="644" cy="492" rx="18" ry="10" fill="#fb7185" opacity="0.28"/>
+    </g>
+  </g>
+
+  <!-- Crisp Outer Specular Squircle Rim -->
+  <rect x="96" y="96" width="832" height="832" rx="188" ry="188"
+        fill="none" stroke="url(#rimStroke)" stroke-width="4.5"/>
+</svg>

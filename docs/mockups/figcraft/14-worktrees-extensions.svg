@@ -1,0 +1,165 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900">
+<g id="app-shell">
+<rect x="0.0" y="0.0" width="1440.0" height="900.0" fill="#11141B" rx="14.0" stroke="#38435C" stroke-width="1.5"/>
+<g id="titlebar">
+<rect x="1.0" y="1.0" width="1438.0" height="38.0" fill="#131720" rx="13.0"/>
+<rect x="1.0" y="20.0" width="1438.0" height="19.0" fill="#131720"/>
+<line x1="1.0" y1="38.0" x2="1439.0" y2="38.0" stroke="#262E40" stroke-width="1"/>
+<circle cx="22.0" cy="19.0" r="6.0" fill="#FF5F56"/>
+<circle cx="42.0" cy="19.0" r="6.0" fill="#FFBD2E"/>
+<circle cx="62.0" cy="19.0" r="6.0" fill="#27C93F"/>
+<rect x="236.0" y="6.0" width="152.0" height="26.0" fill="#262F42" rx="7.0" stroke="#262E40" stroke-width="1"/>
+<circle cx="250.0" cy="19.0" r="3.5" fill="#8AB4F8"/>
+<text x="261.0" y="23.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="600" fill="#EDF1F8" text-anchor="start">Workspace</text>
+<text x="372.0" y="23.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="400" fill="#727E96" text-anchor="start">×</text>
+<rect x="394.0" y="6.0" width="152.0" height="26.0" fill="transparent" rx="7.0"/>
+<circle cx="408.0" cy="19.0" r="3.5" fill="#C5A3FF"/>
+<text x="419.0" y="23.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="400" fill="#727E96" text-anchor="start">code-review</text>
+<text x="530.0" y="23.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="400" fill="#727E96" text-anchor="start">×</text>
+<rect x="552.0" y="6.0" width="152.0" height="26.0" fill="transparent" rx="7.0"/>
+<circle cx="566.0" cy="19.0" r="3.5" fill="#78DCE8"/>
+<text x="577.0" y="23.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="400" fill="#727E96" text-anchor="start">meridian-qa</text>
+<text x="688.0" y="23.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="400" fill="#727E96" text-anchor="start">×</text>
+<rect x="710.0" y="7.0" width="24.0" height="24.0" fill="transparent" rx="6.0" stroke="#262E40" stroke-width="1"/>
+<text x="722.0" y="23.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="14" font-weight="400" fill="#A7B2C8" text-anchor="middle">+</text>
+<g><rect x="1180.0" y="7.0" width="77.4" height="24.0" fill="#1A202E" rx="12.0" stroke="#262E40" stroke-width="1"/><text x="1218.7" y="23.3" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11" font-weight="500" fill="#7BD88F" text-anchor="middle">+185  -24</text></g>
+<rect x="1272.0" y="7.0" width="36.0" height="24.0" fill="#1A202E" rx="6.0" stroke="#262E40" stroke-width="1"/>
+<text x="1290.0" y="22.5" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10" font-weight="600" fill="#727E96" text-anchor="middle">Fil</text>
+<rect x="1312.0" y="7.0" width="36.0" height="24.0" fill="#1A202E" rx="6.0" stroke="#262E40" stroke-width="1"/>
+<text x="1330.0" y="22.5" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10" font-weight="600" fill="#727E96" text-anchor="middle">SCM</text>
+<rect x="1352.0" y="7.0" width="36.0" height="24.0" fill="#1A202E" rx="6.0" stroke="#262E40" stroke-width="1"/>
+<text x="1370.0" y="22.5" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10" font-weight="600" fill="#727E96" text-anchor="middle">Sea</text>
+<rect x="1392.0" y="7.0" width="36.0" height="24.0" fill="#1A202E" rx="6.0" stroke="#262E40" stroke-width="1"/>
+<text x="1410.0" y="22.5" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10" font-weight="600" fill="#727E96" text-anchor="middle">Dif</text>
+</g>
+<g id="sidebar">
+<rect x="1.0" y="38.0" width="228.0" height="861.0" fill="#141822"/>
+<line x1="228.0" y1="38.0" x2="228.0" y2="899.0" stroke="#262E40" stroke-width="1"/>
+<circle cx="22.0" cy="60.0" r="6.0" fill="#8AB4F8"/>
+<text x="36.0" y="64.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="13" font-weight="600" fill="#EDF1F8" text-anchor="start">term-emu</text>
+<text x="208.0" y="64.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="14" font-weight="400" fill="#727E96" text-anchor="end">⋯</text>
+<rect x="12.0" y="78.0" width="204.0" height="30.0" fill="#1A202E" rx="7.0" stroke="#262E40" stroke-width="1"/>
+<text x="24.0" y="97.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="400" fill="#727E96" text-anchor="start">Search or jump...</text>
+<text x="206.0" y="97.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11" font-weight="400" fill="#727E96" text-anchor="end">⌘K</text>
+<text x="16.0" y="124.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10" font-weight="600" fill="#727E96" text-anchor="start">PRIMARY APPS</text>
+<rect x="10.0" y="134.0" width="208.0" height="30.0" fill="#243554" rx="7.0" stroke="#8AB4F8" stroke-width="1"/>
+<circle cx="24.0" cy="149.0" r="3.5" fill="#8AB4F8"/>
+<text x="36.0" y="153.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12.5" font-weight="600" fill="#EDF1F8" text-anchor="start">Workspace</text>
+<text x="208.0" y="153.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="10.5" font-weight="400" fill="#727E96" text-anchor="end">⌘0</text>
+<rect x="10.0" y="168.0" width="208.0" height="30.0" fill="transparent" rx="7.0"/>
+<circle cx="24.0" cy="183.0" r="3.5" fill="#8AB4F8"/>
+<text x="36.0" y="187.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12.5" font-weight="400" fill="#A7B2C8" text-anchor="start">Inbox</text>
+<text x="208.0" y="187.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="10.5" font-weight="400" fill="#8AB4F8" text-anchor="end">4</text>
+<rect x="10.0" y="202.0" width="208.0" height="30.0" fill="transparent" rx="7.0"/>
+<circle cx="24.0" cy="217.0" r="3.5" fill="#727E96"/>
+<text x="36.0" y="221.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12.5" font-weight="400" fill="#A7B2C8" text-anchor="start">Notes</text>
+<rect x="10.0" y="236.0" width="208.0" height="30.0" fill="transparent" rx="7.0"/>
+<circle cx="24.0" cy="251.0" r="3.5" fill="#7BD88F"/>
+<text x="36.0" y="255.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12.5" font-weight="400" fill="#A7B2C8" text-anchor="start">Automations</text>
+<text x="208.0" y="255.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="10.5" font-weight="400" fill="#7BD88F" text-anchor="end">2 due</text>
+<rect x="10.0" y="270.0" width="208.0" height="30.0" fill="transparent" rx="7.0"/>
+<circle cx="24.0" cy="285.0" r="3.5" fill="#F7C96E"/>
+<text x="36.0" y="289.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12.5" font-weight="400" fill="#A7B2C8" text-anchor="start">Kanban</text>
+<text x="208.0" y="289.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="10.5" font-weight="400" fill="#F7C96E" text-anchor="end">12</text>
+<rect x="10.0" y="304.0" width="208.0" height="30.0" fill="transparent" rx="7.0"/>
+<circle cx="24.0" cy="319.0" r="3.5" fill="#C5A3FF"/>
+<text x="36.0" y="323.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12.5" font-weight="400" fill="#A7B2C8" text-anchor="start">Design Studio</text>
+<text x="16.0" y="352.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10" font-weight="600" fill="#727E96" text-anchor="start">WORKSPACE PANES</text>
+<rect x="10.0" y="364.0" width="208.0" height="40.0" fill="#1A202E" rx="7.0"/>
+<circle cx="22.0" cy="379.0" r="3.5" fill="#7BD88F"/>
+<text x="32.0" y="382.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11.5" font-weight="500" fill="#EDF1F8" text-anchor="start">Terminal · zsh</text>
+<text x="32.0" y="396.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="10" font-weight="400" fill="#727E96" text-anchor="start">running</text>
+<rect x="10.0" y="410.0" width="208.0" height="40.0" fill="#1A202E" rx="7.0"/>
+<circle cx="22.0" cy="425.0" r="3.5" fill="#C5A3FF"/>
+<text x="32.0" y="428.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11.5" font-weight="500" fill="#EDF1F8" text-anchor="start">Agent · Claude Code</text>
+<text x="32.0" y="442.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="10" font-weight="400" fill="#727E96" text-anchor="start">2m ago</text>
+<rect x="10.0" y="456.0" width="208.0" height="40.0" fill="#1A202E" rx="7.0"/>
+<circle cx="22.0" cy="471.0" r="3.5" fill="#F7C96E"/>
+<text x="32.0" y="474.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11.5" font-weight="500" fill="#EDF1F8" text-anchor="start">Code · workspace_view.rs</text>
+<text x="32.0" y="488.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="10" font-weight="400" fill="#727E96" text-anchor="start">● dirty</text>
+<rect x="10.0" y="502.0" width="208.0" height="40.0" fill="#1A202E" rx="7.0"/>
+<circle cx="22.0" cy="517.0" r="3.5" fill="#78DCE8"/>
+<text x="32.0" y="520.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11.5" font-weight="500" fill="#EDF1F8" text-anchor="start">Browser · docs.rs</text>
+<text x="32.0" y="534.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="10" font-weight="400" fill="#727E96" text-anchor="start">idle</text>
+<text x="16.0" y="560.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10" font-weight="600" fill="#727E96" text-anchor="start">RIGHT INSPECTOR</text>
+<rect x="10.0" y="572.0" width="208.0" height="26.0" fill="transparent" rx="6.0"/>
+<text x="24.0" y="589.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="400" fill="#A7B2C8" text-anchor="start">Files</text>
+<rect x="10.0" y="600.0" width="208.0" height="26.0" fill="transparent" rx="6.0"/>
+<text x="24.0" y="617.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="400" fill="#A7B2C8" text-anchor="start">SCM</text>
+<rect x="10.0" y="628.0" width="208.0" height="26.0" fill="transparent" rx="6.0"/>
+<text x="24.0" y="645.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="400" fill="#A7B2C8" text-anchor="start">Search</text>
+<rect x="10.0" y="656.0" width="208.0" height="26.0" fill="transparent" rx="6.0"/>
+<text x="24.0" y="673.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="400" fill="#A7B2C8" text-anchor="start">Diff</text>
+<rect x="10.0" y="684.0" width="208.0" height="26.0" fill="#262F42" rx="6.0"/>
+<text x="24.0" y="701.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="600" fill="#8AB4F8" text-anchor="start">Worktrees</text>
+<rect x="10.0" y="712.0" width="208.0" height="26.0" fill="transparent" rx="6.0"/>
+<text x="24.0" y="729.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12" font-weight="400" fill="#A7B2C8" text-anchor="start">Extensions</text>
+<line x1="10.0" y1="858.0" x2="218.0" y2="858.0" stroke="#262E40" stroke-width="1"/>
+<text x="18.0" y="882.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11" font-weight="400" fill="#7BD88F" text-anchor="start">main · 107 tests ✓</text>
+<text x="210.0" y="882.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="13" font-weight="400" fill="#727E96" text-anchor="end">⚙</text>
+</g>
+</g>
+<g id="pane-git-worktrees">
+<rect x="238.0" y="48.0" width="591.0" height="842.0" fill="#161B26" rx="12.0" stroke="#7BD88F" stroke-width="1.25"/>
+<rect x="250.0" y="49.0" width="567.0" height="2.0" fill="#7BD88F" rx="1.0"/>
+<rect x="239.0" y="49.0" width="589.0" height="38.0" fill="#1A202E" rx="11.0"/>
+<rect x="239.0" y="74.0" width="589.0" height="13.0" fill="#1A202E"/>
+<line x1="239.0" y1="87.0" x2="828.0" y2="87.0" stroke="#262E40" stroke-width="1"/>
+<circle cx="256.0" cy="68.0" r="4.0" fill="#7BD88F"/>
+<text x="268.0" y="72.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12.5" font-weight="600" fill="#EDF1F8" text-anchor="start">Git Worktrees</text>
+<text x="367.6" y="72.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11.5" font-weight="400" fill="#727E96" text-anchor="start">3 worktrees</text>
+<g><rect x="705.0" y="54.0" width="110.0" height="26.0" fill="#8AB4F8" rx="7.0"/><text x="760.0" y="71.2" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11.5" font-weight="600" fill="#0C192E" text-anchor="middle">+ Worktree</text></g>
+</g>
+<rect x="252.0" y="100.0" width="563.0" height="86.0" fill="#262F42" rx="9.0" stroke="#7BD88F" stroke-width="1"/>
+<text x="264.0" y="126.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="13" font-weight="600" fill="#EDF1F8" text-anchor="start">main</text>
+<g><rect x="719.0" y="112.0" width="62.6" height="22.0" fill="#1B3325" rx="11.0"/><text x="750.3" y="127.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10.5" font-weight="500" fill="#7BD88F" text-anchor="middle">Current</text></g>
+<text x="264.0" y="148.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11" font-weight="400" fill="#727E96" text-anchor="start">/Users/dev/term-emu</text>
+<g><rect x="264.0" y="156.0" width="92.0" height="22.0" fill="#243554" rx="7.0" stroke="#8AB4F8" stroke-width="1"/><text x="310.0" y="170.5" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10.5" font-weight="600" fill="#8AB4F8" text-anchor="middle">Open Space</text></g>
+<rect x="252.0" y="198.0" width="563.0" height="86.0" fill="#1A202E" rx="9.0" stroke="#262E40" stroke-width="1"/>
+<text x="264.0" y="224.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="13" font-weight="600" fill="#EDF1F8" text-anchor="start">ux-phase-3-productivity-apps</text>
+<text x="264.0" y="246.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11" font-weight="400" fill="#727E96" text-anchor="start">.worktrees/ux-phase-3-productivity-apps</text>
+<g><rect x="264.0" y="254.0" width="92.0" height="22.0" fill="#243554" rx="7.0" stroke="#8AB4F8" stroke-width="1"/><text x="310.0" y="268.5" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10.5" font-weight="600" fill="#8AB4F8" text-anchor="middle">Open Space</text></g>
+<rect x="252.0" y="296.0" width="563.0" height="86.0" fill="#1A202E" rx="9.0" stroke="#F5828E" stroke-width="1"/>
+<text x="264.0" y="322.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="13" font-weight="600" fill="#EDF1F8" text-anchor="start">ux-phase-4-git-explorer-apps</text>
+<text x="264.0" y="344.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11" font-weight="400" fill="#727E96" text-anchor="start">.worktrees/ux-phase-4-git-explorer-apps</text>
+<g><rect x="264.0" y="352.0" width="108.0" height="22.0" fill="#3B1E26" rx="7.0" stroke="#F5828E" stroke-width="1"/><text x="318.0" y="366.5" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10.5" font-weight="600" fill="#F5828E" text-anchor="middle">Force Remove</text></g>
+<g><rect x="380.0" y="352.0" width="66.0" height="22.0" fill="#262F42" rx="7.0" stroke="#262E40" stroke-width="1"/><text x="413.0" y="366.5" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10.5" font-weight="500" fill="#EDF1F8" text-anchor="middle">Cancel</text></g>
+<g id="pane-surface-extension">
+<rect x="839.0" y="48.0" width="591.0" height="842.0" fill="#161B26" rx="12.0" stroke="#78DCE8" stroke-width="1.25"/>
+<rect x="851.0" y="49.0" width="567.0" height="2.0" fill="#78DCE8" rx="1.0"/>
+<rect x="840.0" y="49.0" width="589.0" height="38.0" fill="#1A202E" rx="11.0"/>
+<rect x="840.0" y="74.0" width="589.0" height="13.0" fill="#1A202E"/>
+<line x1="840.0" y1="87.0" x2="1429.0" y2="87.0" stroke="#262E40" stroke-width="1"/>
+<circle cx="857.0" cy="68.0" r="4.0" fill="#78DCE8"/>
+<text x="869.0" y="72.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="12.5" font-weight="600" fill="#EDF1F8" text-anchor="start">Surface Extension</text>
+<text x="997.4" y="72.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11.5" font-weight="400" fill="#727E96" text-anchor="start">CI Status Monitor · Running</text>
+<g><rect x="1258.0" y="54.0" width="74.0" height="26.0" fill="#243554" rx="7.0" stroke="#8AB4F8" stroke-width="1"/><text x="1295.0" y="71.2" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11" font-weight="600" fill="#8AB4F8" text-anchor="middle">Logs (4)</text></g><g><rect x="1340.0" y="54.0" width="76.0" height="26.0" fill="#262F42" rx="7.0" stroke="#262E40" stroke-width="1"/><text x="1378.0" y="71.2" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11" font-weight="500" fill="#EDF1F8" text-anchor="middle">Restart</text></g>
+</g>
+<rect x="853.0" y="102.0" width="182.3" height="68.0" fill="#1A202E" rx="8.0" stroke="#262E40" stroke-width="1"/>
+<text x="865.0" y="126.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11" font-weight="400" fill="#727E96" text-anchor="start">Builds</text>
+<text x="865.0" y="152.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="16" font-weight="700" fill="#7BD88F" text-anchor="start">24 / 24</text>
+<rect x="1043.3" y="102.0" width="182.3" height="68.0" fill="#1A202E" rx="8.0" stroke="#262E40" stroke-width="1"/>
+<text x="1055.3" y="126.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11" font-weight="400" fill="#727E96" text-anchor="start">Latency</text>
+<text x="1055.3" y="152.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="16" font-weight="700" fill="#8AB4F8" text-anchor="start">142ms</text>
+<rect x="1233.7" y="102.0" width="182.3" height="68.0" fill="#1A202E" rx="8.0" stroke="#262E40" stroke-width="1"/>
+<text x="1245.7" y="126.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="11" font-weight="400" fill="#727E96" text-anchor="start">Revision</text>
+<text x="1245.7" y="152.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="16" font-weight="700" fill="#C5A3FF" text-anchor="start">rev #18</text>
+<rect x="853.0" y="188.0" width="563.0" height="174.0" fill="#1A202E" rx="9.0" stroke="#262E40" stroke-width="1"/>
+<text x="865.0" y="214.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="10.5" font-weight="600" fill="#727E96" text-anchor="start">WORKFLOW                   STATUS      DURATION</text>
+<line x1="853.0" y1="224.0" x2="1416.0" y2="224.0" stroke="#262E40" stroke-width="1"/>
+<text x="865.0" y="250.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="12" font-weight="400" fill="#EDF1F8" text-anchor="start">cargo-test-workspace</text>
+<text x="1099.0" y="250.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11.5" font-weight="600" fill="#7BD88F" text-anchor="start">PASS</text>
+<text x="1402.0" y="250.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11.5" font-weight="400" fill="#727E96" text-anchor="end">0.42s</text>
+<text x="865.0" y="284.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="12" font-weight="400" fill="#EDF1F8" text-anchor="start">cargo-clippy-strict</text>
+<text x="1099.0" y="284.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11.5" font-weight="600" fill="#7BD88F" text-anchor="start">PASS</text>
+<text x="1402.0" y="284.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11.5" font-weight="400" fill="#727E96" text-anchor="end">1.60s</text>
+<text x="865.0" y="318.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="12" font-weight="400" fill="#EDF1F8" text-anchor="start">release-macos-arm64</text>
+<text x="1099.0" y="318.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11.5" font-weight="600" fill="#8AB4F8" text-anchor="start">READY</text>
+<text x="1402.0" y="318.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11.5" font-weight="400" fill="#727E96" text-anchor="end">14.2s</text>
+<rect x="853.0" y="694.0" width="563.0" height="182.0" fill="#11141B" rx="9.0" stroke="#262E40" stroke-width="1"/>
+<text x="865.0" y="718.0" font-family="-apple-system, BlinkMacSystemFont, &#x27;SF Pro Text&#x27;, &#x27;Inter&#x27;, sans-serif" font-size="10.5" font-weight="600" fill="#78DCE8" text-anchor="start">EXTENSION LOGS (stderr + parse warnings)</text>
+<text x="865.0" y="746.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11" font-weight="400" fill="#A7B2C8" text-anchor="start">[23:20:01] Connected JSONL transport (rev #18)</text>
+<text x="865.0" y="770.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11" font-weight="400" fill="#A7B2C8" text-anchor="start">[23:20:02] Skipping unchanged frame clone (revision match)</text>
+<text x="865.0" y="794.0" font-family="&#x27;SF Mono&#x27;, &#x27;JetBrains Mono&#x27;, Menlo, monospace" font-size="11" font-weight="400" fill="#A7B2C8" text-anchor="start">[23:21:10] Frame rendered: 3 stats, 3 table rows</text>
+</svg>

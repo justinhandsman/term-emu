@@ -1,0 +1,10 @@
+/target
+/dist
+.DS_Store
+.worktrees/
+*.log
+*.swp
+.term-emu/session.json
+
+# Upstream reference clones (read-only, not vendored)
+/docs/reference/
