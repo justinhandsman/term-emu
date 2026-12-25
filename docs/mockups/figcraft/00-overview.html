@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<title>term-emu — FigCraft Design Board</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif; background: #0c0f15; color: #edf1f8; padding: 28px; }
+  header { display: flex; justify-content: space-between; align-items: center; max-width: 1480px; margin: 0 auto 24px; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0; letter-spacing: -0.02em; }
+  .sub { color: #8e9cb3; font-size: 13px; margin-top: 4px; }
+  .tabs { display: flex; gap: 6px; background: #161b24; padding: 4px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.08); }
+  .tab { border: 0; background: transparent; color: #9eb0c9; padding: 7px 14px; border-radius: 7px; font-size: 13px; cursor: pointer; transition: all 140ms ease; }
+  .tab.active { background: rgba(255,255,255,0.12); color: #fff; font-weight: 500; }
+  .stage { max-width: 1480px; margin: 0 auto; }
+  .frame-wrap { border-radius: 16px; overflow: hidden; border: 1px solid rgba(255,255,255,0.12); box-shadow: 0 24px 60px rgba(0,0,0,0.55); background: #10151e; }
+  .frame-wrap img { width: 100%; display: block; transition: opacity 160ms ease; }
+  .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 20px; max-width: 1480px; margin: 28px auto 0; }
+  .card { background: #131821; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; padding: 12px; cursor: pointer; transition: border-color 140ms ease, transform 140ms ease; }
+  .card:hover { border-color: rgba(232,185,104,0.55); transform: translateY(-2px); }
+  .card img { width: 100%; border-radius: 8px; display: block; }
+  .cap { display: flex; justify-content: space-between; margin-top: 8px; font-size: 12.5px; color: #cbd5e6; }
+  .cap span { color: #7d8ba1; font-family: ui-monospace, Menlo, monospace; font-size: 11px; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>term-emu — FigCraft Design Specs</h1>
+    <div class="sub">Multi-pane glass terminal emulator · 4 switchable layouts (⌃⌘L) · File Explorer &amp; Viewer side panel (⌃⌘E)</div>
+  </div>
+  <div class="tabs" id="tabs">
+    <button class="tab active" data-src="01-layout-rail.svg">1. Rail</button>
+    <button class="tab" data-src="02-layout-float.svg">2. Float</button>
+    <button class="tab" data-src="03-layout-studio.svg">3. Studio</button>
+    <button class="tab" data-src="04-layout-dock.svg">4. Dock</button>
+    <button class="tab" data-src="05-files-and-viewer.svg">Files &amp; Viewer</button>
+    <button class="tab" data-src="06-settings-studio.svg">Settings</button>
+  </div>
+</header>
+<div class="stage">
+  <div class="frame-wrap"><img id="hero" src="01-layout-rail.svg" alt="Active mockup"/></div>
+</div>
+<div class="grid">
+  <div class="card" data-src="01-layout-rail.svg"><img src="01-layout-rail.svg"/><div class="cap">Layout 1 · Rail<span>01-layout-rail.svg</span></div></div>
+  <div class="card" data-src="02-layout-float.svg"><img src="02-layout-float.svg"/><div class="cap">Layout 2 · Float<span>02-layout-float.svg</span></div></div>
+  <div class="card" data-src="03-layout-studio.svg"><img src="03-layout-studio.svg"/><div class="cap">Layout 3 · Studio<span>03-layout-studio.svg</span></div></div>
+  <div class="card" data-src="04-layout-dock.svg"><img src="04-layout-dock.svg"/><div class="cap">Layout 4 · Dock<span>04-layout-dock.svg</span></div></div>
+  <div class="card" data-src="05-files-and-viewer.svg"><img src="05-files-and-viewer.svg"/><div class="cap">File Explorer &amp; Viewer Side Panel<span>05-files-and-viewer.svg</span></div></div>
+  <div class="card" data-src="06-settings-studio.svg"><img src="06-settings-studio.svg"/><div class="cap">Top-Level Settings Studio<span>06-settings-studio.svg</span></div></div>
+</div>
+<script>
+const hero = document.getElementById('hero');
+function select(src) {
+  hero.style.opacity = '0.2';
+  setTimeout(() => { hero.src = src; hero.style.opacity = '1'; }, 70);
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.src === src));
+}
+document.querySelectorAll('[data-src]').forEach(el => el.addEventListener('click', () => select(el.dataset.src)));
+</script>
+</body>
+</html>

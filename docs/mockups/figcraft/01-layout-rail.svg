@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900">
+<defs>
+  <linearGradient id="bg-glass" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#17202D"/>
+    <stop offset="48%" stop-color="#11161F"/>
+    <stop offset="100%" stop-color="#0D1219"/>
+  </linearGradient>
+  <radialGradient id="ambient-1" cx="22%" cy="18%" r="48%">
+    <stop offset="0%" stop-color="#2D4A68" stop-opacity="0.34"/>
+    <stop offset="100%" stop-color="#0D1219" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="ambient-2" cx="76%" cy="82%" r="52%">
+    <stop offset="0%" stop-color="#3C2D1E" stop-opacity="0.22"/>
+    <stop offset="100%" stop-color="#0D1219" stop-opacity="0"/>
+  </radialGradient>
+  <filter id="pill-shadow" x="-15%" y="-30%" width="130%" height="180%">
+    <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.48"/>
+  </filter>
+  <filter id="dialog-shadow" x="-10%" y="-10%" width="120%" height="125%">
+    <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#000000" flood-opacity="0.55"/>
+  </filter>
+</defs>
+<g id="window-shell">
+  <rect x="0" y="0" width="1440" height="900" rx="16" fill="url(#bg-glass)" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
+  <rect x="0" y="0" width="1440" height="900" rx="16" fill="url(#ambient-1)"/>
+  <rect x="0" y="0" width="1440" height="900" rx="16" fill="url(#ambient-2)"/>
+  
+  <g id="rail-sidebar">
+    <rect x="0" y="0" width="204" height="900" rx="16" fill="rgba(28,37,50,0.62)"/>
+    <rect x="16" y="0" width="188" height="900" fill="rgba(28,37,50,0.62)"/>
+    <line x1="204" y1="0" x2="204" y2="900" stroke="rgba(255,255,255,0.09)" stroke-width="1"/>
+    <g id="traffic-lights">
+    <circle cx="22" cy="22" r="6" fill="#FF5F56"/>
+    <circle cx="42" cy="22" r="6" fill="#FFBD2E"/>
+    <circle cx="62" cy="22" r="6" fill="#27C93F"/>
+  </g>
+    <text x="18" y="64" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="11" font-weight="600" letter-spacing="0.06em" fill="#7D8BA1">WORKSPACES</text>
+    <rect x="10" y="76" width="184" height="44" rx="10" fill="rgba(255,255,255,0.11)" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
+    <circle cx="28" cy="98" r="4" fill="#7AD896"/>
+    <text x="42" y="94" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" font-weight="600" fill="#F4F7FC">term-emu</text>
+    <text x="42" y="110" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#8E9CB3">main · 2 panes</text>
+    <text x="172" y="102" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="10.5" fill="#7D8BA1">⌘1</text>
+
+    <rect x="10" y="128" width="184" height="42" rx="10" fill="transparent"/>
+    <circle cx="28" cy="149" r="3.5" fill="#64748B"/>
+    <text x="42" y="146" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" fill="#B6C2D4">api-server</text>
+    <text x="42" y="161" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#6F7E94">~/Projects</text>
+    <text x="172" y="153" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="10.5" fill="#6F7E94">⌘2</text>
+
+    <line x1="16" y1="186" x2="188" y2="186" stroke="rgba(255,255,255,0.07)" stroke-width="1"/>
+    <text x="20" y="214" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="12.5" fill="#9EB0C9">+  New tab</text>
+    <text x="170" y="214" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#6F7E94">⌘T</text>
+    <text x="20" y="244" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="12.5" fill="#9EB0C9">◧  Files &amp; Viewer</text>
+    <text x="158" y="244" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#6F7E94">⌃⌘E</text>
+    <text x="20" y="274" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="12.5" fill="#9EB0C9">⌘  Commands</text>
+    <text x="170" y="274" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#6F7E94">⌘K</text>
+    <text x="20" y="304" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="12.5" fill="#9EB0C9">⚙  Settings</text>
+    <text x="170" y="304" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#6F7E94">⌘,</text>
+
+    <text x="18" y="876" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#6F7E94">Layout: Rail  ⌃⌘L</text>
+  </g>
+  <g id="multi-pane-canvas">
+    <g id="terminal-pane">
+<text x="228" y="36" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="13.5" fill="#E6EDF7">justin@macbook term-emu % <tspan fill="#9AB2D4">git status -sb</tspan></text>
+<text x="228" y="60" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="13.5" fill="#7AD896">## main<tspan fill=""></tspan></text>
+<text x="228" y="84" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="13.5" fill="#E8B968"> M crates/term_app/src/shell.rs<tspan fill=""></tspan></text>
+<text x="228" y="108" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="13.5" fill="#E6EDF7">justin@macbook term-emu % <tspan fill="#9AB2D4">ls</tspan></text>
+<text x="228" y="132" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="13.5" fill="#7EA8F8">Cargo.lock  Cargo.toml  README.md  crates/  docs/<tspan fill=""></tspan></text>
+<text x="228" y="156" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="13.5" fill="#E6EDF7">justin@macbook term-emu % <tspan fill=""></tspan></text>
+<rect x="448.1" y="143" width="8" height="17" rx="1.5" fill="#E8B968"/>
+</g>
+    <line x1="824" y1="12" x2="824" y2="888" stroke="rgba(255,255,255,0.09)" stroke-width="1"/>
+    <g id="terminal-pane">
+<text x="848" y="36" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="13.5" fill="#E6EDF7">justin@macbook term-emu % <tspan fill="#9AB2D4">cargo test --workspace --offline</tspan></text>
+<text x="848" y="60" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="13.5" fill="#8A97AB">   Compiling term_core v0.1.0<tspan fill=""></tspan></text>
+<text x="848" y="84" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="13.5" fill="#8A97AB">   Compiling term_app v0.1.0<tspan fill=""></tspan></text>
+<text x="848" y="108" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="13.5" fill="#7AD896">test result: ok. 42 passed; 0 failed; finished in 0.14s<tspan fill=""></tspan></text>
+<text x="848" y="132" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="13.5" fill="#E6EDF7">justin@macbook term-emu % <tspan fill=""></tspan></text>
+</g>
+  </g>
+
+</g>
+</svg>

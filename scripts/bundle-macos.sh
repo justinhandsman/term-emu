@@ -76,19 +76,6 @@ cp "$INFO_PLIST" "$APP_BUNDLE/Contents/Info.plist"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 cp "$ICON_ICNS" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
-EMU_EXT_SRC="$ROOT_DIR/extensions/emu"
-EMU_EXT_DST="$APP_BUNDLE/Contents/Resources/emu-extensions"
-if [[ -d "$EMU_EXT_SRC" ]]; then
-  mkdir -p "$EMU_EXT_DST/lib"
-  cp "$EMU_EXT_SRC"/*.ts "$EMU_EXT_DST/"
-  cp "$EMU_EXT_SRC"/lib/*.ts "$EMU_EXT_DST/lib/"
-  for skill in "$EMU_EXT_SRC"/skills/emu-*/SKILL.md; do
-    skill_dir="$EMU_EXT_DST/skills/$(basename "$(dirname "$skill")")"
-    mkdir -p "$skill_dir"
-    cp "$skill" "$skill_dir/"
-  done
-fi
-
 echo "Ad-hoc signing $APP_BUNDLE..."
 codesign --force --deep --sign - "$APP_BUNDLE"
 touch "$APP_BUNDLE"

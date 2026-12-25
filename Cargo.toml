@@ -1,22 +1,16 @@
 [workspace]
-members = ["crates/m3_color", "crates/term_core", "crates/term_app"]
+members = ["crates/term_core", "crates/term_app"]
 resolver = "2"
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
 alacritty_terminal = "0.26"
 portable-pty = "0.9"
-bezel = { version = "0.2.35", features = ["geist-sans", "geist-mono", "platform"] }
-bezel_markdown = { package = "bezel-markdown", version = "0.2.35", features = ["gpui", "mermaid"] }
-bezel_editor = { package = "bezel-editor", version = "0.2.35" }
-bezel_blocks = { package = "bezel-blocks", version = "0.2.35", features = ["chart", "vega-lite"] }
-bezel_syntax = { package = "bezel-syntax", version = "0.2.35", features = ["rust", "typescript", "python"] }
-gpui = { package = "bezel-gpui", version = "0.3.34" }
-gpui_platform = { package = "bezel-gpui-platform", version = "0.3.34", features = ["font-kit", "runtime_shaders"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,3 +20,8 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 smol = "2"
+tempfile = "3"
+
+# Optimize dependencies (GPUI, Bezel, Alacritty) even in dev builds for smooth 120Hz frames.
+[profile.dev.package."*"]
+opt-level = 2

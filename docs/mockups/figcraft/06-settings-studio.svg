@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900">
+<defs>
+  <linearGradient id="bg-glass" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="#17202D"/>
+    <stop offset="48%" stop-color="#11161F"/>
+    <stop offset="100%" stop-color="#0D1219"/>
+  </linearGradient>
+  <radialGradient id="ambient-1" cx="22%" cy="18%" r="48%">
+    <stop offset="0%" stop-color="#2D4A68" stop-opacity="0.34"/>
+    <stop offset="100%" stop-color="#0D1219" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="ambient-2" cx="76%" cy="82%" r="52%">
+    <stop offset="0%" stop-color="#3C2D1E" stop-opacity="0.22"/>
+    <stop offset="100%" stop-color="#0D1219" stop-opacity="0"/>
+  </radialGradient>
+  <filter id="pill-shadow" x="-15%" y="-30%" width="130%" height="180%">
+    <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.48"/>
+  </filter>
+  <filter id="dialog-shadow" x="-10%" y="-10%" width="120%" height="125%">
+    <feDropShadow dx="0" dy="18" stdDeviation="24" flood-color="#000000" flood-opacity="0.55"/>
+  </filter>
+</defs>
+<g id="window-shell">
+  <rect x="0" y="0" width="1440" height="900" rx="16" fill="url(#bg-glass)" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
+  <rect x="0" y="0" width="1440" height="900" rx="16" fill="url(#ambient-1)"/>
+  <rect x="0" y="0" width="1440" height="900" rx="16" fill="url(#ambient-2)"/>
+  
+  <rect x="0" y="0" width="1440" height="900" rx="16" fill="rgba(5,8,13,0.48)"/>
+  <g id="settings-dialog" filter="url(#dialog-shadow)">
+    <rect x="240" y="70" width="960" height="760" rx="16" fill="#181C23" stroke="rgba(255,255,255,0.12)" stroke-width="1"/>
+    <rect x="240" y="70" width="212" height="760" rx="16" fill="#14181F"/>
+    <line x1="452" y1="70" x2="452" y2="830" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+    <text x="264" y="108" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="15" font-weight="600" fill="#F4F7FC">Settings</text>
+    <rect x="256" y="124" width="180" height="30" rx="8" fill="#1E232D" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+    <text x="270" y="143" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="12" fill="#7D8BA1">Search settings</text>
+    <text x="264" y="180" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="11" font-weight="600" fill="#6F7E94">App</text>
+    <rect x="254" y="190" width="184" height="30" rx="8" fill="rgba(255,255,255,0.10)"/>
+    <text x="272" y="210" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" font-weight="500" fill="#F4F7FC">Appearance</text>
+    <text x="272" y="242" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" fill="#9EB0C9">Terminal</text>
+    <text x="272" y="274" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" fill="#9EB0C9">Files &amp; Viewer</text>
+    <text x="272" y="306" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" fill="#9EB0C9">Keyboard</text>
+    <text x="264" y="346" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="11" font-weight="600" fill="#6F7E94">System</text>
+    <text x="272" y="372" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" fill="#9EB0C9">Sessions</text>
+    <text x="264" y="810" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="11" fill="#6F7E94">v0.1.0    { } settings.json</text>
+
+    <text x="480" y="112" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="20" font-weight="600" fill="#F4F7FC">Appearance</text>
+    <text x="1136" y="110" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="14" fill="#9EB0C9">👁</text>
+    <text x="1168" y="110" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="15" fill="#9EB0C9">×</text>
+
+    <text x="480" y="146" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="12" font-weight="600" fill="#9EB0C9">Color adjustments</text>
+    <rect x="476" y="156" width="664" height="300" rx="12" fill="#1D222B" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+    
+    <text x="486" y="178" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" font-weight="500" fill="#E6EDF7">Brightness</text>
+    <text x="1114" y="178" text-anchor="end" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="12" fill="#9EB0C9">0%</text>
+    <rect x="506" y="190" width="590" height="6" rx="3" fill="rgba(255,255,255,0.10)"/>
+    <rect x="506" y="190" width="295" height="6" rx="3" fill="#C4CEDE"/>
+    <circle cx="801" cy="193" r="6" fill="#F4F7FC"/>
+    
+    <text x="486" y="226" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" font-weight="500" fill="#E6EDF7">Contrast</text>
+    <text x="1114" y="226" text-anchor="end" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="12" fill="#9EB0C9">0%</text>
+    <rect x="506" y="238" width="590" height="6" rx="3" fill="rgba(255,255,255,0.10)"/>
+    <rect x="506" y="238" width="253" height="6" rx="3" fill="#C4CEDE"/>
+    <circle cx="759" cy="241" r="6" fill="#F4F7FC"/>
+    
+    <text x="486" y="274" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" font-weight="500" fill="#E6EDF7">Gamma</text>
+    <text x="1114" y="274" text-anchor="end" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="12" fill="#9EB0C9">1.00</text>
+    <rect x="506" y="286" width="590" height="6" rx="3" fill="rgba(255,255,255,0.10)"/>
+    <rect x="506" y="286" width="253" height="6" rx="3" fill="#C4CEDE"/>
+    <circle cx="759" cy="289" r="6" fill="#F4F7FC"/>
+    
+    <text x="486" y="322" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" font-weight="500" fill="#E6EDF7">Saturation</text>
+    <text x="1114" y="322" text-anchor="end" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="12" fill="#9EB0C9">0%</text>
+    <rect x="506" y="334" width="590" height="6" rx="3" fill="rgba(255,255,255,0.10)"/>
+    <rect x="506" y="334" width="295" height="6" rx="3" fill="#C4CEDE"/>
+    <circle cx="801" cy="337" r="6" fill="#F4F7FC"/>
+    
+    <text x="486" y="370" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" font-weight="500" fill="#E6EDF7">Vibrance</text>
+    <text x="1114" y="370" text-anchor="end" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="12" fill="#9EB0C9">0%</text>
+    <rect x="506" y="382" width="590" height="6" rx="3" fill="rgba(255,255,255,0.10)"/>
+    <rect x="506" y="382" width="295" height="6" rx="3" fill="#C4CEDE"/>
+    <circle cx="801" cy="385" r="6" fill="#F4F7FC"/>
+    
+    <text x="486" y="418" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" font-weight="500" fill="#E6EDF7">Warmth</text>
+    <text x="1114" y="418" text-anchor="end" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="12" fill="#9EB0C9">0%</text>
+    <rect x="506" y="430" width="590" height="6" rx="3" fill="rgba(255,255,255,0.10)"/>
+    <rect x="506" y="430" width="295" height="6" rx="3" fill="#C4CEDE"/>
+    <circle cx="801" cy="433" r="6" fill="#F4F7FC"/>
+    
+
+    <text x="480" y="486" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="12" font-weight="600" fill="#9EB0C9">Interface style</text>
+    <rect x="476" y="496" width="664" height="304" rx="12" fill="#1D222B" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+    <text x="494" y="524" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" font-weight="500" fill="#F4F7FC">Layout</text>
+    <text x="494" y="542" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="11.5" fill="#8E9CB3">How much chrome frames your terminals (⌃⌘L cycles them).</text>
+    <rect x="494" y="556" width="628" height="34" rx="9" fill="#14181F" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+    <rect x="498" y="560" width="152" height="26" rx="7" fill="rgba(255,255,255,0.12)"/>
+    <text x="574" y="577" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="12.5" font-weight="600" fill="#F4F7FC">Rail</text>
+    <text x="730" y="577" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="12.5" fill="#9EB0C9">Float</text>
+    <text x="886" y="577" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="12.5" fill="#9EB0C9">Studio</text>
+    <text x="1042" y="577" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="12.5" fill="#9EB0C9">Dock</text>
+
+    <line x1="494" y1="608" x2="1122" y2="608" stroke="rgba(255,255,255,0.06)" stroke-width="1"/>
+    <text x="494" y="634" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" font-weight="500" fill="#F4F7FC">Material</text>
+    <text x="494" y="652" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="11.5" fill="#8E9CB3">What the window's surfaces are made of.</text>
+    <rect x="868" y="622" width="254" height="30" rx="8" fill="#14181F" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+    <rect x="960" y="625" width="76" height="24" rx="6" fill="rgba(255,255,255,0.12)"/>
+    <text x="914" y="641" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="11.5" fill="#9EB0C9">Liquid Glass</text>
+    <text x="998" y="641" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="11.5" font-weight="600" fill="#F4F7FC">Clear</text>
+    <text x="1080" y="641" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="11.5" fill="#9EB0C9">Solid</text>
+
+    <line x1="494" y1="674" x2="1122" y2="674" stroke="rgba(255,255,255,0.06)" stroke-width="1"/>
+    <text x="494" y="700" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" font-weight="500" fill="#F4F7FC">Opacity</text>
+    <text x="494" y="718" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="11.5" fill="#8E9CB3">How much the window hides the desktop behind glass.</text>
+    <rect x="978" y="690" width="144" height="28" rx="7" fill="#14181F" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+    <text x="1050" y="708" text-anchor="middle" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="12" fill="#F4F7FC">−    72 %    +</text>
+
+    <line x1="494" y1="738" x2="1122" y2="738" stroke="rgba(255,255,255,0.06)" stroke-width="1"/>
+    <text x="494" y="764" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="13" font-weight="500" fill="#F4F7FC">Pane opacity</text>
+    <text x="494" y="782" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Geist', 'Inter', sans-serif" font-size="11.5" fill="#8E9CB3">Independent surface tint for terminal &amp; viewer panes.</text>
+    <rect x="978" y="754" width="144" height="28" rx="7" fill="#14181F" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+    <text x="1050" y="772" text-anchor="middle" font-family="'Geist Mono', 'SF Mono', Menlo, monospace" font-size="12" fill="#F4F7FC">−    88 %    +</text>
+  </g>
+
+</g>
+</svg>
