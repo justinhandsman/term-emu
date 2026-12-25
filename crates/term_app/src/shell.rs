@@ -173,6 +173,13 @@ fn compute_drop_zone(pos_x: f32, pos_y: f32, bounds: Bounds<Pixels>) -> PaneDrop
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct RecentlyClosedItem {
+    pub title: String,
+    pub path: PathBuf,
+    pub is_file: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum UpdateState {
     Idle,
@@ -209,6 +216,7 @@ pub struct ShellView {
     layout_toast: Option<(String, Instant)>,
     overlay: ActiveOverlay,
     pub command_palette: CommandPaletteState,
+    pub recently_closed: Vec<RecentlyClosedItem>,
     pub settings_category: SettingsCategory,
     pub settings_theme_filter: ThemeFilter,
     pub settings_search_query: String,
@@ -260,6 +268,7 @@ impl ShellView {
             layout_toast: None,
             overlay: ActiveOverlay::None,
             command_palette,
+            recently_closed: Vec::new(),
             settings_category: SettingsCategory::Appearance,
             settings_theme_filter: ThemeFilter::All,
             settings_search_query: String::new(),
@@ -824,7 +833,33 @@ impl ShellView {
         }
     }
 
+    fn record_recently_closed(&mut self, pane_id: PaneId) {
+        let Some(info) = self
+            .workspace
+            .tabs
+            .iter()
+            .find_map(|t| t.panes.get(&pane_id))
+            .cloned()
+        else {
+            return;
+        };
+        let (path, is_file) = match &info.kind {
+            PaneKind::FilePreview { path } => (path.clone(), true),
+            PaneKind::Terminal => (info.cwd.clone(), false),
+        };
+        let item = RecentlyClosedItem {
+            title: info.display_name(),
+            path: path.clone(),
+            is_file,
+        };
+        self.recently_closed
+            .retain(|existing| !(existing.is_file == is_file && existing.path == path));
+        self.recently_closed.insert(0, item);
+        self.recently_closed.truncate(6);
+    }
+
     fn close_pane_by_id(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_recently_closed(pane_id);
         let (removed, spawned) = self.workspace.close_pane(pane_id);
         for pid in removed {
             self.panes.remove(&pid);
@@ -842,6 +877,15 @@ impl ShellView {
     fn close_tab_by_id(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if self.hovered_dock_tab == Some(tab_id) {
             self.hovered_dock_tab = None;
+        }
+        if let Some(focused) = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.focused_pane)
+        {
+            self.record_recently_closed(focused);
         }
         let (removed, spawned) = self.workspace.close_tab(tab_id);
         for pid in removed {
@@ -1095,6 +1139,18 @@ impl ShellView {
                 self.check_for_updates(true, cx);
             }
             PaletteAction::SelectTab(id) => self.select_tab(id, window, cx),
+            PaletteAction::ReopenClosed(item) => {
+                self.recently_closed
+                    .retain(|e| !(e.is_file == item.is_file && e.path == item.path));
+                if item.is_file {
+                    self.open_file_in_viewer(item.path, window, cx);
+                } else {
+                    let (_tid, pid) = self.workspace.create_tab(item.path);
+                    self.ensure_pane_spawned(pid, window, cx);
+                    self.focus_active_pane(window, cx);
+                    cx.notify();
+                }
+            }
         }
     }
 

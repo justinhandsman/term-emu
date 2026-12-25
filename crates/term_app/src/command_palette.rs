@@ -1,32 +1,32 @@
 use crate::actions::{PaletteNextFilter, PalettePrevFilter};
 use crate::file_preview_pane::language_icon_and_color;
 use crate::motion::{modal_spring, spring_f32};
-use crate::shell::ShellView;
+use crate::shell::{RecentlyClosedItem, ShellView};
 use crate::theme::{
-    AppThemeState, DESIGN_SCHEMAS, THEME_PACKS, ThemeTokens, modal_shadows, px, rgb_hex,
+    AppThemeState, DESIGN_SCHEMAS, THEME_PACKS, ThemeTokens, mix_hsla, modal_shadows, px, rgb_hex,
     theme_pack_by_id,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, Focusable, FontWeight, Hsla, InteractiveElement,
     IntoElement, MouseButton, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, relative,
 };
-use term_core::{Direction, LayoutMode, TabId};
 use std::fs;
 use std::path::{Path, PathBuf};
+use term_core::{AppearanceMode, Direction, LayoutMode, TabId, WindowMaterial};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PaletteFilter {
     #[default]
     All,
-    Commands,
+    Panes,
     Files,
+    Commands,
     Layouts,
     Themes,
 }
@@ -34,8 +34,9 @@ pub enum PaletteFilter {
 impl PaletteFilter {
     pub const ALL: &[Self] = &[
         Self::All,
-        Self::Commands,
+        Self::Panes,
         Self::Files,
+        Self::Commands,
         Self::Layouts,
         Self::Themes,
     ];
@@ -43,8 +44,9 @@ impl PaletteFilter {
     pub fn label(self) -> &'static str {
         match self {
             Self::All => "All",
-            Self::Commands => "Commands",
+            Self::Panes => "Panes",
             Self::Files => "Files",
+            Self::Commands => "Commands",
             Self::Layouts => "Layouts",
             Self::Themes => "Themes",
         }
@@ -63,9 +65,10 @@ impl PaletteFilter {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteSection {
+    Panes,
+    RecentlyClosed,
     Actions,
     Files,
-    Tabs,
     Layouts,
     Schemas,
     Themes,
@@ -74,12 +77,13 @@ pub enum PaletteSection {
 impl PaletteSection {
     pub fn heading(self) -> &'static str {
         match self {
-            Self::Actions => "ACTIONS",
-            Self::Files => "FILES",
-            Self::Tabs => "TABS",
-            Self::Layouts => "LAYOUTS",
-            Self::Schemas => "DESIGN SCHEMAS",
-            Self::Themes => "COLOR SCHEMES",
+            Self::Panes => "Panes",
+            Self::RecentlyClosed => "Recently closed",
+            Self::Actions => "Commands",
+            Self::Files => "Files",
+            Self::Layouts => "Layouts",
+            Self::Schemas => "Design schemas",
+            Self::Themes => "Color schemes",
         }
     }
 }
@@ -88,7 +92,8 @@ impl PaletteSection {
 pub enum PaletteIcon {
     Glyph(IconName),
     File { name: String },
-    Swatches([Hsla; 3]),
+    Swatches([Hsla; 2]),
+    Rewind,
 }
 
 #[derive(Clone)]
@@ -109,6 +114,7 @@ pub enum PaletteAction {
     OpenSettings,
     CheckForUpdates,
     SelectTab(TabId),
+    ReopenClosed(RecentlyClosedItem),
 }
 
 #[derive(Clone)]
@@ -117,7 +123,7 @@ pub struct PaletteItem {
     pub label: String,
     pub detail: String,
     pub icon: PaletteIcon,
-    pub shortcut: Option<&'static str>,
+    pub shortcut: Option<String>,
     pub is_active: bool,
     pub action: PaletteAction,
 }
@@ -135,7 +141,7 @@ pub struct CommandPaletteState {
 impl CommandPaletteState {
     pub fn new(window: &mut Window, cx: &mut Context<ShellView>) -> Self {
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search commands, files, layouts, or themes…")
+            InputState::new(window, cx).placeholder("Run a command or go to a pane...")
         });
         let sub = cx.subscribe(&input, |shell, input_entity, ev: &InputEvent, cx| {
             if let InputEvent::Change = ev {
@@ -159,7 +165,13 @@ impl CommandPaletteState {
         }
     }
 
-    pub fn prepare_open(&mut self, root_dir: &Path, show_hidden: bool, window: &mut Window, cx: &mut Context<ShellView>) {
+    pub fn prepare_open(
+        &mut self,
+        root_dir: &Path,
+        show_hidden: bool,
+        window: &mut Window,
+        cx: &mut Context<ShellView>,
+    ) {
         self.query.clear();
         self.filter = PaletteFilter::All;
         self.selected = 0;
@@ -186,7 +198,28 @@ impl CommandPaletteState {
     }
 }
 
-fn collect_workspace_files(root: &Path, show_hidden: bool, max_depth: usize, limit: usize) -> Vec<PathBuf> {
+fn shorten_home(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if let Some(home) = dirs::home_dir() {
+        let hs = home.display().to_string();
+        if raw == hs {
+            return "~".to_string();
+        }
+        if let Some(rest) = raw.strip_prefix(&hs)
+            && rest.starts_with('/')
+        {
+            return format!("~{rest}");
+        }
+    }
+    raw
+}
+
+fn collect_workspace_files(
+    root: &Path,
+    show_hidden: bool,
+    max_depth: usize,
+    limit: usize,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
@@ -241,7 +274,10 @@ fn match_score(query: &str, label: &str, detail: &str, section: &str) -> Option<
             score += 120;
         } else if lbl.starts_with(tok) {
             score += 80;
-        } else if lbl.contains(&format!(" {tok}")) || lbl.contains(&format!("/{tok}")) || lbl.contains(&format!("-{tok}")) {
+        } else if lbl.contains(&format!(" {tok}"))
+            || lbl.contains(&format!("/{tok}"))
+            || lbl.contains(&format!("-{tok}"))
+        {
             score += 56;
         } else if lbl.contains(tok) {
             score += 36;
@@ -277,206 +313,206 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
         }
     };
 
+    // 1. Open panes / tabs (matches reference: Panes at the top with ⌘1, ⌘2...)
+    if matches!(filter, PaletteFilter::All | PaletteFilter::Panes) {
+        for (idx, tab) in shell.workspace.tabs.iter().enumerate() {
+            let is_current = tab.id == active_tab_id;
+            let detail = if is_current {
+                format!("{} · current", tab.subtitle())
+            } else {
+                tab.subtitle()
+            };
+            let icon = tab
+                .panes
+                .get(&tab.focused_pane)
+                .map(|p| match &p.kind {
+                    term_core::PaneKind::FilePreview { path } => PaletteIcon::File {
+                        name: path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    },
+                    term_core::PaneKind::Terminal => PaletteIcon::Glyph(IconName::Terminal),
+                })
+                .unwrap_or(PaletteIcon::Glyph(IconName::Terminal));
+            push(PaletteItem {
+                section: PaletteSection::Panes,
+                label: tab.display_title(),
+                detail,
+                icon,
+                shortcut: (idx < 9).then(|| format!("⌘{}", idx + 1)),
+                is_active: is_current,
+                action: PaletteAction::SelectTab(tab.id),
+            });
+        }
+    }
+
+    // 2. Recently closed tabs/panes (clean rewind icon + shortened ~ path)
+    if matches!(filter, PaletteFilter::All | PaletteFilter::Panes) {
+        for item in &shell.recently_closed {
+            let detail = shorten_home(&item.path);
+            push(PaletteItem {
+                section: PaletteSection::RecentlyClosed,
+                label: item.title.clone(),
+                detail,
+                icon: PaletteIcon::Rewind,
+                shortcut: None,
+                is_active: false,
+                action: PaletteAction::ReopenClosed(item.clone()),
+            });
+        }
+    }
+
+    // 3. Commands / Actions
     if matches!(filter, PaletteFilter::All | PaletteFilter::Commands) {
-        let mut actions = vec![
+        let mut actions = Vec::new();
+        if has_active_editor {
+            actions.push(PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Save active file".into(),
+                detail: "Write changes to disk".into(),
+                icon: PaletteIcon::Glyph(IconName::Save),
+                shortcut: Some("⌘S".into()),
+                is_active: false,
+                action: PaletteAction::SaveFile,
+            });
+        }
+        actions.extend([
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "New terminal tab".into(),
-                detail: "Open a shell tab in the current directory".into(),
+                detail: "current directory".into(),
                 icon: PaletteIcon::Glyph(IconName::Plus),
-                shortcut: Some("⌘T"),
+                shortcut: Some("⌘T".into()),
                 is_active: false,
                 action: PaletteAction::NewTab,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Toggle File Explorer".into(),
-                detail: "Show or hide the VS Code-style sidebar".into(),
+                detail: if shell.files_open { "open".into() } else { "sidebar".into() },
                 icon: PaletteIcon::Glyph(IconName::PanelLeft),
-                shortcut: Some("⌃⌘E"),
+                shortcut: Some("⌃⌘E".into()),
                 is_active: shell.files_open,
                 action: PaletteAction::ToggleFiles,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Split pane right".into(),
-                detail: "Open a terminal beside the active pane".into(),
+                detail: "horizontal".into(),
                 icon: PaletteIcon::Glyph(IconName::Columns2),
-                shortcut: Some("⌘D"),
+                shortcut: Some("⌘D".into()),
                 is_active: false,
                 action: PaletteAction::SplitRight,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Split pane down".into(),
-                detail: "Open a terminal below the active pane".into(),
+                detail: "vertical".into(),
                 icon: PaletteIcon::Glyph(IconName::Rows2),
-                shortcut: Some("⌘⇧D"),
+                shortcut: Some("⌘⇧D".into()),
                 is_active: false,
                 action: PaletteAction::SplitDown,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Maximize or restore pane".into(),
-                detail: "Zoom the focused pane to fill the workspace".into(),
+                detail: "zoom".into(),
                 icon: PaletteIcon::Glyph(IconName::Maximize2),
-                shortcut: Some("⌘⇧↵"),
+                shortcut: Some("⌘⇧↵".into()),
                 is_active: false,
                 action: PaletteAction::ToggleMaximize,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Rebalance split panes".into(),
-                detail: "Equalize all split ratios in the active tab".into(),
+                detail: "equalize".into(),
                 icon: PaletteIcon::Glyph(IconName::LayoutGrid),
-                shortcut: Some("⌃⌥⌘="),
+                shortcut: Some("⌃⌥⌘=".into()),
                 is_active: false,
                 action: PaletteAction::RebalancePanes,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Find in terminal".into(),
-                detail: "Search scrollback in the focused terminal".into(),
+                detail: "scrollback".into(),
                 icon: PaletteIcon::Glyph(IconName::Search),
-                shortcut: Some("⌘F"),
+                shortcut: Some("⌘F".into()),
                 is_active: false,
                 action: PaletteAction::ToggleFind,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Settings".into(),
-                detail: "Layouts, themes, typography, opacity, and tuning".into(),
+                detail: "appearance & tuning".into(),
                 icon: PaletteIcon::Glyph(IconName::Settings),
-                shortcut: Some("⌘,"),
+                shortcut: Some("⌘,".into()),
                 is_active: false,
                 action: PaletteAction::OpenSettings,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Check for updates".into(),
-                detail: "Sync latest TermEmu release from GitHub".into(),
+                detail: "GitHub Releases".into(),
                 icon: PaletteIcon::Glyph(IconName::RefreshCw),
                 shortcut: None,
                 is_active: false,
                 action: PaletteAction::CheckForUpdates,
             },
-        ];
-        if has_active_editor {
-            actions.insert(
-                0,
-                PaletteItem {
-                    section: PaletteSection::Actions,
-                    label: "Save active file".into(),
-                    detail: "Write editor buffer changes to disk".into(),
-                    icon: PaletteIcon::Glyph(IconName::Save),
-                    shortcut: Some("⌘S"),
-                    is_active: false,
-                    action: PaletteAction::SaveFile,
-                },
-            );
-        }
-        actions.extend([
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Move pane left".into(),
-                detail: "Swap focused pane with neighbor to the left".into(),
+                detail: "swap".into(),
                 icon: PaletteIcon::Glyph(IconName::ArrowLeft),
-                shortcut: Some("⌃⌥⌘←"),
+                shortcut: Some("⌃⌥⌘←".into()),
                 is_active: false,
                 action: PaletteAction::MovePane(Direction::Left),
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Move pane right".into(),
-                detail: "Swap focused pane with neighbor to the right".into(),
+                detail: "swap".into(),
                 icon: PaletteIcon::Glyph(IconName::ArrowRight),
-                shortcut: Some("⌃⌥⌘→"),
+                shortcut: Some("⌃⌥⌘→".into()),
                 is_active: false,
                 action: PaletteAction::MovePane(Direction::Right),
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Move pane up".into(),
-                detail: "Swap focused pane with neighbor above".into(),
+                detail: "swap".into(),
                 icon: PaletteIcon::Glyph(IconName::ArrowUp),
-                shortcut: Some("⌃⌥⌘↑"),
+                shortcut: Some("⌃⌥⌘↑".into()),
                 is_active: false,
                 action: PaletteAction::MovePane(Direction::Up),
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Move pane down".into(),
-                detail: "Swap focused pane with neighbor below".into(),
+                detail: "swap".into(),
                 icon: PaletteIcon::Glyph(IconName::ArrowDown),
-                shortcut: Some("⌃⌥⌘↓"),
+                shortcut: Some("⌃⌥⌘↓".into()),
                 is_active: false,
                 action: PaletteAction::MovePane(Direction::Down),
             },
         ]);
-        for item in actions {
+        let limit = if filter == PaletteFilter::Commands || has_query {
+            actions.len()
+        } else {
+            6
+        };
+        for item in actions.into_iter().take(limit) {
             push(item);
         }
-
-        if shell.workspace.tabs.len() > 1 || has_query {
-            for tab in &shell.workspace.tabs {
-                push(PaletteItem {
-                    section: PaletteSection::Tabs,
-                    label: tab.display_title(),
-                    detail: tab.subtitle(),
-                    icon: PaletteIcon::Glyph(IconName::Terminal),
-                    shortcut: None,
-                    is_active: tab.id == active_tab_id,
-                    action: PaletteAction::SelectTab(tab.id),
-                });
-            }
-        }
     }
 
-    if matches!(filter, PaletteFilter::All | PaletteFilter::Layouts) {
-        let layouts = [
-            (
-                LayoutMode::Rail,
-                "Rail",
-                "Left translucent sidebar; compacts to icons when Files opens",
-                IconName::PanelLeft,
-            ),
-            (
-                LayoutMode::Float,
-                "Float",
-                "Top floating glass pill over full-bleed canvas",
-                IconName::PanelTop,
-            ),
-            (
-                LayoutMode::Studio,
-                "Studio",
-                "Unified top tab bar with seamless hairline splits",
-                IconName::AppWindow,
-            ),
-            (
-                LayoutMode::Dock,
-                "Dock",
-                "Bottom centered glass dock with expanding + actions",
-                IconName::PanelBottom,
-            ),
-        ];
-        for (mode, name, detail, icon) in layouts {
-            push(PaletteItem {
-                section: PaletteSection::Layouts,
-                label: name.into(),
-                detail: detail.into(),
-                icon: PaletteIcon::Glyph(icon),
-                shortcut: Some("⌃⌘L"),
-                is_active: mode == active_layout,
-                action: PaletteAction::SetLayout(mode),
-            });
-        }
-    }
-
+    // 4. Files
     if matches!(filter, PaletteFilter::All | PaletteFilter::Files) {
         let file_limit = if filter == PaletteFilter::Files || has_query {
             40
         } else {
-            6
+            5
         };
         let mut added = 0usize;
         for path in &shell.command_palette.cached_files {
@@ -520,35 +556,74 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
         }
     }
 
+    // 5. Layouts
+    if matches!(filter, PaletteFilter::All | PaletteFilter::Layouts) {
+        let layouts = [
+            (LayoutMode::Rail, "Rail", "left sidebar", IconName::PanelLeft),
+            (LayoutMode::Float, "Float", "top glass pill", IconName::PanelTop),
+            (LayoutMode::Studio, "Studio", "top tab bar", IconName::AppWindow),
+            (LayoutMode::Dock, "Dock", "bottom taskbar", IconName::PanelBottom),
+        ];
+        for (mode, name, detail, icon) in layouts {
+            let is_cur = mode == active_layout;
+            push(PaletteItem {
+                section: PaletteSection::Layouts,
+                label: name.into(),
+                detail: if is_cur {
+                    format!("{detail} · current")
+                } else {
+                    detail.into()
+                },
+                icon: PaletteIcon::Glyph(icon),
+                shortcut: Some("⌃⌘L".into()),
+                is_active: is_cur,
+                action: PaletteAction::SetLayout(mode),
+            });
+        }
+    }
+
+    // 6. Design schemas & Color schemes
     if matches!(filter, PaletteFilter::All | PaletteFilter::Themes) {
-        for schema in DESIGN_SCHEMAS {
+        let schema_limit = if filter == PaletteFilter::Themes || has_query {
+            DESIGN_SCHEMAS.len()
+        } else {
+            0
+        };
+        for schema in DESIGN_SCHEMAS.iter().take(schema_limit) {
             let pack = theme_pack_by_id(schema.theme_id);
+            let is_cur = schema.id == active_schema;
             push(PaletteItem {
                 section: PaletteSection::Schemas,
                 label: schema.name.into(),
-                detail: schema.tagline.into(),
-                icon: PaletteIcon::Swatches([
-                    rgb_hex(pack.term_bg),
-                    rgb_hex(pack.ansi[4]),
-                    rgb_hex(pack.ansi[5]),
-                ]),
+                detail: if is_cur {
+                    "preset · current".into()
+                } else {
+                    schema.tagline.into()
+                },
+                icon: PaletteIcon::Swatches([rgb_hex(pack.ansi[4]), rgb_hex(pack.ansi[5])]),
                 shortcut: None,
-                is_active: schema.id == active_schema,
+                is_active: is_cur,
                 action: PaletteAction::ApplyDesignSchema(schema.id),
             });
         }
-        for pack in THEME_PACKS {
+        let theme_limit = if filter == PaletteFilter::Themes || has_query {
+            THEME_PACKS.len()
+        } else {
+            4
+        };
+        for pack in THEME_PACKS.iter().take(theme_limit) {
+            let is_cur = pack.id == active_theme;
             push(PaletteItem {
                 section: PaletteSection::Themes,
                 label: pack.name.into(),
-                detail: format!("{} · {}", pack.category.label(), pack.subtitle),
-                icon: PaletteIcon::Swatches([
-                    rgb_hex(pack.term_bg),
-                    rgb_hex(pack.ansi[4]),
-                    rgb_hex(pack.ansi[2]),
-                ]),
+                detail: if is_cur {
+                    format!("{} · current", pack.category.label())
+                } else {
+                    pack.category.label().into()
+                },
+                icon: PaletteIcon::Swatches([rgb_hex(pack.ansi[4]), rgb_hex(pack.ansi[2])]),
                 shortcut: None,
-                is_active: pack.id == active_theme,
+                is_active: is_cur,
                 action: PaletteAction::ApplyTheme(pack.id),
             });
         }
@@ -558,9 +633,9 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
         all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     }
     let cap = if filter == PaletteFilter::All && !has_query {
-        48
+        36
     } else {
-        40
+        48
     };
     all.into_iter().take(cap).map(|(_, _, item)| item).collect()
 }
@@ -586,6 +661,64 @@ pub fn visual_index_for_selection(items: &[PaletteItem], selected: usize, groupe
     0
 }
 
+fn mini_kbd(key: &'static str, is_dark: bool, tokens: &ThemeTokens) -> AnyElement {
+    let cap_bg = if is_dark {
+        Hsla::white().opacity(0.065)
+    } else {
+        Hsla::black().opacity(0.055)
+    };
+    let cap_border = if is_dark {
+        Hsla::white().opacity(0.09)
+    } else {
+        Hsla::black().opacity(0.10)
+    };
+    div()
+        .h(px(21.0))
+        .min_w(px(21.0))
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .bg(cap_bg)
+        .border_1()
+        .border_color(cap_border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(tokens.ui_sans.clone())
+        .text_size(px(11.0))
+        .text_color(tokens.text_muted)
+        .child(key)
+        .into_any_element()
+}
+
+fn row_kbd(key: String, is_dark: bool, tokens: &ThemeTokens) -> AnyElement {
+    let cap_bg = if is_dark {
+        Hsla::white().opacity(0.075)
+    } else {
+        Hsla::black().opacity(0.055)
+    };
+    let cap_border = if is_dark {
+        Hsla::white().opacity(0.09)
+    } else {
+        Hsla::black().opacity(0.10)
+    };
+    div()
+        .h(px(22.0))
+        .min_w(px(26.0))
+        .px(px(6.0))
+        .rounded(px(5.0))
+        .bg(cap_bg)
+        .border_1()
+        .border_color(cap_border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(tokens.ui_sans.clone())
+        .text_size(px(11.0))
+        .text_color(tokens.text_muted)
+        .child(key)
+        .into_any_element()
+}
+
 pub fn render_command_palette(
     shell: &ShellView,
     open: bool,
@@ -603,11 +736,47 @@ pub fn render_command_palette(
         return None;
     }
     let t = open_t.clamp(0.0, 1.0);
+    let settings = &cx.global::<AppThemeState>().settings;
+    let is_dock = settings.layout == LayoutMode::Dock;
+    let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
+    let is_solid = settings.window_material == WindowMaterial::Solid;
     let tokens = cx.global::<AppThemeState>().tokens.clone();
     let kt = cx.theme().clone();
-    let is_dock = cx.global::<AppThemeState>().settings.layout == LayoutMode::Dock;
-    let active_layout = cx.global::<AppThemeState>().settings.layout.label();
-    let active_theme_name = theme_pack_by_id(&cx.global::<AppThemeState>().settings.theme_id).name;
+
+    let card_bg = if is_dark {
+        mix_hsla(tokens.surface_dialog, rgb_hex(0x0B0E12), 0.34)
+            .opacity(if is_solid { 1.0 } else { 0.90 })
+    } else {
+        tokens
+            .surface_dialog
+            .opacity(if is_solid { 1.0 } else { 0.93 })
+    };
+    let card_rim = if is_dark {
+        Hsla::white().opacity(0.115)
+    } else {
+        Hsla::black().opacity(0.12)
+    };
+    let hairline = if is_dark {
+        Hsla::white().opacity(0.075)
+    } else {
+        Hsla::black().opacity(0.08)
+    };
+    let sel_bg = if is_dark {
+        Hsla::white().opacity(0.09)
+    } else {
+        Hsla::black().opacity(0.065)
+    };
+    let sel_rim = if is_dark {
+        Hsla::white().opacity(0.08)
+    } else {
+        Hsla::black().opacity(0.07)
+    };
+    let hover_bg = if is_dark {
+        Hsla::white().opacity(0.045)
+    } else {
+        Hsla::black().opacity(0.035)
+    };
+    let active_pill_accent = tokens.accent;
 
     let items = build_palette_items(shell, cx);
     let total = items.len();
@@ -618,8 +787,6 @@ pub fn render_command_palette(
     };
     let grouped = shell.command_palette.filter == PaletteFilter::All
         && shell.command_palette.query.trim().is_empty();
-    let hover_bg = tokens.hover_bg;
-    let active_bg = tokens.active_bg;
     let filter_active = shell.command_palette.filter;
 
     let mut rows: Vec<AnyElement> = Vec::new();
@@ -627,7 +794,7 @@ pub fn render_command_palette(
         rows.push(
             div()
                 .w_full()
-                .py(px(36.0))
+                .py(px(40.0))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -640,16 +807,16 @@ pub fn render_command_palette(
                 )
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.text_muted)
-                        .child("No matching commands"),
+                        .child("No matches found"),
                 )
                 .child(
                     div()
-                        .text_size(px(11.0))
+                        .text_size(px(11.5))
                         .text_color(tokens.text_faint)
-                        .child("Try another keyword or press Tab to switch filters"),
+                        .child("Try another term or press tab to switch categories"),
                 )
                 .into_any_element(),
         );
@@ -662,31 +829,29 @@ pub fn render_command_palette(
                 rows.push(
                     div()
                         .w_full()
-                        .pt(px(if first_group { 4.0 } else { 10.0 }))
-                        .pb(px(3.0))
-                        .px(px(10.0))
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_faint)
+                        .pt(px(if first_group { 4.0 } else { 14.0 }))
+                        .pb(px(5.0))
+                        .px(px(12.0))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text_muted.opacity(0.88))
                         .child(item.section.heading())
                         .into_any_element(),
                 );
             }
             let is_sel = idx == sel;
             let action = item.action.clone();
-            let icon_tile = render_palette_icon(&item.icon, is_sel, &tokens);
+            let icon_el = render_palette_icon(&item.icon, item.is_active, is_sel, &tokens, &kt);
 
             rows.push(
                 div()
                     .id(SharedString::from(format!("pal-item-{idx}")))
                     .w_full()
-                    .h(px(38.0))
-                    .px(px(9.0))
-                    .rounded(px(8.0))
+                    .h(px(40.0))
+                    .px(px(11.0))
+                    .rounded(px(9.0))
                     .when(is_sel, |d| {
-                        d.bg(active_bg)
-                            .border_1()
-                            .border_color(tokens.border_subtle)
+                        d.bg(sel_bg).border_1().border_color(sel_rim)
                     })
                     .when(!is_sel, |d| {
                         d.border_1()
@@ -696,7 +861,7 @@ pub fn render_command_palette(
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
+                    .gap(px(12.0))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.execute_palette_action(action.clone(), window, cx);
                     }))
@@ -706,19 +871,22 @@ pub fn render_command_palette(
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
-                            .child(icon_tile)
+                            .gap(px(11.0))
+                            .child(icon_el)
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(0.5))
+                                    .items_baseline()
+                                    .gap(px(8.0))
                                     .child(
                                         div()
-                                            .text_size(px(12.5))
-                                            .font_weight(if is_sel || item.is_active {
+                                            .flex_none()
+                                            .max_w(px(340.0))
+                                            .truncate()
+                                            .text_size(px(13.5))
+                                            .font_weight(if is_sel {
                                                 FontWeight::MEDIUM
                                             } else {
                                                 FontWeight::NORMAL
@@ -726,55 +894,32 @@ pub fn render_command_palette(
                                             .text_color(if is_sel {
                                                 tokens.text
                                             } else {
-                                                tokens.text.opacity(0.92)
+                                                tokens.text.opacity(0.88)
                                             })
-                                            .truncate()
                                             .child(item.label),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
-                                            .text_color(tokens.text_faint)
+                                            .flex_1()
+                                            .min_w_0()
                                             .truncate()
+                                            .text_size(px(13.0))
+                                            .text_color(tokens.text_faint)
                                             .child(item.detail),
                                     ),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .flex_none()
-                            .when(item.is_active, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(3.0))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(kt.success)
-                                        .child(
-                                            Icon::new(IconName::Check)
-                                                .size(px(11.0))
-                                                .text_color(kt.success),
-                                        )
-                                        .child("Active"),
-                                )
-                            })
-                            .when_some(item.shortcut, |d, sc| d.child(Kbd::label(sc))),
-                    )
+                    .when_some(item.shortcut, |d, sc| d.child(row_kbd(sc, is_dark, &tokens)))
                     .into_any_element(),
             );
         }
     }
 
-    let filter_pills = div()
-        .h(px(34.0))
-        .px(px(12.0))
-        .border_b_1()
-        .border_color(tokens.border_subtle.opacity(0.85))
+    // Minimal filter tabs matching reference (accent-ringed pill for active, bare text for rest).
+    let filter_bar = div()
+        .h(px(46.0))
+        .px(px(16.0))
+        .flex_none()
         .flex()
         .items_center()
         .gap(px(4.0))
@@ -782,13 +927,13 @@ pub fn render_command_palette(
             let active = f == filter_active;
             div()
                 .id(SharedString::from(format!("pal-flt-{}", f.label())))
-                .h(px(22.0))
-                .px(px(9.0))
+                .h(px(28.0))
+                .px(px(if active { 12.0 } else { 10.0 }))
                 .rounded_full()
                 .when(active, |d| {
-                    d.bg(active_bg)
+                    d.bg(active_pill_accent.opacity(0.14))
                         .border_1()
-                        .border_color(tokens.border_subtle)
+                        .border_color(active_pill_accent.opacity(0.58))
                 })
                 .when(!active, |d| {
                     d.border_1()
@@ -797,14 +942,14 @@ pub fn render_command_palette(
                 })
                 .flex()
                 .items_center()
-                .text_size(px(11.0))
+                .text_size(px(13.0))
                 .font_weight(if active {
                     FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
                 })
                 .text_color(if active {
-                    tokens.text
+                    active_pill_accent
                 } else {
                     tokens.text_muted
                 })
@@ -816,20 +961,6 @@ pub fn render_command_palette(
                 .child(f.label())
         }));
 
-    let footer_hint = |key: &'static str, label: &'static str| {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .child(Kbd::label(key))
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .text_color(tokens.text_faint)
-                    .child(label),
-            )
-    };
-
     Some(
         div()
             .id("palette-backdrop")
@@ -839,9 +970,9 @@ pub fn render_command_palette(
             .right_0()
             .bottom(px(if is_dock { 46.0 } else { 0.0 }))
             .overflow_hidden()
-            .bg(Hsla::black().opacity((if is_dock { 0.24 } else { 0.32 }) * t))
-            .when(is_dock, |d| d.pb(px(12.0)).items_end())
-            .when(!is_dock, |d| d.pt(px(82.0 - 14.0 * (1.0 - t))).items_start())
+            .bg(Hsla::black().opacity((if is_dock { 0.24 } else { 0.34 }) * t))
+            .when(is_dock, |d| d.pb(px(14.0)).items_end())
+            .when(!is_dock, |d| d.pt(px(86.0 - 14.0 * (1.0 - t))).items_start())
             .flex()
             .justify_center()
             .on_mouse_down(
@@ -854,13 +985,14 @@ pub fn render_command_palette(
                     .key_context("CommandPalette")
                     .relative()
                     .when(is_dock, |d| d.top(px((1.0 - t) * 76.0)))
-                    .w(px(580.0))
-                    .max_h(px(476.0))
-                    .rounded(px(14.0))
+                    .w(px(660.0))
+                    .max_w(relative(0.92))
+                    .max_h(px(540.0))
+                    .rounded(px(18.0))
                     .opacity(t)
-                    .bg(tokens.surface_dialog)
+                    .bg(card_bg)
                     .border_1()
-                    .border_color(tokens.border_strong)
+                    .border_color(card_rim)
                     .shadow(modal_shadows())
                     .overflow_hidden()
                     .flex()
@@ -878,19 +1010,20 @@ pub fn render_command_palette(
                         cx.notify();
                     }))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // Search bar with real gpui-kit Input
+                    // Generous airy search bar
                     .child(
                         div()
-                            .h(px(50.0))
-                            .px(px(14.0))
+                            .h(px(58.0))
+                            .px(px(20.0))
+                            .flex_none()
                             .border_b_1()
-                            .border_color(tokens.border_subtle.opacity(0.85))
+                            .border_color(hairline)
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(12.0))
                             .child(
                                 Icon::new(IconName::Search)
-                                    .size(px(15.0))
+                                    .size(px(17.0))
                                     .flex_none()
                                     .text_color(tokens.text_muted),
                             )
@@ -903,71 +1036,86 @@ pub fn render_command_palette(
                                             .appearance(false)
                                             .bordered(false)
                                             .cleanable(true)
-                                            .text_size(px(14.0)),
+                                            .text_size(px(16.0)),
                                     ),
                             )
-                            .when(!shell.command_palette.query.trim().is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .h(px(18.0))
-                                        .rounded(px(4.0))
-                                        .bg(active_bg)
-                                        .flex()
-                                        .items_center()
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(10.0))
-                                        .text_color(tokens.text_muted)
-                                        .child(total.to_string()),
-                                )
-                            })
-                            .child(Kbd::label("Esc")),
+                            .child(mini_kbd("esc", is_dark, &tokens)),
                     )
-                    // Filter tabs
-                    .child(filter_pills)
-                    // Grouped scrollable list (fits 8 crisp full rows cleanly before scrolling)
+                    // Calm filter tabs (no dividing border underneath)
+                    .child(filter_bar)
+                    // Single-line airy scrollable rows
                     .child(
                         div()
                             .id("palette-list-scroll")
                             .track_scroll(&shell.command_palette.scroll)
                             .flex_1()
                             .min_h_0()
-                            .max_h(px(346.0))
+                            .max_h(px(390.0))
                             .overflow_y_scrollbar()
-                            .p(px(6.0))
+                            .px(px(10.0))
+                            .pb(px(10.0))
                             .flex()
                             .flex_col()
                             .gap(px(1.0))
                             .children(rows),
                     )
-                    // Raycast / Linear keyboard footer bar
+                    // Whisper keyboard footer bar (matches reference symmetry)
                     .child(
                         div()
-                            .h(px(32.0))
-                            .px(px(12.0))
+                            .h(px(42.0))
+                            .px(px(16.0))
+                            .flex_none()
                             .border_t_1()
-                            .border_color(tokens.border_subtle.opacity(0.85))
-                            .bg(Hsla::black().opacity(0.10))
+                            .border_color(hairline)
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(12.0))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(12.0))
-                                    .child(footer_hint("↑↓", "Navigate"))
-                                    .child(footer_hint("↵", "Run"))
-                                    .child(footer_hint("⇥", "Filter"))
-                                    .child(footer_hint("Esc", "Close")),
+                                    .gap(px(16.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(mini_kbd("↑", is_dark, &tokens))
+                                            .child(mini_kbd("↓", is_dark, &tokens))
+                                            .child(
+                                                div()
+                                                    .pl(px(2.0))
+                                                    .text_size(px(12.0))
+                                                    .text_color(tokens.text_faint)
+                                                    .child("navigate"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(mini_kbd("↵", is_dark, &tokens))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(tokens.text_faint)
+                                                    .child("run"),
+                                            ),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .text_color(tokens.text_faint)
-                                    .truncate()
-                                    .child(format!("{active_layout} · {active_theme_name}")),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(mini_kbd("esc", is_dark, &tokens))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(tokens.text_faint)
+                                            .child("close"),
+                                    ),
                             ),
                     ),
             )
@@ -975,64 +1123,61 @@ pub fn render_command_palette(
     )
 }
 
-fn render_palette_icon(icon: &PaletteIcon, is_sel: bool, tokens: &ThemeTokens) -> AnyElement {
-    let tile_bg = if is_sel {
-        tokens.hover_bg
+/// Bare crisp icon lane matching the reference (no heavy square tiles around every glyph).
+fn render_palette_icon(
+    icon: &PaletteIcon,
+    is_active: bool,
+    is_sel: bool,
+    tokens: &ThemeTokens,
+    _kt: &gpui_kit::component::Theme,
+) -> AnyElement {
+    let base_color = if is_sel {
+        tokens.text
     } else {
-        tokens.border_subtle.opacity(0.65)
+        tokens.text_muted
     };
-    match icon {
-        PaletteIcon::Glyph(name) => div()
-            .w(px(24.0))
-            .h(px(24.0))
+    let slot = || {
+        div()
+            .w(px(22.0))
+            .h(px(22.0))
             .flex_none()
-            .rounded(px(6.0))
-            .bg(tile_bg)
-            .border_1()
-            .border_color(tokens.border_subtle)
             .flex()
             .items_center()
             .justify_center()
+    };
+    match icon {
+        PaletteIcon::Glyph(name) => slot()
             .child(
-                Icon::new(*name)
-                    .size(px(13.0))
+                Icon::new(if is_active { IconName::Check } else { *name })
+                    .size(px(15.0))
+                    .text_color(if is_active && !is_sel {
+                        tokens.text_muted
+                    } else {
+                        base_color
+                    }),
+            )
+            .into_any_element(),
+        PaletteIcon::Rewind => slot()
+            .child(
+                Icon::new(IconName::RotateCcw)
+                    .size(px(14.5))
                     .text_color(if is_sel {
                         tokens.text
                     } else {
-                        tokens.text_muted
+                        tokens.text_faint
                     }),
             )
             .into_any_element(),
         PaletteIcon::File { name } => {
             let (ico, col) = language_icon_and_color(name, tokens);
-            div()
-                .w(px(24.0))
-                .h(px(24.0))
-                .flex_none()
-                .rounded(px(6.0))
-                .bg(tile_bg)
-                .border_1()
-                .border_color(tokens.border_subtle)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Icon::new(ico).size(px(13.0)).text_color(col))
+            slot()
+                .child(Icon::new(ico).size(px(15.0)).text_color(col))
                 .into_any_element()
         }
-        PaletteIcon::Swatches(colors) => div()
-            .w(px(24.0))
-            .h(px(24.0))
-            .flex_none()
-            .rounded(px(6.0))
-            .bg(colors[0])
-            .border_1()
-            .border_color(tokens.border_strong)
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(2.0))
-            .child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(colors[1]))
-            .child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(colors[2]))
+        PaletteIcon::Swatches(colors) => slot()
+            .gap(px(2.5))
+            .child(div().w(px(7.5)).h(px(7.5)).rounded_full().bg(colors[0]))
+            .child(div().w(px(7.5)).h(px(7.5)).rounded_full().bg(colors[1]))
             .into_any_element(),
     }
 }
