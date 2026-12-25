@@ -3,7 +3,8 @@ use crate::actions::{
     FocusPaneUp, MovePaneDown, MovePaneLeft, MovePaneRight, MovePaneUp, NewTab, NextTab, PrevTab,
     RebalancePanes, ResetZoom, SaveFile, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5,
     SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight, ToggleCommandPalette,
-    ToggleFilesPanel, ToggleFind, ToggleMaximizePane, ToggleSettings, ZoomIn, ZoomOut,
+    CheckForUpdates, ToggleFilesPanel, ToggleFind, ToggleMaximizePane, ToggleSettings, ZoomIn,
+    ZoomOut,
 };
 use crate::command_palette::{
     CommandPaletteState, PaletteAction, PaletteFilter, build_palette_items,
@@ -36,9 +37,10 @@ use gpui_kit::{
     canvas, div, relative,
 };
 use term_core::{
-    AppSettings, CloseOnExit, Direction, LayoutMode, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO,
-    PaneDropZone, PaneId, PaneKind, SplitAxis, SplitId, SplitNode, TabId, WorkspaceState,
-    default_settings_path, save_settings,
+    AppSettings, CURRENT_VERSION, CloseOnExit, Direction, LayoutMode, MAX_SPLIT_RATIO,
+    MIN_SPLIT_RATIO, PaneDropZone, PaneId, PaneKind, ReleaseInfo, SplitAxis, SplitId, SplitNode,
+    TabId, WorkspaceState, check_for_update, default_settings_path, download_and_install_update,
+    save_settings, schedule_relaunch,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -171,6 +173,17 @@ fn compute_drop_zone(pos_x: f32, pos_y: f32, bounds: Bounds<Pixels>) -> PaneDrop
     }
 }
 
+#[derive(Debug, Clone)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Installing(String),
+    ReadyToRelaunch { version: String, app_path: PathBuf },
+    Failed(String),
+}
+
 pub struct ShellView {
     pub workspace: WorkspaceState,
     panes: HashMap<PaneId, Entity<TerminalPaneView>>,
@@ -201,6 +214,8 @@ pub struct ShellView {
     pub settings_search_query: String,
     pub settings_preview_peek: bool,
     pub settings_controls: SettingsControls,
+    pub update_state: UpdateState,
+    _update_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     last_window_material: term_core::WindowMaterial,
     _toast_task: Option<Task<()>>,
@@ -250,6 +265,8 @@ impl ShellView {
             settings_search_query: String::new(),
             settings_preview_peek: false,
             settings_controls,
+            update_state: UpdateState::Idle,
+            _update_task: None,
             focus_handle,
             last_window_material: settings.window_material,
             _toast_task: None,
@@ -259,7 +276,110 @@ impl ShellView {
             view.ensure_pane_spawned(pid, window, cx);
             view.focus_active_pane(window, cx);
         }
+        if settings.auto_check_updates {
+            view.schedule_startup_update_check(cx);
+        }
         view
+    }
+
+    fn schedule_startup_update_check(&mut self, cx: &mut Context<Self>) {
+        self._update_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(2))
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.check_for_updates(false, cx);
+            });
+        }));
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Installing(_)
+        ) {
+            return;
+        }
+        if manual {
+            self.update_state = UpdateState::Checking;
+            cx.notify();
+        }
+        self._update_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { check_for_update(CURRENT_VERSION) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok(Some(info)) => {
+                        let ver = info.version.clone();
+                        v.update_state = UpdateState::Available(info);
+                        v.show_toast(format!("Update v{ver} available"), cx);
+                    }
+                    Ok(None) => {
+                        v.update_state = UpdateState::UpToDate;
+                        if manual {
+                            v.show_toast(format!("TermEmu v{CURRENT_VERSION} is up to date"), cx);
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            let msg = err.to_string();
+                            v.update_state = UpdateState::Failed(msg.clone());
+                            v.show_toast("Update check failed".into(), cx);
+                        } else {
+                            v.update_state = UpdateState::Idle;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn install_available_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Available(release) = self.update_state.clone() else {
+            return;
+        };
+        let version = release.version.clone();
+        self.update_state = UpdateState::Installing(version.clone());
+        cx.notify();
+        self._update_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { download_and_install_update(&release) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                match result {
+                    Ok(app_path) => {
+                        v.update_state = UpdateState::ReadyToRelaunch {
+                            version: version.clone(),
+                            app_path,
+                        };
+                        v.show_toast(format!("Installed v{version} · Relaunch to apply"), cx);
+                    }
+                    Err(err) => {
+                        v.update_state = UpdateState::Failed(err.to_string());
+                        v.show_toast("Update install failed".into(), cx);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn relaunch_installed_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::ReadyToRelaunch { app_path, .. } = self.update_state.clone() else {
+            return;
+        };
+        match schedule_relaunch(&app_path) {
+            Ok(()) => cx.quit(),
+            Err(err) => {
+                self.update_state = UpdateState::Failed(err.to_string());
+                self.show_toast("Could not relaunch automatically".into(), cx);
+                cx.notify();
+            }
+        }
     }
 
     fn pane_title(&self, pane_id: PaneId) -> String {
@@ -968,6 +1088,12 @@ impl ShellView {
                 }
             }
             PaletteAction::OpenSettings => self.toggle_settings(window, cx),
+            PaletteAction::CheckForUpdates => {
+                self.settings_category = SettingsCategory::Sessions;
+                self.overlay = ActiveOverlay::Settings;
+                self.settings_preview_peek = false;
+                self.check_for_updates(true, cx);
+            }
             PaletteAction::SelectTab(id) => self.select_tab(id, window, cx),
         }
     }
@@ -3261,6 +3387,12 @@ impl Render for ShellView {
                 cx.listener(|this, _: &ToggleCommandPalette, w, cx| this.toggle_palette(w, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleSettings, w, cx| this.toggle_settings(w, cx)))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, _, cx| {
+                this.settings_category = SettingsCategory::Sessions;
+                this.overlay = ActiveOverlay::Settings;
+                this.settings_preview_peek = false;
+                this.check_for_updates(true, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleFind, _, cx| {
                 if let Some(pid) = this.workspace.focused_pane_id()
                     && let Some(pane) = this.panes.get(&pid).cloned()
@@ -3305,6 +3437,63 @@ impl Render for ShellView {
                 cx.listener(|this, _, _, cx| this.finish_mouse_resizes(cx)),
             )
             .child(body)
+            .when_some(
+                if toast_text.is_none() {
+                    match &self.update_state {
+                        UpdateState::Available(rel) => Some((
+                            format!("Update v{} available · Install", rel.version),
+                            true,
+                        )),
+                        UpdateState::ReadyToRelaunch { version, .. } => {
+                            Some((format!("v{version} installed · Relaunch"), false))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                },
+                |d, (label, is_install)| {
+                    let accent = tokens.accent;
+                    d.child(
+                        div()
+                            .id("update-available-pill")
+                            .absolute()
+                            .bottom(px(if settings.layout == LayoutMode::Dock {
+                                58.0
+                            } else {
+                                16.0
+                            }))
+                            .right(px(16.0))
+                            .px(px(12.0))
+                            .h(px(30.0))
+                            .rounded_full()
+                            .bg(tokens.pill_bg)
+                            .border_1()
+                            .border_color(accent.opacity(0.60))
+                            .shadow(floating_shadows())
+                            .hover(move |s| s.border_color(accent))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.text)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_install {
+                                    this.install_available_update(cx);
+                                } else {
+                                    this.relaunch_installed_update(cx);
+                                }
+                            }))
+                            .child(
+                                Icon::new(IconName::Download)
+                                    .size(px(12.0))
+                                    .text_color(accent),
+                            )
+                            .child(label),
+                    )
+                },
+            )
             .when_some(toast_text, |d, msg| {
                 d.child(
                     div()

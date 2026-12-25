@@ -34,6 +34,7 @@ actions!(
         ToggleFilesPanel,
         ToggleCommandPalette,
         ToggleSettings,
+        CheckForUpdates,
         ToggleFind,
         SaveFile,
         PaletteNextFilter,
@@ -127,6 +128,7 @@ pub fn register_menus(cx: &mut App) {
             name: "TermEmu".into(),
             items: vec![
                 MenuItem::action("Settings…", ToggleSettings),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action("Quit TermEmu", Quit),
             ],

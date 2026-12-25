@@ -107,6 +107,7 @@ pub enum PaletteAction {
     ToggleFiles,
     ToggleFind,
     OpenSettings,
+    CheckForUpdates,
     SelectTab(TabId),
 }
 
@@ -349,6 +350,15 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 shortcut: Some("⌘,"),
                 is_active: false,
                 action: PaletteAction::OpenSettings,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Check for updates".into(),
+                detail: "Sync latest TermEmu release from GitHub".into(),
+                icon: PaletteIcon::Glyph(IconName::RefreshCw),
+                shortcut: None,
+                is_active: false,
+                action: PaletteAction::CheckForUpdates,
             },
         ];
         if has_active_editor {

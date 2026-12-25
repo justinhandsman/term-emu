@@ -1,6 +1,6 @@
 use crate::actions::KEYBINDING_DOCS;
 use crate::motion::{fade_transition, modal_spring, nav_spring, spring_f32, transition_f32};
-use crate::shell::ShellView;
+use crate::shell::{ShellView, UpdateState};
 use crate::theme::{
     AppThemeState, DESIGN_SCHEMAS, DesignSchema, THEME_PACKS, ThemeCategory, ThemePack,
     modal_shadows, px, rgb_hex, theme_pack_by_id,
@@ -12,7 +12,7 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement,
@@ -620,7 +620,7 @@ pub fn render_settings_modal(
             SettingsCategory::Terminal => render_terminal_page(shell, &settings, &tokens, cx),
             SettingsCategory::FilesAndViewer => render_files_page(shell, &settings, &tokens, cx),
             SettingsCategory::Keyboard => render_keyboard_page(&tokens),
-            SettingsCategory::Sessions => render_sessions_page(&tokens, cx),
+            SettingsCategory::Sessions => render_sessions_page(shell, &settings, &tokens, cx),
         }
     };
 
@@ -1835,18 +1835,168 @@ fn render_keyboard_page(tokens: &crate::theme::ThemeTokens) -> AnyElement {
 }
 
 fn render_sessions_page(
+    shell: &ShellView,
+    settings: &AppSettings,
     tokens: &crate::theme::ThemeTokens,
     cx: &mut Context<ShellView>,
 ) -> AnyElement {
     let path_str = default_settings_path()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "Unavailable".to_string());
+    let kt = cx.theme().clone();
+    let (status_text, status_color) = match &shell.update_state {
+        UpdateState::Idle => (
+            format!("Version v{} · Syncs from GitHub Releases", term_core::CURRENT_VERSION),
+            tokens.text_faint,
+        ),
+        UpdateState::Checking => ("Checking GitHub Releases…".to_string(), tokens.text_muted),
+        UpdateState::UpToDate => (
+            format!("TermEmu v{} is up to date", term_core::CURRENT_VERSION),
+            kt.success,
+        ),
+        UpdateState::Available(rel) => (
+            format!("Update v{} is ready to download ({})", rel.version, rel.asset_name),
+            tokens.accent,
+        ),
+        UpdateState::Installing(ver) => (
+            format!("Downloading & installing v{ver} into /Applications…"),
+            tokens.text_muted,
+        ),
+        UpdateState::ReadyToRelaunch { version, .. } => (
+            format!("v{version} installed in /Applications/TermEmu.app · Relaunch to finish"),
+            kt.success,
+        ),
+        UpdateState::Failed(msg) => (msg.clone(), kt.danger),
+    };
+
+    let release_url = match &shell.update_state {
+        UpdateState::Available(rel) => Some(rel.html_url.clone()),
+        _ => None,
+    };
+
+    let update_action_btn: AnyElement = match &shell.update_state {
+        UpdateState::Checking => Button::new("updates-checking")
+            .outline()
+            .xsmall()
+            .disabled(true)
+            .label("Checking…")
+            .into_any_element(),
+        UpdateState::Installing(ver) => Button::new("updates-installing")
+            .outline()
+            .xsmall()
+            .disabled(true)
+            .label(format!("Installing v{ver}…"))
+            .into_any_element(),
+        UpdateState::Available(rel) => Button::new("updates-install")
+            .primary()
+            .xsmall()
+            .icon(IconName::Download)
+            .label(format!("Install v{}", rel.version))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.install_available_update(cx);
+            }))
+            .into_any_element(),
+        UpdateState::ReadyToRelaunch { .. } => Button::new("updates-relaunch")
+            .primary()
+            .xsmall()
+            .icon(IconName::RefreshCw)
+            .label("Relaunch TermEmu")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.relaunch_installed_update(cx);
+            }))
+            .into_any_element(),
+        _ => Button::new("updates-check-now")
+            .outline()
+            .xsmall()
+            .icon(IconName::RefreshCw)
+            .label("Check for updates")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.check_for_updates(true, cx);
+            }))
+            .into_any_element(),
+    };
 
     div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(24.0))
+        .child(section_block(
+            "Updates",
+            Some("Automatically check and install releases from justinhandsman/term-emu (SHA-256 verified)."),
+            tokens,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .p(px(12.0))
+                        .rounded(px(8.0))
+                        .bg(tokens.hover_bg.opacity(0.65))
+                        .border_1()
+                        .border_color(tokens.border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.text)
+                                        .child(format!("TermEmu v{}", term_core::CURRENT_VERSION)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(status_color)
+                                        .child(status_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .flex_none()
+                                .when_some(release_url, |d, url| {
+                                    d.child(
+                                        Button::new("updates-open-notes")
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Release notes")
+                                            .on_click(move |_, _, _| {
+                                                let _ = std::process::Command::new("/usr/bin/open")
+                                                    .arg(&url)
+                                                    .spawn();
+                                            }),
+                                    )
+                                })
+                                .child(update_action_btn),
+                        ),
+                )
+                .child(setting_row(
+                    "Auto-check on launch",
+                    Some("Quietly look for newer GitHub Releases after startup."),
+                    tokens,
+                    Switch::new("sw-auto-updates")
+                        .checked(settings.auto_check_updates)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let val = *checked;
+                            this.mutate_settings(|s| s.auto_check_updates = val, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .into_any_element(),
+        ))
         .child(section_block(
             "Configuration",
             Some("All layout, theme, and terminal preferences persist automatically."),
@@ -1923,6 +2073,7 @@ fn render_search_results_page(
         ("Viewer font size", "Files & viewer", SettingsCategory::FilesAndViewer),
         ("Keyboard shortcuts", "Keyboard", SettingsCategory::Keyboard),
         ("settings.json configuration path", "Sessions", SettingsCategory::Sessions),
+        ("Check for updates (GitHub Releases)", "Sessions", SettingsCategory::Sessions),
     ];
     for e in entries {
         if e.0.to_lowercase().contains(query) || e.1.to_lowercase().contains(query) {

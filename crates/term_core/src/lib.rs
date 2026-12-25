@@ -5,6 +5,7 @@ pub mod selection;
 pub mod settings;
 pub mod split_tree;
 pub mod terminal;
+pub mod updater;
 pub mod workspace;
 
 pub use files::{
@@ -29,5 +30,9 @@ pub use split_tree::{
 pub use terminal::{
     RenderCell, RenderCursor, RenderRow, SearchMatch, TerminalEngine, TerminalNotification,
     TerminalSnapshot, TerminalSpawnConfig, now_unix_ms, should_report_output_activity,
+};
+pub use updater::{
+    CURRENT_VERSION, GITHUB_REPO, ReleaseInfo, check_for_update, download_and_install_update,
+    is_newer_version, parse_release_json, parse_semver, schedule_relaunch,
 };
 pub use workspace::{PaneInfo, PaneKind, TabId, TerminalTab, WorkspaceState};

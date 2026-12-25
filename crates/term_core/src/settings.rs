@@ -221,6 +221,10 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub viewer_line_numbers: bool,
     pub viewer_font_size: f32,
+
+    // Updates
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for AppSettings {
@@ -260,6 +264,7 @@ impl Default for AppSettings {
             viewer_panel_width: 460.0,
             viewer_line_numbers: true,
             viewer_font_size: 12.0,
+            auto_check_updates: true,
         }
     }
 }
