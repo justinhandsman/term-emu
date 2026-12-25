@@ -66,18 +66,9 @@ pub const EMU_EXTENSIONS: &[EmuExtensionSpec] = &[
     EmuExtensionSpec {
         id: "emu-app",
         name: "TermEmu Surfaces",
-        description: "Lets Emu read and change Kanban, Inbox, Notes, Whiteboard, Design, Browser and Editor.",
+        description: "Lets Emu inspect workspaces and open files, diffs, notifications, and terminal commands.",
         file: "emu-app.ts",
         provides: "termemu tool",
-        needs_ui: false,
-        stock_pi_only: false,
-    },
-    EmuExtensionSpec {
-        id: "emu-browser",
-        name: "Meridian Browser Control",
-        description: "First-class automation for TermEmu's built-in Meridian Browser: semantic snapshots (@refs), click/fill/press/select/scroll, JS eval, screenshots, waits, and batch rounds.",
-        file: "emu-browser.ts",
-        provides: "browser tool, /browser",
         needs_ui: false,
         stock_pi_only: false,
     },
@@ -260,8 +251,9 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), EMU_EXTENSIONS.len());
-        assert_eq!(EMU_EXTENSIONS.len(), 14);
-        assert_eq!(emu_extension_spec("emu-browser").map(|s| s.file), Some("emu-browser.ts"));
+        assert_eq!(EMU_EXTENSIONS.len(), 13);
+        assert!(emu_extension_spec("emu-browser").is_none());
+        assert_eq!(emu_extension_spec("emu-app").map(|s| s.file), Some("emu-app.ts"));
         assert!(is_omp_only_extension_path(
             "/Users/test/.omp/agent/extensions/omp-artifacts/artifacts.ts"
         ));

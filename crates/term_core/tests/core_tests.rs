@@ -641,11 +641,11 @@ fn agent_shell_command_interception_parsing() {
         AgentBackend, DetectedAgentCommand, parse_agent_shell_command, parse_raw_agent_command,
     };
 
-    // Direct commands & common shell prompts (Emu / omp / pi only)
+    // Direct commands & common shell prompts across supported agents
     assert_eq!(
         parse_agent_shell_command("justin@MacBook term-emu % omp"),
         Some(DetectedAgentCommand {
-            backend: AgentBackend::Emu,
+            backend: AgentBackend::Omp,
             initial_prompt: None,
         })
     );
@@ -660,6 +660,20 @@ fn agent_shell_command_interception_parsing() {
         parse_agent_shell_command("~/term-emu $ pi"),
         Some(DetectedAgentCommand {
             backend: AgentBackend::Emu,
+            initial_prompt: None,
+        })
+    );
+    assert_eq!(
+        parse_agent_shell_command("~/term-emu $ claude \"review PR\""),
+        Some(DetectedAgentCommand {
+            backend: AgentBackend::ClaudeCode,
+            initial_prompt: Some("review PR".to_string()),
+        })
+    );
+    assert_eq!(
+        parse_agent_shell_command("~/term-emu $ agy"),
+        Some(DetectedAgentCommand {
+            backend: AgentBackend::Antigravity,
             initial_prompt: None,
         })
     );
@@ -684,7 +698,7 @@ fn agent_shell_command_interception_parsing() {
     assert_eq!(
         parse_agent_shell_command("➜  term-emu git:(main) ✗ omp summarize repo"),
         Some(DetectedAgentCommand {
-            backend: AgentBackend::Emu,
+            backend: AgentBackend::Omp,
             initial_prompt: Some("summarize repo".to_string()),
         })
     );
@@ -696,11 +710,35 @@ fn agent_shell_command_interception_parsing() {
         })
     );
 
-    // Non-Emu CLIs are left untouched for the normal shell
-    assert_eq!(parse_agent_shell_command("justin@MacBook term-emu % claude"), None);
-    assert_eq!(parse_agent_shell_command("~/term-emu $ codex"), None);
-    assert_eq!(parse_agent_shell_command("gemini"), None);
-    assert_eq!(parse_agent_shell_command("agy summarize repo"), None);
+    // Other supported coding agent CLIs are recognized directly
+    assert_eq!(
+        parse_agent_shell_command("justin@MacBook term-emu % claude"),
+        Some(DetectedAgentCommand {
+            backend: AgentBackend::ClaudeCode,
+            initial_prompt: None,
+        })
+    );
+    assert_eq!(
+        parse_agent_shell_command("~/term-emu $ codex"),
+        Some(DetectedAgentCommand {
+            backend: AgentBackend::Codex,
+            initial_prompt: None,
+        })
+    );
+    assert_eq!(
+        parse_agent_shell_command("gemini"),
+        Some(DetectedAgentCommand {
+            backend: AgentBackend::GeminiCli,
+            initial_prompt: None,
+        })
+    );
+    assert_eq!(
+        parse_agent_shell_command("agy summarize repo"),
+        Some(DetectedAgentCommand {
+            backend: AgentBackend::Antigravity,
+            initial_prompt: Some("summarize repo".to_string()),
+        })
+    );
 
     // Negative cases: flags, subcommands, pipelines, redirections, escape hatch
     assert_eq!(parse_agent_shell_command("user@mac % omp --version"), None);
@@ -727,11 +765,8 @@ fn agent_shell_command_interception_parsing() {
 }
 
 #[test]
-fn file_explorer_and_kanban_task_models() {
-    use term_core::{
-        AgentBackend, FilePreview, KanbanTask, TaskColumn, TaskPriority, list_directory,
-        read_file_preview,
-    };
+fn file_explorer_models() {
+    use term_core::{FilePreview, list_directory, read_file_preview};
 
     let tmp = std::env::temp_dir().join(format!("term_emu_files_{}", uuid::Uuid::new_v4()));
     let sub = tmp.join("alpha_dir");
@@ -769,256 +804,13 @@ fn file_explorer_and_kanban_task_models() {
     ));
 
     let _ = std::fs::remove_dir_all(&tmp);
-
-    // Kanban task transitions and prompt formatting
-    let mut task = KanbanTask::new("Add worktree pane", "Show branch, dirty count, and launch agent");
-    assert_eq!(task.column, TaskColumn::Todo);
-    assert_eq!(task.priority, TaskPriority::Medium);
-    assert_eq!(
-        task.agent_prompt(),
-        "Add worktree pane\n\nShow branch, dirty count, and launch agent"
-    );
-    task.column = task.column.next().unwrap();
-    assert_eq!(task.column, TaskColumn::InProgress);
-    task.priority = task.priority.next();
-    assert_eq!(task.priority, TaskPriority::Low);
-    task.priority = task.priority.next();
-    assert_eq!(task.priority, TaskPriority::None);
-    task.priority = task.priority.next();
-    assert_eq!(task.priority, TaskPriority::Urgent);
-    task.priority = task.priority.next();
-    assert_eq!(task.priority, TaskPriority::High);
-    task.linked_backend = Some(AgentBackend::Emu);
-    assert_eq!(task.linked_backend, Some(AgentBackend::Emu));
 }
 
 #[test]
-fn extension_registry_and_tern_surface_protocol() {
-    use term_core::{
-        BuiltinExtension, ExtensionRegistry, SurfaceInboundMessage, SurfaceNode, SurfaceTone,
-        parse_surface_jsonl_line,
-    };
+fn scm_and_secret_redaction() {
+    use term_core::{GitScmStatus, ScmFileEntry, redact_secrets, suggest_commit_message};
 
-    let tmp = std::env::temp_dir().join(format!("term_emu_ext_{}", uuid::Uuid::new_v4()));
-    let ext_dir = tmp.join(".term-emu/extensions/hello-surface");
-    std::fs::create_dir_all(&ext_dir).unwrap();
-    std::fs::write(
-        ext_dir.join("extension.json"),
-        r#"{
-            "id": "hello-surface",
-            "name": "Hello Surface",
-            "description": "Test TSP plugin",
-            "command": "echo",
-            "args": ["hi"]
-        }"#,
-    )
-    .unwrap();
-
-    let registry = ExtensionRegistry::discover(Some(&tmp));
-    assert!(registry.all().len() > BuiltinExtension::ALL.len());
-    assert!(registry.get("builtin.designs").is_some());
-    assert!(registry.get("builtin.markdown").is_some());
-    let ext = registry.get("hello-surface").expect("discover external plugin");
-    assert!(!ext.is_builtin());
-    assert_eq!(ext.name, "Hello Surface");
-
-    let disabled = vec!["builtin.kanban".to_string()];
-    let enabled = registry.enabled_manifests(&disabled);
-    assert!(enabled.iter().all(|e| e.id != "builtin.kanban"));
-
-    let render_line = r#"{"type":"render","title":"Pulse","status":"OK","status_tone":"success","body":[{"type":"stat_strip","items":[{"label":"Branch","value":"main","tone":"accent"}]},{"type":"button","label":"Ping","action_id":"ping","primary":true}]}"#;
-    let parsed = parse_surface_jsonl_line(render_line).expect("parse TSP frame");
-    match parsed {
-        SurfaceInboundMessage::Render(frame) => {
-            assert_eq!(frame.title, "Pulse");
-            assert_eq!(frame.status_tone, SurfaceTone::Success);
-            assert_eq!(frame.body.len(), 2);
-            assert!(matches!(frame.body[0], SurfaceNode::StatStrip { .. }));
-            assert!(matches!(frame.body[1], SurfaceNode::Button { primary: true, .. }));
-        }
-        other => panic!("expected render frame, got {other:?}"),
-    }
-
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[test]
-fn design_studio_and_markdown_block_models() {
-    use term_core::{
-        BlockDocument, BlockKind, DesignViewport, add_artboard, create_design, create_note,
-        delete_artboard, export_standalone_gallery, list_designs, list_notes, load_note,
-        read_artboard_html,
-    };
-
-    let tmp = std::env::temp_dir().join(format!("term_emu_studio_{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&tmp).unwrap();
-
-    // Design Studio CRUD + HTML gallery export
-    let mut doc = create_design(&tmp, "Landing Redesign", DesignViewport::Desktop).unwrap();
-    assert_eq!(doc.artboards.len(), 1);
-    let second = add_artboard(&tmp, &mut doc, "Pricing").unwrap();
-    assert_eq!(doc.artboards.len(), 2);
-    let html = read_artboard_html(&tmp, &doc.id, &second.id).unwrap();
-    assert!(html.contains("Pricing"));
-
-    let gallery = export_standalone_gallery(&tmp, &doc).unwrap();
-    let gallery_html = std::fs::read_to_string(&gallery).unwrap();
-    assert!(gallery_html.contains("Landing Redesign"));
-    assert!(gallery_html.contains("<iframe"));
-
-    assert_eq!(list_designs(&tmp).len(), 1);
-    assert!(delete_artboard(&tmp, &mut doc, &second.id).unwrap());
-    assert_eq!(doc.artboards.len(), 1);
-
-    // Block Markdown parse + serialize roundtrip + disk persistence
-    let sample_md = "# Architecture\n\nIntro paragraph.\n\n- [ ] Ship extensions\n- [x] Theme M3\n\n> Keep it expressive\n\n```rust\nfn main() {}\n```\n\n---\n";
-    let parsed = BlockDocument::parse_markdown("fallback", sample_md);
-    assert_eq!(parsed.title, "Architecture");
-    assert_eq!(parsed.blocks.len(), 7);
-    assert!(matches!(parsed.blocks[0].kind, BlockKind::Heading { level: 1 }));
-    assert!(matches!(parsed.blocks[2].kind, BlockKind::Task { checked: false }));
-    assert!(matches!(parsed.blocks[3].kind, BlockKind::Task { checked: true }));
-    assert!(matches!(parsed.blocks[5].kind, BlockKind::Code { ref lang } if lang == "rust"));
-    assert!(matches!(parsed.blocks[6].kind, BlockKind::Divider));
-
-    let roundtrip = parsed.to_markdown();
-    let reparsed = BlockDocument::parse_markdown("fallback", &roundtrip);
-    assert_eq!(reparsed.blocks.len(), parsed.blocks.len());
-
-    let (note_path, _) = create_note(&tmp, "Sprint Plan").unwrap();
-    assert_eq!(list_notes(&tmp).len(), 1);
-    let loaded = load_note(&note_path).unwrap();
-    assert_eq!(loaded.title, "Sprint Plan");
-
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[test]
-fn kanban_linear_and_jira_sync_parsing_and_merge() {
-    use term_core::{
-        AgentBackend, IssueSyncProvider, KanbanTask, PaneId, TaskColumn, TaskPriority,
-        merge_synced_tasks, parse_jira_issues_response, parse_linear_issues_response,
-    };
-
-    let linear_json = r#"{
-        "data": {
-            "issues": {
-                "nodes": [
-                    {
-                        "id": "lin-uuid-1",
-                        "identifier": "ENG-101",
-                        "title": "Add GPUI split resize",
-                        "description": "Support direct drag resizing",
-                        "url": "https://linear.app/acme/issue/ENG-101",
-                        "priority": 1,
-                        "state": { "name": "In Review", "type": "started" },
-                        "assignee": { "name": "Justin" },
-                        "labels": { "nodes": [{ "name": "gpui" }] }
-                    }
-                ]
-            }
-        }
-    }"#;
-
-    let linear_tasks = parse_linear_issues_response(linear_json).expect("parse linear");
-    assert_eq!(linear_tasks.len(), 1);
-    assert_eq!(linear_tasks[0].column, TaskColumn::Review);
-    assert_eq!(linear_tasks[0].priority, TaskPriority::Urgent);
-    assert_eq!(
-        linear_tasks[0].external.as_ref().unwrap().provider,
-        IssueSyncProvider::Linear
-    );
-    assert!(linear_tasks[0].agent_prompt().contains("[Linear ENG-101]"));
-
-    let jira_json = r#"{
-        "issues": [
-            {
-                "id": "10042",
-                "key": "CORE-42",
-                "fields": {
-                    "summary": "Migrate extension protocol",
-                    "description": {
-                        "type": "doc",
-                        "content": [
-                            { "type": "paragraph", "content": [{ "type": "text", "text": "Use JSONL surface nodes." }] }
-                        ]
-                    },
-                    "status": { "name": "In Progress", "statusCategory": { "key": "indeterminate" } },
-                    "priority": { "name": "Low" },
-                    "assignee": { "displayName": "Alex" },
-                    "labels": ["platform"]
-                }
-            }
-        ]
-    }"#;
-
-    let jira_tasks =
-        parse_jira_issues_response("https://acme.atlassian.net", jira_json).expect("parse jira");
-    assert_eq!(jira_tasks.len(), 1);
-    assert_eq!(jira_tasks[0].column, TaskColumn::InProgress);
-    assert_eq!(jira_tasks[0].priority, TaskPriority::Low);
-    assert_eq!(jira_tasks[0].description, "Use JSONL surface nodes.");
-    assert_eq!(
-        jira_tasks[0].external.as_ref().unwrap().url,
-        "https://acme.atlassian.net/browse/CORE-42"
-    );
-
-    // Merging preserves local tasks and live agent pane links on synced issues
-    let mut local_linked = linear_tasks[0].clone();
-    let linked_pane = PaneId::new();
-    local_linked.linked_pane_id = Some(linked_pane);
-    local_linked.linked_backend = Some(AgentBackend::Emu);
-    let local_only = KanbanTask::new("Local scratch task", "");
-
-    let mut updated_linear = linear_tasks[0].clone();
-    updated_linear.title = "Add GPUI split resize (v2)".to_string();
-    updated_linear.column = TaskColumn::Done;
-
-    let mut incoming = vec![updated_linear];
-    incoming.extend(jira_tasks);
-
-    let (merged, stats) = merge_synced_tasks(&[local_linked, local_only], incoming);
-    assert_eq!(stats.added, 1);
-    assert_eq!(stats.updated, 1);
-    assert_eq!(merged.len(), 3);
-    let eng = merged
-        .iter()
-        .find(|t| t.external.as_ref().is_some_and(|e| e.key == "ENG-101"))
-        .unwrap();
-    assert_eq!(eng.title, "Add GPUI split resize (v2)");
-    assert_eq!(eng.column, TaskColumn::Done);
-    assert_eq!(eng.linked_pane_id, Some(linked_pane));
-    assert_eq!(eng.linked_backend, Some(AgentBackend::Emu));
-}
-
-#[test]
-fn browser_html_parser_agent_bridge_scm_and_secret_redaction() {
-    use term_core::{
-        BrowserBlock, GitScmStatus, ScmFileEntry, normalize_browser_url, parse_html_document,
-        redact_secrets, resolve_href, suggest_commit_message,
-    };
-
-    // 1. Browser URL normalization + HTML DOM parser + numbered interactive refs
-    assert_eq!(normalize_browser_url("localhost:3000"), "http://localhost:3000");
-    assert_eq!(normalize_browser_url("op.tngl.io/meridian"), "https://op.tngl.io/meridian");
-    assert_eq!(resolve_href("https://op.tngl.io/meridian/index.html", "/docs"), "https://op.tngl.io/docs");
-
-    let html = r#"<html><head><title>Meridian</title></head><body>
-        <h1>Hello Meridian</h1>
-        <p>Fast GPUI browser with <a href="/docs">Documentation</a></p>
-        <input name="q" placeholder="Search docs" />
-        <button>Launch</button>
-    </body></html>"#;
-    let parsed = parse_html_document("https://op.tngl.io/meridian", html);
-    assert_eq!(parsed.title, "Meridian");
-    assert!(parsed.blocks.iter().any(|b| matches!(b, BrowserBlock::Heading { level: 1, text } if text == "Hello Meridian")));
-    assert_eq!(parsed.interactive.len(), 3);
-    assert_eq!(parsed.interactive[0].role, "link");
-    assert_eq!(parsed.interactive[0].href.as_deref(), Some("https://op.tngl.io/docs"));
-    assert_eq!(parsed.interactive[1].role, "input[text]");
-    assert_eq!(parsed.interactive[2].role, "button");
-
-    // 2. Secret redaction filter
+    // 1. Secret redaction filter
     let raw = "key=sk-ant-1234567890abcdef token=supersecret123 lin_api_abcdef12345678";
     let safe = redact_secrets(raw);
     assert!(!safe.contains("1234567890abcdef"));
@@ -1026,13 +818,13 @@ fn browser_html_parser_agent_bridge_scm_and_secret_redaction() {
     assert!(!safe.contains("abcdef12345678"));
     assert!(safe.contains("[REDACTED]"));
 
-    // 3. Conventional commit suggestion
+    // 2. Conventional commit suggestion
     let scm = GitScmStatus {
         branch: "main".to_string(),
         total_additions: 42,
         total_deletions: 7,
         staged: vec![ScmFileEntry {
-            path: "crates/term_core/src/browser.rs".to_string(),
+            path: "crates/term_core/src/git_scm.rs".to_string(),
             status_code: "A".to_string(),
             staged: true,
             untracked: false,
@@ -1041,7 +833,7 @@ fn browser_html_parser_agent_bridge_scm_and_secret_redaction() {
     };
     assert_eq!(
         suggest_commit_message(&scm),
-        "feat(term_core): update browser.rs"
+        "feat(term_core): update git_scm.rs"
     );
 }
 
@@ -1090,16 +882,12 @@ fn sprint2_code_search_fuzzy_index_and_syntax_tokenizer() {
 }
 
 #[test]
-fn sprint3_history_mcp_skills_automations_and_inbox() {
+fn sprint3_history_mcp_and_skills() {
     use term_core::{
-        AgentBackend, AutomationRun, AutomationSchedule, BuiltinExtension, ConfigScope,
-        ExtensionRegistry, ExternalIssueRef, InboxSource, IssueSyncProvider, KanbanTask,
-        McpTransport, PaneDescriptor, SessionBucket, SessionHistoryEntry, TaskColumn,
+        AgentBackend, ConfigScope, McpTransport, SessionBucket, SessionHistoryEntry,
         ToolCallStatus, TranscriptItem, auto_title_from_items, classify_session_bucket,
-        default_automation_templates, delete_session_history, discover_mcp_servers,
-        discover_skills, fetch_github_inbox_prs, history_dir, inbox_items_from_kanban,
-        list_session_history, load_automations, parse_gh_pr_list_json, save_automations,
-        save_session_history, toggle_pin_session,
+        delete_session_history, discover_mcp_servers, discover_skills, history_dir,
+        list_session_history, save_session_history, toggle_pin_session,
     };
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1315,144 +1103,6 @@ fn sprint3_history_mcp_skills_automations_and_inbox() {
     assert_eq!(matching_skills[0].scope, ConfigScope::Project);
     assert_eq!(matching_skills[0].description, "Profile Rust hot paths");
     assert_eq!(matching_skills[0].body_preview.chars().count(), 1200);
-
-    // 3. Automations & Cron Engine
-    assert_eq!(AutomationSchedule::Manual.label(), "Manual");
-    assert_eq!(AutomationSchedule::Manual.next(), AutomationSchedule::Hourly);
-    assert_eq!(AutomationSchedule::Hourly.next(), AutomationSchedule::Daily);
-    assert_eq!(AutomationSchedule::Daily.next(), AutomationSchedule::Weekdays);
-    assert_eq!(AutomationSchedule::Weekdays.next(), AutomationSchedule::Weekly);
-    assert_eq!(AutomationSchedule::Weekly.next(), AutomationSchedule::Manual);
-
-    let templates = default_automation_templates();
-    assert_eq!(templates.len(), 5);
-    assert!(templates.iter().any(|r| r.name == "Daily PR Triage"));
-    assert!(templates.iter().any(|r| r.name == "Flaky Test Investigator"));
-    assert!(templates.iter().any(|r| r.name == "Dependency & Security Audit"));
-    assert!(templates.iter().any(|r| r.name == "Release Notes Drafter"));
-    assert!(templates.iter().any(|r| r.name == "Clippy & Dead-Code Sweep"));
-
-    // Fresh project loads default templates
-    let mut rules = load_automations(&proj_dir);
-    assert_eq!(rules.len(), 5);
-    rules[0].enabled = true;
-    rules[0].last_run_ms = Some(now_ms);
-    rules[0].runs.push(AutomationRun {
-        id: uuid::Uuid::new_v4(),
-        started_ms: now_ms,
-        status: "succeeded".to_string(),
-        summary: "Triaged 4 PRs".to_string(),
-    });
-    save_automations(&proj_dir, &rules).expect("save automations");
-    assert!(proj_dir.join(".term-emu/automations.json").is_file());
-
-    let reloaded_rules = term_core::try_load_automations(&proj_dir).expect("try_load_automations");
-    assert_eq!(reloaded_rules.len(), 5);
-    assert!(reloaded_rules[0].enabled);
-    assert_eq!(reloaded_rules[0].runs.len(), 1);
-    assert_eq!(reloaded_rules[0].runs[0].summary, "Triaged 4 PRs");
-
-    // Corrupt automations.json must surface an error rather than silently returning defaults
-    let corrupt_dir = tmp.path().join("corrupt_auto");
-    std::fs::create_dir_all(corrupt_dir.join(".term-emu")).expect("create corrupt dir");
-    std::fs::write(corrupt_dir.join(".term-emu/automations.json"), "{not-valid-json")
-        .expect("write corrupt json");
-    assert!(term_core::try_load_automations(&corrupt_dir).is_err());
-
-    // 4. Unified Work Inbox
-    assert_eq!(InboxSource::GitHubPr.label(), "GitHub PR");
-    assert_eq!(InboxSource::GitHubIssue.label(), "GitHub Issue");
-    assert_eq!(InboxSource::Linear.label(), "Linear");
-    assert_eq!(InboxSource::Jira.label(), "Jira");
-
-    let mut linear_task = KanbanTask::new("Add inbox pane", "Aggregate PRs and issues");
-    linear_task.column = TaskColumn::InProgress;
-    linear_task.external = Some(ExternalIssueRef {
-        provider: IssueSyncProvider::Linear,
-        external_id: "lin-99".to_string(),
-        key: "ENG-99".to_string(),
-        url: "https://linear.app/acme/issue/ENG-99".to_string(),
-        remote_status: "In Progress".to_string(),
-        assignee: Some("Justin".to_string()),
-        labels: vec!["inbox".to_string()],
-        ..Default::default()
-    });
-    let mut jira_task = KanbanTask::new("Fix CI flake", "Stabilize test");
-    jira_task.column = TaskColumn::Done;
-    jira_task.external = Some(ExternalIssueRef {
-        provider: IssueSyncProvider::Jira,
-        external_id: "10099".to_string(),
-        key: "CORE-99".to_string(),
-        url: "https://acme.atlassian.net/browse/CORE-99".to_string(),
-        remote_status: "Done".to_string(),
-        assignee: Some("Alex".to_string()),
-        labels: Vec::new(),
-        ..Default::default()
-    });
-    let local_task = KanbanTask::new("Local note", "Not synced");
-
-    let kanban_inbox = inbox_items_from_kanban(&[linear_task, jira_task, local_task]);
-    assert_eq!(kanban_inbox.len(), 2);
-    assert_eq!(kanban_inbox[0].source, InboxSource::Linear);
-    assert_eq!(kanban_inbox[0].key, "ENG-99");
-    assert!(kanban_inbox[0].unread);
-    assert_eq!(kanban_inbox[1].source, InboxSource::Jira);
-    assert_eq!(kanban_inbox[1].key, "CORE-99");
-    assert!(!kanban_inbox[1].unread);
-
-    let gh_raw = r#"[
-        {
-            "number": 77,
-            "title": "Add multi-agent orchestrator",
-            "url": "https://github.com/acme/term-emu/pull/77",
-            "state": "OPEN",
-            "author": { "login": "justin" },
-            "body": "Implements Sprint 3 core services",
-            "statusCheckRollup": [
-                { "conclusion": "SUCCESS", "status": "COMPLETED" },
-                { "conclusion": "FAILURE", "status": "COMPLETED" }
-            ]
-        }
-    ]"#;
-    let gh_items = parse_gh_pr_list_json(gh_raw).expect("parse gh pr json");
-    assert_eq!(gh_items.len(), 1);
-    assert_eq!(gh_items[0].source, InboxSource::GitHubPr);
-    assert_eq!(gh_items[0].key, "#77");
-    assert_eq!(gh_items[0].author.as_deref(), Some("justin"));
-    assert_eq!(
-        gh_items[0].checks_summary.as_deref(),
-        Some("1 failed, 1/2 passed")
-    );
-    assert!(gh_items[0].unread);
-
-    // Graceful fallback when repo_root is not a GitHub repo
-    assert!(fetch_github_inbox_prs(&proj_dir).is_empty());
-
-    // 5. Builtin extensions & PaneDescriptor wiring
-    let registry = ExtensionRegistry::discover(Some(&proj_dir));
-    let inbox_ext = registry.get("builtin.inbox").expect("inbox extension");
-    assert_eq!(inbox_ext.name, "Work Inbox");
-    assert_eq!(inbox_ext.shortcut.as_deref(), Some("⌘⇧I"));
-    assert_eq!(inbox_ext.icon, "inbox");
-    assert_eq!(inbox_ext.builtin(), Some(BuiltinExtension::Inbox));
-
-    let auto_ext = registry
-        .get("builtin.automations")
-        .expect("automations extension");
-    assert_eq!(auto_ext.name, "Automations");
-    assert_eq!(auto_ext.shortcut.as_deref(), Some("⌘⇧R"));
-    assert_eq!(auto_ext.icon, "zap");
-    assert_eq!(auto_ext.builtin(), Some(BuiltinExtension::Automations));
-
-    let mut inbox_pane = PaneDescriptor::inbox(proj_dir.clone());
-    assert_eq!(inbox_pane.cwd(), proj_dir.as_path());
-    inbox_pane.set_cwd(tmp.path().to_path_buf());
-    assert_eq!(inbox_pane.cwd(), tmp.path());
-
-    let mut auto_pane = PaneDescriptor::automations(proj_dir.clone());
-    assert_eq!(auto_pane.cwd(), proj_dir.as_path());
-    auto_pane.set_cwd(tmp.path().to_path_buf());
-    assert_eq!(auto_pane.cwd(), tmp.path());
 }
 
 #[test]
@@ -1954,11 +1604,82 @@ fn phase1_split_auto_rebalance_equal_columns_and_replace() {
     ws.close_tab(active_space, active_tab_id);
     assert!(ws.active_tab().is_none());
     let fresh = ws
-        .split_root_right_with(PaneDescriptor::kanban(root_dir), 0.70)
+        .split_root_right_with(PaneDescriptor::source_control(root_dir), 0.70)
         .expect("create tab fallback");
     assert_eq!(ws.focused_pane_id(), Some(fresh));
     assert!(matches!(
         ws.panes.get(&fresh),
-        Some(PaneDescriptor::Kanban { .. })
+        Some(PaneDescriptor::SourceControl { .. })
     ));
+}
+
+#[test]
+fn legacy_session_migration_skips_removed_panes_and_settings() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let session_path = tmp.path().join("session.json");
+    let space_id = SpaceId::new();
+    let tab_id = term_core::TabId::new();
+    let term_pane = PaneId::new();
+    let notes_pane = PaneId::new();
+    let split_id = term_core::SplitId::new();
+
+    let legacy_json = serde_json::json!({
+        "version": 1,
+        "workspace": {
+            "spaces": [{
+                "id": space_id,
+                "name": "Migrated",
+                "root_dir": "/tmp",
+                "color": null,
+                "collapsed": false,
+                "git": null,
+                "tasks": [],
+                "kanban_sync": {},
+                "active_tab_id": tab_id,
+                "tabs": [{
+                    "id": tab_id,
+                    "custom_title": "Work",
+                    "focused_pane_id": notes_pane,
+                    "root": {
+                        "Split": {
+                            "id": split_id,
+                            "axis": "Horizontal",
+                            "ratio": 0.5,
+                            "first": { "Leaf": { "pane_id": term_pane } },
+                            "second": { "Leaf": { "pane_id": notes_pane } }
+                        }
+                    }
+                }]
+            }],
+            "active_space_id": space_id,
+            "sidebar_visible": true,
+            "sidebar_width": 230.0,
+            "panes": {
+                term_pane.to_string(): { "Terminal": { "cwd": "/tmp", "shell": null, "command": null } },
+                notes_pane.to_string(): { "MarkdownEditor": { "root_dir": "/tmp" } }
+            }
+        },
+        "settings": {
+            "font_size": 15.0,
+            "hidden_rail_items": ["agent", "browser"],
+            "disabled_extensions": ["builtin.kanban"],
+            "browser_bookmarks_bar": true,
+            "notes_wide": true,
+            "whiteboard_tool_lock": true,
+            "design_manual_preview": true,
+            "inbox_start_unread": true,
+            "automation_notify_on_launch": false
+        }
+    });
+    std::fs::write(&session_path, legacy_json.to_string()).expect("write legacy session");
+
+    let loaded = load_session(&session_path)
+        .expect("load_session succeeds")
+        .expect("session present");
+    assert_eq!(loaded.settings.font_size, 15.0);
+    assert_eq!(loaded.workspace.spaces.len(), 1);
+    assert_eq!(loaded.workspace.spaces[0].name, "Migrated");
+    let tab = loaded.workspace.active_tab().expect("active tab");
+    assert_eq!(tab.pane_ids(), vec![term_pane]);
+    assert_eq!(tab.focused_pane_id, term_pane);
 }

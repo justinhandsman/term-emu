@@ -15,13 +15,6 @@ import emuBackground, {
 	readBoundedLogTail,
 	startBackgroundJob,
 } from "../emu-background.ts";
-import emuBrowser, {
-	BROWSER_ACTIONS,
-	buildElementActionScript,
-	buildEvalScript,
-	buildSnapshotScript,
-	runBrowserAction,
-} from "../emu-browser.ts";
 import emuBtw, { buildBtwContextSummary } from "../emu-btw.ts";
 import emuCore, {
 	applyEmuPromptsToEvent,
@@ -107,7 +100,6 @@ describe("extension registration on stock pi API", () => {
 			emuSubagents,
 			emuBackground,
 			emuApp,
-			emuBrowser,
 			emuArtifacts,
 			emuAsk,
 			emuPermissions,
@@ -140,7 +132,6 @@ describe("extension registration on stock pi API", () => {
 			"bg_logs",
 			"bg_run",
 			"bg_status",
-			"browser",
 			"btw",
 			"emu_ask_user",
 			"goal_set",
@@ -1024,107 +1015,36 @@ describe("emu-memory", () => {
 });
 
 describe("emu-app routes", () => {
-	test("maps actions to bridge routes and validates required fields", () => {
-		expect(routeFor("kanban_list", { column: "in_progress", search: "AIR 1" })).toEqual({
-			method: "GET",
-			path: "/kanban/tasks?column=in_progress&search=AIR%201",
-		});
-		expect(routeFor("kanban_create", { title: "T", priority: "high", junk: 1 })).toEqual({
+	test("maps core actions to bridge routes and rejects removed or invalid actions", () => {
+		expect(routeFor("state")).toEqual({ method: "GET", path: "/state" });
+		expect(routeFor("navigate", { target: "git" })).toEqual({
 			method: "POST",
-			path: "/kanban/tasks",
-			body: { title: "T", priority: "high" },
+			path: "/navigate",
+			body: { target: "git" },
 		});
-		expect(routeFor("open_file", { path: "/a.rs", line: 3 })).toEqual({ method: "POST", path: "/editor/open", body: { path: "/a.rs", line: 3 } });
-		expect("error" in (routeFor("kanban_update", {}) as any)).toBe(true);
+		expect(routeFor("notify", { title: "Done", body: "All tests pass", is_error: false, extra: 1 })).toEqual({
+			method: "POST",
+			path: "/notify",
+			body: { title: "Done", body: "All tests pass", is_error: false },
+		});
+		expect(routeFor("open_file", { path: "/a.rs", line: 3 })).toEqual({
+			method: "POST",
+			path: "/editor/open",
+			body: { path: "/a.rs", line: 3 },
+		});
+		expect(routeFor("open_diff")).toEqual({ method: "POST", path: "/diff/open", body: {} });
+		expect(routeFor("terminal_run", { command: "cargo test", new_tab: true })).toEqual({
+			method: "POST",
+			path: "/terminal/run",
+			body: { command: "cargo test", new_tab: true },
+		});
+		expect("error" in (routeFor("navigate", {}) as any)).toBe(true);
+		expect("error" in (routeFor("notify", {}) as any)).toBe(true);
+		expect("error" in (routeFor("open_file", {}) as any)).toBe(true);
+		expect("error" in (routeFor("terminal_run", {}) as any)).toBe(true);
+		expect("error" in (routeFor("kanban_list", {}) as any)).toBe(true);
+		expect("error" in (routeFor("design_list", {}) as any)).toBe(true);
 		expect("error" in (routeFor("nope", {}) as any)).toBe(true);
-	});
-
-	test("routes Studio actions with the agent pane and only the fields each endpoint accepts", () => {
-		const paneId = "11111111-2222-4333-8444-555555555555";
-		const target = { space_id: "space", design_id: "design", artboard_id: "board" };
-		const html = "<h1>Pricing</h1>";
-		const create = { space_id: "space", artboard_title: "Pricing", design_title: "Marketing", viewport: "tablet", html };
-		const existing = { space_id: "space", design_id: "design", artboard_title: "Pricing", html };
-		const capture = { ...target, revision: "original" };
-		const edit = { ...capture, html };
-		const fixtures = [
-			["list", {}, {}],
-			["list", { ...target }, { space_id: "space" }],
-			["inspect", { ...target, html }, target],
-			["create", create, create],
-			["create", existing, existing],
-			["update", { ...edit, artboard_title: "Wrong title", viewport: "mobile" }, edit],
-			["capture", edit, capture],
-			["capture", { ...edit, viewport: "mobile" }, { ...capture, viewport: "mobile" }],
-		] as const;
-		for (const [action, args, body] of fixtures) {
-			expect(routeFor(`design_${action}`, { ...args, pane_id: "different-pane" }, ` ${paneId} `)).toEqual({
-				method: "POST",
-				path: `/design/${action}`,
-				body: { ...body, pane_id: paneId },
-			});
-		}
-		expect(routeFor("design_list", {}, " ")).toEqual({ method: "POST", path: "/design/list", body: {} });
-	});
-
-	test("requires explicit Studio targets and the saved string revision for writes and captures", () => {
-		const target = { space_id: "space", design_id: "design", artboard_id: "board" };
-		expect(routeFor("design_inspect", { ...target, space_id: "" }, "pane")).toEqual({ error: "design_inspect needs space_id" });
-		expect(routeFor("design_create", { artboard_title: "Pricing", html: "   " }, "pane")).toEqual({ error: "design_create needs html" });
-		expect(routeFor("design_update", { ...target, revision: "original" }, "pane")).toEqual({ error: "design_update needs html" });
-		expect(routeFor("design_capture", { ...target, revision: 1 }, "pane")).toEqual({ error: "design_capture needs revision" });
-	});
-
-	test("returns Studio captures as model-visible images and preserves stale-revision errors", async () => {
-		const m = mockPi();
-		emuApp(m.pi);
-		const tool = m.tools.find((tool) => tool.name === "termemu");
-		const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jkCkAAAAASUVORK5CYII=";
-		const priorFetch = globalThis.fetch;
-		const priorEnv = {
-			TERMEMU_BRIDGE_URL: process.env.TERMEMU_BRIDGE_URL,
-			TERMEMU_BRIDGE_TOKEN: process.env.TERMEMU_BRIDGE_TOKEN,
-			TERMEMU_AGENT_PANE_ID: process.env.TERMEMU_AGENT_PANE_ID,
-		};
-		const args = { space_id: "space", design_id: "design", artboard_id: "board", revision: "current" };
-		const calls: { url: string; method: string | undefined; body: unknown }[] = [];
-		try {
-			process.env.TERMEMU_BRIDGE_URL = "http://127.0.0.1:49100";
-			process.env.TERMEMU_BRIDGE_TOKEN = "app-token";
-			process.env.TERMEMU_AGENT_PANE_ID = "creating-pane";
-			globalThis.fetch = (async (input, init) => {
-				const body = JSON.parse(String(init?.body));
-				calls.push({ url: String(input), method: init?.method, body });
-				if (body.revision === "stale") return Response.json({ error: "Stale revision" }, { status: 409 });
-				if (body.revision === "missing-image") return Response.json({ width: 1, height: 1 });
-				return Response.json({ ...args, width: 1, height: 1, png_base64: png, html: "<h1>Pricing</h1>" });
-			}) as typeof fetch;
-
-			const result = await tool.execute("1", { action: "design_capture", args });
-			expect(calls[0]).toEqual({
-				url: "http://127.0.0.1:49100/design/capture",
-				method: "POST",
-				body: { ...args, pane_id: "creating-pane" },
-			});
-			expect(result.content[1]).toEqual({ type: "image", data: png, mimeType: "image/png" });
-			expect(JSON.parse(result.content[0].text)).toEqual({ ...args, width: 1, height: 1 });
-			expect(result.details.data).toEqual({ ...args, width: 1, height: 1 });
-
-			const stale = await tool.execute("2", { action: "design_capture", args: { ...args, revision: "stale" } });
-			expect(stale.details).toEqual({ ok: false, status: 409, data: { error: "Stale revision" } });
-			expect(stale.content).toHaveLength(1);
-			expect(stale.content[0].text).toContain("Stale revision");
-
-			const missing = await tool.execute("3", { action: "design_capture", args: { ...args, revision: "missing-image" } });
-			expect(missing.details.ok).toBe(false);
-			expect(missing.content[0].text).toContain("returned no PNG image");
-		} finally {
-			globalThis.fetch = priorFetch;
-			for (const [key, value] of Object.entries(priorEnv)) {
-				if (value === undefined) delete process.env[key];
-				else process.env[key] = value;
-			}
-		}
 	});
 });
 
@@ -1245,159 +1165,6 @@ describe("emu-workflows", () => {
 			expect(statuses[0]?.[0]).toBe("emu.workflow");
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
-		}
-	});
-});
-
-describe("emu-browser", () => {
-	test("builds valid snapshot, element action, and eval scripts and drives bridge actions + batch rounds", async () => {
-		expect(BROWSER_ACTIONS).toContain("snapshot");
-		expect(BROWSER_ACTIONS).toContain("screenshot");
-		expect(BROWSER_ACTIONS).toContain("batch");
-		expect(buildSnapshotScript({ scope: "full_page" })).toContain("__meridianDom.snapshot");
-		expect(buildElementActionScript("fill", { target: "@1", value: "Buy milk" })).toContain("Buy milk");
-		expect(buildEvalScript("(x) => x + 1", 41)).toContain("41");
-		expect(buildEvalScript("(o) => o.k", '{"k":7}')).toContain('{"k":7}');
-		expect(buildEvalScript("(s) => s", "hello")).toContain('"hello"');
-
-		// Verify every registered browser tool parameter property declares an explicit `type`
-		// so strict schema providers (Vertex/Gemini, Bedrock, Anthropic, OpenAI) never reject it.
-		const browserMock = mockPi();
-		emuBrowser(browserMock.pi);
-		const browserTool = browserMock.tools.find((t) => t.name === "browser");
-		expect(browserTool).toBeDefined();
-		for (const [propName, schema] of Object.entries<any>(browserTool.parameters.properties)) {
-			expect(typeof schema?.type, `browser property '${propName}' must declare type`).toBe("string");
-		}
-
-		// Stub global fetch so the test runs offline & sandbox-safe without binding TCP sockets.
-		const origFetch = globalThis.fetch;
-		const calls: Array<{ method: string; path: string; body: any }> = [];
-		globalThis.fetch = (async (input: any, init?: any) => {
-			const url = new URL(String(input));
-			const auth = init?.headers?.Authorization ?? init?.headers?.authorization;
-			if (auth !== "Bearer test-tok") {
-				return Response.json({ error: "unauthorized" }, { status: 401 });
-			}
-			const method = init?.method || "GET";
-			const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-			calls.push({ method, path: url.pathname, body });
-			if (url.pathname === "/state") {
-				return Response.json({
-					webview_attached: true,
-					url: "http://127.0.0.1:8765",
-					title: "Daylist",
-					loading: false,
-					tabs: [{ id: "t1", index: 0, title: "Daylist", url: "http://127.0.0.1:8765", active: true }],
-				});
-			}
-			if (url.pathname === "/navigate") {
-				return Response.json({ ok: true, url: body.url, loading: false, webview_attached: true });
-			}
-			if (url.pathname === "/eval") {
-				if (String(body?.script).includes("readyState")) {
-					return Response.json({ ok: true, result: { readyState: "complete", url: "http://127.0.0.1:8765", title: "Daylist" } });
-				}
-				if (String(body?.script).includes("__meridianDom.snapshot")) {
-					return Response.json({
-						ok: true,
-						result: { url: "http://127.0.0.1:8765", title: "Daylist", refCount: 2, snapshot: 'page "Daylist"\n  textbox "New task" @1' },
-					});
-				}
-				return Response.json({ ok: true, result: { clicked: "button", label: "Add" }, url: "http://127.0.0.1:8765", title: "Daylist" });
-			}
-			if (url.pathname === "/screenshot") {
-				return Response.json({ ok: true, path: "/tmp/daylist.png", width: 1280, height: 800 });
-			}
-			return Response.json({ error: "not found" }, { status: 404 });
-		}) as any;
-
-		try {
-			const env = {
-				TERM_EMU_BROWSER_URL: "http://127.0.0.1:49999",
-				TERM_EMU_BROWSER_TOKEN: "test-tok",
-			};
-			const batch = await runBrowserAction(
-				"batch",
-				{
-					steps: [
-						{ action: "goto", url: "http://127.0.0.1:8765" },
-						{ action: "click", target: "role=button[name='Add']" },
-						{ action: "snapshot", scope: "viewport" },
-						{ action: "screenshot", path: "/tmp/daylist.png" },
-					],
-				},
-				env,
-			);
-			expect(batch.ok).toBe(true);
-			expect(batch.data.steps_completed).toBe(4);
-			expect(batch.data.results[2].data.snapshot).toContain('textbox "New task" @1');
-			expect(batch.data.results[3].data.path).toBe("/tmp/daylist.png");
-			expect(calls.some((c) => c.path === "/navigate")).toBe(true);
-			expect(calls.some((c) => c.path === "/screenshot")).toBe(true);
-		} finally {
-			globalThis.fetch = origFetch;
-		}
-	});
-
-	test("auto-opening browser forwards TERMEMU_AGENT_PANE_ID so separate agent tabs open isolated browsers", async () => {
-		const origFetch = globalThis.fetch;
-		let attached = false;
-		const appBridgeCalls: Array<{ path: string; body: any }> = [];
-		globalThis.fetch = (async (input: any, init?: any) => {
-			const url = new URL(String(input));
-			const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-			if (url.port === "49100") {
-				appBridgeCalls.push({ path: url.pathname, body });
-				if (url.pathname === "/browser/open") {
-					attached = true;
-					return Response.json({ ok: true, queued: "browser_navigate", url: body.url, pane_id: body.pane_id });
-				}
-				return Response.json({ error: "not found" }, { status: 404 });
-			}
-			if (url.port === "49200") {
-				if (url.pathname === "/state") {
-					return Response.json({
-						webview_attached: attached,
-						url: attached ? "http://localhost:5173" : "about:meridian",
-						title: attached ? "Tab 2 App" : "Start",
-						loading: false,
-						tabs: [],
-					});
-				}
-				if (url.pathname === "/navigate") {
-					return Response.json({ ok: true, url: body.url, loading: false, webview_attached: true });
-				}
-				return Response.json({ error: "not found" }, { status: 404 });
-			}
-			return Response.json({ error: "unexpected host" }, { status: 500 });
-		}) as any;
-
-		try {
-			const env = {
-				TERMEMU_BRIDGE_URL: "http://127.0.0.1:49100",
-				TERMEMU_BRIDGE_TOKEN: "app-tok",
-				TERM_EMU_BROWSER_URL: "http://127.0.0.1:49200",
-				TERM_EMU_BROWSER_TOKEN: "tab2-tok",
-				TERMEMU_AGENT_PANE_ID: "11111111-2222-4333-8444-555555555555",
-			};
-			const res = await runBrowserAction(
-				"open",
-				{ url: "http://localhost:5173", wait_for_load: false },
-				env,
-			);
-			expect(res.ok).toBe(true);
-			expect(appBridgeCalls).toEqual([
-				{
-					path: "/browser/open",
-					body: {
-						url: "http://localhost:5173",
-						pane_id: "11111111-2222-4333-8444-555555555555",
-					},
-				},
-			]);
-		} finally {
-			globalThis.fetch = origFetch;
 		}
 	});
 });

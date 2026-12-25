@@ -29,9 +29,8 @@ export interface EmuPromptConfig {
 }
 
 const DEFAULT_EMU_FALLBACK_NOTE = [
-	"You are Emu, the built-in coding agent of the TermEmu workspace app (running on stock pi with bundled Emu extensions).",
-	"ALWAYS prefer TermEmu's built-in Meridian Browser (`browser` tool) over external browsers (`ego-browser`, Playwright, Chrome, `open`) for opening URLs, QA testing, clicking/filling forms, JS evaluation, and screenshots—only use an external browser when explicitly requested.",
-	"You can read and change TermEmu surfaces (Kanban tasks, Inbox, Notes, Design Studio, Whiteboard, Editor) with `termemu`, track multi-step plans with `todo`, run parallel subagents with `task` + `wait` + `steer_subagent`, run background jobs with `bg_run`, store workspace memory with `memory_save`/`memory_search`, and ask structured choices with `emu_ask_user`.",
+	"You are Emu, TermEmu's custom coding agent harness (running on Pi with bundled Emu extensions).",
+	"You work inside a focused 4-pillar workbench (Terminal, File Explorer & Code Editor, Git & Diff, and Coding Agents). Use `termemu` to inspect workspaces and open files, diffs, or terminal commands; `todo` for multi-step plans; `task`/`wait`/`steer_subagent` for parallel subagents; `bg_run` for background jobs; `memory_save`/`memory_search` for workspace memory; and `emu_ask_user` for structured choices.",
 ].join(" ");
 
 const THINKING_RANK: Record<string, number> = {
@@ -832,7 +831,6 @@ export default function (pi: any) {
 		if (!settings.tools.glob) disabled.add("find");
 		if (!settings.tools.todos) disabled.add("todo");
 		if (!settings.tools.ask) disabled.add("emu_ask_user");
-		if (!settings.tools.browser) disabled.add("browser");
 		if (disabled.size === 0) return;
 		try {
 			const active: string[] = pi.getActiveTools();
@@ -947,9 +945,6 @@ export default function (pi: any) {
 		}
 		if (toolName === "emu_ask_user" && !settings.tools.ask) {
 			return { block: true, reason: "Ask tool is disabled in Emu Settings (Tools -> Ask)." };
-		}
-		if (toolName === "browser" && !settings.tools.browser) {
-			return { block: true, reason: "Browser tool is disabled in Emu Settings (Tools -> Browser)." };
 		}
 
 		// 2. Tool-call loop guard
@@ -1109,7 +1104,7 @@ export default function (pi: any) {
 		description: "Show the Emu harness version and bundled extensions",
 		handler: async (_args: string, ctx: any) => {
 			ctx.ui.notify(
-				`Emu harness ${EMU_VERSION} (stock pi) \u2014 extensions: emu-core, emu-todo, emu-subagents, emu-background, emu-app, emu-browser, emu-artifacts, emu-ask, emu-permissions, emu-memory, emu-workflows, emu-btw, emu-goal, emu-mcp`,
+				`Emu harness ${EMU_VERSION} (stock pi) \u2014 extensions: emu-core, emu-todo, emu-subagents, emu-background, emu-app, emu-artifacts, emu-ask, emu-permissions, emu-memory, emu-workflows, emu-btw, emu-goal, emu-mcp`,
 				"info",
 			);
 		},

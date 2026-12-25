@@ -96,22 +96,6 @@ pub fn render_split_canvas(
         px(0.0)
     };
 
-    // Full-Canvas Primary View (every built-in or user-added sidebar rail app)
-    // Renders edge-to-edge inside main_col's rounded inset with zero redundant double-frame.
-    if let Some(primary_kind) = workspace.active_primary_view.clone()
-        && let Some(surface) = workspace
-            .primary_view_surfaces
-            .get(&(workspace.model.active_space_id, primary_kind))
-    {
-        return div()
-            .id("primary-view-canvas-card")
-            .relative()
-            .size_full()
-            .overflow_hidden()
-            .child(surface.render_any())
-            .into_any_element();
-    }
-
     let Some(tab) = workspace.model.active_tab() else {
         return div()
             .size_full()
@@ -197,11 +181,6 @@ fn render_no_pane_state(
     let branch = active_space
         .and_then(|s| s.git.as_ref())
         .and_then(|g| g.branch.clone());
-    let disabled = cx
-        .global::<AppThemeState>()
-        .settings
-        .disabled_extensions
-        .clone();
 
     let mut tiles: Vec<AnyElement> = Vec::new();
     let tile_bg = if bt.appearance.is_dark() {
@@ -212,58 +191,24 @@ fn render_no_pane_state(
     let hover_bg = bt.surface_raised_hover;
     let hover_border = bt.border_strong;
 
-    tiles.push(
-        div()
-            .id("empty-launch-terminal")
-            .w(px(196.0))
-            .px(px(12.0))
-            .py(px(10.0))
-            .rounded(px(BezelTheme::button_radius()))
-            .bg(tile_bg)
-            .border_1()
-            .border_color(bt.border)
-            .hover(move |s| s.bg(hover_bg).border_color(hover_border))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.spawn_new_tab_in_active_space(window, cx);
-                cx.stop_propagation();
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        bicons::icon(glyph::Terminal)
-                            .size(px(14.0))
-                            .text_color(bt.text_muted),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(bt.text)
-                            .child("Terminal"),
-                    ),
-            )
-            .child(popover::kbd_hint(bt, "⌘T"))
-            .into_any_element(),
+    let default_agent_label = format!(
+        "{} Agent",
+        term_core::resolve_default_backend(&cx.global::<AppThemeState>().settings.agent_config)
+            .short_label()
     );
+    let launch_tiles: &[(&str, &str, &[u8], &str)] = &[
+        ("terminal", "Terminal", glyph::Terminal, "⌘T"),
+        ("emu", &default_agent_label, glyph::Sparkles, "⌘⇧A"),
+        ("editor", "Code Editor", glyph::Code, "⌘⇧C"),
+        ("files", "File Explorer", glyph::FolderTree, "⌘⇧E"),
+        ("search", "Project Search", glyph::Search, "⌘⇧F"),
+        ("git", "Git", glyph::GitCommitHorizontal, "⌘⇧S"),
+    ];
 
-    for ext in workspace.extension_registry.enabled_manifests(&disabled) {
-        if matches!(ext.id.as_str(), "builtin.worktrees" | "builtin.diff") {
-            continue;
-        }
-        let ext_id = ext.id.clone();
-        let glyph_bytes = extension_icon_glyph(&ext.icon);
-        let shortcut = ext.shortcut.clone();
+    for &(id, label, icon_bytes, shortcut) in launch_tiles {
         tiles.push(
             div()
-                .id(SharedString::from(format!("empty-launch-ext-{}", ext.id)))
+                .id(SharedString::from(format!("empty-launch-{id}")))
                 .w(px(196.0))
                 .px(px(12.0))
                 .py(px(10.0))
@@ -278,7 +223,15 @@ fn render_no_pane_state(
                 .gap(px(8.0))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.activate_extension(&ext_id, false, window, cx);
+                    match id {
+                        "terminal" => this.spawn_new_tab_in_active_space(window, cx),
+                        "emu" => this.spawn_new_agent_tab_in_active_space(window, cx),
+                        "editor" => this.open_or_focus_code_editor(false, window, cx),
+                        "files" => this.toggle_files_inspector(false, window, cx),
+                        "search" => this.toggle_search_inspector(false, window, cx),
+                        "git" => this.toggle_git_panel(false, window, cx),
+                        _ => {}
+                    }
                     cx.stop_propagation();
                 }))
                 .child(
@@ -288,7 +241,7 @@ fn render_no_pane_state(
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            bicons::icon(glyph_bytes)
+                            bicons::icon(icon_bytes)
                                 .size(px(14.0))
                                 .text_color(bt.text_muted),
                         )
@@ -298,10 +251,10 @@ fn render_no_pane_state(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(bt.text)
                                 .truncate()
-                                .child(ext.name.clone()),
+                                .child(label.to_string()),
                         ),
                 )
-                .when_some(shortcut, |el, sc| el.child(popover::kbd_hint(bt, sc)))
+                .child(popover::kbd_hint(bt, shortcut))
                 .into_any_element(),
         );
     }
@@ -463,43 +416,12 @@ fn pane_chrome_meta(
             PaneSurface::FileExplorer(view) => {
                 return (glyph::FolderTree, view.read(cx).display_title());
             }
-            PaneSurface::Kanban(view) => return (glyph::Kanban, view.read(cx).display_title()),
-            PaneSurface::DesignStudio(view) => {
-                return (glyph::LayoutGrid, view.read(cx).display_title());
-            }
-            PaneSurface::Whiteboard(view) => {
-                let count = view.read(cx).element_count();
-                let title = if count > 0 {
-                    SharedString::from(format!("Whiteboard ({count})"))
-                } else {
-                    SharedString::from("Whiteboard")
-                };
-                return (glyph::Pencil, title);
-            }
-            PaneSurface::ApiClient(view) => {
-                return (glyph::Send, SharedString::from(view.read(cx).summary_title()));
-            }
-            PaneSurface::DbClient(view) => {
-                return (
-                    glyph::Database,
-                    SharedString::from(view.read(cx).summary_title()),
-                );
-            }
-            PaneSurface::MarkdownEditor(view) => {
-                return (glyph::FileText, view.read(cx).display_title());
-            }
-            PaneSurface::Browser(view) => return (glyph::Globe, view.read(cx).display_title()),
             PaneSurface::SourceControl(view) => {
                 return (glyph::GitCommitHorizontal, view.read(cx).display_title());
             }
             PaneSurface::CodeEditor(view) => return (glyph::Code, view.read(cx).display_title()),
             PaneSurface::ProjectSearch(view) => {
                 return (glyph::Search, view.read(cx).display_title());
-            }
-            PaneSurface::Inbox(view) => return (glyph::Inbox, view.read(cx).display_title()),
-            PaneSurface::Automations(view) => return (glyph::Zap, view.read(cx).display_title()),
-            PaneSurface::SurfaceExtension(view) => {
-                return (glyph::Puzzle, view.read(cx).display_title());
             }
         }
     }
@@ -520,26 +442,7 @@ fn pane_chrome_meta(
         Some(PaneDescriptor::FileExplorer { .. }) => {
             (glyph::FolderTree, SharedString::from("Files"))
         }
-        Some(PaneDescriptor::Worktrees { .. }) => {
-            (glyph::GitBranch, SharedString::from("Git"))
-        }
-        Some(PaneDescriptor::Kanban { .. }) => (glyph::Kanban, SharedString::from("Kanban")),
-        Some(PaneDescriptor::DesignStudio { .. }) => {
-            (glyph::LayoutGrid, SharedString::from("Design Studio"))
-        }
-        Some(PaneDescriptor::Whiteboard { .. }) => {
-            (glyph::Pencil, SharedString::from("Whiteboard"))
-        }
-        Some(PaneDescriptor::ApiClient { .. }) => {
-            (glyph::Send, SharedString::from("API Client"))
-        }
-        Some(PaneDescriptor::DbClient { .. }) => {
-            (glyph::Database, SharedString::from("DB Client"))
-        }
-        Some(PaneDescriptor::MarkdownEditor { .. }) => {
-            (glyph::FileText, SharedString::from("Notes"))
-        }
-        Some(PaneDescriptor::Browser { .. }) => (glyph::Globe, SharedString::from("Browser")),
+        Some(PaneDescriptor::Worktrees { .. }) => (glyph::GitBranch, SharedString::from("Git")),
         Some(PaneDescriptor::SourceControl { .. }) => {
             (glyph::GitCommitHorizontal, SharedString::from("Git"))
         }
@@ -548,71 +451,13 @@ fn pane_chrome_meta(
                 .as_ref()
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
-                .unwrap_or("Code");
+                .unwrap_or("Code Editor");
             (glyph::Code, SharedString::from(label.to_string()))
         }
         Some(PaneDescriptor::ProjectSearch { .. }) => {
             (glyph::Search, SharedString::from("Search"))
         }
-        Some(PaneDescriptor::Inbox { .. }) => (glyph::Inbox, SharedString::from("Inbox")),
-        Some(PaneDescriptor::Automations { .. }) => {
-            (glyph::Zap, SharedString::from("Automations"))
-        }
-        Some(PaneDescriptor::SurfaceExtension { extension_id, .. }) => {
-            let label = workspace
-                .extension_registry
-                .get(extension_id)
-                .map(|m| m.name.clone())
-                .unwrap_or_else(|| extension_id.clone());
-            (glyph::Puzzle, SharedString::from(label))
-        }
         None => (glyph::Terminal, SharedString::from("Pane")),
-    }
-}
-
-fn pane_chrome_kind_tag(workspace: &WorkspaceView, pane_id: PaneId) -> &'static str {
-    if let Some(surface) = workspace.pane_surfaces.get(&pane_id) {
-        return match surface {
-            PaneSurface::Terminal(_) => "Terminal",
-            PaneSurface::Agent(_) => "Agent",
-            PaneSurface::Diff(_) => "Diff",
-            PaneSurface::FileExplorer(_) => "Files",
-            PaneSurface::Kanban(_) => "Board",
-            PaneSurface::DesignStudio(_) => "Design",
-            PaneSurface::Whiteboard(_) => "Whiteboard",
-            PaneSurface::ApiClient(_) => "API",
-            PaneSurface::DbClient(_) => "DB",
-            PaneSurface::MarkdownEditor(_) => "Notes",
-            PaneSurface::Browser(_) => "Browser",
-            PaneSurface::SourceControl(_) => "Git",
-            PaneSurface::CodeEditor(_) => "Editor",
-            PaneSurface::ProjectSearch(_) => "Search",
-            PaneSurface::Inbox(_) => "Inbox",
-            PaneSurface::Automations(_) => "Automations",
-            PaneSurface::SurfaceExtension(_) => "Extension",
-        };
-    }
-
-    match workspace.model.panes.get(&pane_id) {
-        Some(PaneDescriptor::Terminal { .. }) => "Terminal",
-        Some(PaneDescriptor::Agent { .. }) => "Agent",
-        Some(PaneDescriptor::DiffView { .. }) => "Diff",
-        Some(PaneDescriptor::FileExplorer { .. }) => "Files",
-        Some(PaneDescriptor::Worktrees { .. }) => "Git",
-        Some(PaneDescriptor::Kanban { .. }) => "Board",
-        Some(PaneDescriptor::DesignStudio { .. }) => "Design",
-        Some(PaneDescriptor::Whiteboard { .. }) => "Whiteboard",
-        Some(PaneDescriptor::ApiClient { .. }) => "API",
-        Some(PaneDescriptor::DbClient { .. }) => "DB",
-        Some(PaneDescriptor::MarkdownEditor { .. }) => "Notes",
-        Some(PaneDescriptor::Browser { .. }) => "Browser",
-        Some(PaneDescriptor::SourceControl { .. }) => "Git",
-        Some(PaneDescriptor::CodeEditor { .. }) => "Editor",
-        Some(PaneDescriptor::ProjectSearch { .. }) => "Search",
-        Some(PaneDescriptor::Inbox { .. }) => "Inbox",
-        Some(PaneDescriptor::Automations { .. }) => "Automations",
-        Some(PaneDescriptor::SurfaceExtension { .. }) => "Extension",
-        None => "Pane",
     }
 }
 
@@ -681,7 +526,6 @@ fn render_leaf_card(
             Some(PaneDescriptor::Terminal { .. })
         ),
     };
-    let pane_kind_tag = pane_chrome_kind_tag(workspace, pane_id);
     let pane_activity_el: Option<AnyElement> = if show_chrome_strip {
         match workspace.activity.pane_state(pane_id) {
             ActivityState::Working => Some(
@@ -810,55 +654,38 @@ fn render_leaf_card(
                                 this.jump_to_pane(pane_id, window, cx);
                                 cx.stop_propagation();
                             }))
-                            .when(is_terminal_pane, |el| {
-                                el.child(
-                                    bicons::icon(pane_glyph)
-                                        .size(px(12.0))
-                                        .flex_none()
-                                        .text_color(if is_focused {
-                                            bt.accent
-                                        } else {
-                                            bt.text_faint
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_size(px(11.5))
-                                        .font_weight(if is_focused {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if is_focused {
-                                            bt.text
-                                        } else {
-                                            bt.text_muted
-                                        })
-                                        .truncate()
-                                        .child(pane_label.clone()),
-                                )
-                            })
-                            .when(!is_terminal_pane, |el| {
-                                el.child(render_pane_grip_dots(if is_focused {
-                                    bt.text_muted
-                                } else {
-                                    bt.text_faint
-                                }))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if is_focused {
-                                            bt.text_muted
-                                        } else {
-                                            bt.text_faint
-                                        })
-                                        .truncate()
-                                        .child(pane_kind_tag),
-                                )
-                            })
+                            .child(render_pane_grip_dots(if is_focused {
+                                bt.text_muted
+                            } else {
+                                bt.text_faint
+                            }))
+                            .child(
+                                bicons::icon(pane_glyph)
+                                    .size(px(12.0))
+                                    .flex_none()
+                                    .text_color(if is_focused {
+                                        bt.accent
+                                    } else {
+                                        bt.text_faint
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(if is_focused {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_focused {
+                                        bt.text
+                                    } else {
+                                        bt.text_muted
+                                    })
+                                    .truncate()
+                                    .child(pane_label.clone()),
+                            )
                             .when_some(pane_activity_el, |el, indicator| {
                                 el.child(div().flex_none().flex().items_center().child(indicator))
                             }),
@@ -1284,31 +1111,6 @@ fn render_divider(
                     .bg(if is_resizing { accent } else { idle_line })
                     .group_hover(group_name, move |s| s.h(px(2.0)).bg(accent)),
             ),
-    }
-}
-
-fn extension_icon_glyph(icon: &str) -> &'static [u8] {
-    match icon.to_lowercase().as_str() {
-        "sparkles" | "agent" | "ai" => glyph::Sparkles,
-        "bot" => glyph::Bot,
-        "pi" => glyph::Pi,
-        "code" | "editor" => glyph::Code,
-        "globe" | "browser" => glyph::Globe,
-        "folder-tree" | "files" => glyph::FolderTree,
-        "git-branch" | "worktrees" => glyph::GitBranch,
-        "git-commit" | "scm" => glyph::GitCommitHorizontal,
-        "file-diff" | "diff" => glyph::FileDiff,
-        "search" => glyph::Search,
-        "kanban" | "tasks" => glyph::Kanban,
-        "inbox" => glyph::Inbox,
-        "zap" | "automations" => glyph::Zap,
-        "file-text" | "notes" => glyph::FileText,
-        "layout-grid" | "design" => glyph::LayoutGrid,
-        "whiteboard" | "pencil" | "pen-tool" => glyph::Pencil,
-        "send" | "api-client" | "http" => glyph::Send,
-        "database" | "db-client" | "sql" => glyph::Database,
-        "terminal" => glyph::Terminal,
-        _ => glyph::Puzzle,
     }
 }
 

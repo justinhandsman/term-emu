@@ -31,7 +31,6 @@ pub fn render_sidebar(
     let filter_lower = filter_trimmed.to_ascii_lowercase();
     let filter_active = !filter_lower.is_empty();
     let show_filter_bar = workspace.sidebar_filter_open || filter_active;
-    let active_primary = workspace.active_primary_view.clone();
 
     // Inherit the seamless frosted-glass shell from root when vibrancy is active
     let sidebar_bg = if vibrant_shell {
@@ -98,7 +97,7 @@ pub fn render_sidebar(
         }
 
         let tab_group_name = SharedString::from(format!("tab-row-grp-{tab_key}"));
-        let is_active_tab = active_primary.is_none() && space.active_tab_id == Some(tab_id);
+        let is_active_tab = space.active_tab_id == Some(tab_id);
         let tab_activity = workspace.activity.tab_state(tab);
         let is_renaming = workspace.renaming_tab == Some(tab_id);
         let is_group_expanded = is_group && !workspace.collapsed_pane_groups.contains(&tab_id);
@@ -292,7 +291,7 @@ pub fn render_sidebar(
                                 })
                                 .hover(move |s| s.bg(action_hover_bg))
                                 .tooltip(|window, cx| {
-                                    Tooltip::with_keystroke("Close Thread", "⌘⇧W", window, cx)
+                                    Tooltip::with_keystroke("Close Tab", "⌘⇧W", window, cx)
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.close_tab(space_id, tab_id, window, cx);
@@ -564,7 +563,7 @@ pub fn render_sidebar(
                                 .when(show_filter_bar, |el| el.bg(active_pill_bg))
                                 .when(!show_filter_bar, |el| el.hover(move |s| s.bg(hover_glass)))
                                 .tooltip(|window, cx| {
-                                    Tooltip::text("Filter Threads & Apps", window, cx)
+                                    Tooltip::text("Filter Tabs", window, cx)
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_sidebar_filter(window, cx);
@@ -617,7 +616,7 @@ pub fn render_sidebar(
                                                 .hover(move |s| s.bg(hover_glass))
                                                 .tooltip(|window, cx| {
                                                     Tooltip::with_keystroke(
-                                                        "New Terminal Thread",
+                                                        "New Terminal",
                                                         "⌘T",
                                                         window,
                                                         cx,
@@ -655,7 +654,7 @@ pub fn render_sidebar(
                                                 })
                                                 .tooltip(|window, cx| {
                                                     Tooltip::text(
-                                                        "New Thread, App, or Split Group",
+                                                        "New Tab, Tool, or Split",
                                                         window,
                                                         cx,
                                                     )
@@ -688,9 +687,7 @@ pub fn render_sidebar(
                                         )),
                                 )
                                 .when(launcher_showing, |el| {
-                                    el.child(render_pane_launcher_popover(
-                                        workspace, &bt, &settings, cx,
-                                    ))
+                                    el.child(render_pane_launcher_popover(workspace, &bt, cx))
                                 }),
                         ),
                 ),
@@ -717,9 +714,9 @@ pub fn render_sidebar(
                                 .text_size(px(12.0))
                                 .text_color(bt.text_muted)
                                 .child(if filter_active {
-                                    format!("No threads match \"{filter_trimmed}\"")
+                                    format!("No tabs match \"{filter_trimmed}\"")
                                 } else {
-                                    "No threads yet".to_string()
+                                    "No tabs yet".to_string()
                                 }),
                         )
                     }),
@@ -808,7 +805,7 @@ pub fn render_sidebar(
                             move |s| s.bg(accent_hover)
                         })
                         .tooltip(|window, cx| {
-                            Tooltip::with_keystroke("New Emu Agent Thread", "⌘⇧A", window, cx)
+                            Tooltip::with_keystroke("New Coding Agent Tab", "⌘⇧A", window, cx)
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.spawn_new_agent_tab_in_active_space(window, cx);
@@ -829,7 +826,13 @@ pub fn render_sidebar(
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(bt.text)
-                                        .child("New Agent"),
+                                        .child(format!(
+                                            "New {}",
+                                            term_core::resolve_default_backend(
+                                                &cx.global::<AppThemeState>().settings.agent_config
+                                            )
+                                            .short_label()
+                                        )),
                                 ),
                         )
                         .child(
@@ -860,20 +863,10 @@ pub(crate) fn pane_descriptor_glyph(
         Some(PaneDescriptor::Agent { .. }) => glyph::Sparkles,
         Some(PaneDescriptor::FileExplorer { .. }) => glyph::FolderTree,
         Some(PaneDescriptor::Worktrees { .. }) => glyph::GitBranch,
-        Some(PaneDescriptor::Kanban { .. }) => glyph::Kanban,
         Some(PaneDescriptor::DiffView { .. }) => glyph::FileDiff,
         Some(PaneDescriptor::SourceControl { .. }) => glyph::GitCommitHorizontal,
         Some(PaneDescriptor::CodeEditor { .. }) => glyph::Code,
         Some(PaneDescriptor::ProjectSearch { .. }) => glyph::Search,
-        Some(PaneDescriptor::Browser { .. }) => glyph::Globe,
-        Some(PaneDescriptor::MarkdownEditor { .. }) => glyph::FileText,
-        Some(PaneDescriptor::DesignStudio { .. }) => glyph::LayoutGrid,
-        Some(PaneDescriptor::Whiteboard { .. }) => glyph::Pencil,
-        Some(PaneDescriptor::ApiClient { .. }) => glyph::Send,
-        Some(PaneDescriptor::DbClient { .. }) => glyph::Database,
-        Some(PaneDescriptor::Inbox { .. }) => glyph::Inbox,
-        Some(PaneDescriptor::Automations { .. }) => glyph::Zap,
-        Some(PaneDescriptor::SurfaceExtension { .. }) => glyph::Puzzle,
         Some(PaneDescriptor::Terminal { .. }) | None => match fallback_kind {
             SessionKind::Agent => glyph::Sparkles,
             SessionKind::Editor => glyph::Code,
@@ -912,29 +905,6 @@ mod tests {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use term_core::{AgentBackend, PaneDescriptor, PaneId, SessionKind, Space, Tab};
-
-    #[test]
-    fn whiteboard_descriptor_uses_pencil_glyph() {
-        let desc = PaneDescriptor::whiteboard(PathBuf::from("/tmp"), None);
-        assert_eq!(
-            pane_descriptor_glyph(Some(&desc), SessionKind::Shell),
-            glyph::Pencil
-        );
-    }
-
-    #[test]
-    fn api_and_db_client_descriptors_use_distinct_glyphs() {
-        let api_desc = PaneDescriptor::api_client(PathBuf::from("/tmp"));
-        assert_eq!(
-            pane_descriptor_glyph(Some(&api_desc), SessionKind::Shell),
-            glyph::Send
-        );
-        let db_desc = PaneDescriptor::db_client(PathBuf::from("/tmp"), None);
-        assert_eq!(
-            pane_descriptor_glyph(Some(&db_desc), SessionKind::Shell),
-            glyph::Database
-        );
-    }
 
     #[test]
     fn pi_agent_descriptor_uses_sparkles_glyph() {

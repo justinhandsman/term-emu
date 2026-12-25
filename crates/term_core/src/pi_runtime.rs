@@ -393,7 +393,7 @@ impl PiSettingsCategory {
             Self::Memory => "Long-term memory backend, auto-learn & retrieval model",
             Self::Files => "Edit modes, fuzzy matching, read previews & LSP diagnostics",
             Self::Shell => "Bash execution, git guard, direnv & Python/JS eval kernels",
-            Self::Tools => "Built-in tool toggles, todos, browser, output limits & MCP",
+            Self::Tools => "Built-in tool toggles, todos, output limits & MCP",
             Self::Tasks => "Plan & goal modes, subagent concurrency, worktree isolation & commands",
             Self::Providers => {
                 "API keys, OAuth accounts, Google Vertex, Bedrock, Azure, custom endpoints & protocol"
@@ -628,7 +628,7 @@ Read before changing files. Trace affected callers, fix the cause and preserve u
 Give independent workers distinct scopes. Check their results yourself. Ask only when a missing decision affects the outcome or permission.
 
 # Prove the result
-After the last edit, run the narrowest checks that cover the change, its callers and requested edge cases. Exercise changed interfaces on the actual surface. Prefer Meridian for web tasks unless the user requests another browser.
+After the last edit, run the narrowest checks that cover the change, its callers and requested edge cases. Exercise changed interfaces on the actual surface.
 Compare the result with the request, including missing work and unrelated changes. Lead with the outcome, cite concrete evidence and state what remains unverified. Never invent results.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -714,18 +714,11 @@ pub const EMU_TOOL_PROMPT_DEFAULTS: &[EmuToolPromptSpec] = &[
         default_prompt: "Use `bg_run` for long-running builds, dev servers, or watchers that should not block your main turn.\nInspect progress with `bg_status` and `bg_logs`, and clean up unneeded background processes with `bg_kill`.",
     },
     EmuToolPromptSpec {
-        id: "browser",
-        label: "Meridian Browser",
-        group: "Emu Extensions",
-        aliases: &["browser"],
-        default_prompt: "MUST prefer TermEmu's built-in Meridian Browser (`browser` tool) over external browsers (`ego-browser`, Playwright, Chrome, `open`) unless the user explicitly asks for an external browser.\nUse `goto`/`open` (auto-opens Meridian Browser if not open yet), take `snapshot` for semantic `@N` refs or target with `text=...`, `role=button[name='...']`, `css=...`, or `xpath=...`, and use `batch` to run multi-step sequences ending with `snapshot` in a single round.\nUse `screenshot` for visual verification, `evaluate` for complex in-page checks, `console` to inspect page logs/errors, and `wait_for_selector`/`wait_for_text`/`wait_for_url` instead of fixed sleeps.",
-    },
-    EmuToolPromptSpec {
         id: "termemu",
         label: "TermEmu Workspace",
         group: "Emu Extensions",
         aliases: &["termemu"],
-        default_prompt: "Use `termemu` to inspect or update live TermEmu surfaces: Kanban tasks, Inbox, Notes, Design Studio, Whiteboard, Browser, Code Editor, Git Diff, and Terminals.\nRead current surface state before mutating tasks or notes, and keep updates concise and structured.",
+        default_prompt: "Use `termemu` to inspect live workspace state, navigate panes, open files in Code Editor, open Git Diff, run commands in Terminal, and send workspace notifications.",
     },
     EmuToolPromptSpec {
         id: "memory",
@@ -10040,7 +10033,10 @@ fn format_reset_window(remaining_ms: u64) -> String {
 
 fn provider_for_backend(backend: AgentBackend) -> &'static str {
     match backend {
-        AgentBackend::Emu => "Anthropic",
+        AgentBackend::Omp | AgentBackend::Emu | AgentBackend::ClaudeCode => "Anthropic",
+        AgentBackend::Codex => "OpenAI",
+        AgentBackend::GeminiCli | AgentBackend::Antigravity => "Google",
+        AgentBackend::OpenCode => "OpenCode",
     }
 }
 
@@ -11996,7 +11992,7 @@ theme: {}
     #[test]
     fn emu_system_and_tool_prompt_defaults_overrides_and_overlay_roundtrip() {
         assert!(DEFAULT_EMU_SYSTEM_PROMPT.contains("You are Emu"));
-        assert!(EMU_TOOL_PROMPT_DEFAULTS.len() >= 17);
+        assert!(EMU_TOOL_PROMPT_DEFAULTS.len() >= 16);
         for spec in EMU_TOOL_PROMPT_DEFAULTS {
             assert!(!spec.id.is_empty());
             assert!(!spec.default_prompt.trim().is_empty());

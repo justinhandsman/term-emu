@@ -127,7 +127,7 @@ fn render_new_space_modal(
                                         .text_style(TextStyle::Headline)
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(bt.text)
-                                        .child("New Space"),
+                                        .child("New Workspace"),
                                 ),
                         )
                         .child(
@@ -160,7 +160,7 @@ fn render_new_space_modal(
                         .flex_col()
                         .gap(px(14.0))
                         .child(bezel_field_row(
-                            "Space Name",
+                            "Workspace Name",
                             None,
                             false,
                             workspace.new_space_name_input.focus_handle(cx).is_focused(window),
@@ -396,7 +396,7 @@ fn render_new_space_modal(
                                         })),
                                 )
                                 .child(
-                                    bt.button("Create Space", ButtonStyle::Prominent, None)
+                                    bt.button("Create Workspace", ButtonStyle::Prominent, None)
                                         .id("new-space-confirm")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.submit_new_space(window, cx);
@@ -476,26 +476,16 @@ fn bezel_field_row(
 
 fn palette_section_label(entry: &PaletteEntry) -> &'static str {
     match entry.category {
-        PaletteCategory::Space | PaletteCategory::Tab => "Spaces & Tabs",
+        PaletteCategory::Space | PaletteCategory::Tab => "Workspaces & Tabs",
         PaletteCategory::File => "Files",
         PaletteCategory::Command => match &entry.action {
-            PaletteAction::NewAgent(_) => "Agents",
+            PaletteAction::NewAgent(_) => "Emu",
             PaletteAction::OpenDiffSplit
             | PaletteAction::OpenFileExplorerSplit
             | PaletteAction::OpenWorktreesSplit
-            | PaletteAction::OpenKanbanSplit
-            | PaletteAction::OpenDesignStudioSplit
-            | PaletteAction::OpenWhiteboardSplit
-            | PaletteAction::OpenApiClientSplit
-            | PaletteAction::OpenDbClientSplit
-            | PaletteAction::OpenMarkdownSplit
-            | PaletteAction::OpenBrowserSplit
             | PaletteAction::OpenScmSplit
             | PaletteAction::OpenCodeEditorSplit
-            | PaletteAction::OpenProjectSearchSplit
-            | PaletteAction::OpenInboxSplit
-            | PaletteAction::OpenAutomationsSplit => "Views",
-            PaletteAction::OpenExtension(_) => "Extensions",
+            | PaletteAction::OpenProjectSearchSplit => "Tools",
             _ => "Commands",
         },
     }
@@ -929,69 +919,51 @@ fn render_notifications_popover(
                 .child(
                     div()
                         .flex_none()
-                        .py(px(6.0))
+                        .py(px(8.0))
                         .px(px(13.0))
                         .border_b_1()
                         .border_color(bt.border_faint)
                         .flex()
                         .items_center()
-                        .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(6.0))
                         .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap(px(7.0))
-                                .child(
-                                    bicons::icon(glyph::Bell)
-                                        .size(px(13.5))
-                                        .text_color(bt.text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(bt.text)
-                                        .child("Notifications"),
-                                )
-                                .child(div().flex_1())
-                                .child(
-                                    bt.button("Open Inbox", ButtonStyle::Ghost, None)
-                                        .id("open-notification-inbox")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_notification_inbox(window, cx);
-                                            cx.stop_propagation();
-                                        })),
-                                ),
+                            bicons::icon(glyph::Bell)
+                                .size(px(13.5))
+                                .text_color(bt.text_muted),
                         )
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .when(unread_count > 0, |el| {
-                                    el.child(
-                                        bt.button("Mark all read", ButtonStyle::Ghost, None)
-                                            .id("mark-all-read-notifs-btn")
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.activity.mark_all_read();
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    bt.button(format!("Clear all ({})", items.len()), ButtonStyle::Ghost, None)
-                                        .id("clear-notifs-btn")
-                                        .hover(move |s| s.bg(hover_bg))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.activity.clear_notifications();
-                                            cx.notify();
-                                            cx.stop_propagation();
-                                        })),
-                                ),
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(bt.text)
+                                .child("Notifications"),
+                        )
+                        .child(div().flex_1())
+                        .when(unread_count > 0, |el| {
+                            el.child(
+                                bt.button("Mark all read", ButtonStyle::Ghost, None)
+                                    .id("mark-all-read-notifs-btn")
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.activity.mark_all_read();
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    })),
+                            )
+                        })
+                        .child(
+                            bt.button(
+                                format!("Clear all ({})", items.len()),
+                                ButtonStyle::Ghost,
+                                None,
+                            )
+                            .id("clear-notifs-btn")
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.activity.clear_notifications();
+                                cx.notify();
+                                cx.stop_propagation();
+                            })),
                         ),
                 )
                 .child(
@@ -1777,21 +1749,21 @@ mod tests {
     fn classifies_palette_sections() {
         let agent = PaletteEntry {
             category: PaletteCategory::Command,
-            label: "New Agent".into(),
+            label: "New Emu".into(),
             detail: None,
             shortcut: None,
             action: PaletteAction::NewAgent(AgentBackend::Emu),
         };
-        assert_eq!(palette_section_label(&agent), "Agents");
+        assert_eq!(palette_section_label(&agent), "Emu");
 
         let view = PaletteEntry {
             category: PaletteCategory::Command,
-            label: "Inbox".into(),
+            label: "Git".into(),
             detail: None,
             shortcut: None,
-            action: PaletteAction::OpenInboxSplit,
+            action: PaletteAction::OpenScmSplit,
         };
-        assert_eq!(palette_section_label(&view), "Views");
+        assert_eq!(palette_section_label(&view), "Tools");
 
         let cmd = PaletteEntry {
             category: PaletteCategory::Command,
@@ -1809,6 +1781,6 @@ mod tests {
             shortcut: None,
             action: PaletteAction::SelectSpace(SpaceId::new()),
         };
-        assert_eq!(palette_section_label(&space), "Spaces & Tabs");
+        assert_eq!(palette_section_label(&space), "Workspaces & Tabs");
     }
 }

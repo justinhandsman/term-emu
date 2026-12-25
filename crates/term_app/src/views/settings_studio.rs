@@ -5,7 +5,6 @@ use crate::theme::{
     UnifiedThemeSpec, active_unified_theme_id, apply_unified_theme, bezel_theme, m3_color_to_hsla,
     rgb_alpha, theme_pack_by_id,
 };
-use crate::views::activity_rail;
 use crate::workspace_view::{PaneSurface, WorkspaceView};
 use bezel::icons::{self as bicons, glyph};
 use bezel::theme::{Selection, TextStyle, Theme as BezelTheme, Typeset as _, frame_shadows};
@@ -37,39 +36,60 @@ use term_core::{
     AccentPreset, AgentBackend, AgentConfigKind, AgentConfigScope, AgentDiffStyle, AgentHeaderStyle,
     AgentMode, AgentModelPickerStyle, AgentProtocolMode, AgentSurfaceConfig, AgentSurfacePreset,
     AgentToolDisplayMode,
-    AgentTranscriptWidth, AppSettings, AppearanceMode, BellBehavior, CloseOnExit, ConfigScope,
-    ContrastLevel, CursorStyleSetting, DEFAULT_CHROME_CONTRAST, DEFAULT_SEMANTIC_ESCAPE_CHARS,
-    DiscoveredAgentConfig, EMU_EXTENSIONS, ExtensionManifest, MAX_APP_ZOOM, MAX_CHROME_CONTRAST,
-    MIN_APP_ZOOM, MIN_CHROME_CONTRAST, McpServerEntry, McpTransport,
+    AgentTranscriptWidth, AppSettings, AppearanceMode, BellBehavior, CloseOnExit,
+    ColorAdjustments, ConfigScope, ContrastLevel, CursorStyleSetting, DEFAULT_CHROME_CONTRAST,
+    DEFAULT_SEMANTIC_ESCAPE_CHARS, DiscoveredAgentConfig, EMU_EXTENSIONS, MAX_APP_ZOOM,
+    MAX_CHROME_CONTRAST, MIN_APP_ZOOM, MIN_CHROME_CONTRAST, McpServerEntry, McpTransport,
     PiSettingsCategory, PromptClockStyle, PromptColorScheme, PromptDirectoryStyle, PromptFill,
     PromptFrame, PromptGitStyle, PromptPreset, PromptSegment, PromptSeparator, PromptShape,
-    PromptStyleSpec, RAIL_ITEM_SPECS, RailItemSpec, ScrollbarVisibility, SkillEntry,
-    TerminalPromptSettings, ThinkingVisibility, UiDensity, WorkspaceDiagnostics,
-    default_session_path, is_emu_extension_enabled, user_extensions_dir,
+    PromptStyleSpec, ScrollbarVisibility, SkillEntry,
+    TerminalPromptSettings, ThinkingVisibility, UiDensity, WindowMaterial, WorkspaceDiagnostics,
+    default_session_path, detect_available_backends_with_config, is_emu_extension_enabled,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsCategory {
+pub enum AgentsSettingsTab {
     #[default]
-    ThemesAndGlass,
+    Runtime,
+    Surface,
+    ModelAndContext,
+    InteractionAndTools,
+    Providers,
+}
+
+impl AgentsSettingsTab {
+    pub const ALL: &[Self] = &[
+        Self::Runtime,
+        Self::Surface,
+        Self::ModelAndContext,
+        Self::InteractionAndTools,
+        Self::Providers,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Runtime => "Runtime",
+            Self::Surface => "Surface",
+            Self::ModelAndContext => "Model & Context",
+            Self::InteractionAndTools => "Tools & Memory",
+            Self::Providers => "Providers",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsCategory {
+    General,
     Agents,
-    Emu(PiSettingsCategory),
-    Automations,
-    Inbox,
-    Kanban,
-    Files,
-    Browser,
-    SourceControl,
-    Diff,
-    Notes,
-    DesignStudio,
-    Whiteboard,
-    Extensions,
-    McpAndSkills,
-    TypographyAndCursor,
-    TerminalAndInput,
-    ShellAndBehavior,
-    Shortcuts,
+    #[default]
+    Appearance,
+    FilesAndEditor,
+    Terminal,
+    Git,
+    Keyboard,
+    PluginsAndMcp,
+    Sessions,
+    Diagnostics,
 }
 
 enum SettingsSidebarEntry {
@@ -79,51 +99,35 @@ enum SettingsSidebarEntry {
 
 impl SettingsCategory {
     const SHORTCUT_CATEGORIES: &[Self] = &[
-        Self::ThemesAndGlass,
+        Self::General,
         Self::Agents,
-        Self::Extensions,
-        Self::McpAndSkills,
-        Self::TypographyAndCursor,
-        Self::TerminalAndInput,
-        Self::ShellAndBehavior,
-        Self::Shortcuts,
+        Self::Appearance,
+        Self::FilesAndEditor,
+        Self::Terminal,
+        Self::Git,
+        Self::Keyboard,
+        Self::PluginsAndMcp,
+        Self::Sessions,
     ];
 
-    const WORKSPACE_GROUP: &[Self] = &[
-        Self::ThemesAndGlass,
-        Self::TerminalAndInput,
-        Self::TypographyAndCursor,
-        Self::Extensions,
-        Self::Shortcuts,
+    const APP_GROUP: &[Self] = &[
+        Self::General,
+        Self::Agents,
+        Self::Appearance,
+        Self::FilesAndEditor,
+        Self::Terminal,
+        Self::Git,
+        Self::Keyboard,
+        Self::PluginsAndMcp,
     ];
 
-    const SYSTEM_GROUP: &[Self] = &[Self::McpAndSkills, Self::ShellAndBehavior];
+    const SYSTEM_GROUP: &[Self] = &[Self::Sessions, Self::Diagnostics];
 
     fn sidebar_entries() -> impl Iterator<Item = SettingsSidebarEntry> {
         use SettingsSidebarEntry::{Category, Heading};
 
-        std::iter::once(Heading("Workspace"))
-            .chain(Self::WORKSPACE_GROUP.iter().copied().map(Category))
-            .chain([Heading("Emu Agent"), Category(Self::Agents)])
-            .chain(
-                PiSettingsCategory::ALL
-                    .iter()
-                    .copied()
-                    .map(|cat| Category(Self::Emu(cat))),
-            )
-            .chain([
-                Heading("Apps"),
-                Category(Self::Automations),
-                Category(Self::Inbox),
-                Category(Self::Kanban),
-                Category(Self::Files),
-                Category(Self::Browser),
-                Category(Self::SourceControl),
-                Category(Self::Diff),
-                Category(Self::Notes),
-                Category(Self::DesignStudio),
-                Category(Self::Whiteboard),
-            ])
+        std::iter::once(Heading("App"))
+            .chain(Self::APP_GROUP.iter().copied().map(Category))
             .chain(std::iter::once(Heading("System")))
             .chain(Self::SYSTEM_GROUP.iter().copied().map(Category))
     }
@@ -143,119 +147,54 @@ impl SettingsCategory {
 
     fn key(self) -> &'static str {
         match self {
-            Self::ThemesAndGlass => "appearance",
+            Self::General => "general",
             Self::Agents => "agents",
-            Self::Emu(cat) => cat.code(),
-            Self::Automations => "automations",
-            Self::Inbox => "inbox",
-            Self::Kanban => "app-kanban",
-            Self::Files => "app-files",
-            Self::Browser => "app-browser",
-            Self::SourceControl => "app-source-control",
-            Self::Diff => "app-diff",
-            Self::Notes => "app-notes",
-            Self::DesignStudio => "app-design-studio",
-            Self::Whiteboard => "app-whiteboard",
-            Self::Extensions => "extensions",
-            Self::McpAndSkills => "mcp-skills",
-            Self::TypographyAndCursor => "typography",
-            Self::TerminalAndInput => "terminal-input",
-            Self::ShellAndBehavior => "shell-behavior",
-            Self::Shortcuts => "shortcuts",
+            Self::Appearance => "appearance",
+            Self::FilesAndEditor => "files-editor",
+            Self::Terminal => "terminal",
+            Self::Git => "git",
+            Self::Keyboard => "keyboard",
+            Self::PluginsAndMcp => "plugins-mcp",
+            Self::Sessions => "sessions",
+            Self::Diagnostics => "diagnostics",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::ThemesAndGlass => "Appearance",
-            Self::Agents => "Agent Runtime & Display",
-            Self::Emu(cat) => cat.label(),
-            Self::Automations => "Automations",
-            Self::Inbox => "Inbox",
-            Self::Kanban => "Kanban",
-            Self::Files => "Files",
-            Self::Browser => "Browser",
-            Self::SourceControl => "Source Control",
-            Self::Diff => "Diff",
-            Self::Notes => "Notes",
-            Self::DesignStudio => "Design Studio",
-            Self::Whiteboard => "Whiteboard",
-            Self::Extensions => "Navigation & Extensions",
-            Self::McpAndSkills => "MCP & Skills",
-            Self::TypographyAndCursor => "Typography & Cursor",
-            Self::TerminalAndInput => "Terminal & Input",
-            Self::ShellAndBehavior => "Shell & Behavior",
-            Self::Shortcuts => "Shortcuts",
+            Self::General => "General",
+            Self::Agents => "Agents",
+            Self::Appearance => "Appearance",
+            Self::FilesAndEditor => "Files & Editor",
+            Self::Terminal => "Terminal",
+            Self::Git => "Git",
+            Self::Keyboard => "Keyboard",
+            Self::PluginsAndMcp => "Plugins & MCP",
+            Self::Sessions => "Sessions",
+            Self::Diagnostics => "Diagnostics",
         }
     }
 
     pub(crate) fn sidebar_label(self) -> &'static str {
-        match self {
-            Self::ThemesAndGlass => "Appearance",
-            Self::Agents => "Runtime & Display",
-            Self::Emu(cat) => cat.label(),
-            Self::Automations | Self::Inbox | Self::Kanban | Self::Files
-            | Self::Browser | Self::SourceControl | Self::Diff | Self::Notes
-            | Self::DesignStudio | Self::Whiteboard => self.label(),
-            Self::Extensions => "Navigation",
-            Self::McpAndSkills => "MCP & Skills",
-            Self::TypographyAndCursor => "Typography",
-            Self::TerminalAndInput => "Terminal",
-            Self::ShellAndBehavior => "Diagnostics",
-            Self::Shortcuts => "Shortcuts",
-        }
+        self.label()
     }
 
     fn page_title(self) -> SharedString {
-        match self {
-            Self::ThemesAndGlass => "Appearance",
-            Self::Agents => self.label(),
-            Self::Emu(cat) => return format!("Emu Agent · {}", cat.label()).into(),
-            Self::Automations | Self::Inbox | Self::Extensions | Self::Kanban | Self::Files
-            | Self::Browser | Self::SourceControl | Self::Diff | Self::Notes
-            | Self::DesignStudio | Self::Whiteboard => self.label(),
-            Self::McpAndSkills => "MCP & Skills",
-            Self::TypographyAndCursor => "Typography & Cursor",
-            Self::TerminalAndInput => "Terminal",
-            Self::ShellAndBehavior => "Shell & Diagnostics",
-            Self::Shortcuts => "Shortcuts",
-        }
-        .into()
+        self.label().into()
     }
 
     fn glyph(self) -> &'static [u8] {
         match self {
-            Self::ThemesAndGlass => glyph::Palette,
+            Self::General => glyph::SlidersHorizontal,
             Self::Agents => glyph::Bot,
-            Self::Emu(cat) => match cat {
-                PiSettingsCategory::Appearance => glyph::Palette,
-                PiSettingsCategory::Model => glyph::Brain,
-                PiSettingsCategory::Interaction => glyph::MessageSquare,
-                PiSettingsCategory::Context => glyph::Layers,
-                PiSettingsCategory::Memory => glyph::BookOpen,
-                PiSettingsCategory::Files => glyph::FileCode,
-                PiSettingsCategory::Shell => glyph::Terminal,
-                PiSettingsCategory::Tools => glyph::Wrench,
-                PiSettingsCategory::Tasks => glyph::ListChecks,
-                PiSettingsCategory::Providers => glyph::Server,
-                PiSettingsCategory::InstalledPlugins => glyph::Puzzle,
-            },
-            Self::Automations => glyph::Zap,
-            Self::Inbox => glyph::Inbox,
-            Self::Kanban => glyph::Kanban,
-            Self::Files => glyph::Folder,
-            Self::Browser => glyph::Globe,
-            Self::SourceControl => glyph::GitBranch,
-            Self::Diff => glyph::Columns2,
-            Self::Notes => glyph::BookOpen,
-            Self::DesignStudio => glyph::Palette,
-            Self::Whiteboard => glyph::Pencil,
-            Self::Extensions => glyph::Puzzle,
-            Self::McpAndSkills => glyph::Wrench,
-            Self::TypographyAndCursor => glyph::Type,
-            Self::TerminalAndInput => glyph::SlidersHorizontal,
-            Self::ShellAndBehavior => glyph::Terminal,
-            Self::Shortcuts => glyph::Keyboard,
+            Self::Appearance => glyph::Palette,
+            Self::FilesAndEditor => glyph::FileCode,
+            Self::Terminal => glyph::Terminal,
+            Self::Git => glyph::GitBranch,
+            Self::Keyboard => glyph::Keyboard,
+            Self::PluginsAndMcp => glyph::Puzzle,
+            Self::Sessions => glyph::Layers,
+            Self::Diagnostics => glyph::Cpu,
         }
     }
 
@@ -320,11 +259,25 @@ const SLIDER_PANE_MARGIN: SliderSpec = SliderSpec::new(0.0, 28.0, 1.0);
 const SLIDER_FONT_SIZE: SliderSpec = SliderSpec::new(9.0, 28.0, 0.5);
 const SLIDER_LINE_HEIGHT: SliderSpec = SliderSpec::new(1.0, 1.8, 0.02);
 const SLIDER_IDLE_TIMEOUT_MS: SliderSpec = SliderSpec::new(500.0, 15_000.0, 500.0);
+const SLIDER_COLOR_BRIGHTNESS: SliderSpec = SliderSpec::new(-0.30, 0.30, 0.01);
+const SLIDER_COLOR_CONTRAST: SliderSpec = SliderSpec::new(-0.30, 0.40, 0.01);
+const SLIDER_COLOR_GAMMA: SliderSpec = SliderSpec::new(0.70, 1.40, 0.02);
+const SLIDER_COLOR_SATURATION: SliderSpec = SliderSpec::new(-0.50, 0.50, 0.02);
+const SLIDER_COLOR_VIBRANCE: SliderSpec = SliderSpec::new(-0.50, 0.50, 0.02);
+const SLIDER_COLOR_WARMTH: SliderSpec = SliderSpec::new(-0.30, 0.30, 0.01);
+const SLIDER_EDITOR_FONT_SIZE: SliderSpec = SliderSpec::new(10.0, 24.0, 0.5);
 
 /// Typed identity for every searchable individual setting row in Settings Studio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingRowId {
     // Appearance
+    ColorBrightness,
+    ColorContrast,
+    ColorGamma,
+    ColorSaturation,
+    ColorVibrance,
+    ColorWarmth,
+    WindowMaterial,
     OverarchingTheme,
     AppearanceMode,
     AccentColor,
@@ -342,7 +295,7 @@ pub enum SettingRowId {
     ContrastLevel,
     M3Themes,
     M3SeedHex,
-    // Agents (Pi & ACP)
+    // Agents (CLI & ACP)
     AgentSurface(AgentSurfaceRowId),
     AgentDefaultBackend,
     AgentProtocolMode,
@@ -360,28 +313,36 @@ pub enum SettingRowId {
     AgentShowTokenCost,
     AgentShowAvatarsAndOrb,
     AgentCompactTranscript,
-    // Navigation & Extensions
-    NavigationRailIcons,
-    // Apps
-    AutomationNotifyOnLaunch,
-    InboxStartUnread,
-    KanbanList,
+    // Files & Editor
+    FilesHiddenDefault,
     FilesHidden,
-    BookmarksBar,
+    EditorFontSize,
+    EditorTabSize,
+    EditorInsertSpaces,
+    EditorWordWrap,
+    EditorLineNumbers,
+    EditorTrimTrailingWhitespace,
+    EditorInsertFinalNewline,
+    EditorAutoHideTree,
+    SearchCaseSensitive,
+    SearchRespectGitignore,
+    // Git & Diff
     CollapseUntracked,
+    GitAutoRefresh,
+    GitConfirmDestructive,
+    DiffDefaultSplit,
     DiffRail,
-    NotesWide,
-    ManualPreview,
-    LockTool,
+    DiffWordLevel,
+    DiffIgnoreWhitespace,
+    DiffContextLines,
+    // Terminal & Input
     ConfirmPaste,
-    // Typography & Cursor
     FontFamily,
     FontSize,
     LineHeight,
     BoldIsBright,
     CursorShape,
     CursorBlink,
-    // Terminal & Input
     SmoothScrolling,
     ElasticOverscroll,
     ScrollbarVisibility,
@@ -414,12 +375,13 @@ pub enum SettingRowId {
     CopyOnSelect,
     TrimTrailingWhitespace,
     SemanticEscapeChars,
-    // Shell & Behavior
+    // General / Sessions / Diagnostics
     BellBehavior,
     CloseOnExit,
     InheritCwd,
     IdleTimeout,
     DefaultShell,
+    RestoreSessionOnLaunch,
     SessionStorage,
     Diagnostics,
 }
@@ -454,121 +416,163 @@ struct SettingSearchEntry {
 }
 
 const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
-    // Appearance
+    // Appearance — Color Adjustments & Interface Style
+    SettingSearchEntry {
+        id: SettingRowId::ColorBrightness,
+        category: SettingsCategory::Appearance,
+        title: "Brightness",
+        keywords: "color adjustments brightness lightness exposure dim bright screen appearance",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::ColorContrast,
+        category: SettingsCategory::Appearance,
+        title: "Contrast",
+        keywords: "color adjustments contrast tone punch readability appearance",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::ColorGamma,
+        category: SettingsCategory::Appearance,
+        title: "Gamma",
+        keywords: "color adjustments gamma curve midtones display calibration appearance",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::ColorSaturation,
+        category: SettingsCategory::Appearance,
+        title: "Saturation",
+        keywords: "color adjustments saturation chroma vivid muted grayscale appearance",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::ColorVibrance,
+        category: SettingsCategory::Appearance,
+        title: "Vibrance",
+        keywords: "color adjustments vibrance smart chroma boost muted colors appearance",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::ColorWarmth,
+        category: SettingsCategory::Appearance,
+        title: "Warmth",
+        keywords: "color adjustments warmth temperature cool blue amber night shift appearance",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::WindowMaterial,
+        category: SettingsCategory::Appearance,
+        title: "Material",
+        keywords: "interface style material liquid glass clear solid vibrancy blur surface backdrop",
+    },
     SettingSearchEntry {
         id: SettingRowId::OverarchingTheme,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Shared Theme",
         keywords: "overarching theme preset unified app terminal tokyo night catppuccin mocha rose pine nord dracula gruvbox solarized mono light dark",
     },
     SettingSearchEntry {
         id: SettingRowId::AppearanceMode,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Appearance Mode",
         keywords: "appearance mode dark light theme chrome bezel surface",
     },
     SettingSearchEntry {
         id: SettingRowId::AccentColor,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Accent Color",
         keywords: "accent color swatch tint lavender sky emerald amber rose coral cyan mono",
     },
     SettingSearchEntry {
         id: SettingRowId::UiDensity,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "UI Density",
         keywords: "ui density compact normal comfortable spacious gutter sidebar spacing layout",
     },
     SettingSearchEntry {
         id: SettingRowId::AppZoom,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "App Zoom",
         keywords: "app zoom scale ui zoom magnify size 100% cmd+ cmd- cmd0 interface",
     },
     SettingSearchEntry {
         id: SettingRowId::ChromeContrast,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Chrome Contrast",
         keywords: "chrome contrast border divider surface readability 70% 100% 140% stepper",
     },
     SettingSearchEntry {
         id: SettingRowId::FloatingCards,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Floating Pane Cards",
         keywords: "floating pane cards rounded flat edge chrome border layout",
     },
     SettingSearchEntry {
         id: SettingRowId::WindowOpacity,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Window Glass Tint",
         keywords: "window glass tint opacity vibrancy blur translucency backdrop alpha",
     },
     SettingSearchEntry {
         id: SettingRowId::PaneOpacity,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Terminal Pane Opacity",
         keywords: "terminal pane opacity background glass alpha surface",
     },
     SettingSearchEntry {
         id: SettingRowId::UnfocusedPaneOpacity,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Unfocused Split Opacity",
         keywords: "unfocused split dim opacity inactive pane focus fade",
     },
     SettingSearchEntry {
         id: SettingRowId::PaneRadius,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Pane Corner Radius",
         keywords: "pane corner radius rounding geometry border px",
     },
     SettingSearchEntry {
         id: SettingRowId::PanePadding,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Inner Terminal Padding (Horizontal)",
         keywords: "inner terminal padding horizontal left right inset spacing panel breathing room layout px",
     },
     SettingSearchEntry {
         id: SettingRowId::PanePaddingY,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Inner Terminal Padding (Vertical)",
         keywords: "inner terminal padding vertical top bottom inset spacing panel breathing room layout px",
     },
     SettingSearchEntry {
         id: SettingRowId::PaneMargin,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Outer Panel Margin",
         keywords: "outer panel margin gutter spacing terminal window edge inset layout px",
     },
     SettingSearchEntry {
         id: SettingRowId::ContrastLevel,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Contrast Level",
         keywords: "contrast standard medium high accessibility hct material surface tint",
     },
     SettingSearchEntry {
         id: SettingRowId::M3Themes,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Material 3 Tint Presets",
         keywords: "material expressive m3 tint preset ocean forest sunset vibrant autumn sage teal spring neutral",
     },
     SettingSearchEntry {
         id: SettingRowId::M3SeedHex,
-        category: SettingsCategory::ThemesAndGlass,
+        category: SettingsCategory::Appearance,
         title: "Dynamic HCT Hex Seed",
         keywords: "dynamic hct seed hex color custom rrggbb material tint",
     },
-    // Agents (Pi & ACP)
+    // Agents (CLI & ACP)
     SettingSearchEntry {
         id: SettingRowId::AgentDefaultBackend,
         category: SettingsCategory::Agents,
-        title: "Default Runtime",
-        keywords: "agent default runtime backend emu pi pi.dev omp harness",
+        title: "Default Coding Agent",
+        keywords: "agent default runtime backend omp emu pi claude codex gemini agy antigravity opencode harness",
     },
     SettingSearchEntry {
         id: SettingRowId::AgentProtocolMode,
         category: SettingsCategory::Agents,
         title: "Protocol Mode",
-        keywords: "agent protocol mode auto acp rpc json-rpc stream emu pi omp harness",
+        keywords: "agent protocol mode auto acp cli rpc json-rpc stream omp emu pi harness",
     },
     SettingSearchEntry {
         id: SettingRowId::AgentPermissionMode,
@@ -596,14 +600,14 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
     },
     SettingSearchEntry {
         id: SettingRowId::PiSyncJson,
-        category: SettingsCategory::Agents,
+        category: SettingsCategory::Sessions,
         title: "Auto-Sync ~/.omp/agent/config.yml",
         keywords: "pi pi.dev omp config.yml sync settings.json json yaml import export global config",
     },
     SettingSearchEntry {
         id: SettingRowId::EmuBundledExtensions,
-        category: SettingsCategory::Agents,
-        title: "Bundled Emu Extensions",
+        category: SettingsCategory::PluginsAndMcp,
+        title: "Bundled Agent Extensions",
         keywords: "emu bundled extensions pack core todo subagents a2a background app surfaces ask permissions policy memory workflows btw goal mcp tools",
     },
     SettingSearchEntry {
@@ -690,349 +694,409 @@ const SETTING_SEARCH_INDEX: &[SettingSearchEntry] = &[
         title: "Compact Transcript Density",
         keywords: "agent compact transcript density spacing tight layout rows",
     },
+    // Files & Editor
     SettingSearchEntry {
-        id: SettingRowId::AutomationNotifyOnLaunch,
-        category: SettingsCategory::Automations,
-        title: "Notify on successful launches",
-        keywords: "apps automations notifications schedule runs failures alerts",
-    },
-    SettingSearchEntry {
-        id: SettingRowId::InboxStartUnread,
-        category: SettingsCategory::Inbox,
-        title: "Start on Unread",
-        keywords: "apps inbox unread default filter tab open triage",
-    },
-    SettingSearchEntry {
-        id: SettingRowId::KanbanList,
-        category: SettingsCategory::Kanban,
-        title: "Open in list view",
-        keywords: "kanban board project grouping density sort sync",
+        id: SettingRowId::FilesHiddenDefault,
+        category: SettingsCategory::FilesAndEditor,
+        title: "Show Hidden Files by Default",
+        keywords: "files dotfiles hidden explorer default global project",
     },
     SettingSearchEntry {
         id: SettingRowId::FilesHidden,
-        category: SettingsCategory::Files,
+        category: SettingsCategory::FilesAndEditor,
         title: "Show hidden files",
-        keywords: "files dotfiles hidden explorer project",
+        keywords: "files dotfiles hidden explorer project active workspace",
     },
     SettingSearchEntry {
-        id: SettingRowId::BookmarksBar,
-        category: SettingsCategory::Browser,
-        title: "Bookmarks bar",
-        keywords: "browser meridian bookmarks pinned bar visibility",
+        id: SettingRowId::EditorFontSize,
+        category: SettingsCategory::FilesAndEditor,
+        title: "Editor Font Size",
+        keywords: "editor font size code text scale px",
     },
     SettingSearchEntry {
-        id: SettingRowId::DiffRail,
-        category: SettingsCategory::Diff,
-        title: "File rail",
-        keywords: "git diff files rail sidebar auto hide",
+        id: SettingRowId::EditorTabSize,
+        category: SettingsCategory::FilesAndEditor,
+        title: "Tab Size",
+        keywords: "editor tab size indent width spaces 2 4 8",
     },
+    SettingSearchEntry {
+        id: SettingRowId::EditorInsertSpaces,
+        category: SettingsCategory::FilesAndEditor,
+        title: "Insert Spaces for Tab",
+        keywords: "editor insert spaces soft tabs indentation",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::EditorWordWrap,
+        category: SettingsCategory::FilesAndEditor,
+        title: "Word Wrap",
+        keywords: "editor word wrap soft wrap long lines",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::EditorLineNumbers,
+        category: SettingsCategory::FilesAndEditor,
+        title: "Show Line Numbers",
+        keywords: "editor line numbers gutter code",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::EditorTrimTrailingWhitespace,
+        category: SettingsCategory::FilesAndEditor,
+        title: "Trim Trailing Whitespace on Save",
+        keywords: "editor trim trailing whitespace save format",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::EditorInsertFinalNewline,
+        category: SettingsCategory::FilesAndEditor,
+        title: "Insert Final Newline on Save",
+        keywords: "editor insert final newline eof save format",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::EditorAutoHideTree,
+        category: SettingsCategory::FilesAndEditor,
+        title: "Auto-Hide Embedded File Tree",
+        keywords: "editor sidebar tree explorer duplicate auto hide",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::SearchCaseSensitive,
+        category: SettingsCategory::FilesAndEditor,
+        title: "Case-Sensitive Search by Default",
+        keywords: "project search case sensitive ripgrep match",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::SearchRespectGitignore,
+        category: SettingsCategory::FilesAndEditor,
+        title: "Respect .gitignore in Search",
+        keywords: "project search gitignore ignore exclude ripgrep",
+    },
+    // Git & Diff
     SettingSearchEntry {
         id: SettingRowId::CollapseUntracked,
-        category: SettingsCategory::SourceControl,
+        category: SettingsCategory::Git,
         title: "Collapse untracked files",
         keywords: "git scm source control untracked",
     },
     SettingSearchEntry {
-        id: SettingRowId::NotesWide,
-        category: SettingsCategory::Notes,
-        title: "Wide reading area",
-        keywords: "notes markdown reading width wide",
+        id: SettingRowId::GitAutoRefresh,
+        category: SettingsCategory::Git,
+        title: "Auto-Refresh Git Status",
+        keywords: "git scm auto refresh status focus poll",
     },
     SettingSearchEntry {
-        id: SettingRowId::ManualPreview,
-        category: SettingsCategory::DesignStudio,
-        title: "Manual preview",
-        keywords: "design studio figcraft manual refresh preview",
+        id: SettingRowId::GitConfirmDestructive,
+        category: SettingsCategory::Git,
+        title: "Confirm Destructive Git Actions",
+        keywords: "git discard worktree delete force confirm safety",
     },
     SettingSearchEntry {
-        id: SettingRowId::LockTool,
-        category: SettingsCategory::Whiteboard,
-        title: "Start with tool lock",
-        keywords: "whiteboard tool lock shapes",
+        id: SettingRowId::DiffDefaultSplit,
+        category: SettingsCategory::Git,
+        title: "Default Diff Layout",
+        keywords: "git diff layout unified split side-by-side",
     },
+    SettingSearchEntry {
+        id: SettingRowId::DiffRail,
+        category: SettingsCategory::Git,
+        title: "File rail",
+        keywords: "git diff files rail sidebar auto hide",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::DiffWordLevel,
+        category: SettingsCategory::Git,
+        title: "Word-Level Inline Diffs",
+        keywords: "git diff word level highlight inline changes",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::DiffIgnoreWhitespace,
+        category: SettingsCategory::Git,
+        title: "Ignore Whitespace in Diffs",
+        keywords: "git diff ignore whitespace indentation spaces",
+    },
+    SettingSearchEntry {
+        id: SettingRowId::DiffContextLines,
+        category: SettingsCategory::Git,
+        title: "Diff Context Lines",
+        keywords: "git diff context lines hunks surrounding 3 5 10",
+    },
+    // Terminal — Typography, Cursor, Scrolling, Programs, Prompt & Input
     SettingSearchEntry {
         id: SettingRowId::ConfirmPaste,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Ask before multiline paste",
         keywords: "terminal shell paste clipboard multiline confirm",
     },
-    // Navigation & Extensions
-    SettingSearchEntry {
-        id: SettingRowId::NavigationRailIcons,
-        category: SettingsCategory::Extensions,
-        title: "Activity Rail (Pure Destination)",
-        keywords: "rail icon bar slack sidebar destination primary views hide show pin inbox notes kanban automations design whiteboard excalidraw canvas api client http graphql rest db database sql sqlite postgres mysql duckdb redis browser agent pi editor files git source control scm worktrees diff search",
-    },
-    // Typography & Cursor
     SettingSearchEntry {
         id: SettingRowId::FontFamily,
-        category: SettingsCategory::TypographyAndCursor,
+        category: SettingsCategory::Terminal,
         title: "Font Family",
         keywords: "font family typeface menlo sf mono jetbrains meslo fira cascadia monaco geist typography",
     },
     SettingSearchEntry {
         id: SettingRowId::FontSize,
-        category: SettingsCategory::TypographyAndCursor,
+        category: SettingsCategory::Terminal,
         title: "Font Size",
         keywords: "font size text scale zoom px typography",
     },
     SettingSearchEntry {
         id: SettingRowId::LineHeight,
-        category: SettingsCategory::TypographyAndCursor,
+        category: SettingsCategory::Terminal,
         title: "Line Height",
         keywords: "line height leading vertical spacing cell multiplier typography font",
     },
     SettingSearchEntry {
         id: SettingRowId::BoldIsBright,
-        category: SettingsCategory::TypographyAndCursor,
+        category: SettingsCategory::Terminal,
         title: "Bold Text Uses Bright Colors",
         keywords: "bold bright ansi colors typography font weight",
     },
     SettingSearchEntry {
         id: SettingRowId::CursorShape,
-        category: SettingsCategory::TypographyAndCursor,
+        category: SettingsCategory::Terminal,
         title: "Cursor Shape",
         keywords: "cursor shape block beam bar underline caret terminal",
     },
     SettingSearchEntry {
         id: SettingRowId::CursorBlink,
-        category: SettingsCategory::TypographyAndCursor,
+        category: SettingsCategory::Terminal,
         title: "Blinking Cursor",
         keywords: "cursor blink blinking caret animation",
     },
-    // Terminal & Input — Scrolling, Programs, Prompt & Input
     SettingSearchEntry {
         id: SettingRowId::SmoothScrolling,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Smooth scrolling",
         keywords: "smooth scrolling ease mouse wheel trackpad animation rows terminal",
     },
     SettingSearchEntry {
         id: SettingRowId::ElasticOverscroll,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Elastic overscroll",
         keywords: "elastic overscroll bounce rubber band spring edges scroll terminal",
     },
     SettingSearchEntry {
         id: SettingRowId::ScrollbarVisibility,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Scrollbar",
         keywords: "scrollbar visibility automatic always never draggable edge scroll terminal",
     },
     SettingSearchEntry {
         id: SettingRowId::ThreeFingerSwipes,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Three-finger swipes",
         keywords: "three finger swipes trackpad gesture peek tabs switch terminal",
     },
     SettingSearchEntry {
         id: SettingRowId::ScrollbackLines,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Scrollback",
         keywords: "scrollback scroll history lines buffer memory terminal",
     },
     SettingSearchEntry {
         id: SettingRowId::ScrollMultiplier,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Scroll speed",
         keywords: "scroll speed multiplier percent wheel trackpad sensitivity",
     },
     SettingSearchEntry {
         id: SettingRowId::ScrollToBottomOnInput,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Scroll to Bottom on Input",
         keywords: "scroll bottom input typing paste snap viewport",
     },
     SettingSearchEntry {
         id: SettingRowId::NativeProgramSurfaces,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Native program surfaces",
         keywords: "native program surfaces tern surface protocol cells views programs",
     },
     SettingSearchEntry {
         id: SettingRowId::NativeCommandOutput,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Native command output",
         keywords: "native command output git ls cargo docker structured views raw programs",
     },
     SettingSearchEntry {
         id: SettingRowId::FoldOutputLongerThan,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Fold output longer than",
         keywords: "fold output longer than lines collapse long command output never programs",
     },
     SettingSearchEntry {
         id: SettingRowId::NativeCompletion,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Native completion",
         keywords: "native completion tab completions popover shell autocomplete programs",
     },
     SettingSearchEntry {
         id: SettingRowId::NativeComposerEditing,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Native composer editing",
         keywords: "native composer editing select shift arrows drag cut copy paste programs",
     },
     SettingSearchEntry {
         id: SettingRowId::TerminalIdeComposer,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Terminal IDE Command Composer",
         keywords: "terminal ide command composer terminaste bottom completions alt-screen auto-hide shell input",
     },
     SettingSearchEntry {
         id: SettingRowId::AutocorrectInChat,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::General,
         title: "Autocorrect in chat",
         keywords: "autocorrect chat spelling suggestions corrections composer programs",
     },
     SettingSearchEntry {
         id: SettingRowId::NativePrompt,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Native prompt",
         keywords: "native prompt shell zsh bash fish nushell powershell resize smear",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptPreset,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Prompt preset",
         keywords: "prompt preset start from p10k tern lean classic rainbow pure starship spaceship robby russell agnoster catppuccin gruvbox pastel tokyo night",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptCustomGlyph,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Custom prompt symbol",
         keywords: "prompt your own custom glyph symbol caret chevron arrow dollar lambda",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptColors,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Prompt colors",
         keywords: "prompt colors scheme palette tern classic rainbow nord dracula monochrome catppuccin gruvbox tokyo night",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptFill,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Prompt fill",
         keywords: "prompt fill blocks text powerline background style",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptShape,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Prompt shape",
         keywords: "prompt shape rounded pill arrow slanted square chips fade powerline",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptFrame,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Prompt frame",
         keywords: "prompt frame none rounded square two-line connector border",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptSeparators,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Prompt separators",
         keywords: "prompt separators space words dot bar divider",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptGitStyle,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Prompt git style",
         keywords: "prompt git style counts symbols compact branch only git:(main) vcs",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptDirectoryStyle,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Prompt directory style",
         keywords: "prompt directory path full repository last three last only cwd",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptIcons,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Prompt icons",
         keywords: "prompt icons nerd font glyphs on off",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptClockStyle,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Prompt clock",
         keywords: "prompt clock time 24-hour 12-hour seconds timestamp",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptBlankLine,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Prompt blank line",
         keywords: "prompt blank line spacing above prompt newline",
     },
     SettingSearchEntry {
         id: SettingRowId::PromptSegments,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Prompt segments",
         keywords: "prompt segments left right os icon directory git duration node rust python venv context exit status clock host shell",
     },
     SettingSearchEntry {
         id: SettingRowId::OptionAsMeta,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Option Key as Meta (ESC)",
         keywords: "option alt meta esc keyboard emacs vim word jump modifier",
     },
     SettingSearchEntry {
         id: SettingRowId::CopyOnSelect,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Copy on Select",
         keywords: "copy select selection clipboard mouse highlight",
     },
     SettingSearchEntry {
         id: SettingRowId::TrimTrailingWhitespace,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Trim Trailing Whitespace on Copy",
         keywords: "trim trailing whitespace spaces copy clipboard",
     },
     SettingSearchEntry {
         id: SettingRowId::SemanticEscapeChars,
-        category: SettingsCategory::TerminalAndInput,
+        category: SettingsCategory::Terminal,
         title: "Double-Click Word Delimiters",
         keywords: "double click word delimiter semantic escape chars selection",
     },
-    // Shell & Behavior
+    // General, Sessions & Diagnostics
     SettingSearchEntry {
         id: SettingRowId::BellBehavior,
-        category: SettingsCategory::ShellAndBehavior,
+        category: SettingsCategory::Terminal,
         title: "Bell Behavior",
         keywords: "bell alert notification badge flash sound silent bel",
     },
     SettingSearchEntry {
         id: SettingRowId::CloseOnExit,
-        category: SettingsCategory::ShellAndBehavior,
+        category: SettingsCategory::General,
         title: "When Process Exits",
         keywords: "exit close pane process keep open clean always",
     },
     SettingSearchEntry {
         id: SettingRowId::InheritCwd,
-        category: SettingsCategory::ShellAndBehavior,
+        category: SettingsCategory::General,
         title: "Inherit Active Working Directory",
         keywords: "inherit cwd working directory osc 7 tab split path",
     },
     SettingSearchEntry {
         id: SettingRowId::IdleTimeout,
-        category: SettingsCategory::ShellAndBehavior,
+        category: SettingsCategory::General,
         title: "Activity Idle Timeout",
         keywords: "activity idle timeout working duration seconds quiet",
     },
     SettingSearchEntry {
         id: SettingRowId::DefaultShell,
-        category: SettingsCategory::ShellAndBehavior,
+        category: SettingsCategory::Terminal,
         title: "Default Shell",
         keywords: "default shell zsh bash fish nu binary login command",
     },
     SettingSearchEntry {
+        id: SettingRowId::RestoreSessionOnLaunch,
+        category: SettingsCategory::Sessions,
+        title: "Restore Workspaces on Launch",
+        keywords: "restore session workspaces tabs launch startup persistence",
+    },
+    SettingSearchEntry {
         id: SettingRowId::SessionStorage,
-        category: SettingsCategory::ShellAndBehavior,
+        category: SettingsCategory::Sessions,
         title: "Session Storage",
         keywords: "session storage config json file path persistence",
     },
     SettingSearchEntry {
         id: SettingRowId::Diagnostics,
-        category: SettingsCategory::ShellAndBehavior,
+        category: SettingsCategory::Diagnostics,
         title: "Workspace Diagnostics & Processes",
         keywords: "diagnostics process monitor rss cpu memory pid performance",
     },
@@ -1069,6 +1133,46 @@ pub fn render_settings_studio(
     let reset_confirm = workspace.settings_reset_confirm;
     let hover_bg = bt.element_hover;
 
+    if workspace.settings_preview_peek {
+        return div()
+            .id("settings-preview-peek-bar")
+            .key_context("Overlay")
+            .absolute()
+            .top(px(14.0))
+            .right(px(18.0))
+            .px(px(12.0))
+            .py(px(7.0))
+            .rounded(px(999.0))
+            .bg(bt.surface_dialog.opacity(0.95))
+            .border_1()
+            .border_color(bt.accent.opacity(0.55))
+            .shadow(frame_shadows())
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.settings_preview_peek = false;
+                window.focus(&this.settings_focus_handle, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }))
+            .child(
+                bicons::icon(glyph::Eye)
+                    .size(px(13.5))
+                    .text_color(bt.accent),
+            )
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(bt.text)
+                    .child("Previewing workspace · Return to Settings"),
+            )
+            .into_any_element();
+    }
+
     let (page_title, header_count, content_body) = if searching {
         let (count, pane) = render_search_results_pane(
             workspace,
@@ -1083,14 +1187,10 @@ pub fn render_settings_studio(
         (SharedString::from("Search Results"), Some(count), pane)
     } else {
         let count = match active_cat {
-            SettingsCategory::Extensions => Some(
-                visible_builtin_extensions(workspace).count()
-                    + workspace.extension_registry.externals().count(),
-            ),
-            SettingsCategory::McpAndSkills => {
+            SettingsCategory::PluginsAndMcp => {
                 Some(workspace.settings_mcp_servers.len() + workspace.settings_skills.len())
             }
-            SettingsCategory::Shortcuts => Some(all_keybinding_docs().len()),
+            SettingsCategory::Keyboard => Some(all_keybinding_docs().len()),
             _ => None,
         };
         (
@@ -1104,17 +1204,7 @@ pub fn render_settings_studio(
         match entry {
             SettingsSidebarEntry::Category(cat) => {
                 let selected = !searching && active_cat == cat;
-                let modified = match cat {
-                    SettingsCategory::Emu(cat) => {
-                        settings.agent_config.pi.modified_count_for_category(cat)
-                    }
-                    _ => 0,
-                };
-                let hint = if modified > 0 {
-                    Some(modified.to_string())
-                } else {
-                    cat.shortcut_number().map(|number| format!("⌘{number}"))
-                };
+                let hint = cat.shortcut_number().map(|number| format!("⌘{number}"));
                 div()
                     .id(SharedString::from(format!("settings-cat-{}", cat.key())))
                     .w_full()
@@ -1165,7 +1255,7 @@ pub fn render_settings_studio(
                                 .flex_none()
                                 .font_family(bt.font_mono.clone())
                                 .text_size(px(10.5))
-                                .text_color(if selected || modified > 0 {
+                                .text_color(if selected {
                                     bt.accent.opacity(0.85)
                                 } else {
                                     bt.text_faint
@@ -1541,6 +1631,24 @@ pub fn render_settings_studio(
                                             })),
                                         )
                                         .child(
+                                            bt.icon_button(glyph::Eye, ButtonStyle::Ghost, None)
+                                                .id("settings-preview-peek-btn")
+                                                .w(px(28.0))
+                                                .h(px(28.0))
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::text(
+                                                        "Preview live workspace behind Settings",
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.settings_preview_peek = true;
+                                                    cx.notify();
+                                                    cx.stop_propagation();
+                                                })),
+                                        )
+                                        .child(
                                             bt.icon_button(glyph::X, ButtonStyle::Ghost, None)
                                                 .id("settings-close-btn")
                                                 .w(px(28.0))
@@ -1580,65 +1688,36 @@ fn render_category_pane(
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
     let body = match cat {
-        SettingsCategory::ThemesAndGlass => {
-            render_appearance_page(workspace, settings, defaults, bt, window, cx)
+        SettingsCategory::General => {
+            render_general_page(workspace, settings, defaults, bt, window, cx)
         }
         SettingsCategory::Agents => {
             render_agents_page(workspace, settings, defaults, bt, window, cx)
         }
-        SettingsCategory::Emu(cat) => {
-            let (sections, _) = workspace.render_emu_sections(cat, "", cx);
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(18.0))
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .text_color(bt.text_muted)
-                        .child(cat.subtitle()),
-                )
-                .children(sections)
-                .into_any_element()
+        SettingsCategory::Appearance => {
+            render_appearance_page(workspace, settings, defaults, bt, window, cx)
         }
-        SettingsCategory::Kanban | SettingsCategory::Files | SettingsCategory::Browser
-        | SettingsCategory::SourceControl | SettingsCategory::Diff | SettingsCategory::Notes
-        | SettingsCategory::DesignStudio | SettingsCategory::Whiteboard => {
-            let rows = SETTING_SEARCH_INDEX.iter()
-                .filter(|entry| entry.category == cat)
-                .enumerate()
-                .map(|(idx, entry)| render_setting_row_by_id(
-                    workspace, entry.id, idx == 0, settings, defaults, bt, window, cx,
-                ));
-            let mut group = bt.group_box().children(rows);
-            if let Some(row) = active_override_row(workspace, cat, settings, bt, cx) {
-                group = group.child(row);
-            }
-            group.into_any_element()
+        SettingsCategory::FilesAndEditor => {
+            render_files_and_editor_page(workspace, settings, defaults, bt, window, cx)
         }
-        SettingsCategory::Inbox => bt
-            .group_box()
-            .child(render_inbox_start_unread_row(true, settings, defaults, bt, cx))
-            .into_any_element(),
-        SettingsCategory::Automations => bt
-            .group_box()
-            .child(render_automation_notify_row(true, settings, defaults, bt, cx))
-            .into_any_element(),
-        SettingsCategory::Extensions => render_extensions_page(workspace, settings, None, bt, cx),
-        SettingsCategory::McpAndSkills => render_mcp_and_skills_page(workspace, None, bt, cx),
-        SettingsCategory::TypographyAndCursor => {
-            render_typography_page(settings, defaults, bt, cx)
-        }
-        SettingsCategory::TerminalAndInput => {
+        SettingsCategory::Terminal => {
             render_terminal_input_page(workspace, settings, defaults, bt, window, cx)
         }
-        SettingsCategory::ShellAndBehavior => {
-            render_shell_behavior_page(workspace, settings, defaults, bt, window, cx)
+        SettingsCategory::Git => {
+            render_git_page(workspace, settings, defaults, bt, window, cx)
         }
-        SettingsCategory::Shortcuts => {
+        SettingsCategory::Keyboard => {
             let all_docs = all_keybinding_docs();
             render_shortcuts_table(&all_docs, bt)
+        }
+        SettingsCategory::PluginsAndMcp => {
+            render_plugins_and_mcp_page(workspace, settings, bt, cx)
+        }
+        SettingsCategory::Sessions => {
+            render_sessions_page(workspace, settings, defaults, bt, window, cx)
+        }
+        SettingsCategory::Diagnostics => {
+            render_diagnostics_page(workspace, settings, defaults, bt, window, cx)
         }
     };
 
@@ -1666,8 +1745,6 @@ fn render_search_results_pane(
     let matched_agent_configs =
         matching_agent_configs(&workspace.discovered_agent_configs.entries, query);
     let matched_themes = matching_theme_packs(query);
-    let matched_builtins = matching_extensions(visible_builtin_extensions(workspace), query);
-    let matched_externals = matching_extensions(workspace.extension_registry.externals(), query);
     let matched_mcp = matching_mcp_servers(&workspace.settings_mcp_servers, query);
     let matched_skills = matching_skills(&workspace.settings_skills, query);
     let matched_shortcuts = matching_shortcuts(query);
@@ -1677,8 +1754,6 @@ fn render_search_results_pane(
     let total_matches = matched_rows.len()
         + matched_agent_configs.len()
         + matched_themes.len()
-        + matched_builtins.len()
-        + matched_externals.len()
         + matched_mcp.len()
         + matched_skills.len()
         + matched_shortcuts.len()
@@ -1686,24 +1761,17 @@ fn render_search_results_pane(
 
     let mut sections: Vec<AnyElement> = Vec::new();
 
-    // Group matched individual setting rows by category into clean inset group_box cards.
+    // Group matched individual setting rows by top-level category into clean inset group_box cards.
     for cat in [
-        SettingsCategory::ThemesAndGlass,
+        SettingsCategory::General,
         SettingsCategory::Agents,
-        SettingsCategory::Extensions,
-        SettingsCategory::Automations,
-        SettingsCategory::Inbox,
-        SettingsCategory::Kanban,
-        SettingsCategory::Files,
-        SettingsCategory::Browser,
-        SettingsCategory::SourceControl,
-        SettingsCategory::Diff,
-        SettingsCategory::Notes,
-        SettingsCategory::DesignStudio,
-        SettingsCategory::Whiteboard,
-        SettingsCategory::TypographyAndCursor,
-        SettingsCategory::TerminalAndInput,
-        SettingsCategory::ShellAndBehavior,
+        SettingsCategory::Appearance,
+        SettingsCategory::FilesAndEditor,
+        SettingsCategory::Terminal,
+        SettingsCategory::Git,
+        SettingsCategory::PluginsAndMcp,
+        SettingsCategory::Sessions,
+        SettingsCategory::Diagnostics,
     ] {
         let cat_rows: Vec<SettingRowId> = matched_rows
             .iter()
@@ -1747,7 +1815,7 @@ fn render_search_results_pane(
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
-                .child(bt.field_label("Emu Agent"))
+                .child(bt.field_label("Agent Options"))
                 .children(emu_sections)
                 .into_any_element(),
         );
@@ -1775,25 +1843,6 @@ fn render_search_results_pane(
     // Matched Terminal Color Schemes
     if !matched_themes.is_empty() {
         sections.push(render_theme_scheme_grid(&matched_themes, settings, bt, cx));
-    }
-
-    // Matched Extensions
-    if !matched_builtins.is_empty() || !matched_externals.is_empty() {
-        let mut ext_rows: Vec<AnyElement> = Vec::new();
-        for ext in matched_builtins.into_iter().chain(matched_externals) {
-            let first = ext_rows.is_empty();
-            ext_rows.push(render_extension_row(ext, first, settings, bt, cx));
-        }
-        sections.push(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(bt.field_label("Extensions"))
-                .child(bt.group_box().children(ext_rows))
-                .into_any_element(),
-        );
     }
 
     // Matched MCP Servers (or empty MCP section when explicitly querying "mcp")
@@ -2194,6 +2243,65 @@ fn render_overarching_theme_selector(
         .into_any_element()
 }
 
+fn render_general_page(
+    workspace: &WorkspaceView,
+    settings: &AppSettings,
+    defaults: &AppSettings,
+    bt: &BezelTheme,
+    window: &Window,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let agent_defaults_section = tern_section(
+        "Coding Agent Defaults",
+        vec![
+            render_agent_default_backend_row(true, settings, defaults, bt, cx),
+            render_agent_protocol_mode_row(false, settings, defaults, bt, cx),
+            render_agent_permission_mode_row(false, settings, defaults, bt, cx),
+        ],
+        bt,
+    );
+
+    let workspace_behavior_section = tern_section(
+        "Workspace & Behavior",
+        vec![
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::RestoreSessionOnLaunch,
+                true,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_inherit_cwd_row(false, settings, defaults, bt, cx),
+            render_close_on_exit_row(false, settings, defaults, bt, cx),
+            render_idle_timeout_row(false, settings, defaults, bt, cx),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::ConfirmPaste,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_autocorrect_in_chat_row(false, settings, defaults, bt, cx),
+        ],
+        bt,
+    );
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(22.0))
+        .child(agent_defaults_section)
+        .child(workspace_behavior_section)
+        .into_any_element()
+}
+
 fn render_appearance_page(
     workspace: &WorkspaceView,
     settings: &AppSettings,
@@ -2203,50 +2311,248 @@ fn render_appearance_page(
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
     let all_packs: Vec<&'static ColorThemePack> = BUILTIN_THEMES.iter().collect();
+    let color_adj_modified = !settings.color_adjustments.is_default();
+
+    let color_adjustments_section = tern_section_with_header(
+        "Color adjustments",
+        color_adj_modified.then(|| {
+            bt.button("Reset Colors", ButtonStyle::Ghost, None)
+                .id("settings-reset-color-adjustments")
+                .h(px(24.0))
+                .px(px(8.0))
+                .text_style(TextStyle::Caption)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.mutate_settings(|s| s.color_adjustments = ColorAdjustments::default(), cx);
+                    cx.stop_propagation();
+                }))
+                .into_any_element()
+        }),
+        vec![
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::ColorBrightness,
+                true,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::ColorContrast,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::ColorGamma,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::ColorSaturation,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::ColorVibrance,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::ColorWarmth,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+        ],
+        bt,
+    );
+
+    let interface_style_section = tern_section(
+        "Interface style",
+        vec![
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::WindowMaterial,
+                true,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::AppearanceMode,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::WindowOpacity,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::PaneOpacity,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::UnfocusedPaneOpacity,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::UiDensity,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::AppZoom,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::ChromeContrast,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::FloatingCards,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::PaneRadius,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::PanePadding,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::PanePaddingY,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::PaneMargin,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+        ],
+        bt,
+    );
 
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(20.0))
-        // 1. Overarching Theme Selector (synchronizes whole app + agent + terminal)
+        .gap(px(22.0))
+        // 1. Color adjustments (live Brightness / Contrast / Gamma / Saturation / Vibrance / Warmth)
+        .child(color_adjustments_section)
+        // 2. Interface style (Material, Mode, Opacity, Density, Zoom, Geometry)
+        .child(interface_style_section)
+        // 3. Themes & Accents
         .child(render_overarching_theme_selector(settings, bt, cx))
-        // 2. Whole-App Appearance & Colors (first!)
         .child(
             div()
                 .w_full()
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(bt.field_label("App Appearance & Colors"))
-                        .child(
-                            div()
-                                .text_style(TextStyle::Callout)
-                                .text_color(bt.text_muted)
-                                .child("Whole-app mode, surface palette, custom color seed, accent, and chrome"),
-                        ),
-                )
+                .child(bt.field_label("Surface Tint & Accent"))
                 .child(
                     bt.group_box()
                         .child(render_setting_row_by_id(
                             workspace,
-                            SettingRowId::AppearanceMode,
-                            true,
-                            settings,
-                            defaults,
-                            bt,
-                            window,
-                            cx,
-                        ))
-                        .child(render_setting_row_by_id(
-                            workspace,
                             SettingRowId::M3Themes,
-                            false,
+                            true,
                             settings,
                             defaults,
                             bt,
@@ -2282,132 +2588,10 @@ fn render_appearance_page(
                             bt,
                             window,
                             cx,
-                        ))
-                        .child(render_setting_row_by_id(
-                            workspace,
-                            SettingRowId::ChromeContrast,
-                            false,
-                            settings,
-                            defaults,
-                            bt,
-                            window,
-                            cx,
-                        ))
-                        .child(render_setting_row_by_id(
-                            workspace,
-                            SettingRowId::UiDensity,
-                            false,
-                            settings,
-                            defaults,
-                            bt,
-                            window,
-                            cx,
-                        ))
-                        .child(render_setting_row_by_id(
-                            workspace,
-                            SettingRowId::AppZoom,
-                            false,
-                            settings,
-                            defaults,
-                            bt,
-                            window,
-                            cx,
-                        ))
-                        .child(render_setting_row_by_id(
-                            workspace,
-                            SettingRowId::FloatingCards,
-                            false,
-                            settings,
-                            defaults,
-                            bt,
-                            window,
-                            cx,
                         )),
                 ),
         )
-        // Window & Surface Glass
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(bt.field_label("Window & Surface"))
-                .child(
-                    bt.group_box()
-                        .child(render_setting_row_by_id(
-                            workspace,
-                            SettingRowId::WindowOpacity,
-                            true,
-                            settings,
-                            defaults,
-                            bt,
-                            window,
-                            cx,
-                        ))
-                        .child(render_setting_row_by_id(
-                            workspace,
-                            SettingRowId::PaneOpacity,
-                            false,
-                            settings,
-                            defaults,
-                            bt,
-                            window,
-                            cx,
-                        ))
-                        .child(render_setting_row_by_id(
-                            workspace,
-                            SettingRowId::UnfocusedPaneOpacity,
-                            false,
-                            settings,
-                            defaults,
-                            bt,
-                            window,
-                            cx,
-                        ))
-                        .child(render_setting_row_by_id(
-                            workspace,
-                            SettingRowId::PaneRadius,
-                            false,
-                            settings,
-                            defaults,
-                            bt,
-                            window,
-                            cx,
-                        ))
-                        .child(render_setting_row_by_id(
-                            workspace,
-                            SettingRowId::PanePadding,
-                            false,
-                            settings,
-                            defaults,
-                            bt,
-                            window,
-                            cx,
-                        ))
-                        .child(render_setting_row_by_id(
-                            workspace,
-                            SettingRowId::PanePaddingY,
-                            false,
-                            settings,
-                            defaults,
-                            bt,
-                            window,
-                            cx,
-                        ))
-                        .child(render_setting_row_by_id(
-                            workspace,
-                            SettingRowId::PaneMargin,
-                            false,
-                            settings,
-                            defaults,
-                            bt,
-                            window,
-                            cx,
-                        )),
-                ),
-        )
-        // 3. Terminal Appearance (Preview + ANSI Scheme Override)
+        // 4. Terminal Appearance (Preview + ANSI Scheme Override)
         .child(
             div()
                 .w_full()
@@ -2422,12 +2606,12 @@ fn render_appearance_page(
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .child(bt.field_label("Terminal Appearance"))
+                        .child(bt.field_label("Terminal Color Scheme"))
                         .child(
                             div()
                                 .text_style(TextStyle::Callout)
                                 .text_color(bt.text_muted)
-                                .child("Live terminal preview and independent ANSI color scheme override"),
+                                .child("Live terminal preview and ANSI color scheme override"),
                         ),
                 )
                 .child(render_live_preview_card(settings, bt))
@@ -2918,18 +3102,108 @@ fn render_agents_page(
         bt,
     );
 
-    div()
+    let active_tab = workspace.settings_agents_tab;
+    let hover_bg = bt.element_hover;
+    let tab_bar = div()
+        .w_full()
+        .p(px(3.0))
+        .rounded(px(9.0))
+        .bg(bt.surface_raised.opacity(0.6))
+        .border_1()
+        .border_color(bt.border_faint)
+        .flex()
+        .items_center()
+        .gap(px(3.0))
+        .children(AgentsSettingsTab::ALL.iter().copied().map(|tab| {
+            let selected = tab == active_tab;
+            div()
+                .id(SharedString::from(format!("settings-agents-tab-{}", tab.label())))
+                .flex_1()
+                .h(px(28.0))
+                .px(px(8.0))
+                .rounded(px(7.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(selected, |el| {
+                    el.bg(bt.surface_dialog)
+                        .border_1()
+                        .border_color(bt.border)
+                })
+                .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.settings_agents_tab = tab;
+                    this.settings_scroll_handle.scroll_to_item(0);
+                    cx.notify();
+                    cx.stop_propagation();
+                }))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(if selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if selected { bt.text } else { bt.text_muted })
+                        .truncate()
+                        .child(tab.label()),
+                )
+        }));
+
+    let mut page = div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(22.0))
-        .child(agent_surface_section)
-        .child(runtime_section)
-        .child(emu_bundled_extensions_section)
-        .child(runtime_paths_section)
-        .child(config_section)
-        .child(transcript_section)
-        .into_any_element()
+        .gap(px(20.0))
+        .child(tab_bar);
+
+    match active_tab {
+        AgentsSettingsTab::Runtime => {
+            page = page
+                .child(runtime_section)
+                .child(runtime_paths_section)
+                .child(config_section);
+        }
+        AgentsSettingsTab::Surface => {
+            page = page
+                .child(agent_surface_section)
+                .child(transcript_section);
+        }
+        AgentsSettingsTab::ModelAndContext => {
+            let (model_sections, _) =
+                workspace.render_emu_sections(PiSettingsCategory::Model, "", cx);
+            let (context_sections, _) =
+                workspace.render_emu_sections(PiSettingsCategory::Context, "", cx);
+            let (memory_sections, _) =
+                workspace.render_emu_sections(PiSettingsCategory::Memory, "", cx);
+            page = page
+                .children(model_sections)
+                .children(context_sections)
+                .children(memory_sections);
+        }
+        AgentsSettingsTab::InteractionAndTools => {
+            let (interaction_sections, _) =
+                workspace.render_emu_sections(PiSettingsCategory::Interaction, "", cx);
+            let (tools_sections, _) =
+                workspace.render_emu_sections(PiSettingsCategory::Tools, "", cx);
+            let (tasks_sections, _) =
+                workspace.render_emu_sections(PiSettingsCategory::Tasks, "", cx);
+            page = page
+                .children(interaction_sections)
+                .children(tools_sections)
+                .children(tasks_sections);
+        }
+        AgentsSettingsTab::Providers => {
+            let (provider_sections, _) =
+                workspace.render_emu_sections(PiSettingsCategory::Providers, "", cx);
+            page = page.children(provider_sections);
+        }
+    }
+
+    let _ = emu_bundled_extensions_section;
+    page.into_any_element()
 }
 
 fn mutate_agent_surface_setting(
@@ -3345,413 +3619,6 @@ fn render_discovered_agent_config_row(
 // =============================================================================
 // Page 3: Extensions
 // =============================================================================
-
-fn visible_builtin_extensions(workspace: &WorkspaceView) -> impl Iterator<Item = &ExtensionManifest> {
-    workspace
-        .extension_registry
-        .builtins()
-        .filter(|ext| !matches!(ext.id.as_str(), "builtin.diff" | "builtin.worktrees"))
-}
-
-fn render_extensions_page(
-    workspace: &WorkspaceView,
-    settings: &AppSettings,
-    filter: Option<&str>,
-    bt: &BezelTheme,
-    cx: &mut Context<WorkspaceView>,
-) -> AnyElement {
-    let ext_dir = user_extensions_dir().display().to_string();
-
-    let builtins: Vec<&ExtensionManifest> = match filter {
-        Some(q) => matching_extensions(visible_builtin_extensions(workspace), q),
-        None => visible_builtin_extensions(workspace).collect(),
-    };
-    let externals: Vec<&ExtensionManifest> = match filter {
-        Some(q) => matching_extensions(workspace.extension_registry.externals(), q),
-        None => workspace.extension_registry.externals().collect(),
-    };
-
-    let builtin_rows: Vec<AnyElement> = builtins
-        .into_iter()
-        .enumerate()
-        .map(|(idx, ext)| render_extension_row(ext, idx == 0, settings, bt, cx))
-        .collect();
-    let external_rows: Vec<AnyElement> = externals
-        .into_iter()
-        .enumerate()
-        .map(|(idx, ext)| render_extension_row(ext, idx == 0, settings, bt, cx))
-        .collect();
-    let has_externals = !external_rows.is_empty();
-
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(18.0))
-        .when_some(workspace.extension_notice.clone(), |el, notice| {
-            el.child(
-                div()
-                    .w_full()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(BezelTheme::surface_radius()))
-                    .border_1()
-                    .border_color(bt.border_strong)
-                    .bg(bt.surface_raised)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        bicons::icon(glyph::Puzzle)
-                            .size(px(14.0))
-                            .text_color(bt.accent),
-                    )
-                    .child(
-                        div()
-                            .text_style(TextStyle::Callout)
-                            .text_color(bt.text)
-                            .child(notice),
-                    ),
-            )
-        })
-        // Vertical Icon Rail visibility toggles
-        .child(render_rail_customization_section(settings, bt, cx))
-        // Built-in Pane Extensions
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(bt.field_label("Built-in Pane Extensions"))
-                .child(bt.group_box().children(builtin_rows)),
-        )
-        // External Tern Surface Protocol Extensions
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(bt.field_label("Tern Surface Protocol Plugins"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    bt.button("Reload", ButtonStyle::Secondary, None)
-                                        .id("ext-reload-btn")
-                                        .h(px(26.0))
-                                        .px(px(9.0))
-                                        .flex_row_reverse()
-                                        .gap(px(5.0))
-                                        .text_style(TextStyle::Caption)
-                                        .child(
-                                            bicons::icon(glyph::RefreshCw)
-                                                .size(px(12.0))
-                                                .text_color(bt.text_muted),
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.reload_extensions(cx);
-                                            cx.stop_propagation();
-                                        })),
-                                )
-                                .child(
-                                    bt.button("Create Sample Extension", ButtonStyle::Prominent, None)
-                                        .id("ext-sample-btn")
-                                        .h(px(26.0))
-                                        .px(px(10.0))
-                                        .flex_row_reverse()
-                                        .gap(px(5.0))
-                                        .text_style(TextStyle::Caption)
-                                        .child(
-                                            bicons::icon(glyph::Plus)
-                                                .size(px(12.0))
-                                                .text_color(bt.on_solid),
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.scaffold_sample_extension_action(cx);
-                                            cx.stop_propagation();
-                                        })),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .font_family(bt.font_mono.clone())
-                        .text_style(TextStyle::Caption)
-                        .text_color(bt.text_muted)
-                        .child(format!(
-                            "Loaded from {ext_dir} & <project>/.term-emu/extensions"
-                        )),
-                )
-                .when(has_externals, |el| {
-                    el.child(bt.group_box().children(external_rows))
-                })
-                .when(!has_externals, |el| {
-                    el.child(
-                        bt.group_box().child(bt.empty_state(
-                            glyph::Puzzle,
-                            "No external extensions installed yet",
-                            "Click \"Create Sample Extension\" to scaffold a live Python Tern Surface Protocol plugin.",
-                        )),
-                    )
-                }),
-        )
-        .into_any_element()
-}
-
-const RAIL_CUSTOMIZATION_DESCRIPTION: &str =
-    "Primary views are shown by default. Use the toggles below to pin apps and inspectors, including Git.";
-
-fn render_rail_customization_section(
-    settings: &AppSettings,
-    bt: &BezelTheme,
-    cx: &mut Context<WorkspaceView>,
-) -> AnyElement {
-    let is_default = RAIL_ITEM_SPECS
-        .iter()
-        .all(|spec| settings.is_rail_item_visible(spec.id) == spec.default_visible);
-    let rail_rows: Vec<AnyElement> = RAIL_ITEM_SPECS
-        .iter()
-        .enumerate()
-        .map(|(idx, spec)| render_rail_item_row(*spec, idx == 0, settings, bt, cx))
-        .collect();
-
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(bt.field_label("Activity Rail (Pure Destination)"))
-                        .child(
-                            div()
-                                .text_style(TextStyle::Caption)
-                                .text_color(bt.text_muted)
-                                .child(RAIL_CUSTOMIZATION_DESCRIPTION),
-                        ),
-                )
-                .child(
-                    bt.button("Reset Defaults", ButtonStyle::Ghost, None)
-                        .id("rail-reset-defaults-btn")
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .text_style(TextStyle::Caption)
-                        .when(is_default, |btn| btn.opacity(0.55))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.mutate_settings(AppSettings::reset_rail_items, cx);
-                            cx.stop_propagation();
-                        })),
-                ),
-        )
-        .child(bt.group_box().children(rail_rows))
-        .into_any_element()
-}
-
-fn render_rail_item_row(
-    spec: RailItemSpec,
-    first: bool,
-    settings: &AppSettings,
-    bt: &BezelTheme,
-    cx: &mut Context<WorkspaceView>,
-) -> AnyElement {
-    let visible = settings.is_rail_item_visible(spec.id);
-    let item_id = spec.id;
-    let shortcut = activity_rail::rail_item_shortcut(spec.id);
-    let ext_disabled = activity_rail::rail_item_extension_id(spec.id)
-        .is_some_and(|ext_id| !settings.is_extension_enabled(ext_id));
-
-    bt.card_row(first)
-        .justify_between()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .child(bt.row_icon(activity_rail::rail_item_glyph(spec.id)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(bt.row_title(spec.label))
-                        .child(bt.badge(spec.group.label()))
-                        .when_some(shortcut, |el, sc| el.child(popover::kbd_hint(bt, sc)))
-                        .when(ext_disabled, |el| el.child(bt.badge("Extension disabled"))),
-                ),
-        )
-        .child(
-            bt.toggle(visible)
-                .id(SharedString::from(format!("rail-toggle-{}", spec.id)))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.mutate_settings(|s| s.set_rail_item_visible(item_id, !visible), cx);
-                    cx.stop_propagation();
-                })),
-        )
-        .into_any_element()
-}
-
-fn render_navigation_rail_search_row(
-    first: bool,
-    settings: &AppSettings,
-    bt: &BezelTheme,
-    cx: &mut Context<WorkspaceView>,
-) -> AnyElement {
-    let is_default = RAIL_ITEM_SPECS
-        .iter()
-        .all(|spec| settings.is_rail_item_visible(spec.id) == spec.default_visible);
-    let rail_rows: Vec<AnyElement> = RAIL_ITEM_SPECS
-        .iter()
-        .map(|spec| render_rail_item_row(*spec, false, settings, bt, cx))
-        .collect();
-
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .child(
-            bt.card_row(first)
-                .justify_between()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(bt.row_title("Activity Rail (Pure Destination)"))
-                        .child(
-                            div()
-                                .text_style(TextStyle::Callout)
-                                .text_color(bt.text_muted)
-                                .child(RAIL_CUSTOMIZATION_DESCRIPTION),
-                        ),
-                )
-                .child(
-                    bt.button("Reset Defaults", ButtonStyle::Ghost, None)
-                        .id("rail-search-reset-defaults-btn")
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .text_style(TextStyle::Caption)
-                        .when(is_default, |btn| btn.opacity(0.55))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.mutate_settings(AppSettings::reset_rail_items, cx);
-                            cx.stop_propagation();
-                        })),
-                ),
-        )
-        .children(rail_rows)
-        .into_any_element()
-}
-
-fn render_extension_row(
-    ext: &ExtensionManifest,
-    first: bool,
-    settings: &AppSettings,
-    bt: &BezelTheme,
-    cx: &mut Context<WorkspaceView>,
-) -> AnyElement {
-    let enabled = settings.is_extension_enabled(&ext.id);
-    let id_toggle = ext.id.clone();
-    let id_open = ext.id.clone();
-
-    bt.card_row(first)
-        .justify_between()
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(12.0))
-                .child(bt.row_icon(extension_glyph(&ext.icon)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(bt.row_title(ext.name.clone()))
-                                .child(if ext.is_builtin() {
-                                    bt.badge(ext.category.label())
-                                } else {
-                                    bt.badge_active(ext.category.label())
-                                })
-                                .when_some(ext.shortcut.clone(), |el, sc| {
-                                    el.child(popover::kbd_hint(bt, sc))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_style(TextStyle::Callout)
-                                .text_color(bt.text_muted)
-                                .truncate()
-                                .child(ext.description.clone()),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .when(enabled, |el| {
-                    el.child(
-                        bt.button("Open", ButtonStyle::Secondary, None)
-                            .id(SharedString::from(format!("ext-open-{}", ext.id)))
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .text_style(TextStyle::Caption)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.close_overlay(window, cx);
-                                this.activate_rail_extension(&id_open, false, window, cx);
-                                cx.stop_propagation();
-                            })),
-                    )
-                })
-                .child(
-                    bt.toggle(enabled)
-                        .id(SharedString::from(format!("ext-toggle-{}", ext.id)))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let target = id_toggle.clone();
-                            this.mutate_settings(|s| s.toggle_extension(&target), cx);
-                            cx.stop_propagation();
-                        })),
-                ),
-        )
-        .into_any_element()
-}
 
 // =============================================================================
 // Page 3: MCP Servers & Skills (Actionable Open + Copy Path + Uncapped Search)
@@ -4235,54 +4102,526 @@ fn render_skill_row(
 }
 
 // =============================================================================
-// Page 4: Typography & Cursor
-// =============================================================================
-
-fn render_typography_page(
+fn render_files_and_editor_page(
+    workspace: &WorkspaceView,
     settings: &AppSettings,
     defaults: &AppSettings,
     bt: &BezelTheme,
+    window: &Window,
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
+    let explorer_section = tern_section(
+        "File Explorer",
+        vec![
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::FilesHiddenDefault,
+                true,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::FilesHidden,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::EditorAutoHideTree,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+        ],
+        bt,
+    );
+
+    let editor_section = tern_section(
+        "Code Editor",
+        vec![
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::EditorFontSize,
+                true,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::EditorTabSize,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::EditorInsertSpaces,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::EditorWordWrap,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::EditorLineNumbers,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::EditorTrimTrailingWhitespace,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::EditorInsertFinalNewline,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+        ],
+        bt,
+    );
+
+    let search_section = tern_section(
+        "Project Search",
+        vec![
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::SearchCaseSensitive,
+                true,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::SearchRespectGitignore,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+        ],
+        bt,
+    );
+
+    let (agent_file_sections, _) =
+        workspace.render_emu_sections(PiSettingsCategory::Files, "", cx);
+
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(18.0))
-        .child(render_live_preview_card(settings, bt))
-        .child(
+        .gap(px(22.0))
+        .child(explorer_section)
+        .child(editor_section)
+        .child(search_section)
+        .children(agent_file_sections)
+        .into_any_element()
+}
+
+fn render_git_page(
+    workspace: &WorkspaceView,
+    settings: &AppSettings,
+    defaults: &AppSettings,
+    bt: &BezelTheme,
+    window: &Window,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let mut scm_rows = vec![
+        render_setting_row_by_id(
+            workspace,
+            SettingRowId::CollapseUntracked,
+            true,
+            settings,
+            defaults,
+            bt,
+            window,
+            cx,
+        ),
+        render_setting_row_by_id(
+            workspace,
+            SettingRowId::GitAutoRefresh,
+            false,
+            settings,
+            defaults,
+            bt,
+            window,
+            cx,
+        ),
+        render_setting_row_by_id(
+            workspace,
+            SettingRowId::GitConfirmDestructive,
+            false,
+            settings,
+            defaults,
+            bt,
+            window,
+            cx,
+        ),
+    ];
+    if let Some(override_row) = active_override_row(workspace, SettingsCategory::Git, settings, bt, cx) {
+        scm_rows.push(override_row);
+    }
+
+    let scm_section = tern_section("Source Control & Worktrees", scm_rows, bt);
+
+    let diff_section = tern_section(
+        "Diff Viewer",
+        vec![
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::DiffDefaultSplit,
+                true,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::DiffRail,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::DiffWordLevel,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::DiffIgnoreWhitespace,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::DiffContextLines,
+                false,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+        ],
+        bt,
+    );
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(22.0))
+        .child(scm_section)
+        .child(diff_section)
+        .into_any_element()
+}
+
+fn render_plugins_and_mcp_page(
+    workspace: &WorkspaceView,
+    settings: &AppSettings,
+    bt: &BezelTheme,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let mcp_and_skills = render_mcp_and_skills_page(workspace, None, bt, cx);
+    let bundled_extensions = tern_section(
+        "Bundled Agent Extensions",
+        render_emu_bundled_extension_rows(settings, bt, cx),
+        bt,
+    );
+    let (installed_plugins, _) =
+        workspace.render_emu_sections(PiSettingsCategory::InstalledPlugins, "", cx);
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(22.0))
+        .child(mcp_and_skills)
+        .child(bundled_extensions)
+        .children(installed_plugins)
+        .into_any_element()
+}
+
+fn render_sessions_page(
+    workspace: &WorkspaceView,
+    settings: &AppSettings,
+    defaults: &AppSettings,
+    bt: &BezelTheme,
+    window: &Window,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let discovery = &workspace.discovered_agent_configs;
+    let count_label = if workspace.settings_agent_configs_loading {
+        "Scanning…".to_string()
+    } else {
+        let existing = discovery.entries.iter().filter(|e| e.exists).count();
+        format!("{existing} found")
+    };
+    let mut config_list_rows: Vec<AnyElement> = discovery
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(idx, entry)| render_discovered_agent_config_row(entry, idx, bt, cx))
+        .collect();
+    if config_list_rows.is_empty() {
+        config_list_rows.push(
             div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(bt.field_label("Font & Rendering"))
+                .px(px(12.0))
+                .py(px(14.0))
+                .text_size(px(12.0))
+                .text_color(bt.text_faint)
+                .child("No agent config files scanned yet. Click Refresh to inspect.")
+                .into_any_element(),
+        );
+    }
+
+    let discovered_configs_row = tern_stacked_row(
+        "sessions-discovered-configs",
+        false,
+        "Discovered Agent Configs",
+        format!(
+            "{count_label} · ~/.omp/agent/config.yml, ~/.pi/agent/settings.json, ~/.claude, CLAUDE.md, AGENTS.md"
+        ),
+        false,
+        None::<fn(&gpui::ClickEvent, &mut Window, &mut App)>,
+        Some(
+            bt.button("Refresh", ButtonStyle::Ghost, None)
+                .id("sessions-refresh-agent-configs")
+                .h(px(26.0))
+                .px(px(8.0))
+                .flex_row_reverse()
+                .gap(px(5.0))
+                .text_style(TextStyle::Caption)
                 .child(
-                    bt.group_box()
-                        .child(render_font_family_row(true, settings, defaults, bt, cx))
-                        .child(render_font_size_row(false, settings, defaults, bt, cx))
-                        .child(render_line_height_row(false, settings, defaults, bt, cx))
-                        .child(render_bold_is_bright_row(false, settings, defaults, bt, cx)),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(bt.field_label("Cursor"))
+                    bicons::icon(glyph::RefreshCw)
+                        .size(px(12.0))
+                        .text_color(bt.text_muted),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.refresh_agent_configs(cx);
+                    cx.stop_propagation();
+                }))
+                .into_any_element(),
+        ),
+        div()
+            .w_full()
+            .rounded(px(9.0))
+            .bg(bt.surface_raised.opacity(0.4))
+            .border_1()
+            .border_color(bt.border_faint)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .children(config_list_rows)
+            .into_any_element(),
+        bt,
+    );
+
+    let session_section = tern_section(
+        "Workspace Sessions",
+        vec![
+            render_setting_row_by_id(
+                workspace,
+                SettingRowId::RestoreSessionOnLaunch,
+                true,
+                settings,
+                defaults,
+                bt,
+                window,
+                cx,
+            ),
+            render_session_storage_row(false, bt, cx),
+        ],
+        bt,
+    );
+
+    let sync_section = tern_section(
+        "Agent Config Sync",
+        vec![
+            render_pi_sync_json_row(workspace, true, settings, defaults, bt, cx),
+            discovered_configs_row,
+        ],
+        bt,
+    );
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(22.0))
+        .child(session_section)
+        .child(sync_section)
+        .into_any_element()
+}
+
+fn render_diagnostics_page(
+    workspace: &WorkspaceView,
+    settings: &AppSettings,
+    defaults: &AppSettings,
+    bt: &BezelTheme,
+    window: &Window,
+    cx: &mut Context<WorkspaceView>,
+) -> AnyElement {
+    let detected = detect_available_backends_with_config(&settings.agent_config);
+    let runtime_rows: Vec<AnyElement> = detected
+        .iter()
+        .enumerate()
+        .map(|(idx, d)| {
+            let installed = d.is_installed();
+            let path_text = d
+                .binary_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("`{}` not found in PATH", d.backend.binary_name()));
+            let badge = if installed && d.acp_available {
+                "CLI · ACP"
+            } else if installed {
+                "CLI"
+            } else {
+                "missing"
+            };
+            bt.card_row(idx == 0)
+                .justify_between()
+                .gap(px(12.0))
                 .child(
-                    bt.group_box()
-                        .child(render_cursor_shape_row(true, settings, defaults, bt, cx))
-                        .child(render_cursor_blink_row(false, settings, defaults, bt, cx)),
-                ),
-        )
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(status_dot(if installed {
+                            bt.success
+                        } else {
+                            bt.text_faint.opacity(0.4)
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(bt.text)
+                                        .child(d.backend.display_name()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(bt.font_mono.clone())
+                                        .text_size(px(10.5))
+                                        .text_color(bt.text_faint)
+                                        .truncate()
+                                        .child(path_text),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .font_family(bt.font_mono.clone())
+                        .text_size(px(10.5))
+                        .text_color(if installed { bt.accent } else { bt.text_faint })
+                        .child(badge),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    let runtimes_section = tern_section("Detected Coding Agent Runtimes", runtime_rows, bt);
+    let shell_section = tern_section(
+        "Shell & Activity",
+        vec![
+            render_default_shell_row(workspace, true, settings, bt, window, cx),
+            render_idle_timeout_row(false, settings, defaults, bt, cx),
+        ],
+        bt,
+    );
+    let diag_section = tern_section(
+        "Workspace Diagnostics & Processes",
+        vec![render_diagnostics_row(workspace, true, bt, cx)],
+        bt,
+    );
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(22.0))
+        .child(runtimes_section)
+        .child(diag_section)
+        .child(shell_section)
         .into_any_element()
 }
 
 // =============================================================================
-// Page 5: Terminal & Input
+// Page 5: Terminal (Typography, Cursor, Scrolling, Programs, Prompt & Shell)
 // =============================================================================
 
 fn render_terminal_input_page(
@@ -4293,6 +4632,19 @@ fn render_terminal_input_page(
     window: &Window,
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
+    let typography_section = tern_section(
+        "Typography & Cursor",
+        vec![
+            render_font_family_row(true, settings, defaults, bt, cx),
+            render_font_size_row(false, settings, defaults, bt, cx),
+            render_line_height_row(false, settings, defaults, bt, cx),
+            render_bold_is_bright_row(false, settings, defaults, bt, cx),
+            render_cursor_shape_row(false, settings, defaults, bt, cx),
+            render_cursor_blink_row(false, settings, defaults, bt, cx),
+        ],
+        bt,
+    );
+
     let prompt_section = tern_section(
         "Prompt",
         vec![
@@ -4343,16 +4695,15 @@ fn render_terminal_input_page(
     );
 
     let layout_shell_section = tern_section(
-        "Layout & Shell",
+        "Layout, Input & Shell",
         vec![
             render_terminal_padding_preview_row(true, settings, bt),
             render_pane_padding_stepper_row(false, settings, defaults, bt, cx),
             render_pane_padding_y_stepper_row(false, settings, defaults, bt, cx),
             render_pane_margin_stepper_row(false, settings, defaults, bt, cx),
-            render_cursor_shape_row(false, settings, defaults, bt, cx),
-            render_cursor_blink_row(false, settings, defaults, bt, cx),
             render_option_as_meta_row(false, settings, defaults, bt, cx),
             render_bell_behavior_row(false, settings, defaults, bt, cx),
+            render_close_on_exit_row(false, settings, defaults, bt, cx),
             render_setting_row_by_id(workspace, SettingRowId::ConfirmPaste, false, settings, defaults, bt, window, cx),
             render_copy_on_select_row(false, settings, defaults, bt, cx),
             render_trim_whitespace_row(false, settings, defaults, bt, cx),
@@ -4362,83 +4713,21 @@ fn render_terminal_input_page(
         bt,
     );
 
+    let (agent_shell_sections, _) =
+        workspace.render_emu_sections(PiSettingsCategory::Shell, "", cx);
+
     div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(22.0))
+        .child(render_live_preview_card(settings, bt))
+        .child(typography_section)
         .child(scrolling_section)
         .child(programs_section)
         .child(prompt_section)
         .child(layout_shell_section)
-        .into_any_element()
-}
-
-// =============================================================================
-// Page 6: Shell & Behavior
-// =============================================================================
-
-fn render_shell_behavior_page(
-    workspace: &WorkspaceView,
-    settings: &AppSettings,
-    defaults: &AppSettings,
-    bt: &BezelTheme,
-    window: &Window,
-    cx: &mut Context<WorkspaceView>,
-) -> AnyElement {
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(18.0))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(bt.field_label("Bell, Activity & Exit Behavior"))
-                .child(
-                    bt.group_box()
-                        .child(render_bell_behavior_row(true, settings, defaults, bt, cx))
-                        .child(render_close_on_exit_row(false, settings, defaults, bt, cx))
-                        .child(render_inherit_cwd_row(false, settings, defaults, bt, cx))
-                        .child(render_idle_timeout_row(false, settings, defaults, bt, cx)),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(bt.field_label("Default Shell (Applies to New Panes)"))
-                .child(
-                    bt.group_box()
-                        .child(render_default_shell_row(workspace, true, settings, bt, window, cx)),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(bt.field_label("Session Storage"))
-                .child(bt.group_box().child(render_session_storage_row(true, bt, cx))),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(bt.field_label("Workspace Diagnostics & Processes"))
-                .child(
-                    bt.group_box()
-                        .child(render_diagnostics_row(workspace, true, bt, cx)),
-                ),
-        )
+        .children(agent_shell_sections)
         .into_any_element()
 }
 
@@ -4505,6 +4794,143 @@ fn render_setting_row_by_id(
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
     match row_id {
+        SettingRowId::ColorBrightness => color_adjustment_slider_row(
+            "color-brightness",
+            first,
+            "Brightness",
+            glyph::Sparkles,
+            settings.color_adjustments.brightness,
+            SLIDER_COLOR_BRIGHTNESS,
+            format!("{:+.0}%", settings.color_adjustments.brightness * 100.0).replace("+0%", "0%"),
+            settings.color_adjustments.brightness.abs() > 0.001,
+            bt,
+            cx,
+            |this, val, cx| {
+                this.mutate_settings(|s| s.color_adjustments.brightness = val, cx);
+            },
+            |this, cx| {
+                this.mutate_settings(|s| s.color_adjustments.brightness = 0.0, cx);
+            },
+        ),
+        SettingRowId::ColorContrast => color_adjustment_slider_row(
+            "color-contrast",
+            first,
+            "Contrast",
+            glyph::SlidersHorizontal,
+            settings.color_adjustments.contrast,
+            SLIDER_COLOR_CONTRAST,
+            format!("{:+.0}%", settings.color_adjustments.contrast * 100.0).replace("+0%", "0%"),
+            settings.color_adjustments.contrast.abs() > 0.001,
+            bt,
+            cx,
+            |this, val, cx| {
+                this.mutate_settings(|s| s.color_adjustments.contrast = val, cx);
+            },
+            |this, cx| {
+                this.mutate_settings(|s| s.color_adjustments.contrast = 0.0, cx);
+            },
+        ),
+        SettingRowId::ColorGamma => color_adjustment_slider_row(
+            "color-gamma",
+            first,
+            "Gamma",
+            glyph::ChartColumn,
+            settings.color_adjustments.gamma,
+            SLIDER_COLOR_GAMMA,
+            format!("{:.2}", settings.color_adjustments.gamma),
+            (settings.color_adjustments.gamma - 1.0).abs() > 0.005,
+            bt,
+            cx,
+            |this, val, cx| {
+                this.mutate_settings(|s| s.color_adjustments.gamma = val, cx);
+            },
+            |this, cx| {
+                this.mutate_settings(|s| s.color_adjustments.gamma = 1.0, cx);
+            },
+        ),
+        SettingRowId::ColorSaturation => color_adjustment_slider_row(
+            "color-saturation",
+            first,
+            "Saturation",
+            glyph::Palette,
+            settings.color_adjustments.saturation,
+            SLIDER_COLOR_SATURATION,
+            format!("{:+.0}%", settings.color_adjustments.saturation * 100.0).replace("+0%", "0%"),
+            settings.color_adjustments.saturation.abs() > 0.001,
+            bt,
+            cx,
+            |this, val, cx| {
+                this.mutate_settings(|s| s.color_adjustments.saturation = val, cx);
+            },
+            |this, cx| {
+                this.mutate_settings(|s| s.color_adjustments.saturation = 0.0, cx);
+            },
+        ),
+        SettingRowId::ColorVibrance => color_adjustment_slider_row(
+            "color-vibrance",
+            first,
+            "Vibrance",
+            glyph::Sparkles,
+            settings.color_adjustments.vibrance,
+            SLIDER_COLOR_VIBRANCE,
+            format!("{:+.0}%", settings.color_adjustments.vibrance * 100.0).replace("+0%", "0%"),
+            settings.color_adjustments.vibrance.abs() > 0.001,
+            bt,
+            cx,
+            |this, val, cx| {
+                this.mutate_settings(|s| s.color_adjustments.vibrance = val, cx);
+            },
+            |this, cx| {
+                this.mutate_settings(|s| s.color_adjustments.vibrance = 0.0, cx);
+            },
+        ),
+        SettingRowId::ColorWarmth => color_adjustment_slider_row(
+            "color-warmth",
+            first,
+            "Warmth",
+            glyph::Flame,
+            settings.color_adjustments.warmth,
+            SLIDER_COLOR_WARMTH,
+            format!("{:+.0}%", settings.color_adjustments.warmth * 100.0).replace("+0%", "0%"),
+            settings.color_adjustments.warmth.abs() > 0.001,
+            bt,
+            cx,
+            |this, val, cx| {
+                this.mutate_settings(|s| s.color_adjustments.warmth = val, cx);
+            },
+            |this, cx| {
+                this.mutate_settings(|s| s.color_adjustments.warmth = 0.0, cx);
+            },
+        ),
+        SettingRowId::WindowMaterial => segmented_card_row(
+            "window-material",
+            first,
+            "Material",
+            "What the window's surfaces are made of.",
+            settings.window_material != defaults.window_material,
+            ["Liquid Glass", "Clear", "Solid"],
+            match settings.window_material {
+                WindowMaterial::LiquidGlass => 0,
+                WindowMaterial::Clear => 1,
+                WindowMaterial::Solid => 2,
+            },
+            bt,
+            cx.listener(|this, ix: &usize, _, cx| {
+                let mat = match *ix {
+                    0 => WindowMaterial::LiquidGlass,
+                    2 => WindowMaterial::Solid,
+                    _ => WindowMaterial::Clear,
+                };
+                this.mutate_settings(|s| s.window_material = mat, cx);
+            }),
+            Some(cx.listener(|this, _, _, cx| {
+                this.mutate_settings(
+                    |s| s.window_material = AppSettings::default().window_material,
+                    cx,
+                );
+                cx.stop_propagation();
+            })),
+        ),
         SettingRowId::OverarchingTheme => render_overarching_theme_selector(settings, bt, cx),
         SettingRowId::AppearanceMode => {
             render_appearance_mode_row(first, settings, defaults, bt, cx)
@@ -4585,44 +5011,33 @@ fn render_setting_row_by_id(
         SettingRowId::AgentCompactTranscript => {
             render_agent_compact_transcript_row(first, settings, defaults, bt, cx)
         }
-        SettingRowId::KanbanList => {
-            use term_core::kanban::KanbanViewMode;
-            let id = workspace.model.active_space_id;
-            let saved = settings.kanban_views.get(&id);
-            let list = saved.is_some_and(|v| v.view_mode == KanbanViewMode::List);
-            toggle_card_row(
-                "kanban-list", first, "Open in list view",
-                "For this space. Use the Kanban view menu to save grouping, sort and density.",
-                list, list, bt,
-                cx.listener(move |this, _, _, cx| {
-                    this.mutate_settings(|s| {
-                        s.kanban_views.entry(id).or_default().view_mode = if list {
-                            KanbanViewMode::Board
-                        } else {
-                            KanbanViewMode::List
-                        };
-                    }, cx);
-                    cx.stop_propagation();
-                }),
-                Some(cx.listener(move |this, _, _, cx| {
-                    this.mutate_settings(|s| {
-                        if let Some(v) = s.kanban_views.get_mut(&id) {
-                            v.view_mode = KanbanViewMode::Board;
-                        }
-                    }, cx);
-                    cx.stop_propagation();
-                })),
-            )
-        }
+        SettingRowId::FilesHiddenDefault => render_app_toggle(
+            "files-hidden-default",
+            first,
+            "Show hidden files by default",
+            "Always show dotfiles in File Explorer and Code Editor across all projects.",
+            settings.files_show_hidden_default,
+            defaults.files_show_hidden_default,
+            |s| &mut s.files_show_hidden_default,
+            bt,
+            cx,
+        ),
         SettingRowId::FilesHidden => {
-            let root = workspace.model.active_space().map(|s| s.root_dir.clone())
+            let root = workspace
+                .model
+                .active_space()
+                .map(|s| s.root_dir.clone())
                 .unwrap_or_else(|| workspace.model.focused_pane_cwd());
             let show = settings.show_hidden_roots.contains(&root);
             let reset_root = root.clone();
             toggle_card_row(
-                "files-hidden", first, "Show hidden files",
+                "files-hidden",
+                first,
+                "Show hidden files",
                 "Include dotfiles in Files and the editor for the active project.",
-                show, show, bt,
+                show,
+                show,
+                bt,
                 cx.listener(move |this, _, _, cx| {
                     this.set_hidden_files(&root, !show, cx);
                     cx.stop_propagation();
@@ -4633,42 +5048,272 @@ fn render_setting_row_by_id(
                 })),
             )
         }
-        SettingRowId::BookmarksBar => segmented_card_row(
-            "bookmarks-bar", first, "Bookmarks bar",
-            "Auto shows the bar when a bookmark is pinned.",
-            settings.browser_bookmarks_bar.is_some(), ["Auto", "Always", "Never"],
-            match settings.browser_bookmarks_bar {
-                None => 0,
-                Some(true) => 1,
-                Some(false) => 2,
-            }, bt,
-            cx.listener(|this, index: &usize, _, cx| {
-                this.mutate_settings(|s| s.browser_bookmarks_bar = match index {
-                    1 => Some(true),
-                    2 => Some(false),
-                    _ => None,
-                }, cx);
+        SettingRowId::EditorFontSize => slider_card_row(
+            "editor-font-size",
+            first,
+            "Editor Font Size",
+            "Monospace text size used in the Code Editor and previews.",
+            settings.editor_font_size,
+            SLIDER_EDITOR_FONT_SIZE,
+            format!("{:.1} px", settings.editor_font_size),
+            (settings.editor_font_size - defaults.editor_font_size).abs() > 0.05,
+            bt,
+            cx,
+            |this, val, cx| {
+                this.mutate_settings(|s| s.editor_font_size = val, cx);
+            },
+            |this, cx| {
+                this.mutate_settings(
+                    |s| s.editor_font_size = AppSettings::default().editor_font_size,
+                    cx,
+                );
+            },
+        ),
+        SettingRowId::EditorTabSize => segmented_card_row(
+            "editor-tab-size",
+            first,
+            "Tab Size",
+            "Number of spaces per indentation level in Code Editor.",
+            settings.editor_tab_size != defaults.editor_tab_size,
+            ["2", "4", "8"],
+            match settings.editor_tab_size {
+                2 => 0,
+                8 => 2,
+                _ => 1,
+            },
+            bt,
+            cx.listener(|this, ix: &usize, _, cx| {
+                let sz = match *ix {
+                    0 => 2,
+                    2 => 8,
+                    _ => 4,
+                };
+                this.mutate_settings(|s| s.editor_tab_size = sz, cx);
             }),
             Some(cx.listener(|this, _, _, cx| {
-                this.mutate_settings(|s| s.browser_bookmarks_bar = None, cx);
+                this.mutate_settings(
+                    |s| s.editor_tab_size = AppSettings::default().editor_tab_size,
+                    cx,
+                );
                 cx.stop_propagation();
             })),
         ),
+        SettingRowId::EditorInsertSpaces => render_app_toggle(
+            "editor-insert-spaces",
+            first,
+            "Insert Spaces for Tab",
+            "Insert spaces instead of literal tab characters when indenting.",
+            settings.editor_insert_spaces,
+            defaults.editor_insert_spaces,
+            |s| &mut s.editor_insert_spaces,
+            bt,
+            cx,
+        ),
+        SettingRowId::EditorWordWrap => render_app_toggle(
+            "editor-word-wrap",
+            first,
+            "Word Wrap",
+            "Soft-wrap long lines inside the Code Editor viewport.",
+            settings.editor_word_wrap,
+            defaults.editor_word_wrap,
+            |s| &mut s.editor_word_wrap,
+            bt,
+            cx,
+        ),
+        SettingRowId::EditorLineNumbers => render_app_toggle(
+            "editor-line-numbers",
+            first,
+            "Show Line Numbers",
+            "Display line number gutter alongside editable code buffers.",
+            settings.editor_line_numbers,
+            defaults.editor_line_numbers,
+            |s| &mut s.editor_line_numbers,
+            bt,
+            cx,
+        ),
+        SettingRowId::EditorTrimTrailingWhitespace => render_app_toggle(
+            "editor-trim-ws",
+            first,
+            "Trim Trailing Whitespace on Save",
+            "Strip trailing spaces and tabs from every line when saving a file.",
+            settings.editor_trim_trailing_whitespace,
+            defaults.editor_trim_trailing_whitespace,
+            |s| &mut s.editor_trim_trailing_whitespace,
+            bt,
+            cx,
+        ),
+        SettingRowId::EditorInsertFinalNewline => render_app_toggle(
+            "editor-final-newline",
+            first,
+            "Insert Final Newline on Save",
+            "Ensure non-empty files end with a newline when saved.",
+            settings.editor_insert_final_newline,
+            defaults.editor_insert_final_newline,
+            |s| &mut s.editor_insert_final_newline,
+            bt,
+            cx,
+        ),
+        SettingRowId::EditorAutoHideTree => render_app_toggle(
+            "editor-auto-hide-tree",
+            first,
+            "Auto-Hide Embedded File Tree",
+            "Hide Code Editor's built-in tree when standalone File Explorer is open.",
+            settings.editor_auto_hide_tree,
+            defaults.editor_auto_hide_tree,
+            |s| &mut s.editor_auto_hide_tree,
+            bt,
+            cx,
+        ),
+        SettingRowId::SearchCaseSensitive => render_app_toggle(
+            "search-case-sensitive",
+            first,
+            "Case-Sensitive Search by Default",
+            "Match exact letter casing in new Project Search queries.",
+            settings.search_case_sensitive_default,
+            defaults.search_case_sensitive_default,
+            |s| &mut s.search_case_sensitive_default,
+            bt,
+            cx,
+        ),
+        SettingRowId::SearchRespectGitignore => render_app_toggle(
+            "search-respect-gitignore",
+            first,
+            "Respect .gitignore in Search",
+            "Skip files ignored by .gitignore during ripgrep Project Search.",
+            settings.search_respect_gitignore,
+            defaults.search_respect_gitignore,
+            |s| &mut s.search_respect_gitignore,
+            bt,
+            cx,
+        ),
+        SettingRowId::GitAutoRefresh => render_app_toggle(
+            "git-auto-refresh",
+            first,
+            "Auto-Refresh Git Status",
+            "Automatically refresh changed files and branch stats when returning to the app.",
+            settings.git_auto_refresh,
+            defaults.git_auto_refresh,
+            |s| &mut s.git_auto_refresh,
+            bt,
+            cx,
+        ),
+        SettingRowId::GitConfirmDestructive => render_app_toggle(
+            "git-confirm-destructive",
+            first,
+            "Confirm Destructive Git Actions",
+            "Prompt before discarding uncommitted edits or force-removing worktrees.",
+            settings.git_confirm_destructive,
+            defaults.git_confirm_destructive,
+            |s| &mut s.git_confirm_destructive,
+            bt,
+            cx,
+        ),
+        SettingRowId::DiffDefaultSplit => segmented_card_row(
+            "diff-default-split",
+            first,
+            "Default Diff Layout",
+            "Choose whether new Git Diff views open in Unified or Side-by-Side mode.",
+            settings.diff_default_split != defaults.diff_default_split,
+            ["Unified", "Side-by-Side"],
+            usize::from(settings.diff_default_split),
+            bt,
+            cx.listener(|this, ix: &usize, _, cx| {
+                this.mutate_settings(|s| s.diff_default_split = *ix == 1, cx);
+            }),
+            Some(cx.listener(|this, _, _, cx| {
+                this.mutate_settings(
+                    |s| s.diff_default_split = AppSettings::default().diff_default_split,
+                    cx,
+                );
+                cx.stop_propagation();
+            })),
+        ),
+        SettingRowId::DiffWordLevel => render_app_toggle(
+            "diff-word-level",
+            first,
+            "Word-Level Inline Diffs",
+            "Highlight exact changed tokens inside modified lines.",
+            settings.diff_word_level,
+            defaults.diff_word_level,
+            |s| &mut s.diff_word_level,
+            bt,
+            cx,
+        ),
+        SettingRowId::DiffIgnoreWhitespace => render_app_toggle(
+            "diff-ignore-whitespace",
+            first,
+            "Ignore Whitespace in Diffs",
+            "Hide indentation-only changes when reviewing diffs.",
+            settings.diff_ignore_whitespace,
+            defaults.diff_ignore_whitespace,
+            |s| &mut s.diff_ignore_whitespace,
+            bt,
+            cx,
+        ),
+        SettingRowId::DiffContextLines => segmented_card_row(
+            "diff-context-lines",
+            first,
+            "Diff Context Lines",
+            "Number of unchanged surrounding lines shown around each diff hunk.",
+            settings.diff_context_lines != defaults.diff_context_lines,
+            ["3", "5", "10"],
+            match settings.diff_context_lines {
+                5 => 1,
+                10 => 2,
+                _ => 0,
+            },
+            bt,
+            cx.listener(|this, ix: &usize, _, cx| {
+                let lines = match *ix {
+                    1 => 5,
+                    2 => 10,
+                    _ => 3,
+                };
+                this.mutate_settings(|s| s.diff_context_lines = lines, cx);
+            }),
+            Some(cx.listener(|this, _, _, cx| {
+                this.mutate_settings(
+                    |s| s.diff_context_lines = AppSettings::default().diff_context_lines,
+                    cx,
+                );
+                cx.stop_propagation();
+            })),
+        ),
+        SettingRowId::RestoreSessionOnLaunch => render_app_toggle(
+            "restore-session-on-launch",
+            first,
+            "Restore Workspaces on Launch",
+            "Reopen your previous workspaces, tabs, and split panes when starting TermEmu.",
+            settings.restore_session_on_launch,
+            defaults.restore_session_on_launch,
+            |s| &mut s.restore_session_on_launch,
+            bt,
+            cx,
+        ),
         SettingRowId::DiffRail => segmented_card_row(
-            "diff-rail", first, "File rail",
+            "diff-rail",
+            first,
+            "File rail",
             "Choose how new wide diffs open. Narrow diffs start with the rail hidden.",
-            settings.diff_file_rail.is_some(), ["Auto", "Show", "Hide"],
+            settings.diff_file_rail.is_some(),
+            ["Auto", "Show", "Hide"],
             match settings.diff_file_rail {
                 None => 0,
                 Some(true) => 1,
                 Some(false) => 2,
-            }, bt,
+            },
+            bt,
             cx.listener(|this, index: &usize, _, cx| {
-                this.mutate_settings(|s| s.diff_file_rail = match index {
-                    1 => Some(true),
-                    2 => Some(false),
-                    _ => None,
-                }, cx);
+                this.mutate_settings(
+                    |s| {
+                        s.diff_file_rail = match index {
+                            1 => Some(true),
+                            2 => Some(false),
+                            _ => None,
+                        }
+                    },
+                    cx,
+                );
             }),
             Some(cx.listener(|this, _, _, cx| {
                 this.mutate_settings(|s| s.diff_file_rail = None, cx);
@@ -4676,39 +5321,27 @@ fn render_setting_row_by_id(
             })),
         ),
         SettingRowId::CollapseUntracked => render_app_toggle(
-            "scm-collapse-untracked", first, "Collapse untracked files",
+            "scm-collapse-untracked",
+            first,
+            "Collapse untracked files",
             "Collapse untracked files unless this repository has a saved choice.",
-            settings.scm_collapse_untracked, defaults.scm_collapse_untracked, |s| &mut s.scm_collapse_untracked, bt, cx,
-        ),
-        SettingRowId::NotesWide => render_app_toggle(
-            "notes-wide", first, "Wide reading area",
-            "Give notes more room for tables and long lines.",
-            settings.notes_wide, defaults.notes_wide, |s| &mut s.notes_wide, bt, cx,
-        ),
-        SettingRowId::ManualPreview => render_app_toggle(
-            "design-manual-preview", first, "Manual preview",
-            "Refresh the design preview only when requested. Saving stays automatic.",
-            settings.design_manual_preview, defaults.design_manual_preview, |s| &mut s.design_manual_preview, bt, cx,
-        ),
-        SettingRowId::LockTool => render_app_toggle(
-            "whiteboard-tool-lock", first, "Start with tool lock",
-            "Keep the active drawing tool selected after placing a shape on a new board.",
-            settings.whiteboard_tool_lock, defaults.whiteboard_tool_lock, |s| &mut s.whiteboard_tool_lock, bt, cx,
+            settings.scm_collapse_untracked,
+            defaults.scm_collapse_untracked,
+            |s| &mut s.scm_collapse_untracked,
+            bt,
+            cx,
         ),
         SettingRowId::ConfirmPaste => render_app_toggle(
-            "confirm-multiline-paste", first, "Ask before multiline paste",
+            "confirm-multiline-paste",
+            first,
+            "Ask before multiline paste",
             "Review multiline text before pasting when the shell lacks bracketed paste.",
-            settings.confirm_multiline_paste, defaults.confirm_multiline_paste, |s| &mut s.confirm_multiline_paste, bt, cx,
+            settings.confirm_multiline_paste,
+            defaults.confirm_multiline_paste,
+            |s| &mut s.confirm_multiline_paste,
+            bt,
+            cx,
         ),
-        SettingRowId::InboxStartUnread => {
-            render_inbox_start_unread_row(first, settings, defaults, bt, cx)
-        }
-        SettingRowId::AutomationNotifyOnLaunch => {
-            render_automation_notify_row(first, settings, defaults, bt, cx)
-        }
-        SettingRowId::NavigationRailIcons => {
-            render_navigation_rail_search_row(first, settings, bt, cx)
-        }
         SettingRowId::FontFamily => render_font_family_row(first, settings, defaults, bt, cx),
         SettingRowId::FontSize => render_font_size_row(first, settings, defaults, bt, cx),
         SettingRowId::LineHeight => render_line_height_row(first, settings, defaults, bt, cx),
@@ -5571,18 +6204,31 @@ fn render_m3_seed_row(
 fn render_agent_default_backend_row(
     first: bool,
     settings: &AppSettings,
-    _defaults: &AppSettings,
+    defaults: &AppSettings,
     bt: &BezelTheme,
     cx: &mut Context<WorkspaceView>,
 ) -> AnyElement {
     let hover_bg = bt.surface_raised_hover;
     let current = settings.agent_config.default_backend;
+    let detected = detect_available_backends_with_config(&settings.agent_config);
 
     let cards: Vec<AnyElement> = AgentBackend::ENABLED
         .iter()
         .copied()
         .map(|backend| {
             let active = current == backend;
+            let info = detected.iter().find(|d| d.backend == backend);
+            let installed = info.is_some_and(|d| d.is_installed());
+            let acp_ready = info.is_some_and(|d| d.acp_available);
+            let badge = if active {
+                "default"
+            } else if installed && acp_ready {
+                "CLI · ACP"
+            } else if installed {
+                "CLI"
+            } else {
+                "not found"
+            };
             div()
                 .id(SharedString::from(format!(
                     "studio-agent-backend-{}",
@@ -5611,22 +6257,41 @@ fn render_agent_default_backend_row(
                 }))
                 .child(
                     div()
-                        .text_size(px(12.5))
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .min_w_0()
+                        .child(status_dot(if installed {
+                            bt.success
                         } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active { bt.text } else { bt.text_muted })
-                        .truncate()
-                        .child(backend.display_name()),
+                            bt.text_faint.opacity(0.35)
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(if active {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if active { bt.text } else { bt.text_muted })
+                                .truncate()
+                                .child(backend.display_name()),
+                        ),
                 )
                 .child(
                     div()
+                        .flex_none()
                         .font_family(bt.font_mono.clone())
                         .text_size(px(10.5))
-                        .text_color(if active { bt.accent } else { bt.text_faint })
-                        .child("built-in"),
+                        .text_color(if active {
+                            bt.accent
+                        } else if installed {
+                            bt.text_muted
+                        } else {
+                            bt.text_faint
+                        })
+                        .child(badge),
                 )
                 .into_any_element()
         })
@@ -5635,12 +6300,21 @@ fn render_agent_default_backend_row(
     tern_stacked_row(
         "agent-default-backend",
         first,
-        "Agent runtime",
-        "Built-in Emu coding agent launched for Agent panes, Kanban tasks, and Automations.",
-        false,
-        None::<fn(&gpui::ClickEvent, &mut Window, &mut App)>,
+        "Default coding agent",
+        "Coding agent launched for new agent tabs and split panes (OMP by default; Emu and other CLIs selectable per pane).",
+        current != defaults.agent_config.default_backend,
+        Some(cx.listener(|this, _, _, cx| {
+            this.mutate_settings(
+                |s| {
+                    s.agent_config.default_backend =
+                        AppSettings::default().agent_config.default_backend
+                },
+                cx,
+            );
+            cx.stop_propagation();
+        })),
         None,
-        tern_grid(1, cards),
+        tern_grid(2, cards),
         bt,
     )
 }
@@ -5659,7 +6333,7 @@ fn render_agent_protocol_mode_row(
     };
     let control = tern_segmented(
         "agent-protocol-mode",
-        ["Auto", "RPC / ACP", "JSON"],
+        ["Auto", "ACP", "CLI"],
         selected_idx,
         cx.listener(|this, ix: &usize, _, cx| {
             let mode = match *ix {
@@ -5675,7 +6349,7 @@ fn render_agent_protocol_mode_row(
         "agent-protocol-mode",
         first,
         "Protocol mode",
-        "Structured event transport used for tool runs, steering queues, and live updates.",
+        "Default transport for agent panes: Auto (best native), ACP (JSON-RPC 2.0 stdio), or CLI (headless JSON).",
         settings.agent_config.protocol_mode != defaults.agent_config.protocol_mode,
         Some(cx.listener(|this, _, _, cx| {
             this.mutate_settings(
@@ -8678,15 +9352,10 @@ fn active_override_row(
     cx: &mut Context<WorkspaceView>,
 ) -> Option<AnyElement> {
     let (path, title, value) = match (category, workspace.active_app_surface()?) {
-        (SettingsCategory::SourceControl, PaneSurface::SourceControl(view)) => {
+        (SettingsCategory::Git, PaneSurface::SourceControl(view)) => {
             let root = &view.read(cx).repo_root;
             let collapsed = *settings.scm_untracked_by_root.get(root)?;
             (root.clone(), "This repository", if collapsed { "Collapsed" } else { "Expanded" })
-        }
-        (SettingsCategory::Whiteboard, PaneSurface::Whiteboard(view)) => {
-            let path = view.read(cx).board_path()?;
-            let locked = *settings.whiteboard_lock_by_path.get(path)?;
-            (path.to_owned(), "This board", if locked { "Locked" } else { "Unlocked" })
         }
         _ => return None,
     };
@@ -8697,11 +9366,7 @@ fn active_override_row(
             .id("app-inherit-default")
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.mutate_settings(|s| {
-                    if category == SettingsCategory::Whiteboard {
-                        s.whiteboard_lock_by_path.remove(&path);
-                    } else {
-                        s.scm_untracked_by_root.remove(&path);
-                    }
+                    s.scm_untracked_by_root.remove(&path);
                 }, cx);
             })))
         .into_any_element())
@@ -8727,63 +9392,6 @@ fn render_app_toggle(
         }),
         Some(cx.listener(move |this, _, _, cx| {
             this.mutate_settings(|s| *field(s) = default, cx);
-            cx.stop_propagation();
-        })),
-    )
-}
-
-fn render_inbox_start_unread_row(
-    first: bool,
-    settings: &AppSettings,
-    defaults: &AppSettings,
-    bt: &BezelTheme,
-    cx: &mut Context<WorkspaceView>,
-) -> AnyElement {
-    let default = defaults.inbox_start_unread;
-    toggle_card_row(
-        "inbox-start-unread",
-        first,
-        "Start on Unread",
-        "Open new Inbox views on Unread instead of All.",
-        settings.inbox_start_unread,
-        settings.inbox_start_unread != default,
-        bt,
-        cx.listener(|this, _, _, cx| {
-            this.mutate_settings(|s| s.inbox_start_unread = !s.inbox_start_unread, cx);
-            cx.stop_propagation();
-        }),
-        Some(cx.listener(move |this, _, _, cx| {
-            this.mutate_settings(|s| s.inbox_start_unread = default, cx);
-            cx.stop_propagation();
-        })),
-    )
-}
-
-fn render_automation_notify_row(
-    first: bool,
-    settings: &AppSettings,
-    defaults: &AppSettings,
-    bt: &BezelTheme,
-    cx: &mut Context<WorkspaceView>,
-) -> AnyElement {
-    let default = defaults.automation_notify_on_launch;
-    toggle_card_row(
-        "automation-notify-on-launch",
-        first,
-        "Notify on successful launches",
-        "Show a notification when an automation starts. Launch failures are always shown.",
-        settings.automation_notify_on_launch,
-        settings.automation_notify_on_launch != default,
-        bt,
-        cx.listener(|this, _, _, cx| {
-            this.mutate_settings(
-                |s| s.automation_notify_on_launch = !s.automation_notify_on_launch,
-                cx,
-            );
-            cx.stop_propagation();
-        }),
-        Some(cx.listener(move |this, _, _, cx| {
-            this.mutate_settings(|s| s.automation_notify_on_launch = default, cx);
             cx.stop_propagation();
         })),
     )
@@ -10363,6 +10971,169 @@ fn row_label(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+fn color_adjustment_slider_row(
+    id: &'static str,
+    first: bool,
+    title: &'static str,
+    icon_bytes: &'static [u8],
+    value: f32,
+    spec: SliderSpec,
+    formatted: String,
+    modified: bool,
+    bt: &BezelTheme,
+    cx: &mut Context<WorkspaceView>,
+    on_change: impl Fn(&mut WorkspaceView, f32, &mut Context<WorkspaceView>) + Copy + 'static,
+    on_reset: impl Fn(&mut WorkspaceView, &mut Context<WorkspaceView>) + Copy + 'static,
+) -> AnyElement {
+    let fraction = spec.fraction_for(value);
+    let slider_id: ElementId = SharedString::from(format!("settings-color-slider-{id}")).into();
+    let drag_id = slider_id.clone();
+    let move_id = slider_id.clone();
+
+    let track_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
+    let prepaint_bounds = track_bounds.clone();
+    let click_bounds = track_bounds;
+
+    bt.card_row(first)
+        .flex_col()
+        .items_stretch()
+        .gap(px(8.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(bt.text)
+                                .child(title),
+                        )
+                        .when(modified, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("color-reset-{id}")))
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded(px(99.0))
+                                    .bg(bt.accent)
+                                    .cursor_pointer()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::text("Click to reset to default", window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        on_reset(this, cx);
+                                        cx.stop_propagation();
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .font_family(bt.font_mono.clone())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if modified { bt.text } else { bt.text_muted })
+                        .child(formatted),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    bicons::icon(icon_bytes)
+                        .size(px(13.0))
+                        .flex_none()
+                        .text_color(bt.text_faint),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            bt.slider(fraction)
+                                .id(slider_id)
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| prepaint_bounds.set(bounds),
+                                        |_, _, _, _| {},
+                                    )
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                        let b = click_bounds.get();
+                                        if b.size.width > px(0.0) {
+                                            let frac =
+                                                ((event.position.x - b.left()) / b.size.width)
+                                                    .clamp(0.0, 1.0);
+                                            let next = spec.value_for_fraction(frac);
+                                            on_change(this, next, cx);
+                                        }
+                                    }),
+                                )
+                                .on_drag(SliderDrag(drag_id), |_, _, _, cx| {
+                                    cx.new(|_| gpui::Empty)
+                                })
+                                .on_drag_move(cx.listener(
+                                    move |this, event: &DragMoveEvent<SliderDrag>, _, cx| {
+                                        let Some(frac) =
+                                            slider_fraction(event, move_id.clone(), cx)
+                                        else {
+                                            return;
+                                        };
+                                        let next = spec.value_for_fraction(frac);
+                                        on_change(this, next, cx);
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(2.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .children((0..9).map(|i| {
+                                    div()
+                                        .w(px(if i == 4 { 3.0 } else { 2.0 }))
+                                        .h(px(if i == 4 { 3.0 } else { 2.0 }))
+                                        .rounded(px(99.0))
+                                        .bg(if i == 4 {
+                                            bt.text_muted.opacity(0.6)
+                                        } else {
+                                            bt.text_faint.opacity(0.38)
+                                        })
+                                })),
+                        ),
+                )
+                .child(
+                    bicons::icon(icon_bytes)
+                        .size(px(14.5))
+                        .flex_none()
+                        .text_color(bt.text_muted),
+                ),
+        )
+        .into_any_element()
+}
+
 fn slider_card_row(
     id: &'static str,
     first: bool,
@@ -10644,40 +11415,15 @@ impl RenderOnce for ExpandableSkillList {
 // Pure Domain Helpers (Tested Headlessly)
 // =============================================================================
 
-fn extension_glyph(name: &str) -> &'static [u8] {
-    match name {
-        "sparkles" => glyph::Sparkles,
-        "globe" => glyph::Globe,
-        "git-commit" => glyph::GitCommitHorizontal,
-        "inbox" => glyph::Inbox,
-        "zap" => glyph::Zap,
-        "folder" => glyph::Folder,
-        "git-branch" => glyph::FileDiff,
-        "git-worktree" => glyph::GitBranch,
-        "kanban" => glyph::SquareKanban,
-        "design" | "layout-grid" => glyph::LayoutGrid,
-        "whiteboard" | "pencil" | "pen-tool" => glyph::Pencil,
-        "send" | "api-client" | "http" => glyph::Send,
-        "database" | "db-client" | "sql" => glyph::Database,
-        "markdown" | "book-open" => glyph::BookOpen,
-        "terminal" => glyph::Terminal,
-        "code" => glyph::Code,
-        "search" => glyph::Search,
-        "bot" => glyph::Bot,
-        "server" => glyph::Server,
-        _ => glyph::Puzzle,
-    }
-}
-
 fn row_category(row_id: SettingRowId) -> SettingsCategory {
     SETTING_SEARCH_INDEX
         .iter()
         .find(|entry| entry.id == row_id)
         .map(|entry| entry.category)
-        .unwrap_or(SettingsCategory::ThemesAndGlass)
+        .unwrap_or(SettingsCategory::Appearance)
 }
 
-/// Resolves a keydown event into a target [`SettingsCategory`] (`⌘1..8` or `↑`/`↓`).
+/// Resolves a keydown event into a target [`SettingsCategory`] (`⌘1..9` or `↑`/`↓`).
 pub fn category_for_key_event(
     key: &str,
     platform: bool,
@@ -10697,6 +11443,7 @@ pub fn category_for_key_event(
             "6" => Some(5),
             "7" => Some(6),
             "8" => Some(7),
+            "9" => Some(8),
             _ => None,
         }?;
         return SettingsCategory::SHORTCUT_CATEGORIES.get(idx).copied();
@@ -10795,29 +11542,6 @@ pub fn matching_theme_packs(query: &str) -> Vec<&'static ColorThemePack> {
         .collect()
 }
 
-fn matching_extensions<'a>(
-    iter: impl Iterator<Item = &'a ExtensionManifest>,
-    query: &str,
-) -> Vec<&'a ExtensionManifest> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    iter.filter(|ext| {
-        matches_query_tokens(
-            trimmed,
-            &format!(
-                "extension plugin {} {} {} {}",
-                ext.id,
-                ext.name,
-                ext.description,
-                ext.category.label()
-            ),
-        )
-    })
-    .collect()
-}
-
 /// Returns MCP server entries matching `query` across name, source, transport, and scope.
 pub fn matching_mcp_servers<'a>(
     servers: &'a [McpServerEntry],
@@ -10873,26 +11597,8 @@ pub fn matching_skills<'a>(skills: &'a [SkillEntry], query: &str) -> Vec<&'a Ski
         .collect()
 }
 
-const WHITEBOARD_KEYBINDING_DOC: KeybindingDoc = KeybindingDoc {
-    group: "Panes & Splits",
-    label: "Open Whiteboard",
-    shortcut: "⌘⇧X",
-};
-
 fn all_keybinding_docs() -> Vec<&'static KeybindingDoc> {
-    let mut docs = Vec::with_capacity(KEYBINDING_DOCS.len() + 1);
-    let mut inserted = false;
-    for doc in KEYBINDING_DOCS {
-        docs.push(doc);
-        if doc.label == "Open Design Studio" {
-            docs.push(&WHITEBOARD_KEYBINDING_DOC);
-            inserted = true;
-        }
-    }
-    if !inserted {
-        docs.push(&WHITEBOARD_KEYBINDING_DOC);
-    }
-    docs
+    KEYBINDING_DOCS.iter().collect()
 }
 
 /// Returns keyboard shortcut docs matching `query` by action label, group, or keycap string.
@@ -11171,56 +11877,48 @@ mod tests {
     #[test]
     fn keyboard_navigation_handles_cmd_digits_and_wrapping_arrows() {
         assert_eq!(
-            category_for_key_event("1", true, false, false, false, SettingsCategory::Shortcuts, false),
-            Some(SettingsCategory::ThemesAndGlass)
+            category_for_key_event("1", true, false, false, false, SettingsCategory::Keyboard, false),
+            Some(SettingsCategory::General)
         );
         assert_eq!(
-            category_for_key_event("2", true, false, false, false, SettingsCategory::ThemesAndGlass, false),
+            category_for_key_event("2", true, false, false, false, SettingsCategory::General, false),
             Some(SettingsCategory::Agents)
         );
         assert_eq!(
-            category_for_key_event("7", true, false, false, false, SettingsCategory::ThemesAndGlass, false),
-            Some(SettingsCategory::ShellAndBehavior)
+            category_for_key_event("3", true, false, false, false, SettingsCategory::General, false),
+            Some(SettingsCategory::Appearance)
         );
         assert_eq!(
-            category_for_key_event("8", true, false, false, false, SettingsCategory::ThemesAndGlass, false),
-            Some(SettingsCategory::Shortcuts)
+            category_for_key_event("7", true, false, false, false, SettingsCategory::Appearance, false),
+            Some(SettingsCategory::Keyboard)
         );
         assert_eq!(
-            category_for_key_event("9", true, false, false, false, SettingsCategory::ThemesAndGlass, false),
+            category_for_key_event("9", true, false, false, false, SettingsCategory::Appearance, false),
+            Some(SettingsCategory::Sessions)
+        );
+        assert_eq!(
+            category_for_key_event("0", true, false, false, false, SettingsCategory::Appearance, false),
             None
         );
         assert_eq!(
-            category_for_key_event("up", false, false, false, false, SettingsCategory::ThemesAndGlass, true),
-            Some(SettingsCategory::ShellAndBehavior)
-        );
-        assert_eq!(
-            category_for_key_event("down", false, false, false, false, SettingsCategory::Shortcuts, true),
-            Some(SettingsCategory::Agents)
+            category_for_key_event("up", false, false, false, false, SettingsCategory::General, true),
+            Some(SettingsCategory::Diagnostics)
         );
         assert_eq!(
             category_for_key_event("down", false, false, false, false, SettingsCategory::Agents, true),
-            Some(SettingsCategory::Emu(PiSettingsCategory::Appearance))
+            Some(SettingsCategory::Appearance)
         );
         assert_eq!(
-            category_for_key_event("down", false, false, false, false, SettingsCategory::Emu(PiSettingsCategory::InstalledPlugins), true),
-            Some(SettingsCategory::Automations)
+            category_for_key_event("down", false, false, false, false, SettingsCategory::FilesAndEditor, true),
+            Some(SettingsCategory::Terminal)
         );
         assert_eq!(
-            category_for_key_event("down", false, false, false, false, SettingsCategory::Automations, true),
-            Some(SettingsCategory::Inbox)
-        );
-        assert_eq!(
-            category_for_key_event("down", false, false, false, false, SettingsCategory::Inbox, true),
-            Some(SettingsCategory::Kanban)
-        );
-        assert_eq!(
-            category_for_key_event("down", false, false, false, false, SettingsCategory::ShellAndBehavior, true),
-            Some(SettingsCategory::ThemesAndGlass)
+            category_for_key_event("down", false, false, false, false, SettingsCategory::Diagnostics, true),
+            Some(SettingsCategory::General)
         );
         // Arrows ignored when text field active or search active
         assert_eq!(
-            category_for_key_event("down", false, false, false, false, SettingsCategory::ThemesAndGlass, false),
+            category_for_key_event("down", false, false, false, false, SettingsCategory::Appearance, false),
             None
         );
     }
@@ -11268,17 +11966,7 @@ mod tests {
 
         let diff_rows = matching_setting_rows("diff");
         assert!(diff_rows.contains(&SettingRowId::AgentInlineToolDiffs));
-        assert!(diff_rows.contains(&SettingRowId::NavigationRailIcons));
-
-        for rail_query in [
-            "rail", "slack", "hide", "inbox", "kanban", "files", "git", "source control", "worktrees",
-        ] {
-            let matches = matching_setting_rows(rail_query);
-            assert!(
-                matches.contains(&SettingRowId::NavigationRailIcons),
-                "expected query {rail_query:?} to match NavigationRailIcons"
-            );
-        }
+        assert!(diff_rows.contains(&SettingRowId::DiffRail));
 
         let plan_rows = matching_setting_rows("plan");
         assert!(plan_rows.contains(&SettingRowId::AgentPermissionMode));
@@ -11409,32 +12097,19 @@ mod tests {
     }
 
     #[test]
-    fn automation_launch_notifications_are_searchable_under_apps() {
+    fn tool_rows_are_discoverable_by_behavior() {
         let mut entries = SettingsCategory::sidebar_entries();
-        assert!(entries.any(|entry| matches!(entry, SettingsSidebarEntry::Heading("Apps"))));
-        assert!(matches!(
-            entries.next(),
-            Some(SettingsSidebarEntry::Category(SettingsCategory::Automations))
-        ));
-        let row = SettingRowId::AutomationNotifyOnLaunch;
-        assert_eq!(row_category(row), SettingsCategory::Automations);
-        for query in ["automation notifications", "notify on successful launches"] {
-            assert_eq!(matching_setting_rows(query), vec![row]);
-        }
-    }
-
-    #[test]
-    fn app_rows_are_discoverable_by_behavior() {
+        assert!(entries.any(|entry| matches!(entry, SettingsSidebarEntry::Heading("App"))));
+        let mut sys_entries = SettingsCategory::sidebar_entries();
+        assert!(sys_entries.any(|entry| matches!(entry, SettingsSidebarEntry::Heading("System"))));
         for (query, row, category) in [
-            ("open in list view", SettingRowId::KanbanList, SettingsCategory::Kanban),
-            ("show hidden files", SettingRowId::FilesHidden, SettingsCategory::Files),
-            ("diff rail", SettingRowId::DiffRail, SettingsCategory::Diff),
-            ("bookmarks bar", SettingRowId::BookmarksBar, SettingsCategory::Browser),
-            ("collapse untracked files", SettingRowId::CollapseUntracked, SettingsCategory::SourceControl),
-            ("wide reading area", SettingRowId::NotesWide, SettingsCategory::Notes),
-            ("manual preview", SettingRowId::ManualPreview, SettingsCategory::DesignStudio),
-            ("start with tool lock", SettingRowId::LockTool, SettingsCategory::Whiteboard),
-            ("ask before multiline paste", SettingRowId::ConfirmPaste, SettingsCategory::TerminalAndInput),
+            ("show hidden files", SettingRowId::FilesHidden, SettingsCategory::FilesAndEditor),
+            ("diff rail", SettingRowId::DiffRail, SettingsCategory::Git),
+            ("collapse untracked files", SettingRowId::CollapseUntracked, SettingsCategory::Git),
+            ("ask before multiline paste", SettingRowId::ConfirmPaste, SettingsCategory::Terminal),
+            ("brightness", SettingRowId::ColorBrightness, SettingsCategory::Appearance),
+            ("liquid glass", SettingRowId::WindowMaterial, SettingsCategory::Appearance),
+            ("tab size", SettingRowId::EditorTabSize, SettingsCategory::FilesAndEditor),
         ] {
             assert_eq!(row_category(row), category);
             assert!(matching_setting_rows(query).contains(&row));
@@ -11442,28 +12117,13 @@ mod tests {
     }
 
     #[test]
-    fn inbox_start_unread_is_searchable_under_apps() {
-        let mut entries = SettingsCategory::sidebar_entries();
-        assert!(entries.any(|entry| matches!(entry, SettingsSidebarEntry::Heading("Apps"))));
-        assert!(entries
-            .take_while(|entry| !matches!(entry, SettingsSidebarEntry::Heading(_)))
-            .any(|entry| matches!(entry, SettingsSidebarEntry::Category(SettingsCategory::Inbox))));
-        let row = SettingRowId::InboxStartUnread;
-        assert_eq!(row_category(row), SettingsCategory::Inbox);
-        for query in ["inbox unread", "start on unread", "inbox default filter"] {
-            assert_eq!(matching_setting_rows(query), vec![row]);
-        }
-    }
-
-    #[test]
-    fn sidebar_lists_every_shortcut_and_emu_category_once() {
+    fn sidebar_lists_every_top_level_category_once_without_emu_group() {
+        assert!(!SettingsCategory::sidebar_entries().any(|e| matches!(e, SettingsSidebarEntry::Heading("Emu"))));
         let grouped: Vec<_> = SettingsCategory::sidebar_categories().collect();
-        let expected = SettingsCategory::SHORTCUT_CATEGORIES.iter().copied().chain(
-            PiSettingsCategory::ALL.iter().copied().map(SettingsCategory::Emu),
-        );
-        for category in expected {
+        for category in SettingsCategory::SHORTCUT_CATEGORIES.iter().copied() {
             assert_eq!(grouped.iter().filter(|&&c| c == category).count(), 1, "{category:?}");
         }
+        assert_eq!(grouped.iter().filter(|&&c| c == SettingsCategory::Diagnostics).count(), 1);
     }
 
     #[test]

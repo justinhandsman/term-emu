@@ -49,8 +49,9 @@ use term_core::{
     AgentMotionMode, AgentPermissionPrompt, AgentProtocolMode, AgentRunStatus, AgentRunner,
     AgentStatusLinePreset, AgentSubagentSummary, AgentSurfaceConfig, AgentThinkingStyle,
     AgentToolDisplayMode, AgentTranscriptState, AgentWorkerKind, AgentWorkerStep,
-    BrowserControlBridge, CheckpointDiffSummary,
-    DetectedAgent, DiffLine, DiffLineKind, DiscoveredAgentConfig, PaneId, PiAvailableModel,
+    CheckpointDiffSummary,
+    DetectedAgent, DiffLine, DiffLineKind, DiscoveredAgentConfig, EffectiveAgentTransport, PaneId,
+    PiAvailableModel,
     PiCompactionStatus, PiDoubleEscapeAction, PiExtensionUiMethod, PiExtensionUiRequest,
     PiQueueKind, PiQueueMode, PiQueuedMessage, PiQuietStartup, PiResourceDiscovery, PiRetryStatus,
     PiSettings, PiSettingsCategory, PiThinkingLevel, PlanStep, PlanStepStatus,
@@ -68,7 +69,8 @@ use term_core::{
     now_unix_ms,
     pair_split_diff_rows, parse_bang_bash_command, pi_provider_display_name,
     prepare_image_attachment_from_path,
-    resolve_agent_binary_with_config, restore_turn_checkpoint, save_pasted_screenshot_bytes,
+    resolve_agent_binary_with_config, resolve_effective_transport, restore_turn_checkpoint,
+    save_pasted_screenshot_bytes,
     summarize_pi_providers, summarize_since_checkpoint, toggle_pin_session, tokenize_code_line,
     upsert_session_history,
 };
@@ -161,8 +163,8 @@ fn merge_image_attachments(
 const MAX_ARTIFACT_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 
 const SLASH_COMMANDS: &[(&str, &str, bool)] = &[
-    ("/customize", "Open live Customize Emu Surface drawer", true),
-    ("/settings", "Open Emu Agent settings", true),
+    ("/customize", "Open live Customize Agent Surface drawer", true),
+    ("/settings", "Open Coding Agent settings", true),
     ("/context", "Inspect live Context Window breakdown", true),
     ("/usage", "View Usage analytics & 52-week activity heatmap", true),
     ("/model", "Switch active model, role & thinking level", true),
@@ -172,7 +174,6 @@ const SLASH_COMMANDS: &[(&str, &str, bool)] = &[
     ("/diff", "Open unified Git Diff viewer", true),
     ("/scm", "Open the Git panel", true),
     ("/commit", "Stage and commit changes in Git", true),
-    ("/browse ", "Open & drive Meridian Browser with agent", false),
     ("/compact", "Summarize & compact conversation context", true),
     ("/recap", "Toggle local Thread Recap summary card", true),
     ("/export", "Export transcript to Markdown & clipboard", true),
@@ -264,7 +265,6 @@ pub enum AgentViewEvent {
     },
     OpenDiff(PathBuf),
     OpenScm(PathBuf),
-    OpenBrowser(Option<String>),
     OpenFile(PathBuf),
     OpenSettings(PiSettingsCategory),
     UpdateAgentConfig(Box<term_core::AgentHarnessSettings>),
@@ -300,8 +300,8 @@ enum ArtifactLoadState {
     Failed(String),
 }
 
-fn composer_placeholder_for_backend(_backend: AgentBackend) -> String {
-    "Ask Emu…  / commands, @ files".to_string()
+fn composer_placeholder_for_backend(backend: AgentBackend) -> String {
+    format!("Ask {}…  / commands, @ files", backend.short_label())
 }
 
 struct LaunchInput {
@@ -323,10 +323,10 @@ pub struct AgentView {
     pub backend: AgentBackend,
     pub mode: AgentMode,
     pub effort: AgentEffort,
+    protocol_override: Option<AgentProtocolMode>,
     git_branch: Option<String>,
     detected: Vec<DetectedAgent>,
     runner: Arc<AgentRunner>,
-    browser_bridge: Option<Arc<BrowserControlBridge>>,
     app_bridge: Option<Arc<TermEmuAppBridge>>,
     last_checkpoint: Option<TurnCheckpoint>,
     checkpoint_summary: Option<CheckpointDiffSummary>,
@@ -440,14 +440,13 @@ impl AgentView {
     pub fn new(
         pane_id: PaneId,
         cwd: PathBuf,
-        _backend: AgentBackend,
+        backend: AgentBackend,
         mode: AgentMode,
         effort: AgentEffort,
         initial_session_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let backend = AgentBackend::Emu;
         let focus_handle = cx.focus_handle();
         let composer_placeholder = composer_placeholder_for_backend(backend);
         let composer_input = cx.new(|cx| {
@@ -906,39 +905,44 @@ impl AgentView {
             })
             .unwrap_or_default();
 
-        let pi_bin_for_models =
-            resolve_agent_binary_with_config(backend, &initial_agent_cfg);
-        let catalog_cwd = cwd.clone();
-        let initial_sync_cfg = initial_agent_cfg.clone();
-        let is_omp_for_models = pi_bin_for_models
-            .as_deref()
-            .is_some_and(term_core::is_omp_binary);
-        let stock_pi = pi_bin_for_models.is_some() && !is_omp_for_models;
-        let models_task = cx.spawn(async move |this, cx| {
-            let catalog = cx
-                .background_executor()
-                .spawn(async move {
-                    let catalog = term_core::pi_runtime::discover_pi_pane_catalog(
-                        pi_bin_for_models.as_deref(),
-                        &catalog_cwd,
-                        &initial_sync_cfg.pi,
-                    );
-                    if catalog.live_discovered
-                        && initial_sync_cfg.pi.sync_to_pi_json
-                        && !is_omp_for_models
-                    {
-                        let _ = term_core::sync_runtime_settings_to_disk_with_config(
+        let (stock_pi, models_loading, models_task) = if backend.is_pi_family() {
+            let pi_bin_for_models =
+                resolve_agent_binary_with_config(backend, &initial_agent_cfg);
+            let catalog_cwd = cwd.clone();
+            let initial_sync_cfg = initial_agent_cfg.clone();
+            let is_omp_for_models = pi_bin_for_models
+                .as_deref()
+                .is_some_and(term_core::is_omp_binary);
+            let stock_pi = pi_bin_for_models.is_some() && !is_omp_for_models;
+            let task = cx.spawn(async move |this, cx| {
+                let catalog = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let catalog = term_core::pi_runtime::discover_pi_pane_catalog(
+                            pi_bin_for_models.as_deref(),
+                            &catalog_cwd,
                             &initial_sync_cfg.pi,
-                            &initial_sync_cfg,
                         );
-                    }
-                    catalog
-                })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.apply_discovered_model_catalog(catalog, cx);
+                        if catalog.live_discovered
+                            && initial_sync_cfg.pi.sync_to_pi_json
+                            && !is_omp_for_models
+                        {
+                            let _ = term_core::sync_runtime_settings_to_disk_with_config(
+                                &initial_sync_cfg.pi,
+                                &initial_sync_cfg,
+                            );
+                        }
+                        catalog
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.apply_discovered_model_catalog(catalog, cx);
+                });
             });
-        });
+            (stock_pi, true, Some(task))
+        } else {
+            (false, false, None)
+        };
 
         let mode = if initial_agent_cfg.pi.tasks.start_in_plan_mode && matches!(mode, AgentMode::Auto)
         {
@@ -953,10 +957,10 @@ impl AgentView {
             backend,
             mode,
             effort,
+            protocol_override: None,
             git_branch,
             detected: detect_available_backends_with_config(&initial_agent_cfg),
             runner,
-            browser_bridge: None,
             app_bridge: None,
             last_checkpoint: None,
             checkpoint_summary: None,
@@ -983,7 +987,7 @@ impl AgentView {
             pi_provider_picker_selected: 0,
             stock_pi,
             available_models: fallback_pi_available_models(),
-            models_loading: true,
+            models_loading,
             models_live_discovered: false,
             chat_model: initial_chat_model(&initial_agent_cfg),
             discovered_active_thinking: None,
@@ -1054,7 +1058,7 @@ impl AgentView {
             _files_index_task: Some(files_index_task),
             _config_discovery_task: Some(config_discovery_task),
             _pi_resources_task: Some(pi_resources_task),
-            _models_task: Some(models_task),
+            _models_task: models_task,
             _copy_feedback_task: None,
             _export_task: None,
             _recap_copy_task: None,
@@ -1077,25 +1081,10 @@ impl AgentView {
             "TERMEMU_AGENT_PANE_ID".to_string(),
             self.pane_id.0.to_string(),
         )];
-        if let Some(ref bridge) = self.browser_bridge {
-            env.push((
-                "TERM_EMU_BROWSER_URL".to_string(),
-                bridge.endpoint_url.clone(),
-            ));
-            env.push((
-                "TERM_EMU_BROWSER_TOKEN".to_string(),
-                bridge.auth_token.clone(),
-            ));
-        }
         if let Some(ref bridge) = self.app_bridge {
             env.extend(bridge.env_vars());
         }
         self.runner.set_extra_env(env);
-    }
-
-    pub fn set_browser_bridge(&mut self, bridge: Arc<BrowserControlBridge>) {
-        self.browser_bridge = Some(bridge);
-        self.sync_runner_extra_env();
     }
 
     pub fn set_app_bridge(&mut self, bridge: Arc<TermEmuAppBridge>) {
@@ -1329,6 +1318,12 @@ impl AgentView {
     }
 
     pub fn refresh_available_models(&mut self, cx: &mut Context<Self>) {
+        if !self.is_pi_family() {
+            self.stock_pi = false;
+            self.models_loading = false;
+            cx.notify();
+            return;
+        }
         let cfg = self.agent_config(cx);
         let bin = resolve_agent_binary_with_config(self.backend, &cfg);
         let cwd = self.cwd.clone();
@@ -2661,22 +2656,6 @@ impl AgentView {
             }
             return;
         }
-        if let Some(rest) = trimmed.strip_prefix("/browse") {
-            let target = rest.trim();
-            let url = (!target.is_empty()).then(|| target.to_string());
-            cx.emit(AgentViewEvent::OpenBrowser(url.clone()));
-            if let Some(bridge) = &self.browser_bridge
-                && let Some(u) = url
-            {
-                let prompt_with_browser = format!(
-                    "Open and inspect {u} in the live Meridian Browser.\n\n{}",
-                    bridge.agent_instructions_prompt()
-                );
-                self.send_prompt_text(prompt_with_browser, cx);
-            }
-            return;
-        }
-
         let attachments = std::mem::take(&mut self.pending_attachments);
         self.send_prompt_with_attachments(prompt, attachments, cx);
     }
@@ -2721,7 +2700,9 @@ impl AgentView {
             let _ = this.update(cx, |view, cx| {
                 let Some(launch) = view.launch.take() else { return };
                 view.last_checkpoint = checkpoint;
-                let agent_config = chat_launch_config(view.agent_config(cx), view.chat_model.as_ref());
+                let mut agent_config =
+                    chat_launch_config(view.agent_config(cx), view.chat_model.as_ref());
+                agent_config.protocol_mode = view.effective_protocol_mode(&agent_config);
                 if let Err(err) = view.runner.send_prompt_with_attachments(
                     backend,
                     mode,
@@ -2878,6 +2859,55 @@ impl AgentView {
         }));
     }
 
+    fn effective_protocol_mode(&self, cfg: &AgentHarnessSettings) -> AgentProtocolMode {
+        self.protocol_override.unwrap_or(cfg.protocol_mode)
+    }
+
+    fn effective_transport(&self, cfg: &AgentHarnessSettings) -> EffectiveAgentTransport {
+        resolve_effective_transport(self.backend, self.effective_protocol_mode(cfg), cfg)
+    }
+
+    fn set_protocol_override(&mut self, mode: AgentProtocolMode, cx: &mut Context<Self>) {
+        let cfg = self.agent_config(cx);
+        let next = if mode == cfg.protocol_mode {
+            None
+        } else {
+            Some(mode)
+        };
+        if self.protocol_override != next {
+            self.protocol_override = next;
+            if !self.runner.is_running() {
+                self.runner.stop();
+            }
+            cx.notify();
+        }
+    }
+
+    fn launch_cli_in_terminal(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.agent_config(cx);
+        let Some(binary_path) = resolve_agent_binary_with_config(self.backend, &cfg) else {
+            self.checkpoint_notice = Some((
+                NoticeTone::Warning,
+                format!(
+                    "{} CLI (`{}`) was not found in PATH.",
+                    self.backend.display_name(),
+                    self.backend.binary_name()
+                ),
+            ));
+            cx.notify();
+            return;
+        };
+        let command = self.backend.interactive_terminal_command(
+            &binary_path,
+            self.mode,
+            self.active_session_id().as_deref(),
+        );
+        cx.emit(AgentViewEvent::RunInTerminal {
+            label: format!("{} CLI", self.backend.short_label()),
+            command,
+        });
+    }
+
     fn set_backend(&mut self, backend: AgentBackend, cx: &mut Context<Self>) {
         if self.backend != backend {
             let prev = self.backend;
@@ -2886,6 +2916,9 @@ impl AgentView {
             self.composer_input.update(cx, |input, cx| {
                 input.set_placeholder(next_placeholder, cx);
             });
+            if !self.runner.is_running() {
+                self.runner.stop();
+            }
             self.runner.clear_session_id();
             let snap = self.runner.snapshot();
             if !snap.items.is_empty() {
@@ -2894,6 +2927,9 @@ impl AgentView {
             if is_pi_family_backend(backend) {
                 self.model_override_active = false;
                 self.refresh_available_models(cx);
+            } else {
+                self.stock_pi = false;
+                self.models_loading = false;
             }
             cx.emit(AgentViewEvent::StateChanged {
                 pane_id: self.pane_id,
@@ -3589,7 +3625,7 @@ impl AgentView {
     fn resolve_permission_prompt(
         &mut self,
         prompt_id: String,
-        decision: &'static str,
+        decision: &str,
         cx: &mut Context<Self>,
     ) {
         self.runner.resolve_permission(&prompt_id, decision);
@@ -3615,13 +3651,6 @@ impl AgentView {
         cx.notify();
     }
 
-    fn is_backend_installed(&self, backend: AgentBackend) -> bool {
-        self.detected
-            .iter()
-            .find(|d| d.backend == backend)
-            .is_some_and(DetectedAgent::is_installed)
-    }
-
     fn render_backend_popover_card(
         &self,
         id_prefix: &'static str,
@@ -3631,16 +3660,32 @@ impl AgentView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let hover_bg = bt.element_hover;
+        let cfg = self.agent_config(cx);
+        let active_proto = self.effective_protocol_mode(&cfg);
+        let active_backend = self.backend;
         let mut card = popover::popover_card(bt)
-            .w(px(224.0))
+            .w(px(264.0))
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .child(popover::menu_heading(bt, "Runtime"));
+            .child(popover::menu_heading(bt, "Coding Agent"));
 
         for &backend in AgentBackend::ENABLED {
             let selected = self.backend == backend;
-            let installed = self.is_backend_installed(backend);
+            let info = self.detected.iter().find(|d| d.backend == backend);
+            let installed = info.is_some_and(DetectedAgent::is_installed);
+            let acp_ready = info.is_some_and(|d| d.acp_available);
+            let proto_hint = if !installed {
+                "missing"
+            } else if backend.is_pi_family() && acp_ready {
+                "RPC · ACP"
+            } else if backend.is_pi_family() {
+                "RPC · CLI"
+            } else if acp_ready {
+                "ACP · CLI"
+            } else {
+                "CLI"
+            };
             card = card.child(
                 popover::menu_row(bt, selected, None)
                     .id(SharedString::from(format!(
@@ -3687,7 +3732,15 @@ impl AgentView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(5.0))
+                            .flex_none()
+                            .child(
+                                div()
+                                    .font_family(bt.font_mono.clone())
+                                    .text_size(px(9.5))
+                                    .text_color(bt.text_faint)
+                                    .child(proto_hint),
+                            )
                             .child(status_dot(if installed {
                                 bt.success
                             } else {
@@ -3703,6 +3756,98 @@ impl AgentView {
                     ),
             );
         }
+
+        // Transport mode selector (Auto / ACP / CLI)
+        let proto_row = div()
+            .w_full()
+            .px(px(6.0))
+            .py(px(3.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .children(AgentProtocolMode::ALL.iter().copied().map(|mode| {
+                let selected = active_proto == mode;
+                div()
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-proto-{pane_key}-{}",
+                        mode.label()
+                    )))
+                    .flex_1()
+                    .h(px(23.0))
+                    .rounded(px(6.0))
+                    .bg(if selected {
+                        bt.accent.opacity(0.16)
+                    } else {
+                        bt.surface_raised.opacity(0.45)
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        bt.accent.opacity(0.6)
+                    } else {
+                        bt.border_faint
+                    })
+                    .when(!selected, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::text(mode.description(), window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_protocol_override(mode, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .font_family(bt.font_mono.clone())
+                            .text_size(px(10.5))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if selected { bt.accent } else { bt.text_muted })
+                            .child(mode.label()),
+                    )
+            }));
+
+        card = card
+            .child(div().w_full().h(px(1.0)).my(px(4.0)).bg(bt.border_faint))
+            .child(popover::menu_heading(bt, "Transport"))
+            .child(proto_row)
+            .child(div().w_full().h(px(1.0)).my(px(4.0)).bg(bt.border_faint))
+            .child(
+                popover::menu_row(bt, false, None)
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-open-cli-{pane_key}"
+                    )))
+                    .justify_between()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        popover::close_popup(this, cx, get_popup);
+                        this.launch_cli_in_terminal(cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                bicons::icon(glyph::Terminal)
+                                    .size(px(12.5))
+                                    .text_color(bt.text_muted),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(bt.text)
+                                    .child(format!(
+                                        "Open {} CLI in Terminal",
+                                        active_backend.short_label()
+                                    )),
+                            ),
+                    ),
+            );
 
         popover::dismiss_on_out(card, get_popup, cx)
     }
@@ -3962,13 +4107,35 @@ impl Render for AgentView {
                     .into_any_element()
             });
 
-        // Shared deduplicated header utility icons: History, Search, Customize, Settings, New Thread
+        let active_transport = self.effective_transport(&cfg);
+        let runtime_badge_label = format!(
+            "{} · {}",
+            self.backend.short_label(),
+            active_transport.short_badge()
+        );
+        let cli_terminal_tooltip = format!("Open {} CLI in Terminal", self.backend.short_label());
+
+        // Shared deduplicated header utility icons: Terminal CLI, History, Search, Customize, Settings, New Thread
         let make_utility_cluster = |cx: &mut Context<Self>| {
+            let cli_tip = cli_terminal_tooltip.clone();
             div()
                 .flex()
                 .items_center()
                 .gap(px(2.0))
                 .flex_none()
+                .child(
+                    ghost_icon_btn(
+                        ("agent-top-terminal-cli", pane_key),
+                        glyph::Terminal,
+                        false,
+                        &bt,
+                    )
+                    .tooltip(move |window, cx| Tooltip::text(cli_tip.clone(), window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.launch_cli_in_terminal(cx);
+                        cx.stop_propagation();
+                    })),
+                )
                 .child(
                     ghost_icon_btn(
                         ("agent-top-history", pane_key),
@@ -4003,7 +4170,7 @@ impl Render for AgentView {
                         &bt,
                     )
                     .tooltip(|window, cx| {
-                        Tooltip::text("Customize Emu Surface (/customize)", window, cx)
+                        Tooltip::text("Customize Agent Surface (/customize)", window, cx)
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_customize_drawer(cx);
@@ -4013,7 +4180,7 @@ impl Render for AgentView {
                 .child(
                     ghost_icon_btn(("agent-top-settings", pane_key), glyph::Settings2, false, &bt)
                         .tooltip(|window, cx| {
-                            Tooltip::text("Emu Agent settings (/settings)", window, cx)
+                            Tooltip::text("Coding Agent settings (/settings)", window, cx)
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_settings(PiSettingsCategory::default(), cx);
@@ -4100,7 +4267,11 @@ impl Render for AgentView {
                                                 el.hover(move |s| s.bg(hover_bg))
                                             })
                                             .tooltip(|window, cx| {
-                                                Tooltip::text("Switch runtime", window, cx)
+                                                Tooltip::text(
+                                                    "Switch agent runtime or CLI/ACP transport",
+                                                    window,
+                                                    cx,
+                                                )
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -4119,7 +4290,7 @@ impl Render for AgentView {
                                                     .font_family(bt.font_mono.clone())
                                                     .text_size(px(11.0))
                                                     .text_color(bt.text_muted)
-                                                    .child(self.backend.short_label()),
+                                                    .child(runtime_badge_label.clone()),
                                             )
                                             .child(
                                                 bicons::icon(glyph::ChevronDown)
@@ -4236,7 +4407,11 @@ impl Render for AgentView {
                                         el.hover(move |s| s.bg(hover_bg))
                                     })
                                     .tooltip(|window, cx| {
-                                        Tooltip::text("Switch runtime", window, cx)
+                                        Tooltip::text(
+                                            "Switch agent runtime or CLI/ACP transport",
+                                            window,
+                                            cx,
+                                        )
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
@@ -4259,7 +4434,7 @@ impl Render for AgentView {
                                             .font_family(bt.font_mono.clone())
                                             .text_size(px(11.0))
                                             .text_color(bt.text_muted)
-                                            .child(self.backend.short_label()),
+                                            .child(runtime_badge_label.clone()),
                                     )
                                     .when_some(
                                         branch_hint.filter(|_| !compact_composer && !snap.items.is_empty()),
@@ -5560,7 +5735,7 @@ impl Render for AgentView {
                             b.hover(move |s| s.bg(hover_bg))
                         })
                         .tooltip(|window, cx| {
-                            Tooltip::text("Customize Emu Surface (/customize)", window, cx)
+                            Tooltip::text("Customize Agent Surface (/customize)", window, cx)
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_customize_drawer(cx);
@@ -8023,13 +8198,8 @@ fn mode_dot_color(mode: AgentMode, bt: &BezelTheme) -> Hsla {
 // ── Centered Emu Brand Hero & Editorial Empty State ────────────────────────
 
 fn render_transcript_brand_hero(backend: AgentBackend, bt: &BezelTheme) -> AnyElement {
-    let is_emu = matches!(backend, AgentBackend::Emu);
-    let brand_word = if is_emu { "Emu" } else { backend.short_label() };
-    let brand_subtitle = if is_emu {
-        "Ask about your code, attach an image, or type / for commands."
-    } else {
-        backend.display_name()
-    };
+    let brand_word = backend.hero_title();
+    let brand_subtitle = backend.hero_tip();
 
     div()
         .w_full()
@@ -8079,16 +8249,11 @@ fn render_editorial_empty_state(
     cx: &mut Context<AgentView>,
 ) -> AnyElement {
     let hover_bg = bt.element_hover;
-    let is_emu = matches!(backend, AgentBackend::Emu);
     let subtitle = match git_branch {
         Some(branch) => format!("{cwd_basename} ({branch})"),
         None => cwd_basename.to_string(),
     };
-    let minimal_prompt = if is_emu {
-        "Ask about your code, attach an image, or type / for commands."
-    } else {
-        "What are we working on?"
-    };
+    let minimal_prompt = backend.hero_tip();
 
     match hero_style {
         AgentEmptyHeroStyle::Blank => div().flex_1().min_h_0().w_full().into_any_element(),
@@ -8102,26 +8267,24 @@ fn render_editorial_empty_state(
             .justify_end()
             .pb(px(22.0))
             .gap(px(4.0))
-            .when(is_emu, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            bicons::icon(glyph::Sparkles)
-                                .size(px(14.0))
-                                .text_color(bt.text_muted),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(bt.text)
-                                .child("Emu"),
-                        ),
-                )
-            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        bicons::icon(glyph::Sparkles)
+                            .size(px(14.0))
+                            .text_color(bt.text_muted),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(bt.text)
+                            .child(backend.hero_title()),
+                    ),
+            )
             .child(
                 div()
                     .text_size(px(12.5))
@@ -14969,50 +15132,79 @@ fn render_permission_gate_cards(
                         )
                     },
                 )
-                .child(
-                    div()
+                .child({
+                    let mut actions = div()
                         .w_full()
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .justify_end()
-                        .gap(px(6.0))
-                        .child(
-                            bt.button("Deny", ButtonStyle::Destructive, None)
-                                .control_size(ControlSize::Small)
-                                .id(SharedString::from(format!("perm-deny-{pane_key}-{idx}")))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.resolve_permission_prompt(id_deny.clone(), "deny", cx);
-                                    cx.stop_propagation();
-                                })),
-                        )
-                        .child(
-                            bt.button("Allow session", ButtonStyle::Secondary, None)
-                                .control_size(ControlSize::Small)
-                                .id(SharedString::from(format!("perm-sess-{pane_key}-{idx}")))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.resolve_permission_prompt(
-                                        id_session.clone(),
-                                        "allow_session",
-                                        cx,
-                                    );
-                                    cx.stop_propagation();
-                                })),
-                        )
-                        .child(
-                            bt.button("Allow once", ButtonStyle::Prominent, None)
-                                .control_size(ControlSize::Small)
-                                .id(SharedString::from(format!("perm-once-{pane_key}-{idx}")))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.resolve_permission_prompt(
-                                        id_once.clone(),
-                                        "allow_once",
-                                        cx,
-                                    );
-                                    cx.stop_propagation();
-                                })),
-                        ),
-                )
+                        .gap(px(6.0));
+                    if !prompt.options.is_empty() {
+                        for (opt_idx, opt) in prompt.options.iter().enumerate() {
+                            let id_prompt = prompt.id.clone();
+                            let opt_id = opt.option_id.clone();
+                            let style = match opt.kind.as_str() {
+                                "reject_once" | "reject_always" => ButtonStyle::Destructive,
+                                "allow_once" => ButtonStyle::Prominent,
+                                _ => ButtonStyle::Secondary,
+                            };
+                            actions = actions.child(
+                                bt.button(opt.name.clone(), style, None)
+                                    .control_size(ControlSize::Small)
+                                    .id(SharedString::from(format!(
+                                        "perm-opt-{pane_key}-{idx}-{opt_idx}"
+                                    )))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_permission_prompt(
+                                            id_prompt.clone(),
+                                            &opt_id,
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    })),
+                            );
+                        }
+                    } else {
+                        actions = actions
+                            .child(
+                                bt.button("Deny", ButtonStyle::Destructive, None)
+                                    .control_size(ControlSize::Small)
+                                    .id(SharedString::from(format!("perm-deny-{pane_key}-{idx}")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_permission_prompt(id_deny.clone(), "deny", cx);
+                                        cx.stop_propagation();
+                                    })),
+                            )
+                            .child(
+                                bt.button("Allow session", ButtonStyle::Secondary, None)
+                                    .control_size(ControlSize::Small)
+                                    .id(SharedString::from(format!("perm-sess-{pane_key}-{idx}")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_permission_prompt(
+                                            id_session.clone(),
+                                            "allow_session",
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    })),
+                            )
+                            .child(
+                                bt.button("Allow once", ButtonStyle::Prominent, None)
+                                    .control_size(ControlSize::Small)
+                                    .id(SharedString::from(format!("perm-once-{pane_key}-{idx}")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.resolve_permission_prompt(
+                                            id_once.clone(),
+                                            "allow_once",
+                                            cx,
+                                        );
+                                        cx.stop_propagation();
+                                    })),
+                            );
+                    }
+                    actions
+                })
         }))
         .into_any_element()
 }
@@ -18627,7 +18819,7 @@ fn format_recap_clipboard_text(recap: &ThreadRecap) -> String {
 }
 
 fn is_pi_family_backend(backend: AgentBackend) -> bool {
-    matches!(backend, AgentBackend::Emu)
+    backend.is_pi_family()
 }
 
 fn format_attachment_size(bytes: u64) -> String {
@@ -20545,7 +20737,6 @@ mod tests {
                 "/diff",
                 "/scm",
                 "/commit",
-                "/browse",
                 "/compact",
                 "/recap",
                 "/export",
@@ -20879,11 +21070,11 @@ mod tests {
         ];
 
         let handoff = format_provider_handoff_context(
-            AgentBackend::Emu,
+            AgentBackend::Omp,
             AgentBackend::Emu,
             &items,
         );
-        assert!(handoff.contains("[Handoff Context from Emu -> Emu]"));
+        assert!(handoff.contains("[Handoff Context from OMP -> Emu]"));
         assert!(handoff.contains("Goal: Refactor the ACP tool cards"));
         assert!(handoff.contains("crates/term_app/src/agent_view.rs"));
         assert!(handoff.contains("Continue from this context:"));
@@ -21943,6 +22134,14 @@ mod tests {
 
     #[test]
     fn emu_builtin_backend_branding_preserves_cli_binary_names() {
+        assert_eq!(AgentBackend::default(), AgentBackend::Omp);
+        assert_eq!(AgentBackend::Omp.display_name(), "OMP");
+        assert_eq!(AgentBackend::Omp.short_label(), "OMP");
+        assert_eq!(AgentBackend::Omp.binary_name(), "omp");
+        assert_eq!(
+            composer_placeholder_for_backend(AgentBackend::Omp),
+            "Ask OMP…  / commands, @ files"
+        );
         assert_eq!(AgentBackend::Emu.display_name(), "Emu");
         assert_eq!(AgentBackend::Emu.short_label(), "Emu");
         assert_eq!(AgentBackend::Emu.binary_name(), "pi");

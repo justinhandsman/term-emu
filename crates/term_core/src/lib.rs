@@ -1,34 +1,22 @@
 pub mod activity;
 pub mod agent;
 pub mod agent_surface;
-pub mod api_client;
 pub mod app_bridge;
-pub mod automations;
-pub mod browser;
 pub mod checkout;
 pub mod checkpoints;
 pub mod code_search;
 pub mod data_grid;
-pub mod db_client;
-pub mod designs;
 pub mod diagnostics;
 pub mod emu_extensions;
-pub mod extensions;
 pub mod file_viewer;
 pub mod files;
 pub mod git_ops;
 pub mod git_scm;
 pub mod github_pr;
 pub mod history;
-pub mod inbox;
 pub mod input;
-pub mod kanban;
-pub mod kanban_sync;
-pub mod keychain;
 pub mod layouts;
-pub mod markdown_doc;
 pub mod mcp_skills;
-pub mod onepassword;
 pub mod osc;
 pub mod persistence;
 pub mod pi_runtime;
@@ -38,7 +26,6 @@ pub mod selection;
 pub mod split_tree;
 pub mod terminal;
 pub mod visuals;
-pub mod whiteboard;
 pub mod workspace;
 
 pub use activity::{
@@ -46,43 +33,28 @@ pub use activity::{
 };
 pub use agent::{
     AgentBackend, AgentConfigDiscovery, AgentConfigKind, AgentConfigScope, AgentEffort,
-    AgentImageAttachment, AgentMode, AgentPermissionPrompt, AgentRunStatus, AgentRunner,
-    AgentStreamEvent, AgentSubagentSummary, AgentTokenUsage, AgentTranscriptState,
-    AgentWorkerKind, AgentWorkerStep, EmuExtensionStatus,
-    DEFAULT_CONTEXT_WINDOW, DetectedAgent, DetectedAgentCommand, DiscoveredAgentConfig,
-    MAX_IMAGE_ATTACHMENT_BYTES, PlanStep, PlanStepStatus, ToolCallMetadata, ToolCallStatus,
-    ToolCategory, ToolInlineDiff, TranscriptItem, apply_stream_event, build_inline_diff,
-    classify_tool_category, default_installed_backend, detect_available_backends,
-    detect_available_backends_with_config, discover_agent_configs,
-    discover_agent_configs_with_home, encode_attachment_for_rpc, encode_base64,
-    fun_agent_session_name, is_supported_image_path, mime_type_for_image_path,
-    parse_agent_jsonl_line,
-    parse_agent_shell_command, parse_raw_agent_command, prepare_image_attachment_from_path,
-    resolve_agent_binary, resolve_agent_binary_with_config, resolve_default_backend,
+    AgentImageAttachment, AgentMode, AgentPermissionOption, AgentPermissionPrompt, AgentRunStatus,
+    AgentRunner, AgentStreamEvent, AgentSubagentSummary, AgentTokenUsage, AgentTranscriptState,
+    AgentWorkerKind, AgentWorkerStep, DEFAULT_CONTEXT_WINDOW, DetectedAgent, DetectedAgentCommand,
+    DiscoveredAgentConfig, EffectiveAgentTransport, EmuExtensionStatus, MAX_IMAGE_ATTACHMENT_BYTES,
+    PlanStep, PlanStepStatus, ToolCallMetadata, ToolCallStatus, ToolCategory, ToolInlineDiff,
+    TranscriptItem, apply_stream_event, build_inline_diff, classify_tool_category,
+    default_installed_backend, detect_available_backends, detect_available_backends_with_config,
+    discover_agent_configs, discover_agent_configs_with_home, encode_attachment_for_rpc,
+    encode_base64, fun_agent_session_name, is_supported_image_path, mime_type_for_image_path,
+    parse_agent_jsonl_line, parse_agent_shell_command, parse_raw_agent_command,
+    prepare_image_attachment_from_path, resolve_acp_command, resolve_agent_binary,
+    resolve_agent_binary_with_config, resolve_default_backend, resolve_effective_transport,
     save_pasted_screenshot_bytes, tokenize_cli_flags,
 };
 pub use agent_surface::*;
-pub use api_client::*;
 pub use app_bridge::{
-    AppBridgeCommand, AppBridgeStateSnapshot, BridgeDesignSummary, BridgePaneSummary,
-    BridgeSpaceSummary, CtlAction, MAX_APP_BRIDGE_BODY_BYTES, TERMEMU_BRIDGE_TOKEN,
-    TERMEMU_BRIDGE_URL, TERMEMU_CLI_PATH, TERMEMU_SKILL_MARKDOWN, TermEmuAppBridge,
-    constant_time_eq, ctl_help_text, default_termemu_skill_dirs, execute_app_bridge_http_request,
-    find_task_index_by_query, handle_app_bridge_request, parse_ctl_args, parse_design_viewport,
-    parse_task_column, parse_task_priority, run_app_bridge_ctl_cli, sync_termemu_agent_skills,
+    AppBridgeCommand, AppBridgeStateSnapshot, BridgePaneSummary, BridgeSpaceSummary, CtlAction,
+    MAX_APP_BRIDGE_BODY_BYTES, TERMEMU_BRIDGE_TOKEN, TERMEMU_BRIDGE_URL, TERMEMU_CLI_PATH,
+    TERMEMU_SKILL_MARKDOWN, TermEmuAppBridge, constant_time_eq, ctl_help_text,
+    default_termemu_skill_dirs, execute_app_bridge_http_request, handle_app_bridge_request,
+    parse_ctl_args, run_app_bridge_ctl_cli, sync_termemu_agent_skills,
     sync_termemu_agent_skills_to_dirs,
-};
-pub use automations::{
-    AutomationRule, AutomationRun, AutomationSchedule, default_automation_templates,
-    load_automations, save_automations, try_load_automations,
-};
-pub use browser::{
-    BrowserActionLog, BrowserBlock, BrowserBookmark, BrowserControlBridge,
-    BrowserInteractiveElement, BrowserSessionState, BrowserTab, ParsedWebPage,
-    default_bookmarks_path, extract_bookmark_folders, fetch_web_page, filter_bookmarks,
-    find_bookmark_by_url, host_from_url, load_browser_bookmarks, normalize_bookmark_url,
-    normalize_browser_url, parse_html_document, registrable_domain, resolve_href,
-    save_browser_bookmarks,
 };
 pub use checkpoints::{
     CheckpointDiffSummary, TurnCheckpoint, capture_turn_checkpoint, restore_turn_checkpoint,
@@ -93,12 +65,6 @@ pub use code_search::{
     index_project_files, search_project_files, tokenize_code_line,
 };
 pub use data_grid::*;
-pub use db_client::*;
-pub use designs::{
-    Artboard, ArtboardCell, DesignDoc, DesignViewport, add_artboard, artboard_html_path,
-    create_design, delete_artboard, design_dir, designs_root, export_standalone_gallery,
-    list_designs, read_artboard_html, set_design_viewport, starter_artboard_html, write_artboard_html,
-};
 pub use diagnostics::{
     ProcessResourceSample, WorkspaceDiagnostics, build_ssh_remote_command,
     collect_workspace_diagnostics, parse_ps_output,
@@ -107,13 +73,6 @@ pub use emu_extensions::{
     EMU_EXTENSIONS, EMU_EXTENSIONS_DIR_ENV, EmuExtensionSpec, emu_extension_spec,
     emu_extensions_need_ui, enabled_emu_extension_paths, enabled_emu_extension_paths_for_runtime,
     is_emu_extension_enabled, is_omp_only_extension_path, resolve_emu_extensions_dir,
-};
-pub use extensions::{
-    BuiltinExtension, ExtensionCategory, ExtensionKind, ExtensionManifest, ExtensionRegistry,
-    SurfaceButtonSpec, SurfaceFrame, SurfaceInboundMessage, SurfaceKvItem, SurfaceNode,
-    SurfaceNotice, SurfaceOutboundEvent, SurfaceRunner, SurfaceSnapshot, SurfaceStatItem,
-    SurfaceTextSize, SurfaceTone, parse_surface_jsonl_line, scaffold_sample_extension,
-    user_extensions_dir,
 };
 pub use file_viewer::*;
 pub use files::{
@@ -134,57 +93,24 @@ pub use history::{
     delete_session_history, history_dir, list_session_history, list_session_history_summaries,
     load_session_history, save_session_history, toggle_pin_session, upsert_session_history,
 };
-pub use inbox::{
-    InboxAgentSnapshot, InboxItem, InboxNotificationEntry, InboxSource, fetch_github_inbox_prs,
-    inbox_items_from_agents, inbox_items_from_kanban, inbox_items_from_notifications,
-    inbox_items_from_task_subtasks, local_task_inbox_items, parse_gh_pr_list_json,
-};
 pub use input::{
     KeyInput, KeyModifiers, MouseAction, MouseButton, encode_key, encode_mouse, encode_paste,
     should_report_mouse,
 };
-pub use kanban::{
-    DropPlacement, ExternalIssueRef, ExternalLabel, IssueSyncProvider, JiraSyncConfig,
-    KanbanFacetItem, KanbanFacets, KanbanFilterQuery, KanbanGroup, KanbanGroupBy, KanbanSortBy,
-    KanbanSourceFilter, KanbanSubtask, KanbanSyncConfig, KanbanTask, KanbanViewMode,
-    LinearSyncConfig, SyncMember, SyncViewerIdentity, TaskColumn, TaskId, TaskPriority,
-    extract_kanban_facets, filter_and_sort_tasks, group_tasks, reorder_kanban_task,
-    shift_task_in_column, task_matches_filter, today_utc_ymd,
-};
-pub use kanban_sync::{
-    LinearSyncBundle, SyncMergeStats, build_jira_jql, fetch_jira_issues, fetch_linear_issues,
-    fetch_linear_sync_bundle, map_jira_priority, map_jira_status_to_column, map_linear_priority,
-    map_linear_state_to_column, merge_synced_tasks, parse_iso8601_to_unix_ms,
-    parse_jira_issues_response, parse_linear_issues_response, parse_linear_sync_bundle_response,
-    pick_jira_target_transition_id, pick_linear_target_state_id, push_jira_issue_column,
-    push_linear_issue_column, push_linear_issue_update,
-};
-pub use keychain::{keychain_get_secret, keychain_set_secret};
 pub use layouts::*;
-pub use markdown_doc::{
-    BlockDocument, BlockKind, DocBlock, NoteFileInfo, create_note, delete_note, list_notes,
-    load_note, notes_root, save_note,
-};
 pub use mcp_skills::{
     ConfigScope, McpServerEntry, McpTransport, SkillEntry, discover_mcp_servers, discover_skills,
-};
-pub use onepassword::{
-    OnePasswordCredentials, OnePasswordLoginSummary, OnePasswordStatus, build_autofill_javascript,
-    build_totp_autofill_javascript, check_op_status, fetch_op_login_credentials,
-    fetch_op_totp_code, list_op_logins, parse_op_item_credentials_json, parse_op_item_list_json,
-    parse_op_whoami_json, partition_and_filter_logins, resolve_op_binary, score_login_for_url,
-    validate_op_item_id,
 };
 pub use osc::{OscEvent, OscScanner, SessionKind, classify_session};
 pub use persistence::{
     APP_ZOOM_STEP, AccentPreset, AgentHarnessSettings, AgentProtocolMode, AppSettings,
-    AppearanceMode, BellBehavior, CloseOnExit, ContrastLevel, CursorStyleSetting,
-    DEFAULT_APP_ZOOM, DEFAULT_CHROME_CONTRAST, DEFAULT_SEMANTIC_ESCAPE_CHARS, MAX_APP_ZOOM,
-    MAX_CHROME_CONTRAST, MIN_APP_ZOOM, MIN_CHROME_CONTRAST, PersistedSession, PromptClockStyle,
-    PromptColorScheme, PromptDirectoryStyle, PromptFill, PromptFrame, PromptGitStyle, PromptPreset,
-    PromptSegment, PromptSeparator, PromptShape, PromptStyleSpec, RAIL_ITEM_SPECS, RailItemGroup,
-    RailItemSpec, ScrollbarVisibility, TerminalPromptSettings, ThinkingVisibility, UiDensity,
-    default_hidden_rail_items, default_session_path, load_session, save_session,
+    AppearanceMode, BellBehavior, CloseOnExit, ColorAdjustments, ContrastLevel,
+    CursorStyleSetting, DEFAULT_APP_ZOOM, DEFAULT_CHROME_CONTRAST, DEFAULT_SEMANTIC_ESCAPE_CHARS,
+    MAX_APP_ZOOM, MAX_CHROME_CONTRAST, MIN_APP_ZOOM, MIN_CHROME_CONTRAST, PersistedSession,
+    PromptClockStyle, PromptColorScheme, PromptDirectoryStyle, PromptFill, PromptFrame,
+    PromptGitStyle, PromptPreset, PromptSegment, PromptSeparator, PromptShape, PromptStyleSpec,
+    ScrollbarVisibility, TerminalPromptSettings, ThinkingVisibility, UiDensity, WindowMaterial,
+    default_session_path, load_session, save_session,
 };
 pub use pi_runtime::{
     ContextBreakdown, ContextSlice, DEFAULT_EMU_SYSTEM_PROMPT, EMU_TOOL_PROMPT_DEFAULTS,
@@ -257,7 +183,6 @@ pub use visuals::{
     ChartKind, ChartSeriesPoint, MermaidEdge, MermaidGraph, MermaidNode, TerminalLinkTarget,
     VisualChartSpec, extract_terminal_link_at_col, parse_chart_spec, parse_mermaid_diagram,
 };
-pub use whiteboard::*;
 pub use workspace::{
     FilteredSpace, PaneDescriptor, Space, SpaceGitContext, SpaceId, Tab, TabId, WorkspaceModel,
     detect_git_context,

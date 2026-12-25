@@ -1,9 +1,8 @@
 use crate::agent::{AgentBackend, AgentEffort, AgentMode};
-use crate::kanban::{KanbanSyncConfig, KanbanTask};
 use crate::split_tree::{
     Direction, PaneDropZone, PaneId, Rect, RemoveResult, SplitAxis, SplitId, SplitNode,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
@@ -148,33 +147,6 @@ pub enum PaneDescriptor {
     Worktrees {
         repo_root: PathBuf,
     },
-    Kanban {
-        root_dir: PathBuf,
-    },
-    DesignStudio {
-        root_dir: PathBuf,
-    },
-    Whiteboard {
-        root_dir: PathBuf,
-        #[serde(default)]
-        file_path: Option<PathBuf>,
-    },
-    ApiClient {
-        root_dir: PathBuf,
-    },
-    DbClient {
-        root_dir: PathBuf,
-        #[serde(default)]
-        initial_path: Option<PathBuf>,
-    },
-    MarkdownEditor {
-        root_dir: PathBuf,
-    },
-    Browser {
-        root_dir: PathBuf,
-        #[serde(default)]
-        initial_url: Option<String>,
-    },
     SourceControl {
         repo_root: PathBuf,
     },
@@ -188,16 +160,44 @@ pub enum PaneDescriptor {
     ProjectSearch {
         root_dir: PathBuf,
     },
-    Inbox {
-        root_dir: PathBuf,
-    },
-    Automations {
-        root_dir: PathBuf,
-    },
-    SurfaceExtension {
-        extension_id: String,
-        root_dir: PathBuf,
-    },
+}
+
+const LEGACY_REMOVED_PANE_VARIANTS: &[&str] = &[
+    "Kanban",
+    "DesignStudio",
+    "Whiteboard",
+    "ApiClient",
+    "DbClient",
+    "MarkdownEditor",
+    "Browser",
+    "Inbox",
+    "Automations",
+    "SurfaceExtension",
+];
+
+fn deserialize_panes_skip_legacy<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<PaneId, PaneDescriptor>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw: HashMap<PaneId, serde_json::Value> = HashMap::deserialize(deserializer)?;
+    let mut panes = HashMap::with_capacity(raw.len());
+    for (pane_id, val) in raw {
+        let is_legacy = val.as_object().is_some_and(|map| {
+            map.len() == 1
+                && map
+                    .keys()
+                    .next()
+                    .is_some_and(|k| LEGACY_REMOVED_PANE_VARIANTS.contains(&k.as_str()))
+        });
+        if is_legacy {
+            continue;
+        }
+        let desc = serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+        panes.insert(pane_id, desc);
+    }
+    Ok(panes)
 }
 
 impl PaneDescriptor {
@@ -231,43 +231,6 @@ impl PaneDescriptor {
         Self::Worktrees { repo_root }
     }
 
-    pub fn kanban(root_dir: PathBuf) -> Self {
-        Self::Kanban { root_dir }
-    }
-
-    pub fn design_studio(root_dir: PathBuf) -> Self {
-        Self::DesignStudio { root_dir }
-    }
-
-    pub fn whiteboard(root_dir: PathBuf, file_path: Option<PathBuf>) -> Self {
-        Self::Whiteboard {
-            root_dir,
-            file_path,
-        }
-    }
-
-    pub fn api_client(root_dir: PathBuf) -> Self {
-        Self::ApiClient { root_dir }
-    }
-
-    pub fn db_client(root_dir: PathBuf, initial_path: Option<PathBuf>) -> Self {
-        Self::DbClient {
-            root_dir,
-            initial_path,
-        }
-    }
-
-    pub fn markdown_editor(root_dir: PathBuf) -> Self {
-        Self::MarkdownEditor { root_dir }
-    }
-
-    pub fn browser(root_dir: PathBuf, initial_url: Option<String>) -> Self {
-        Self::Browser {
-            root_dir,
-            initial_url,
-        }
-    }
-
     pub fn source_control(repo_root: PathBuf) -> Self {
         Self::SourceControl { repo_root }
     }
@@ -288,21 +251,6 @@ impl PaneDescriptor {
         Self::ProjectSearch { root_dir }
     }
 
-    pub fn inbox(root_dir: PathBuf) -> Self {
-        Self::Inbox { root_dir }
-    }
-
-    pub fn automations(root_dir: PathBuf) -> Self {
-        Self::Automations { root_dir }
-    }
-
-    pub fn surface_extension(extension_id: impl Into<String>, root_dir: PathBuf) -> Self {
-        Self::SurfaceExtension {
-            extension_id: extension_id.into(),
-            root_dir,
-        }
-    }
-
     pub fn cwd(&self) -> &Path {
         match self {
             PaneDescriptor::Terminal { cwd, .. } => cwd.as_path(),
@@ -310,19 +258,9 @@ impl PaneDescriptor {
             PaneDescriptor::DiffView { repo_root } => repo_root.as_path(),
             PaneDescriptor::FileExplorer { root_dir } => root_dir.as_path(),
             PaneDescriptor::Worktrees { repo_root } => repo_root.as_path(),
-            PaneDescriptor::Kanban { root_dir } => root_dir.as_path(),
-            PaneDescriptor::DesignStudio { root_dir } => root_dir.as_path(),
-            PaneDescriptor::Whiteboard { root_dir, .. } => root_dir.as_path(),
-            PaneDescriptor::ApiClient { root_dir } => root_dir.as_path(),
-            PaneDescriptor::DbClient { root_dir, .. } => root_dir.as_path(),
-            PaneDescriptor::MarkdownEditor { root_dir } => root_dir.as_path(),
-            PaneDescriptor::Browser { root_dir, .. } => root_dir.as_path(),
             PaneDescriptor::SourceControl { repo_root } => repo_root.as_path(),
             PaneDescriptor::CodeEditor { root_dir, .. } => root_dir.as_path(),
             PaneDescriptor::ProjectSearch { root_dir } => root_dir.as_path(),
-            PaneDescriptor::Inbox { root_dir } => root_dir.as_path(),
-            PaneDescriptor::Automations { root_dir } => root_dir.as_path(),
-            PaneDescriptor::SurfaceExtension { root_dir, .. } => root_dir.as_path(),
         }
     }
 
@@ -333,19 +271,9 @@ impl PaneDescriptor {
             PaneDescriptor::DiffView { repo_root } => *repo_root = new_cwd,
             PaneDescriptor::FileExplorer { root_dir } => *root_dir = new_cwd,
             PaneDescriptor::Worktrees { repo_root } => *repo_root = new_cwd,
-            PaneDescriptor::Kanban { root_dir } => *root_dir = new_cwd,
-            PaneDescriptor::DesignStudio { root_dir } => *root_dir = new_cwd,
-            PaneDescriptor::Whiteboard { root_dir, .. } => *root_dir = new_cwd,
-            PaneDescriptor::ApiClient { root_dir } => *root_dir = new_cwd,
-            PaneDescriptor::DbClient { root_dir, .. } => *root_dir = new_cwd,
-            PaneDescriptor::MarkdownEditor { root_dir } => *root_dir = new_cwd,
-            PaneDescriptor::Browser { root_dir, .. } => *root_dir = new_cwd,
             PaneDescriptor::SourceControl { repo_root } => *repo_root = new_cwd,
             PaneDescriptor::CodeEditor { root_dir, .. } => *root_dir = new_cwd,
             PaneDescriptor::ProjectSearch { root_dir } => *root_dir = new_cwd,
-            PaneDescriptor::Inbox { root_dir } => *root_dir = new_cwd,
-            PaneDescriptor::Automations { root_dir } => *root_dir = new_cwd,
-            PaneDescriptor::SurfaceExtension { root_dir, .. } => *root_dir = new_cwd,
         }
     }
 }
@@ -412,10 +340,6 @@ pub struct Space {
     pub git: Option<SpaceGitContext>,
     pub tabs: Vec<Tab>,
     pub active_tab_id: Option<TabId>,
-    #[serde(default)]
-    pub tasks: Vec<KanbanTask>,
-    #[serde(default)]
-    pub kanban_sync: KanbanSyncConfig,
 }
 
 impl Space {
@@ -430,8 +354,6 @@ impl Space {
             git,
             tabs: Vec::new(),
             active_tab_id: None,
-            tasks: Vec::new(),
-            kanban_sync: KanbanSyncConfig::default(),
         }
     }
 
@@ -460,6 +382,7 @@ impl Space {
 pub struct WorkspaceModel {
     pub spaces: Vec<Space>,
     pub active_space_id: SpaceId,
+    #[serde(deserialize_with = "deserialize_panes_skip_legacy")]
     pub panes: HashMap<PaneId, PaneDescriptor>,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
@@ -1030,6 +953,29 @@ impl WorkspaceModel {
 
         for space in &mut self.spaces {
             space.refresh_git_context();
+            let mut kept_tabs = Vec::with_capacity(space.tabs.len());
+            for mut tab in space.tabs.drain(..) {
+                let missing: Vec<PaneId> = tab
+                    .pane_ids()
+                    .into_iter()
+                    .filter(|pid| !self.panes.contains_key(pid))
+                    .collect();
+                let mut drop_tab = false;
+                for pid in missing {
+                    if tab.remove_pane_and_rebalance(pid) == RemoveResult::RemovedRoot {
+                        drop_tab = true;
+                        break;
+                    }
+                }
+                if !drop_tab {
+                    if !tab.contains_pane(tab.focused_pane_id) {
+                        tab.focused_pane_id = tab.root.first_pane();
+                    }
+                    kept_tabs.push(tab);
+                }
+            }
+            space.tabs = kept_tabs;
+
             if space.tabs.is_empty() {
                 let pane_id = PaneId::new();
                 let tab = Tab::new(pane_id);
@@ -1037,33 +983,11 @@ impl WorkspaceModel {
                 space.tabs.push(tab);
                 self.panes
                     .insert(pane_id, PaneDescriptor::terminal(space.root_dir.clone()));
-            } else {
-                for tab in &mut space.tabs {
-                    for pid in tab.pane_ids() {
-                        self.panes
-                            .entry(pid)
-                            .or_insert_with(|| PaneDescriptor::terminal(space.root_dir.clone()));
-                    }
-                    if !tab.contains_pane(tab.focused_pane_id) {
-                        tab.focused_pane_id = tab.root.first_pane();
-                    }
-                }
-                if space
-                    .active_tab_id
-                    .is_none_or(|id| !space.tabs.iter().any(|t| t.id == id))
-                {
-                    space.active_tab_id = space.tabs.first().map(|t| t.id);
-                }
-            }
-        }
-
-        for space in &mut self.spaces {
-            for task in &mut space.tasks {
-                if let Some(pid) = task.linked_pane_id
-                    && !self.panes.contains_key(&pid)
-                {
-                    task.linked_pane_id = None;
-                }
+            } else if space
+                .active_tab_id
+                .is_none_or(|id| !space.tabs.iter().any(|t| t.id == id))
+            {
+                space.active_tab_id = space.tabs.first().map(|t| t.id);
             }
         }
 
@@ -1078,21 +1002,79 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_clears_stale_task_linked_pane_ids_and_keeps_live_ones() {
-        let mut model = WorkspaceModel::new_default(PathBuf::from("/tmp"));
-        let live_pane = model.focused_pane_id().expect("initial pane");
-        let stale_pane = PaneId::new();
+    fn deserialize_and_sanitize_skips_legacy_removed_panes_and_tabs() {
+        let space_id = SpaceId::new();
+        let tab_mixed_id = TabId::new();
+        let tab_legacy_only_id = TabId::new();
+        let term_pane = PaneId::new();
+        let browser_pane = PaneId::new();
+        let kanban_pane = PaneId::new();
+        let split_id = SplitId::new();
 
-        let mut live_task = KanbanTask::new("Live linked", "");
-        live_task.linked_pane_id = Some(live_pane);
-        let mut stale_task = KanbanTask::new("Stale linked", "");
-        stale_task.linked_pane_id = Some(stale_pane);
+        let json = serde_json::json!({
+            "spaces": [{
+                "id": space_id,
+                "name": "legacy-space",
+                "root_dir": "/tmp",
+                "color": null,
+                "collapsed": false,
+                "git": null,
+                "tasks": [{"id": Uuid::new_v4(), "title": "Old task"}],
+                "kanban_sync": {},
+                "active_tab_id": tab_legacy_only_id,
+                "tabs": [
+                    {
+                        "id": tab_mixed_id,
+                        "custom_title": null,
+                        "focused_pane_id": browser_pane,
+                        "root": {
+                            "Split": {
+                                "id": split_id,
+                                "axis": "Horizontal",
+                                "ratio": 0.5,
+                                "first": { "Leaf": { "pane_id": term_pane } },
+                                "second": { "Leaf": { "pane_id": browser_pane } }
+                            }
+                        }
+                    },
+                    {
+                        "id": tab_legacy_only_id,
+                        "custom_title": "Board",
+                        "focused_pane_id": kanban_pane,
+                        "root": { "Leaf": { "pane_id": kanban_pane } }
+                    }
+                ]
+            }],
+            "active_space_id": space_id,
+            "sidebar_visible": true,
+            "sidebar_width": 240.0,
+            "panes": {
+                term_pane.to_string(): {
+                    "Terminal": { "cwd": "/tmp", "shell": null, "command": null }
+                },
+                browser_pane.to_string(): {
+                    "Browser": { "root_dir": "/tmp", "initial_url": "https://example.com" }
+                },
+                kanban_pane.to_string(): {
+                    "Kanban": { "root_dir": "/tmp" }
+                }
+            }
+        });
 
-        model.spaces[0].tasks = vec![live_task, stale_task];
+        let mut model: WorkspaceModel = serde_json::from_value(json).expect("legacy workspace");
+        assert!(model.panes.contains_key(&term_pane));
+        assert!(!model.panes.contains_key(&browser_pane));
+        assert!(!model.panes.contains_key(&kanban_pane));
+
         model.sanitize();
-
-        assert_eq!(model.spaces[0].tasks[0].linked_pane_id, Some(live_pane));
-        assert_eq!(model.spaces[0].tasks[1].linked_pane_id, None);
+        assert_eq!(model.spaces.len(), 1);
+        let space = &model.spaces[0];
+        assert_eq!(space.name, "legacy-space");
+        assert_eq!(space.tabs.len(), 1);
+        assert_eq!(space.tabs[0].id, tab_mixed_id);
+        assert_eq!(space.tabs[0].pane_ids(), vec![term_pane]);
+        assert_eq!(space.tabs[0].focused_pane_id, term_pane);
+        assert_eq!(space.active_tab_id, Some(tab_mixed_id));
     }
 
     #[test]
@@ -1107,22 +1089,19 @@ mod tests {
             .expect("tab2");
         assert_eq!(model.active_tab().map(|t| t.id), Some(tab2_id));
 
-        let new_browser = model
+        let new_diff = model
             .split_pane_in_tab_with(
                 space_id,
                 tab1_id,
                 Some(tab1_pane),
                 SplitAxis::Horizontal,
-                PaneDescriptor::browser(
-                    PathBuf::from("/tmp"),
-                    Some("http://localhost:3000".to_string()),
-                ),
+                PaneDescriptor::diff_view(PathBuf::from("/tmp")),
             )
             .expect("split tab1");
 
-        // Active tab remains tab2; new browser lives strictly inside tab1
+        // Active tab remains tab2; new diff pane lives strictly inside tab1
         assert_eq!(model.active_tab().map(|t| t.id), Some(tab2_id));
-        assert_eq!(model.find_pane_location(new_browser), Some((space_id, tab1_id)));
+        assert_eq!(model.find_pane_location(new_diff), Some((space_id, tab1_id)));
         assert_eq!(model.find_pane_location(tab2_pane), Some((space_id, tab2_id)));
         let tab1_panes = model
             .space(space_id)
@@ -1132,6 +1111,6 @@ mod tests {
             .find(|t| t.id == tab1_id)
             .unwrap()
             .pane_ids();
-        assert_eq!(tab1_panes, vec![tab1_pane, new_browser]);
+        assert_eq!(tab1_panes, vec![tab1_pane, new_diff]);
     }
 }

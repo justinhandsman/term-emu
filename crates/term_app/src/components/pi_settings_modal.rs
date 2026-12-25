@@ -4527,14 +4527,6 @@ fn build_tools_sections(
         t.ask != d.ask,
         |s| s.tools.ask = !s.tools.ask,
     );
-    sec.toggle(
-        "tool-browser",
-        "Browser",
-        "Enable the browser tool for scripted browser automation",
-        t.browser,
-        t.browser != d.browser,
-        |s| s.tools.browser = !s.tools.browser,
-    );
     sec.push_into(&mut out, &mut hits, prefix);
 
     // Todos

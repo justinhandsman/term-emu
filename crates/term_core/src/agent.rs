@@ -34,16 +34,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use uuid::Uuid;
 
-/// The built-in coding agent runtime for TermEmu.
+/// Supported coding agent runtimes in TermEmu.
 ///
-/// Legacy backend identifiers (`omp`, `pi`, `claude_code`, `codex`, `gemini_cli`, `antigravity`)
-/// remain accepted during deserialization so existing state, session, history, and automation
-/// files load seamlessly as `Emu`.
+/// Defaults to [`AgentBackend::Omp`] (`omp`), with [`AgentBackend::Emu`] (`pi`) and all major
+/// CLI + ACP coding agents available as first-class options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentBackend {
     #[default]
+    Omp,
     Emu,
+    ClaudeCode,
+    Codex,
+    GeminiCli,
+    Antigravity,
+    OpenCode,
 }
 
 impl<'de> Deserialize<'de> for AgentBackend {
@@ -53,40 +58,191 @@ impl<'de> Deserialize<'de> for AgentBackend {
     {
         let raw = String::deserialize(deserializer)?;
         match raw.trim().to_ascii_lowercase().as_str() {
-            "emu" | "omp" | "pi" | "claude_code" | "claude" | "codex" | "gemini_cli"
-            | "gemini" | "antigravity" | "agy" | "" => Ok(Self::Emu),
+            "omp" | "" => Ok(Self::Omp),
+            "emu" | "pi" => Ok(Self::Emu),
+            "claude_code" | "claude" | "claude-code" => Ok(Self::ClaudeCode),
+            "codex" => Ok(Self::Codex),
+            "gemini_cli" | "gemini" | "gemini-cli" => Ok(Self::GeminiCli),
+            "antigravity" | "agy" => Ok(Self::Antigravity),
+            "opencode" | "open_code" | "open-code" => Ok(Self::OpenCode),
             other => Err(serde::de::Error::unknown_variant(
                 other,
-                &["emu", "omp", "pi"],
+                &[
+                    "omp",
+                    "emu",
+                    "pi",
+                    "claude_code",
+                    "codex",
+                    "gemini_cli",
+                    "antigravity",
+                    "opencode",
+                ],
             )),
         }
     }
 }
 
 impl AgentBackend {
-    pub const ALL: &[Self] = &[Self::Emu];
+    pub const ALL: &[Self] = &[
+        Self::Omp,
+        Self::Emu,
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::GeminiCli,
+        Self::Antigravity,
+        Self::OpenCode,
+    ];
 
-    /// User-facing runtimes exposed in pickers and menus (Emu only).
-    pub const ENABLED: &[Self] = &[Self::Emu];
+    /// User-facing runtimes exposed in pickers, menus, and Settings Studio.
+    pub const ENABLED: &[Self] = Self::ALL;
 
     pub fn display_name(self) -> &'static str {
-        "Emu"
+        match self {
+            Self::Omp => "OMP",
+            Self::Emu => "Emu",
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::GeminiCli => "Gemini CLI",
+            Self::Antigravity => "Antigravity",
+            Self::OpenCode => "OpenCode",
+        }
     }
 
     pub fn binary_name(self) -> &'static str {
-        "pi"
+        match self {
+            Self::Omp => "omp",
+            Self::Emu => "pi",
+            Self::ClaudeCode => "claude",
+            Self::Codex => "codex",
+            Self::GeminiCli => "gemini",
+            Self::Antigravity => "agy",
+            Self::OpenCode => "opencode",
+        }
     }
 
     pub fn short_label(self) -> &'static str {
-        "Emu"
+        match self {
+            Self::Omp => "OMP",
+            Self::Emu => "Emu",
+            Self::ClaudeCode => "Claude",
+            Self::Codex => "Codex",
+            Self::GeminiCli => "Gemini",
+            Self::Antigravity => "Agy",
+            Self::OpenCode => "OpenCode",
+        }
     }
 
     pub fn hero_title(self) -> &'static str {
-        "Emu"
+        self.display_name()
     }
 
     pub fn hero_tip(self) -> &'static str {
-        "Enter steers mid-turn, Alt+Enter queues a follow-up, and /compact trims context"
+        match self {
+            Self::Omp => "Vanilla OMP runtime — supports native RPC, ACP, and interactive Terminal TUI",
+            Self::Emu => "Custom Emu harness (TermEmu extensions on Pi) — Enter steers mid-turn, Alt+Enter queues a follow-up",
+            Self::ClaudeCode => "Claude Code — supports CLI stream-json, ACP (claude-code-acp), and Terminal TUI",
+            Self::Codex => "OpenAI Codex — supports CLI JSON (`codex exec`), ACP (`codex-acp`), and Terminal TUI",
+            Self::GeminiCli => "Gemini CLI — supports CLI stream-json, native ACP (`--experimental-acp`), and Terminal TUI",
+            Self::Antigravity => "Antigravity (`agy`) — supports native ACP (`agy acp`), CLI stream-json, and Terminal TUI",
+            Self::OpenCode => "OpenCode — supports native ACP (`opencode acp`), CLI JSON (`opencode run`), and Terminal TUI",
+        }
+    }
+
+    /// Returns true for Pi / OMP runtimes that speak the native Pi RPC extension protocol.
+    pub fn is_pi_family(self) -> bool {
+        matches!(self, Self::Omp | Self::Emu)
+    }
+
+    /// Returns true when this backend supports standard ACP JSON-RPC 2.0 over stdio.
+    pub fn supports_acp(self) -> bool {
+        !matches!(self, Self::Emu)
+    }
+
+    /// Builds a shell-quoted command to launch this agent's native interactive CLI TUI inside a
+    /// Terminal pane, resuming `session_id` when supported.
+    pub fn interactive_terminal_command(
+        self,
+        binary_path: &Path,
+        mode: AgentMode,
+        session_id: Option<&str>,
+    ) -> String {
+        let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let mut parts = vec![q(&binary_path.display().to_string())];
+        let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+        match self {
+            Self::Omp => {
+                if let Some(id) = sid {
+                    parts.push("--resume".to_string());
+                    parts.push(q(id));
+                }
+                if matches!(mode, AgentMode::Bypass) {
+                    parts.push("--auto-approve".to_string());
+                }
+            }
+            Self::Emu => {
+                if let Some(id) = sid {
+                    parts.push("--session-id".to_string());
+                    parts.push(q(id));
+                }
+            }
+            Self::ClaudeCode => {
+                if let Some(id) = sid {
+                    parts.push("--resume".to_string());
+                    parts.push(q(id));
+                }
+                match mode {
+                    AgentMode::Bypass => parts.push("--dangerously-skip-permissions".to_string()),
+                    AgentMode::Plan => {
+                        parts.push("--permission-mode".to_string());
+                        parts.push("plan".to_string());
+                    }
+                    AgentMode::AcceptEdits => {
+                        parts.push("--permission-mode".to_string());
+                        parts.push("acceptEdits".to_string());
+                    }
+                    AgentMode::Auto => {}
+                }
+            }
+            Self::Codex => {
+                if matches!(mode, AgentMode::Bypass) {
+                    parts.push("--full-auto".to_string());
+                }
+            }
+            Self::GeminiCli => {
+                if let Some(id) = sid {
+                    parts.push("--resume".to_string());
+                    parts.push(q(id));
+                }
+                if matches!(mode, AgentMode::Bypass) {
+                    parts.push("--yolo".to_string());
+                }
+            }
+            Self::Antigravity => {
+                if let Some(id) = sid {
+                    parts.push("--resume".to_string());
+                    parts.push(q(id));
+                }
+                match mode {
+                    AgentMode::Bypass => parts.push("--dangerously-skip-permissions".to_string()),
+                    AgentMode::Plan => {
+                        parts.push("--mode".to_string());
+                        parts.push("plan".to_string());
+                    }
+                    AgentMode::AcceptEdits => {
+                        parts.push("--mode".to_string());
+                        parts.push("accept-edits".to_string());
+                    }
+                    AgentMode::Auto => {}
+                }
+            }
+            Self::OpenCode => {
+                if let Some(id) = sid {
+                    parts.push("--session".to_string());
+                    parts.push(q(id));
+                }
+            }
+        }
+        parts.join(" ")
     }
 }
 
@@ -154,16 +310,56 @@ impl AgentEffort {
     }
 }
 
+/// Concrete transport wire protocol selected for a given `(AgentBackend, AgentProtocolMode)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EffectiveAgentTransport {
+    /// Bidirectional Pi / OMP JSON-RPC (`--mode rpc`).
+    PiRpc,
+    /// Standard Agent Client Protocol JSON-RPC 2.0 over stdio (`initialize` -> `session/new` -> `session/prompt`).
+    Acp,
+    /// Headless CLI JSON / stream-json output per turn.
+    CliJson,
+}
+
+impl EffectiveAgentTransport {
+    pub fn short_badge(self) -> &'static str {
+        match self {
+            Self::PiRpc => "RPC",
+            Self::Acp => "ACP",
+            Self::CliJson => "CLI",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DetectedAgent {
     pub backend: AgentBackend,
     pub binary_path: Option<PathBuf>,
+    pub acp_available: bool,
 }
 
 impl DetectedAgent {
     pub fn is_installed(&self) -> bool {
-        self.binary_path.is_some()
+        self.binary_path.is_some() || self.acp_available
     }
+}
+
+fn agent_search_dirs() -> Vec<PathBuf> {
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(path_env) = std::env::var("PATH") {
+        search_dirs.extend(std::env::split_paths(&path_env));
+    }
+    if let Some(home) = dirs::home_dir() {
+        search_dirs.push(home.join(".local/bin"));
+        search_dirs.push(home.join(".bun/bin"));
+        search_dirs.push(home.join(".cargo/bin"));
+        search_dirs.push(home.join(".npm-global/bin"));
+        search_dirs.push(home.join(".opencode/bin"));
+        search_dirs.push(home.join("Library/Application Support/Tern/omp/bin"));
+    }
+    search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    search_dirs.push(PathBuf::from("/usr/local/bin"));
+    search_dirs
 }
 
 fn resolve_binary_in_dirs(names: &[&str], search_dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -178,24 +374,21 @@ fn resolve_binary_in_dirs(names: &[&str], search_dirs: &[PathBuf]) -> Option<Pat
     None
 }
 
-/// Resolves the Emu agent CLI binary (stock `pi` preferred, falling back to `omp`) across `$PATH`
-/// plus standard macOS install locations (`~/.local/bin`, `~/.bun/bin`, `/opt/homebrew/bin`,
-/// `/usr/local/bin`) so GUI launches always find it.
-pub fn resolve_agent_binary(_backend: AgentBackend) -> Option<PathBuf> {
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(path_env) = std::env::var("PATH") {
-        search_dirs.extend(std::env::split_paths(&path_env));
-    }
-    if let Some(home) = dirs::home_dir() {
-        search_dirs.push(home.join(".local/bin"));
-        search_dirs.push(home.join(".bun/bin"));
-        search_dirs.push(home.join(".cargo/bin"));
-        search_dirs.push(home.join(".npm-global/bin"));
-    }
-    search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
-    search_dirs.push(PathBuf::from("/usr/local/bin"));
-
-    resolve_binary_in_dirs(&["pi", "omp"], &search_dirs)
+/// Resolves the CLI binary for `backend` across `$PATH` plus standard macOS install locations
+/// (`~/.local/bin`, `~/.bun/bin`, `~/Library/Application Support/Tern/omp/bin`, `/opt/homebrew/bin`,
+/// `/usr/local/bin`) so GUI launches always find installed coding agents.
+pub fn resolve_agent_binary(backend: AgentBackend) -> Option<PathBuf> {
+    let search_dirs = agent_search_dirs();
+    let names: &[&str] = match backend {
+        AgentBackend::Omp => &["omp"],
+        AgentBackend::Emu => &["pi", "omp"],
+        AgentBackend::ClaudeCode => &["claude"],
+        AgentBackend::Codex => &["codex"],
+        AgentBackend::GeminiCli => &["gemini"],
+        AgentBackend::Antigravity => &["agy"],
+        AgentBackend::OpenCode => &["opencode"],
+    };
+    resolve_binary_in_dirs(names, &search_dirs)
 }
 
 fn expand_leading_tilde_with_home(raw: &str, home_dir: Option<&Path>) -> PathBuf {
@@ -218,21 +411,26 @@ fn expand_leading_tilde(raw: &str) -> PathBuf {
     expand_leading_tilde_with_home(raw, home.as_deref())
 }
 
-/// Resolves the Emu agent CLI binary honoring configured custom binary overrides
-/// (`custom_pi_binary`, then `custom_omp_binary`) with safe `~/` expansion before falling back to
-/// [`resolve_agent_binary`].
+/// Resolves the agent CLI binary honoring configured custom binary overrides
+/// (`custom_omp_binary` for OMP, `custom_pi_binary` for Emu) with safe `~/` expansion before
+/// falling back to [`resolve_agent_binary`].
 pub fn resolve_agent_binary_with_config(
     backend: AgentBackend,
     config: &AgentHarnessSettings,
 ) -> Option<PathBuf> {
-    for raw in [
-        config.custom_pi_binary.as_deref(),
-        config.custom_omp_binary.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
+    let overrides: &[Option<&str>] = match backend {
+        AgentBackend::Omp => &[config.custom_omp_binary.as_deref()],
+        AgentBackend::Emu => &[
+            config.custom_pi_binary.as_deref(),
+            config.custom_omp_binary.as_deref(),
+        ],
+        _ => &[],
+    };
+    for raw in overrides
+        .iter()
+        .flatten()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
     {
         let expanded = expand_leading_tilde(raw);
         if expanded.is_file() {
@@ -242,15 +440,121 @@ pub fn resolve_agent_binary_with_config(
     resolve_agent_binary(backend)
 }
 
+/// Resolves the ACP stdio server executable and base arguments for `backend`.
+/// Returns `(program_path, base_args)` when an ACP transport is available locally.
+pub fn resolve_acp_command(
+    backend: AgentBackend,
+    config: &AgentHarnessSettings,
+) -> Option<(PathBuf, Vec<String>)> {
+    let search_dirs = agent_search_dirs();
+    match backend {
+        AgentBackend::Omp => {
+            let bin = resolve_agent_binary_with_config(AgentBackend::Omp, config)?;
+            Some((bin, vec!["--mode".to_string(), "acp".to_string()]))
+        }
+        AgentBackend::Emu => {
+            // Stock `pi` does not expose `--mode acp`; only an `omp` binary fallback does.
+            let bin = resolve_agent_binary_with_config(AgentBackend::Emu, config)?;
+            if is_omp_binary(&bin) {
+                Some((bin, vec!["--mode".to_string(), "acp".to_string()]))
+            } else {
+                None
+            }
+        }
+        AgentBackend::ClaudeCode => {
+            if let Some(bin) = resolve_binary_in_dirs(&["claude-code-acp"], &search_dirs) {
+                Some((bin, Vec::new()))
+            } else if resolve_agent_binary(AgentBackend::ClaudeCode).is_some()
+                && let Some(npx) = resolve_binary_in_dirs(&["npx"], &search_dirs)
+            {
+                Some((
+                    npx,
+                    vec![
+                        "-y".to_string(),
+                        "@zed-industries/claude-code-acp".to_string(),
+                    ],
+                ))
+            } else {
+                None
+            }
+        }
+        AgentBackend::Codex => {
+            if let Some(bin) = resolve_binary_in_dirs(&["codex-acp"], &search_dirs) {
+                Some((bin, Vec::new()))
+            } else if resolve_agent_binary(AgentBackend::Codex).is_some()
+                && let Some(npx) = resolve_binary_in_dirs(&["npx"], &search_dirs)
+            {
+                Some((
+                    npx,
+                    vec!["-y".to_string(), "@zed-industries/codex-acp".to_string()],
+                ))
+            } else {
+                None
+            }
+        }
+        AgentBackend::GeminiCli => {
+            let bin = resolve_agent_binary(AgentBackend::GeminiCli)?;
+            Some((bin, vec!["--experimental-acp".to_string()]))
+        }
+        AgentBackend::Antigravity => {
+            let bin = resolve_agent_binary(AgentBackend::Antigravity)?;
+            Some((bin, vec!["acp".to_string()]))
+        }
+        AgentBackend::OpenCode => {
+            let bin = resolve_agent_binary(AgentBackend::OpenCode)?;
+            Some((bin, vec!["acp".to_string()]))
+        }
+    }
+}
+
+/// Determines the concrete wire transport for `(backend, protocol_mode)`.
+pub fn resolve_effective_transport(
+    backend: AgentBackend,
+    protocol_mode: AgentProtocolMode,
+    config: &AgentHarnessSettings,
+) -> EffectiveAgentTransport {
+    match protocol_mode {
+        AgentProtocolMode::JsonStream => EffectiveAgentTransport::CliJson,
+        AgentProtocolMode::Acp => match backend {
+            AgentBackend::Emu => {
+                if resolve_agent_binary_with_config(AgentBackend::Emu, config)
+                    .as_deref()
+                    .is_some_and(is_omp_binary)
+                {
+                    EffectiveAgentTransport::Acp
+                } else {
+                    EffectiveAgentTransport::PiRpc
+                }
+            }
+            _ => EffectiveAgentTransport::Acp,
+        },
+        AgentProtocolMode::Auto => match backend {
+            AgentBackend::Omp | AgentBackend::Emu => EffectiveAgentTransport::PiRpc,
+            AgentBackend::Antigravity | AgentBackend::GeminiCli | AgentBackend::OpenCode => {
+                EffectiveAgentTransport::Acp
+            }
+            AgentBackend::ClaudeCode => {
+                let search_dirs = agent_search_dirs();
+                if resolve_binary_in_dirs(&["claude-code-acp"], &search_dirs).is_some() {
+                    EffectiveAgentTransport::Acp
+                } else {
+                    EffectiveAgentTransport::CliJson
+                }
+            }
+            AgentBackend::Codex => {
+                let search_dirs = agent_search_dirs();
+                if resolve_binary_in_dirs(&["codex-acp"], &search_dirs).is_some() {
+                    EffectiveAgentTransport::Acp
+                } else {
+                    EffectiveAgentTransport::CliJson
+                }
+            }
+        },
+    }
+}
+
 pub fn detect_available_backends() -> Vec<DetectedAgent> {
-    AgentBackend::ALL
-        .iter()
-        .copied()
-        .map(|backend| DetectedAgent {
-            backend,
-            binary_path: resolve_agent_binary(backend),
-        })
-        .collect()
+    detect_available_backends_with_config(&AgentHarnessSettings::default())
 }
 
 pub fn detect_available_backends_with_config(config: &AgentHarnessSettings) -> Vec<DetectedAgent> {
@@ -260,13 +564,14 @@ pub fn detect_available_backends_with_config(config: &AgentHarnessSettings) -> V
         .map(|backend| DetectedAgent {
             backend,
             binary_path: resolve_agent_binary_with_config(backend, config),
+            acp_available: resolve_acp_command(backend, config).is_some(),
         })
         .collect()
 }
 
-/// Selects the default backend for Emu sessions.
-pub fn resolve_default_backend(_config: &AgentHarnessSettings) -> AgentBackend {
-    AgentBackend::Emu
+/// Selects the default backend for new agent sessions (OMP by default).
+pub fn resolve_default_backend(config: &AgentHarnessSettings) -> AgentBackend {
+    config.default_backend
 }
 
 /// Safely tokenizes extra CLI flags (space-separated words with single/double quote support and
@@ -367,7 +672,13 @@ pub fn parse_raw_agent_command(raw: &str) -> Option<DetectedAgentCommand> {
     let rest = parts.next().map(str::trim).unwrap_or("");
 
     let backend = match first_token {
-        "emu" | "omp" | "pi" => AgentBackend::Emu,
+        "omp" => AgentBackend::Omp,
+        "emu" | "pi" => AgentBackend::Emu,
+        "claude" => AgentBackend::ClaudeCode,
+        "codex" => AgentBackend::Codex,
+        "gemini" => AgentBackend::GeminiCli,
+        "agy" => AgentBackend::Antigravity,
+        "opencode" => AgentBackend::OpenCode,
         _ => return None,
     };
 
@@ -497,7 +808,14 @@ fn strip_balanced_quotes(s: &str) -> &str {
 }
 
 pub fn default_installed_backend() -> AgentBackend {
-    AgentBackend::Emu
+    if resolve_agent_binary(AgentBackend::Omp).is_some() {
+        return AgentBackend::Omp;
+    }
+    AgentBackend::ALL
+        .iter()
+        .copied()
+        .find(|&b| resolve_agent_binary(b).is_some())
+        .unwrap_or(AgentBackend::Omp)
 }
 
 /// Deterministic fun two-word codename for an Emu agent session tab in the sidebar
@@ -924,6 +1242,14 @@ impl AgentTokenUsage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPermissionOption {
+    pub option_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPermissionPrompt {
     pub id: String,
     #[serde(default)]
@@ -931,6 +1257,8 @@ pub struct AgentPermissionPrompt {
     pub tool_name: String,
     pub summary: String,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<AgentPermissionOption>,
     pub resolved: Option<String>,
 }
 
@@ -2594,13 +2922,14 @@ fn count_json_permissions(val: Option<&Value>) -> usize {
     0
 }
 
-/// Parses a single NDJSON/JSONL or ACP JSON-RPC line emitted by Emu (`omp` / `pi`)
+/// Parses a single NDJSON/JSONL or ACP JSON-RPC line emitted by any supported coding agent
 /// into normalized `AgentStreamEvent`s.
-pub fn parse_agent_jsonl_line(_backend: AgentBackend, raw_line: &str) -> Vec<AgentStreamEvent> {
-    parse_agent_frame(raw_line, false).0
+pub fn parse_agent_jsonl_line(backend: AgentBackend, raw_line: &str) -> Vec<AgentStreamEvent> {
+    parse_agent_frame(backend, raw_line, false).0
 }
 
 fn parse_agent_frame(
+    backend: AgentBackend,
     raw_line: &str,
     stock_rpc: bool,
 ) -> (Vec<AgentStreamEvent>, Option<PiPromptReply>) {
@@ -2629,7 +2958,286 @@ fn parse_agent_frame(
         }
     }
 
-    (parse_pi_rpc_value(&json), None)
+    match backend {
+        AgentBackend::Omp | AgentBackend::Emu => (parse_pi_rpc_value(&json), None),
+        AgentBackend::Codex => {
+            let codex_events = parse_codex_json(&json);
+            if !codex_events.is_empty() {
+                (codex_events, None)
+            } else {
+                (parse_stream_json(&json), None)
+            }
+        }
+        AgentBackend::OpenCode => {
+            let oc_events = parse_opencode_json(&json);
+            if !oc_events.is_empty() {
+                (oc_events, None)
+            } else {
+                (parse_stream_json(&json), None)
+            }
+        }
+        AgentBackend::ClaudeCode | AgentBackend::GeminiCli | AgentBackend::Antigravity => {
+            (parse_stream_json(&json), None)
+        }
+    }
+}
+
+/// Parses OpenAI Codex CLI (`codex exec --json`) NDJSON events.
+fn parse_codex_json(json: &Value) -> Vec<AgentStreamEvent> {
+    let mut events = Vec::new();
+    let ev_type = json.get("type").and_then(Value::as_str).unwrap_or("");
+    match ev_type {
+        "thread.started" => {
+            if let Some(tid) = json.get("thread_id").and_then(Value::as_str) {
+                events.push(AgentStreamEvent::SessionStarted {
+                    session_id: tid.to_string(),
+                    model: json.get("model").and_then(Value::as_str).map(str::to_string),
+                });
+            }
+        }
+        "turn.started" => {
+            events.push(AgentStreamEvent::AgentStarted);
+        }
+        "item.started" | "item.updated" | "item.completed" => {
+            let Some(item) = json.get("item") else {
+                return events;
+            };
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let call_id = item.get("id").and_then(Value::as_str).map(str::to_string);
+            let is_completed = ev_type == "item.completed";
+            match item_type {
+                "reasoning" => {
+                    if let Some(text) = item.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                        && is_completed
+                    {
+                        events.push(AgentStreamEvent::ThinkingDelta(text.to_string()));
+                    }
+                }
+                "agent_message" | "message" => {
+                    if let Some(text) = item.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                        && is_completed
+                    {
+                        events.push(AgentStreamEvent::TextDelta(text.to_string()));
+                    }
+                }
+                "command_execution" => {
+                    let command = item
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .unwrap_or("shell")
+                        .to_string();
+                    if !is_completed {
+                        events.push(AgentStreamEvent::ToolCallStarted {
+                            call_id,
+                            name: "bash".to_string(),
+                            category: ToolCategory::Bash,
+                            summary: truncate_summary(&command, 72),
+                            input: serde_json::json!({ "command": command }).to_string(),
+                            file_path: None,
+                            inline_diff: None,
+                            subagent_role: None,
+                        });
+                    } else {
+                        let output = item
+                            .get("aggregated_output")
+                            .or_else(|| item.get("output"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let exit_code = item
+                            .get("exit_code")
+                            .and_then(Value::as_i64)
+                            .and_then(|c| i32::try_from(c).ok());
+                        let failed = exit_code.is_some_and(|c| c != 0)
+                            || item.get("status").and_then(Value::as_str) == Some("failed");
+                        events.push(AgentStreamEvent::ToolCallFinished {
+                            call_id,
+                            name: Some("bash".to_string()),
+                            output,
+                            failed,
+                            exit_code,
+                            duration_ms: None,
+                            inline_diff: None,
+                        });
+                    }
+                }
+                "file_change" => {
+                    let changes = item.get("changes").and_then(Value::as_array);
+                    let first_path = changes
+                        .and_then(|arr| arr.first())
+                        .and_then(|c| c.get("path").and_then(Value::as_str))
+                        .map(str::to_string);
+                    let summary = first_path
+                        .clone()
+                        .unwrap_or_else(|| "file_change".to_string());
+                    if !is_completed {
+                        events.push(AgentStreamEvent::ToolCallStarted {
+                            call_id,
+                            name: "edit".to_string(),
+                            category: ToolCategory::Edit,
+                            summary: truncate_summary(&summary, 72),
+                            input: item.to_string(),
+                            file_path: first_path,
+                            inline_diff: None,
+                            subagent_role: None,
+                        });
+                    } else {
+                        let failed = item.get("status").and_then(Value::as_str) == Some("failed");
+                        events.push(AgentStreamEvent::ToolCallFinished {
+                            call_id,
+                            name: Some("edit".to_string()),
+                            output: summary,
+                            failed,
+                            exit_code: None,
+                            duration_ms: None,
+                            inline_diff: None,
+                        });
+                    }
+                }
+                "mcp_tool_call" => {
+                    let tool_name = item
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .unwrap_or("mcp")
+                        .to_string();
+                    if !is_completed {
+                        events.push(AgentStreamEvent::ToolCallStarted {
+                            call_id,
+                            name: format!("mcp__{tool_name}"),
+                            category: ToolCategory::Mcp,
+                            summary: truncate_summary(&tool_name, 72),
+                            input: item.get("arguments").map(Value::to_string).unwrap_or_default(),
+                            file_path: None,
+                            inline_diff: None,
+                            subagent_role: None,
+                        });
+                    } else {
+                        let output = extract_content_string(item.get("result"));
+                        let failed = item.get("error").is_some_and(|e| !e.is_null())
+                            || item.get("status").and_then(Value::as_str) == Some("failed");
+                        events.push(AgentStreamEvent::ToolCallFinished {
+                            call_id,
+                            name: Some(format!("mcp__{tool_name}")),
+                            output,
+                            failed,
+                            exit_code: None,
+                            duration_ms: None,
+                            inline_diff: None,
+                        });
+                    }
+                }
+                "todo_list" => {
+                    let steps = extract_plan_steps_from_value(item);
+                    if !steps.is_empty() {
+                        events.push(AgentStreamEvent::PlanUpdated(steps));
+                    }
+                }
+                _ => {}
+            }
+        }
+        "turn.completed" => {
+            if let Some(usage_val) = json.get("usage")
+                && let Some(usage) = parse_token_usage(usage_val, None, None)
+            {
+                events.push(AgentStreamEvent::UsageUpdated(usage));
+            }
+            events.push(AgentStreamEvent::TurnComplete);
+        }
+        "turn.failed" => {
+            let msg = json
+                .get("error")
+                .and_then(|e| e.get("message").or(Some(e)))
+                .and_then(Value::as_str)
+                .unwrap_or("Codex turn failed")
+                .to_string();
+            events.push(AgentStreamEvent::Error(msg));
+        }
+        _ => {}
+    }
+    events
+}
+
+/// Parses OpenCode CLI (`opencode run --format json`) NDJSON events.
+fn parse_opencode_json(json: &Value) -> Vec<AgentStreamEvent> {
+    let mut events = Vec::new();
+    let ev_type = json.get("type").and_then(Value::as_str).unwrap_or("");
+    if let Some(sid) = json
+        .get("sessionID")
+        .or_else(|| json.get("session_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        events.push(AgentStreamEvent::SessionStarted {
+            session_id: sid.to_string(),
+            model: None,
+        });
+    }
+    let part = json.get("part").unwrap_or(json);
+    match ev_type {
+        "text" => {
+            if let Some(text) = part.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                events.push(AgentStreamEvent::TextDelta(text.to_string()));
+            }
+        }
+        "reasoning" => {
+            if let Some(text) = part.get("text").and_then(Value::as_str)
+                && !text.is_empty()
+            {
+                events.push(AgentStreamEvent::ThinkingDelta(text.to_string()));
+            }
+        }
+        "tool_use" => {
+            let name = part
+                .get("tool")
+                .or_else(|| part.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string();
+            let call_id = part
+                .get("callID")
+                .or_else(|| part.get("id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let state = part.get("state").unwrap_or(part);
+            let input_val = state.get("input").cloned().unwrap_or(Value::Null);
+            let status = state.get("status").and_then(Value::as_str).unwrap_or("");
+            push_tool_use_events(&mut events, call_id.clone(), name.clone(), &input_val);
+            if matches!(status, "completed" | "error" | "failed") {
+                let output = extract_content_string(
+                    state.get("output").or_else(|| state.get("error")),
+                );
+                events.push(AgentStreamEvent::ToolCallFinished {
+                    call_id,
+                    name: Some(name),
+                    output,
+                    failed: matches!(status, "error" | "failed"),
+                    exit_code: None,
+                    duration_ms: None,
+                    inline_diff: None,
+                });
+            }
+        }
+        "step_finish" => {
+            if let Some(tokens) = part.get("tokens")
+                && let Some(usage) = parse_token_usage(
+                    tokens,
+                    part.get("cost").and_then(Value::as_f64),
+                    None,
+                )
+            {
+                events.push(AgentStreamEvent::UsageUpdated(usage));
+            }
+            if part.get("reason").and_then(Value::as_str) == Some("stop") {
+                events.push(AgentStreamEvent::TurnComplete);
+            }
+        }
+        _ => {}
+    }
+    events
 }
 
 /// Parses ACP (Agent Client Protocol) JSON-RPC 2.0 messages (`session/update` and
@@ -2690,6 +3298,38 @@ fn parse_acp_jsonrpc(json: &Value) -> Vec<AgentStreamEvent> {
                 })
                 .filter(|s| !s.trim().is_empty());
 
+            let options: Vec<AgentPermissionOption> = params
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|opt| {
+                            let option_id = opt
+                                .get("optionId")
+                                .or_else(|| opt.get("id"))
+                                .and_then(Value::as_str)?
+                                .to_string();
+                            let name = opt
+                                .get("name")
+                                .or_else(|| opt.get("label"))
+                                .and_then(Value::as_str)
+                                .unwrap_or(&option_id)
+                                .to_string();
+                            let kind = opt
+                                .get("kind")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            Some(AgentPermissionOption {
+                                option_id,
+                                name,
+                                kind,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
             events.push(AgentStreamEvent::PermissionRequested(
                 AgentPermissionPrompt {
                     id,
@@ -2697,6 +3337,7 @@ fn parse_acp_jsonrpc(json: &Value) -> Vec<AgentStreamEvent> {
                     tool_name,
                     summary,
                     detail,
+                    options,
                     resolved: None,
                 },
             ));
@@ -5856,11 +6497,70 @@ fn truncate_summary(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// Builds a JSON-RPC 2.0 response envelope for an ACP `session/request_permission` prompt.
-fn build_permission_rpc_response(rpc_id: &Value, decision: &str) -> Value {
+/// Builds a JSON-RPC 2.0 response envelope for an ACP `session/request_permission` prompt,
+/// mapping standard UI decisions (`"allow_once"`, `"allow_always"`, `"deny"`) onto the server's
+/// advertised `options` when present.
+fn build_permission_rpc_response(
+    rpc_id: &Value,
+    decision: &str,
+    options: &[AgentPermissionOption],
+) -> Value {
     let is_deny = decision.eq_ignore_ascii_case("deny")
         || decision.eq_ignore_ascii_case("cancelled")
-        || decision.eq_ignore_ascii_case("canceled");
+        || decision.eq_ignore_ascii_case("canceled")
+        || decision.eq_ignore_ascii_case("reject_once")
+        || decision.eq_ignore_ascii_case("reject_always");
+
+    if !options.is_empty() {
+        // 1. Exact optionId match (when UI rendered server-provided optionIds directly).
+        if let Some(exact) = options.iter().find(|o| o.option_id == decision) {
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": exact.option_id
+                    }
+                }
+            });
+        }
+        // 2. Semantic kind match (`allow_once`, `allow_always`, `reject_once`).
+        let desired_kind = if is_deny {
+            "reject_once"
+        } else if decision.eq_ignore_ascii_case("allow_always") {
+            "allow_always"
+        } else {
+            "allow_once"
+        };
+        if let Some(matched) = options
+            .iter()
+            .find(|o| o.kind.eq_ignore_ascii_case(desired_kind))
+            .or_else(|| {
+                if is_deny {
+                    options
+                        .iter()
+                        .find(|o| o.kind.to_ascii_lowercase().contains("reject"))
+                } else {
+                    options
+                        .iter()
+                        .find(|o| o.kind.to_ascii_lowercase().contains("allow"))
+                }
+            })
+        {
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": rpc_id,
+                "result": {
+                    "outcome": {
+                        "outcome": "selected",
+                        "optionId": matched.option_id
+                    }
+                }
+            });
+        }
+    }
+
     if is_deny {
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -5883,6 +6583,380 @@ fn build_permission_rpc_response(rpc_id: &Value, decision: &str) -> Value {
             }
         })
     }
+}
+
+/// Persistent bidirectional ACP 1.0 JSON-RPC 2.0 stdio transport attached to one child process.
+struct AcpInput<W = ChildStdin> {
+    writer: W,
+    backend: AgentBackend,
+    cwd: PathBuf,
+    session_id: Option<String>,
+    existing_session_id: Option<String>,
+    next_req_id: u64,
+    init_req_id: Option<u64>,
+    session_req_id: Option<u64>,
+    active_prompt_id: Option<u64>,
+    tried_load_session: bool,
+    pending_prompt_blocks: Option<Vec<Value>>,
+}
+
+impl<W: Write> AcpInput<W> {
+    fn new(
+        writer: W,
+        backend: AgentBackend,
+        cwd: PathBuf,
+        existing_session_id: Option<String>,
+        prompt_blocks: Vec<Value>,
+    ) -> Self {
+        Self {
+            writer,
+            backend,
+            cwd,
+            session_id: None,
+            existing_session_id,
+            next_req_id: 1,
+            init_req_id: None,
+            session_req_id: None,
+            active_prompt_id: None,
+            tried_load_session: false,
+            pending_prompt_blocks: Some(prompt_blocks),
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_req_id;
+        self.next_req_id = self.next_req_id.saturating_add(1);
+        id
+    }
+
+    fn write_json(&mut self, value: &Value) -> bool {
+        let Ok(mut line) = serde_json::to_string(value) else {
+            return false;
+        };
+        line.push('\n');
+        self.write(&line)
+    }
+
+    fn write(&mut self, line: &str) -> bool {
+        self.writer.write_all(line.as_bytes()).is_ok() && self.writer.flush().is_ok()
+    }
+
+    fn send_initialize(&mut self) -> bool {
+        let id = self.alloc_id();
+        self.init_req_id = Some(id);
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": {
+                        "readTextFile": false,
+                        "writeTextFile": false
+                    },
+                    "terminal": false
+                },
+                "clientInfo": {
+                    "name": "term-emu",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        });
+        self.write_json(&req)
+    }
+
+    fn send_session_new(&mut self) -> bool {
+        let id = self.alloc_id();
+        self.session_req_id = Some(id);
+        self.tried_load_session = false;
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/new",
+            "params": {
+                "cwd": self.cwd.to_string_lossy(),
+                "mcpServers": []
+            }
+        });
+        self.write_json(&req)
+    }
+
+    fn send_session_load(&mut self, sid: &str) -> bool {
+        let id = self.alloc_id();
+        self.session_req_id = Some(id);
+        self.tried_load_session = true;
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/load",
+            "params": {
+                "sessionId": sid,
+                "cwd": self.cwd.to_string_lossy(),
+                "mcpServers": []
+            }
+        });
+        self.write_json(&req)
+    }
+
+    fn send_prompt_blocks(&mut self, blocks: Vec<Value>) -> bool {
+        let Some(sid) = self.session_id.clone() else {
+            self.pending_prompt_blocks = Some(blocks);
+            return true;
+        };
+        let id = self.alloc_id();
+        self.active_prompt_id = Some(id);
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": blocks
+            }
+        });
+        self.write_json(&req)
+    }
+
+    fn send_cancel(&mut self) {
+        if let Some(ref sid) = self.session_id {
+            let notif = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/cancel",
+                "params": {
+                    "sessionId": sid
+                }
+            });
+            let _ = self.write_json(&notif);
+        }
+    }
+}
+
+enum RunnerTransport<W = ChildStdin> {
+    PiRpc(RpcInput<W>),
+    Acp(AcpInput<W>),
+}
+
+impl<W: Write> RunnerTransport<W> {
+    fn write_line(&mut self, line: &str) -> bool {
+        match self {
+            Self::PiRpc(rpc) => rpc.write(line),
+            Self::Acp(acp) => acp.write(line),
+        }
+    }
+}
+
+fn prepare_acp_prompt_blocks(
+    trimmed_text: &str,
+    attachments: &[AgentImageAttachment],
+) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    let mut fallback_paths = Vec::new();
+    let mut image_blocks = Vec::new();
+
+    for att in attachments {
+        if let Some(encoded) = encode_attachment_for_rpc(att) {
+            image_blocks.push(encoded);
+        } else {
+            fallback_paths.push(&att.path);
+        }
+    }
+
+    let mut text = if trimmed_text.is_empty() && !attachments.is_empty() {
+        default_prompt_for_attachments(attachments.len()).to_string()
+    } else {
+        trimmed_text.to_string()
+    };
+    for path in fallback_paths {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&format!("[Attached image: {}]", path.display()));
+    }
+    if !text.is_empty() {
+        blocks.push(serde_json::json!({
+            "type": "text",
+            "text": text,
+        }));
+    }
+    blocks.extend(image_blocks);
+    blocks
+}
+
+fn extract_jsonrpc_error_message(err: &Value) -> String {
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("ACP JSON-RPC error");
+    if let Some(data) = err.get("data").and_then(Value::as_str)
+        && !data.trim().is_empty()
+    {
+        format!("{msg}: {data}")
+    } else {
+        msg.to_string()
+    }
+}
+
+/// Handles one stdout line from an ACP 1.0 stdio server, progressing `initialize` ->
+/// `session/load|new` -> `session/prompt` and applying streaming `session/update` /
+/// `session/request_permission` events to `state`.
+fn handle_acp_stdout_line<W: Write>(
+    transport: &mut Option<RunnerTransport<W>>,
+    state: &mut MutexGuard<'_, AgentTranscriptState>,
+    raw_line: &str,
+) -> bool {
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(json) = serde_json::from_str::<Value>(trimmed) else {
+        return false;
+    };
+
+    // 1. Incoming notifications & server-to-client requests (`method` present).
+    if json.get("method").is_some() {
+        let events = parse_acp_jsonrpc(&json);
+        let changed = !events.is_empty();
+        for ev in events {
+            apply_stream_event(state, ev);
+        }
+        return changed;
+    }
+
+    // 2. JSON-RPC responses matching our outgoing requests (`id` present, no `method`).
+    let Some(resp_id) = json.get("id").and_then(Value::as_u64) else {
+        return false;
+    };
+    let Some(RunnerTransport::Acp(acp)) = transport.as_mut() else {
+        return false;
+    };
+
+    if acp.init_req_id == Some(resp_id) {
+        acp.init_req_id = None;
+        if let Some(err) = json.get("error") {
+            let msg = format!("ACP initialize failed: {}", extract_jsonrpc_error_message(err));
+            apply_stream_event(state, AgentStreamEvent::Error(msg));
+            *transport = None;
+            return true;
+        }
+        let result = json.get("result").unwrap_or(&Value::Null);
+        let caps = result
+            .get("agentCapabilities")
+            .or_else(|| result.get("agent_capabilities"))
+            .unwrap_or(&Value::Null);
+        let supports_load = caps
+            .get("loadSession")
+            .or_else(|| caps.get("load_session"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let existing_sid = acp.existing_session_id.clone();
+        let sent = if supports_load
+            && let Some(ref sid) = existing_sid
+            && !sid.trim().is_empty()
+        {
+            acp.send_session_load(sid)
+        } else {
+            acp.send_session_new()
+        };
+        if !sent {
+            apply_stream_event(
+                state,
+                AgentStreamEvent::Error("ACP stdin closed during session setup.".to_string()),
+            );
+            *transport = None;
+        }
+        return true;
+    }
+
+    if acp.session_req_id == Some(resp_id) {
+        acp.session_req_id = None;
+        if let Some(err) = json.get("error") {
+            if acp.tried_load_session {
+                // Saved session not found on server; seamlessly create a fresh session instead.
+                acp.existing_session_id = None;
+                if !acp.send_session_new() {
+                    apply_stream_event(
+                        state,
+                        AgentStreamEvent::Error("ACP stdin closed creating new session.".to_string()),
+                    );
+                    *transport = None;
+                }
+                return true;
+            }
+            let msg = format!(
+                "ACP session setup failed: {}",
+                extract_jsonrpc_error_message(err)
+            );
+            apply_stream_event(state, AgentStreamEvent::Error(msg));
+            *transport = None;
+            return true;
+        }
+
+        let result = json.get("result").unwrap_or(&Value::Null);
+        let sid = result
+            .get("sessionId")
+            .or_else(|| result.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| acp.existing_session_id.clone());
+        let model = result
+            .get("models")
+            .and_then(|m| {
+                m.get("currentModelId")
+                    .or_else(|| m.get("current_model_id"))
+                    .and_then(Value::as_str)
+            })
+            .or_else(|| result.get("model").and_then(Value::as_str))
+            .map(str::to_string);
+
+        if let Some(ref s) = sid {
+            acp.session_id = Some(s.clone());
+            apply_stream_event(
+                state,
+                AgentStreamEvent::SessionStarted {
+                    session_id: s.clone(),
+                    model,
+                },
+            );
+        }
+
+        if let Some(blocks) = acp.pending_prompt_blocks.take()
+            && !acp.send_prompt_blocks(blocks)
+        {
+            apply_stream_event(
+                state,
+                AgentStreamEvent::Error("ACP stdin closed sending prompt.".to_string()),
+            );
+            *transport = None;
+        }
+        return true;
+    }
+
+    if acp.active_prompt_id == Some(resp_id) {
+        acp.active_prompt_id = None;
+        if let Some(err) = json.get("error") {
+            let msg = extract_jsonrpc_error_message(err);
+            apply_stream_event(state, AgentStreamEvent::Error(msg));
+            return true;
+        }
+        if let Some(result) = json.get("result") {
+            let usage_val = result
+                .get("usage")
+                .or_else(|| result.get("_meta").and_then(|m| m.get("usage")))
+                .or_else(|| result.get("_meta").and_then(|m| m.get("turnUsage")));
+            if let Some(u) = usage_val
+                && let Some(usage) = parse_token_usage(u, None, None)
+            {
+                apply_stream_event(state, AgentStreamEvent::UsageUpdated(usage));
+            }
+        }
+        apply_stream_event(state, AgentStreamEvent::TurnComplete);
+        return true;
+    }
+
+    false
 }
 
 #[derive(PartialEq)]
@@ -6111,7 +7185,7 @@ fn apply_agent_frame<W: Write>(
 pub struct AgentRunner {
     state: Arc<Mutex<AgentTranscriptState>>,
     active_child: Arc<Mutex<Option<Child>>>,
-    active_stdin: Arc<Mutex<Option<RpcInput>>>,
+    active_stdin: Arc<Mutex<Option<RunnerTransport>>>,
     active_control_dir: Arc<Mutex<Option<PathBuf>>>,
     run_generation: Arc<AtomicU64>,
     extra_env: Arc<Mutex<Vec<(String, String)>>>,
@@ -6204,19 +7278,20 @@ impl AgentRunner {
     /// listeners.
     pub fn resolve_permission(&self, prompt_id: &str, resolution: impl Into<String>) {
         let res = resolution.into();
-        let rpc_id = {
+        let matched = {
             let mut state = self.state.lock();
-            let mut matched_rpc_id = None;
+            let mut matched_info = None;
             if let Some(prompt) = state
                 .active_permissions
                 .iter_mut()
                 .find(|p| p.id == prompt_id)
             {
                 prompt.resolved = Some(res.clone());
-                matched_rpc_id = prompt
+                let rpc_id = prompt
                     .rpc_id
                     .clone()
                     .or_else(|| Some(Value::String(prompt.id.clone())));
+                matched_info = rpc_id.map(|id| (id, prompt.options.clone()));
             }
             let has_unresolved = state
                 .active_permissions
@@ -6225,11 +7300,11 @@ impl AgentRunner {
             if !has_unresolved {
                 state.last_activity_label = None;
             }
-            matched_rpc_id
+            matched_info
         };
 
-        if let Some(rpc_id) = rpc_id {
-            let payload = build_permission_rpc_response(&rpc_id, &res);
+        if let Some((rpc_id, options)) = matched {
+            let payload = build_permission_rpc_response(&rpc_id, &res, &options);
             if let Ok(mut line) = serde_json::to_string(&payload) {
                 line.push('\n');
                 let _ = self.write_stdin_line(&line);
@@ -6239,7 +7314,10 @@ impl AgentRunner {
     }
 
     fn write_stdin_line(&self, line: &str) -> bool {
-        self.active_stdin.lock().as_mut().is_some_and(|rpc| rpc.write(line))
+        self.active_stdin
+            .lock()
+            .as_mut()
+            .is_some_and(|transport| transport.write_line(line))
     }
 
     fn send_queued_message(
@@ -6261,7 +7339,10 @@ impl AgentRunner {
             rpc_message,
             attachments,
         };
-        let sent = self.active_stdin.lock().as_mut().is_some_and(|rpc| {
+        let sent = self.active_stdin.lock().as_mut().is_some_and(|transport| {
+            let RunnerTransport::PiRpc(rpc) = transport else {
+                return false;
+            };
             self.run_generation.load(Ordering::Acquire) == generation
                 && rpc.submit(&mut self.state.lock(), message, &images)
         });
@@ -6384,7 +7465,7 @@ impl AgentRunner {
                 }
             }
         }
-        if let Some(rpc) = self.active_stdin.lock().as_mut()
+        if let Some(RunnerTransport::PiRpc(rpc)) = self.active_stdin.lock().as_mut()
             && rpc.is_omp
         {
             delivered |= rpc.write(&format_pi_steer_subagent_command(trimmed_id, trimmed));
@@ -6419,7 +7500,10 @@ impl AgentRunner {
         let line = format_pi_compact_command(custom_instructions);
         // Publish the gate before the reader can apply a fast compaction_end/rejection
         // or another sender can submit a prompt to the compacting child.
-        let sent = self.active_stdin.lock().as_mut().is_some_and(|rpc| {
+        let sent = self.active_stdin.lock().as_mut().is_some_and(|transport| {
+            let RunnerTransport::PiRpc(rpc) = transport else {
+                return false;
+            };
             if self.run_generation.load(Ordering::Acquire) != generation || !rpc.write(&line) {
                 return false;
             }
@@ -6622,10 +7706,16 @@ impl AgentRunner {
 
     // Invalidate the old reader even when the foreground is idle: a lingering RPC
     // child can still emit worker frames or finalize its turn on EOF.
-    fn retire_run(&self, input: &mut Option<RpcInput>, worker_reason: &str) -> u64 {
+    fn retire_run(&self, input: &mut Option<RunnerTransport>, worker_reason: &str) -> u64 {
         let generation = self.run_generation.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Some(mut rpc) = input.take() {
-            rpc.write(&format_pi_abort_bash_command());
+        match input.take() {
+            Some(RunnerTransport::PiRpc(mut rpc)) => {
+                rpc.write(&format_pi_abort_bash_command());
+            }
+            Some(RunnerTransport::Acp(mut acp)) => {
+                acp.send_cancel();
+            }
+            None => {}
         }
         if let Some(mut child) = self.active_child.lock().take() {
             let _ = child.kill();
@@ -6717,9 +7807,291 @@ impl AgentRunner {
             return Ok(());
         }
 
+        let transport_kind =
+            resolve_effective_transport(backend, config.protocol_mode, config);
+
+        // Fast path: reuse an already-initialized idle ACP stdio session for the same backend & cwd!
+        if transport_kind == EffectiveAgentTransport::Acp {
+            let mut input = self.active_stdin.lock();
+            let can_reuse = matches!(
+                input.as_ref(),
+                Some(RunnerTransport::Acp(acp))
+                    if acp.backend == backend
+                        && acp.cwd == cwd
+                        && acp.session_id.is_some()
+                        && acp.active_prompt_id.is_none()
+            ) && self
+                .active_child
+                .lock()
+                .as_mut()
+                .is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+
+            if can_reuse {
+                let blocks = prepare_acp_prompt_blocks(&trimmed, &attachments);
+                {
+                    let mut state = self.state.lock();
+                    state.items.push(TranscriptItem::UserPrompt {
+                        id: Uuid::new_v4(),
+                        text: trimmed.clone(),
+                        timestamp_ms: now_unix_ms(),
+                        attachments: attachments.clone(),
+                    });
+                    state.total_turns += 1;
+                    state.status = AgentRunStatus::Running;
+                    state.run_started_ms = Some(now_unix_ms());
+                    state.last_turn_duration_ms = None;
+                    state.last_activity_label = Some("Thinking...".to_string());
+                    state.pending_turn_error = None;
+                }
+                let sent = if let Some(RunnerTransport::Acp(acp)) = input.as_mut() {
+                    acp.send_prompt_blocks(blocks)
+                } else {
+                    false
+                };
+                drop(input);
+                if sent {
+                    (self.wakeup_cb)();
+                    return Ok(());
+                }
+            }
+        }
+
         let mut input = self.active_stdin.lock();
         let my_gen = self.retire_run(&mut input, "Stopped when next turn started");
 
+        // --- ACP 1.0 Bidirectional Stdio Path ---
+        if transport_kind == EffectiveAgentTransport::Acp {
+            let Some((acp_program, acp_base_args)) = resolve_acp_command(backend, config) else {
+                let mut state = self.state.lock();
+                state.items.push(TranscriptItem::UserPrompt {
+                    id: Uuid::new_v4(),
+                    text: trimmed,
+                    timestamp_ms: now_unix_ms(),
+                    attachments,
+                });
+                let msg = format!(
+                    "{} ACP server was not found on PATH. Install `{}` (or switch protocol to CLI) to run {}.",
+                    backend.display_name(),
+                    backend.binary_name(),
+                    backend.display_name(),
+                );
+                state.items.push(TranscriptItem::SystemNotice {
+                    id: Uuid::new_v4(),
+                    text: msg.clone(),
+                    is_error: true,
+                    is_info: false,
+                });
+                state.status = AgentRunStatus::Error(msg);
+                drop(state);
+                drop(input);
+                (self.wakeup_cb)();
+                return Ok(());
+            };
+
+            let existing_session_id = {
+                let mut state = self.state.lock();
+                state.items.push(TranscriptItem::UserPrompt {
+                    id: Uuid::new_v4(),
+                    text: trimmed.clone(),
+                    timestamp_ms: now_unix_ms(),
+                    attachments: attachments.clone(),
+                });
+                state.total_turns += 1;
+                state.status = AgentRunStatus::Running;
+                state.run_started_ms = Some(now_unix_ms());
+                state.last_turn_duration_ms = None;
+                state.last_activity_label = Some("Connecting via ACP...".to_string());
+                state.pi_ui_requests.clear();
+                state.pi_retry = None;
+                state.pending_turn_error = None;
+                state.session_id.clone()
+            };
+            drop(input);
+            (self.wakeup_cb)();
+
+            let mut cmd = build_acp_command(
+                backend,
+                &acp_program,
+                &acp_base_args,
+                mode,
+                effort,
+                cwd,
+                config,
+            );
+            let mut input = self.active_stdin.lock();
+            if self.run_generation.load(Ordering::Acquire) != my_gen {
+                return Ok(());
+            }
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for (k, v) in self.extra_env.lock().iter() {
+                cmd.env(k, v);
+            }
+
+            let mut child = match cmd
+                .spawn()
+                .with_context(|| format!("failed to spawn ACP server {}", acp_program.display()))
+            {
+                Ok(child) => child,
+                Err(err) => {
+                    apply_stream_event(
+                        &mut self.state.lock(),
+                        AgentStreamEvent::Error(format!("{err:#}")),
+                    );
+                    drop(input);
+                    (self.wakeup_cb)();
+                    return Err(err);
+                }
+            };
+
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let prompt_blocks = prepare_acp_prompt_blocks(&trimmed, &attachments);
+
+            let Some(writer) = stdin else {
+                let _ = child.kill();
+                apply_stream_event(
+                    &mut self.state.lock(),
+                    AgentStreamEvent::Error("ACP child process did not expose stdin.".to_string()),
+                );
+                drop(input);
+                (self.wakeup_cb)();
+                return Ok(());
+            };
+
+            let mut acp = AcpInput::new(
+                writer,
+                backend,
+                cwd.to_path_buf(),
+                existing_session_id,
+                prompt_blocks,
+            );
+            if !acp.send_initialize() {
+                let _ = child.kill();
+                apply_stream_event(
+                    &mut self.state.lock(),
+                    AgentStreamEvent::Error(
+                        "Failed to write ACP initialize handshake to stdin.".to_string(),
+                    ),
+                );
+                drop(input);
+                (self.wakeup_cb)();
+                return Ok(());
+            }
+
+            *input = Some(RunnerTransport::Acp(acp));
+            *self.active_child.lock() = Some(child);
+            drop(input);
+
+            let stderr_buf = Arc::new(Mutex::new(String::new()));
+            if let Some(err_stream) = stderr {
+                let stderr_buf = Arc::clone(&stderr_buf);
+                thread::Builder::new()
+                    .name("agent-acp-stderr".to_string())
+                    .spawn(move || {
+                        let reader = BufReader::new(err_stream);
+                        for line in reader.lines().map_while(Result::ok) {
+                            if line.starts_with("WARNING:") {
+                                continue;
+                            }
+                            let mut buf = stderr_buf.lock();
+                            if buf.len() < 4096 {
+                                if !buf.is_empty() {
+                                    buf.push('\n');
+                                }
+                                buf.push_str(&line);
+                            }
+                        }
+                    })
+                    .ok();
+            }
+
+            let state_arc = Arc::clone(&self.state);
+            let child_arc = Arc::clone(&self.active_child);
+            let stdin_arc = Arc::clone(&self.active_stdin);
+            let run_gen_arc = Arc::clone(&self.run_generation);
+            let wakeup_cb = Arc::clone(&self.wakeup_cb);
+
+            thread::Builder::new()
+                .name("agent-acp-stdout".to_string())
+                .spawn(move || {
+                    if let Some(out_stream) = stdout {
+                        let reader = BufReader::new(out_stream);
+                        for line in reader.lines().map_while(Result::ok) {
+                            if run_gen_arc.load(Ordering::Acquire) != my_gen {
+                                return;
+                            }
+                            let changed = {
+                                let mut input = stdin_arc.lock();
+                                let mut state = state_arc.lock();
+                                if run_gen_arc.load(Ordering::Acquire) != my_gen {
+                                    return;
+                                }
+                                handle_acp_stdout_line(&mut input, &mut state, &line)
+                            };
+                            if changed {
+                                (wakeup_cb)();
+                            }
+                        }
+                    }
+
+                    if run_gen_arc.load(Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    {
+                        let mut stdin_guard = stdin_arc.lock();
+                        if run_gen_arc.load(Ordering::Acquire) == my_gen {
+                            let _ = stdin_guard.take();
+                        }
+                    }
+                    let exit_status = {
+                        let mut guard = child_arc.lock();
+                        if run_gen_arc.load(Ordering::Acquire) != my_gen {
+                            return;
+                        }
+                        guard.take()
+                    }
+                    .and_then(|mut c| c.wait().ok());
+
+                    let mut state = state_arc.lock();
+                    if run_gen_arc.load(Ordering::Acquire) != my_gen {
+                        return;
+                    }
+                    if matches!(state.status, AgentRunStatus::Running) {
+                        let now = now_unix_ms();
+                        state.freeze_turn_duration_at(now);
+                        state.last_activity_label = None;
+                        if let Some(st) = exit_status
+                            && !st.success()
+                        {
+                            let err_text = stderr_buf.lock().trim().to_string();
+                            let msg = if err_text.is_empty() {
+                                format!("ACP agent exited with status {st}")
+                            } else {
+                                err_text
+                            };
+                            state.items.push(TranscriptItem::SystemNotice {
+                                id: Uuid::new_v4(),
+                                text: msg.clone(),
+                                is_error: true,
+                                is_info: false,
+                            });
+                            state.status = AgentRunStatus::Error(msg);
+                        } else {
+                            state.status = AgentRunStatus::Idle;
+                        }
+                    }
+                    drop(state);
+                    (wakeup_cb)();
+                })
+                .context("failed to spawn ACP reader thread")?;
+
+            return Ok(());
+        }
+
+        // --- Pi/OMP RPC & Structured CLI JSON Path ---
         let Some(binary_path) = resolve_agent_binary_with_config(backend, config) else {
             let mut state = self.state.lock();
             state.items.push(TranscriptItem::UserPrompt {
@@ -6746,7 +8118,7 @@ impl AgentRunner {
             return Ok(());
         };
 
-        let is_pi_rpc = !matches!(config.protocol_mode, AgentProtocolMode::JsonStream);
+        let is_pi_rpc = transport_kind == EffectiveAgentTransport::PiRpc;
         let slash_compact_instructions = if is_pi_rpc && attachments.is_empty() {
             parse_slash_compact_command(&trimmed).map(|inst| inst.map(str::to_string))
         } else {
@@ -6855,10 +8227,10 @@ impl AgentRunner {
         };
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        *input = stdin.map(|writer| RpcInput::new(writer, is_omp));
+        *input = stdin.map(|writer| RunnerTransport::PiRpc(RpcInput::new(writer, is_omp)));
         *self.active_child.lock() = Some(child);
 
-        if let Some(rpc) = input.as_mut() {
+        if let Some(RunnerTransport::PiRpc(rpc)) = input.as_mut() {
             rpc.write("{\"id\":\"init-state\",\"type\":\"get_state\"}\n");
             rpc.write("{\"id\":\"init-stats\",\"type\":\"get_session_stats\"}\n");
             if is_omp {
@@ -6963,15 +8335,32 @@ impl AgentRunner {
                         if run_gen_arc.load(Ordering::Acquire) != my_gen {
                             return;
                         }
-                        let (events, reply) = parse_agent_frame(&line, uses_rpc_stdin && !is_omp);
+                        let (events, reply) =
+                            parse_agent_frame(backend, &line, uses_rpc_stdin && !is_omp);
                         if !events.is_empty() || reply.is_some() {
                             {
-                                let mut input = stdin_arc.lock();
+                                let mut input_guard = stdin_arc.lock();
                                 let mut state = state_arc.lock();
                                 if run_gen_arc.load(Ordering::Acquire) != my_gen {
                                     return;
                                 }
-                                apply_agent_frame(&mut input, &mut state, is_omp, events, reply);
+                                let mut rpc_opt = match input_guard.take() {
+                                    Some(RunnerTransport::PiRpc(r)) => Some(r),
+                                    other => {
+                                        *input_guard = other;
+                                        None
+                                    }
+                                };
+                                apply_agent_frame(
+                                    &mut rpc_opt,
+                                    &mut state,
+                                    is_omp,
+                                    events,
+                                    reply,
+                                );
+                                if let Some(r) = rpc_opt {
+                                    *input_guard = Some(RunnerTransport::PiRpc(r));
+                                }
                             }
                             (wakeup_cb)();
                         }
@@ -8271,19 +9660,7 @@ fn build_agent_command(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_agent_command_with_attachments(
-    _backend: AgentBackend,
-    binary_path: &Path,
-    mode: AgentMode,
-    effort: AgentEffort,
-    cwd: &Path,
-    session_id: Option<&str>,
-    prompt: &str,
-    attachments: &[AgentImageAttachment],
-    config: &AgentHarnessSettings,
-) -> Command {
-    let mut cmd = Command::new(binary_path);
+fn configure_agent_command_env(cmd: &mut Command, cwd: &Path, config: &AgentHarnessSettings) {
     cmd.current_dir(cwd);
 
     // Ensure common macOS user binary directories are on PATH for child tools
@@ -8291,7 +9668,14 @@ fn build_agent_command_with_attachments(
     let mut extra = vec!["/opt/homebrew/bin".to_string(), "/usr/local/bin".to_string()];
     if let Some(home) = dirs::home_dir() {
         extra.push(home.join(".local/bin").display().to_string());
+        extra.push(home.join(".bun/bin").display().to_string());
         extra.push(home.join(".cargo/bin").display().to_string());
+        extra.push(home.join(".opencode/bin").display().to_string());
+        extra.push(
+            home.join("Library/Application Support/Tern/omp/bin")
+                .display()
+                .to_string(),
+        );
     }
     let full_path = if base_path.is_empty() {
         extra.join(":")
@@ -8305,6 +9689,94 @@ fn build_agent_command_with_attachments(
     for (env_k, env_v) in config.pi.providers.provider_env_overrides() {
         cmd.env(env_k, env_v);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_acp_command(
+    backend: AgentBackend,
+    program: &Path,
+    base_args: &[String],
+    mode: AgentMode,
+    effort: AgentEffort,
+    cwd: &Path,
+    config: &AgentHarnessSettings,
+) -> Command {
+    let mut cmd = Command::new(program);
+    configure_agent_command_env(&mut cmd, cwd, config);
+    cmd.args(base_args);
+
+    let extra_flags = tokenize_cli_flags(&config.extra_cli_flags);
+    match backend {
+        AgentBackend::Omp | AgentBackend::Emu => {
+            cmd.arg("--allow-home")
+                .arg("--cwd")
+                .arg(cwd)
+                .arg("--no-title");
+            let effective_approval =
+                effective_tool_approval_value(mode, &config.pi.interaction.tool_approval);
+            cmd.arg("--approval-mode").arg(effective_approval);
+            if effective_approval == "yolo" {
+                cmd.arg("--auto-approve");
+            }
+            let pi_model = config.pi.default_model.trim();
+            let model_override = config.default_model.trim();
+            if !pi_model.is_empty() {
+                cmd.arg("--model").arg(pi_model);
+            } else if !model_override.is_empty() {
+                cmd.arg("--model").arg(model_override);
+            }
+            let thinking_val = if config.pi.default_thinking_level != PiThinkingLevel::default() {
+                config.pi.default_thinking_level.cli_value()
+            } else {
+                match effort {
+                    AgentEffort::Low => "low",
+                    AgentEffort::Medium => "medium",
+                    AgentEffort::High => "high",
+                    AgentEffort::XHigh => "xhigh",
+                }
+            };
+            cmd.arg("--thinking").arg(thinking_val);
+            if matches!(mode, AgentMode::Plan) {
+                cmd.arg("--no-tools");
+            }
+        }
+        AgentBackend::Antigravity => {
+            if matches!(mode, AgentMode::Bypass) {
+                cmd.arg("--dangerously-skip-permissions");
+            }
+        }
+        AgentBackend::GeminiCli => {
+            if matches!(mode, AgentMode::Bypass) {
+                cmd.arg("--yolo");
+            }
+            let model_override = config.default_model.trim();
+            if !model_override.is_empty() {
+                cmd.arg("--model").arg(model_override);
+            }
+        }
+        AgentBackend::ClaudeCode | AgentBackend::Codex | AgentBackend::OpenCode => {}
+    }
+
+    if !extra_flags.is_empty() {
+        cmd.args(extra_flags);
+    }
+    cmd
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_agent_command_with_attachments(
+    backend: AgentBackend,
+    binary_path: &Path,
+    mode: AgentMode,
+    effort: AgentEffort,
+    cwd: &Path,
+    session_id: Option<&str>,
+    prompt: &str,
+    attachments: &[AgentImageAttachment],
+    config: &AgentHarnessSettings,
+) -> Command {
+    let mut cmd = Command::new(binary_path);
+    configure_agent_command_env(&mut cmd, cwd, config);
 
     let model_override = config.default_model.trim();
     let extra_flags = tokenize_cli_flags(&config.extra_cli_flags);
@@ -8313,20 +9785,130 @@ fn build_agent_command_with_attachments(
     } else {
         prompt.to_string()
     };
-    let cli_prompt_with_attachments = append_attachment_paths_to_prompt(&effective_prompt, attachments);
+    let cli_prompt_with_attachments =
+        append_attachment_paths_to_prompt(&effective_prompt, attachments);
+    let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
 
-    build_pi_or_omp_command(
-        &mut cmd,
-        binary_path,
-        mode,
-        effort,
-        cwd,
-        session_id,
-        &cli_prompt_with_attachments,
-        model_override,
-        &extra_flags,
-        config,
-    );
+    match backend {
+        AgentBackend::Omp | AgentBackend::Emu => {
+            build_pi_or_omp_command(
+                &mut cmd,
+                binary_path,
+                matches!(backend, AgentBackend::Emu),
+                mode,
+                effort,
+                cwd,
+                sid,
+                &cli_prompt_with_attachments,
+                model_override,
+                &extra_flags,
+                config,
+            );
+        }
+        AgentBackend::ClaudeCode => {
+            cmd.arg("-p")
+                .arg("--verbose")
+                .arg("--output-format")
+                .arg("stream-json");
+            if !model_override.is_empty() {
+                cmd.arg("--model").arg(model_override);
+            }
+            match mode {
+                AgentMode::Plan => {
+                    cmd.arg("--permission-mode").arg("plan");
+                }
+                AgentMode::AcceptEdits => {
+                    cmd.arg("--permission-mode").arg("acceptEdits");
+                }
+                AgentMode::Bypass => {
+                    cmd.arg("--dangerously-skip-permissions");
+                }
+                AgentMode::Auto => {}
+            }
+            if let Some(id) = sid {
+                cmd.arg("--resume").arg(id);
+            }
+            cmd.args(&extra_flags);
+            cmd.arg(&cli_prompt_with_attachments);
+        }
+        AgentBackend::Codex => {
+            cmd.arg("exec");
+            if let Some(id) = sid {
+                cmd.arg("resume").arg(id);
+            }
+            cmd.arg("--json").arg("-C").arg(cwd);
+            if !model_override.is_empty() {
+                cmd.arg("--model").arg(model_override);
+            }
+            if matches!(mode, AgentMode::Bypass | AgentMode::AcceptEdits) {
+                cmd.arg("--full-auto");
+            }
+            cmd.args(&extra_flags);
+            cmd.arg(&cli_prompt_with_attachments);
+        }
+        AgentBackend::GeminiCli => {
+            cmd.arg("-p")
+                .arg(&cli_prompt_with_attachments)
+                .arg("--output-format")
+                .arg("stream-json");
+            if !model_override.is_empty() {
+                cmd.arg("--model").arg(model_override);
+            }
+            if matches!(mode, AgentMode::Bypass) {
+                cmd.arg("--yolo");
+            }
+            if let Some(id) = sid {
+                cmd.arg("--resume").arg(id);
+            }
+            cmd.args(&extra_flags);
+        }
+        AgentBackend::Antigravity => {
+            cmd.arg("--print")
+                .arg("--output-format")
+                .arg("stream-json");
+            if !model_override.is_empty() {
+                cmd.arg("--model").arg(model_override);
+            }
+            let effort_val = match effort {
+                AgentEffort::Low => "low",
+                AgentEffort::Medium => "medium",
+                AgentEffort::High => "high",
+                AgentEffort::XHigh => "xhigh",
+            };
+            cmd.arg("--effort").arg(effort_val);
+            match mode {
+                AgentMode::Auto => {
+                    cmd.arg("--mode").arg("auto");
+                }
+                AgentMode::AcceptEdits => {
+                    cmd.arg("--mode").arg("accept-edits");
+                }
+                AgentMode::Plan => {
+                    cmd.arg("--mode").arg("plan");
+                }
+                AgentMode::Bypass => {
+                    cmd.arg("--mode").arg("auto");
+                    cmd.arg("--dangerously-skip-permissions");
+                }
+            }
+            if let Some(id) = sid {
+                cmd.arg("--resume").arg(id);
+            }
+            cmd.args(&extra_flags);
+            cmd.arg(&cli_prompt_with_attachments);
+        }
+        AgentBackend::OpenCode => {
+            cmd.arg("run").arg("--format").arg("json");
+            if !model_override.is_empty() {
+                cmd.arg("--model").arg(model_override);
+            }
+            if let Some(id) = sid {
+                cmd.arg("--session").arg(id);
+            }
+            cmd.args(&extra_flags);
+            cmd.arg(&cli_prompt_with_attachments);
+        }
+    }
 
     cmd
 }
@@ -8359,6 +9941,7 @@ fn effective_tool_approval_value(mode: AgentMode, tool_approval: &str) -> &'stat
 fn build_pi_or_omp_command(
     cmd: &mut Command,
     binary_path: &Path,
+    load_emu_extensions: bool,
     mode: AgentMode,
     effort: AgentEffort,
     cwd: &Path,
@@ -8428,11 +10011,13 @@ fn build_pi_or_omp_command(
     };
     cmd.arg("--thinking").arg(thinking_val);
 
-    if let Some(prompts_path) = write_emu_prompts_overlay(&config.pi.model) {
-        cmd.env(TERMEMU_EMU_PROMPTS_FILE_ENV, prompts_path);
-    }
-    if let Some(settings_path) = write_emu_settings_overlay(&config.pi) {
-        cmd.env(TERMEMU_EMU_SETTINGS_FILE_ENV, settings_path);
+    if load_emu_extensions {
+        if let Some(prompts_path) = write_emu_prompts_overlay(&config.pi.model) {
+            cmd.env(TERMEMU_EMU_PROMPTS_FILE_ENV, prompts_path);
+        }
+        if let Some(settings_path) = write_emu_settings_overlay(&config.pi) {
+            cmd.env(TERMEMU_EMU_SETTINGS_FILE_ENV, settings_path);
+        }
     }
 
     if is_omp {
@@ -8480,7 +10065,9 @@ fn build_pi_or_omp_command(
         add_pi_skill_args(cmd, &config.pi.skills);
     }
 
-    if let Some(emu_dir) = resolve_emu_extensions_dir() {
+    if load_emu_extensions
+        && let Some(emu_dir) = resolve_emu_extensions_dir()
+    {
         for ext_path in enabled_emu_extension_paths_for_runtime(
             &emu_dir,
             &config.emu_extensions_disabled,
@@ -9151,13 +10738,13 @@ mod tests {
         assert!(snap_cleared.plan_steps.is_empty());
 
         // Permission RPC response encoding & clearing last_activity_label
-        let allow_rpc = build_permission_rpc_response(&serde_json::json!(7), "allow_once");
+        let allow_rpc = build_permission_rpc_response(&serde_json::json!(7), "allow_once", &[]);
         assert_eq!(allow_rpc["jsonrpc"], "2.0");
         assert_eq!(allow_rpc["id"], 7);
         assert_eq!(allow_rpc["result"]["outcome"]["outcome"], "selected");
         assert_eq!(allow_rpc["result"]["outcome"]["optionId"], "allow_once");
 
-        let deny_rpc = build_permission_rpc_response(&serde_json::json!("req-2"), "deny");
+        let deny_rpc = build_permission_rpc_response(&serde_json::json!("req-2"), "deny", &[]);
         assert_eq!(deny_rpc["id"], "req-2");
         assert_eq!(deny_rpc["result"]["outcome"]["outcome"], "cancelled");
 
@@ -9172,6 +10759,7 @@ mod tests {
                     tool_name: "Bash".to_string(),
                     summary: "cargo test".to_string(),
                     detail: None,
+                    options: Vec::new(),
                     resolved: None,
                 }),
             );
@@ -9212,16 +10800,24 @@ mod tests {
     fn pi_backend_default_cli_command_fallback_resolution_and_queue_helpers() {
         use crate::pi_runtime::{PiSettings, PiThinkingLevel};
 
-        // Emu is the sole default backend
-        assert_eq!(AgentBackend::default(), AgentBackend::Emu);
-        assert_eq!(AgentBackend::ALL, &[AgentBackend::Emu]);
-        assert_eq!(AgentBackend::ENABLED, &[AgentBackend::Emu]);
+        // OMP is the default backend, with Emu (Pi) and all major coding agents available
+        assert_eq!(AgentBackend::default(), AgentBackend::Omp);
+        assert_eq!(AgentBackend::ALL.len(), 7);
+        assert_eq!(AgentBackend::ENABLED, AgentBackend::ALL);
+        assert_eq!(AgentBackend::Omp.display_name(), "OMP");
+        assert_eq!(AgentBackend::Omp.binary_name(), "omp");
         assert_eq!(AgentBackend::Emu.display_name(), "Emu");
         assert_eq!(AgentBackend::Emu.binary_name(), "pi");
         assert_eq!(AgentBackend::Emu.short_label(), "Emu");
-        assert_eq!(AgentBackend::Emu.hero_title(), "Emu");
 
-        // Shell command interception supports `emu`, `omp`, `pi` and `pi "..."`
+        // Shell command interception supports all 7 main coding agents
+        assert_eq!(
+            parse_raw_agent_command("omp"),
+            Some(DetectedAgentCommand {
+                backend: AgentBackend::Omp,
+                initial_prompt: None,
+            })
+        );
         assert_eq!(
             parse_raw_agent_command("emu"),
             Some(DetectedAgentCommand {
@@ -9241,6 +10837,41 @@ mod tests {
             Some(DetectedAgentCommand {
                 backend: AgentBackend::Emu,
                 initial_prompt: Some("fix clippy warnings".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_raw_agent_command("claude"),
+            Some(DetectedAgentCommand {
+                backend: AgentBackend::ClaudeCode,
+                initial_prompt: None,
+            })
+        );
+        assert_eq!(
+            parse_raw_agent_command("codex"),
+            Some(DetectedAgentCommand {
+                backend: AgentBackend::Codex,
+                initial_prompt: None,
+            })
+        );
+        assert_eq!(
+            parse_raw_agent_command("gemini"),
+            Some(DetectedAgentCommand {
+                backend: AgentBackend::GeminiCli,
+                initial_prompt: None,
+            })
+        );
+        assert_eq!(
+            parse_raw_agent_command("agy"),
+            Some(DetectedAgentCommand {
+                backend: AgentBackend::Antigravity,
+                initial_prompt: None,
+            })
+        );
+        assert_eq!(
+            parse_raw_agent_command("opencode"),
+            Some(DetectedAgentCommand {
+                backend: AgentBackend::OpenCode,
+                initial_prompt: None,
             })
         );
 
@@ -10105,23 +11736,29 @@ done
     }
 
     #[test]
-    fn legacy_agent_backend_serde_aliases_deserialize_to_emu() {
-        for raw in [
-            "\"emu\"",
-            "\"omp\"",
-            "\"pi\"",
-            "\"claude_code\"",
-            "\"claude\"",
-            "\"codex\"",
-            "\"gemini_cli\"",
-            "\"gemini\"",
-            "\"antigravity\"",
-            "\"agy\"",
+    fn agent_backend_serde_roundtrip_and_aliases() {
+        for (raw, expected) in [
+            ("\"omp\"", AgentBackend::Omp),
+            ("\"\"", AgentBackend::Omp),
+            ("\"emu\"", AgentBackend::Emu),
+            ("\"pi\"", AgentBackend::Emu),
+            ("\"claude_code\"", AgentBackend::ClaudeCode),
+            ("\"claude\"", AgentBackend::ClaudeCode),
+            ("\"codex\"", AgentBackend::Codex),
+            ("\"gemini_cli\"", AgentBackend::GeminiCli),
+            ("\"gemini\"", AgentBackend::GeminiCli),
+            ("\"antigravity\"", AgentBackend::Antigravity),
+            ("\"agy\"", AgentBackend::Antigravity),
+            ("\"opencode\"", AgentBackend::OpenCode),
         ] {
             let parsed: AgentBackend =
                 serde_json::from_str(raw).unwrap_or_else(|e| panic!("failed for {raw}: {e}"));
-            assert_eq!(parsed, AgentBackend::Emu);
+            assert_eq!(parsed, expected);
         }
+        assert_eq!(
+            serde_json::to_string(&AgentBackend::Omp).expect("serialize"),
+            "\"omp\""
+        );
         assert_eq!(
             serde_json::to_string(&AgentBackend::Emu).expect("serialize"),
             "\"emu\""
@@ -10182,7 +11819,7 @@ done
         state: &mut MutexGuard<'_, AgentTranscriptState>,
         line: &str,
     ) {
-        let (events, reply) = parse_agent_frame(line, true);
+        let (events, reply) = parse_agent_frame(AgentBackend::Emu, line, true);
         apply_agent_frame(input, state, false, events, reply);
     }
 
@@ -10275,7 +11912,7 @@ done
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let mut rpc = RpcInput::new(child.stdin.take().unwrap(), false);
         rpc.preflight = PiPreflight::Ready;
-        *runner.active_stdin.lock() = Some(rpc);
+        *runner.active_stdin.lock() = Some(RunnerTransport::PiRpc(rpc));
         runner.state.lock().status = AgentRunStatus::Running;
         thread::scope(|scope| {
             // Stall only the transcript update. A fast response must not enter here.
@@ -10290,12 +11927,20 @@ done
         });
         assert!(runner.send_steer("after compact"));
         let mut input = runner.active_stdin.lock();
-        assert_eq!(input.as_ref().unwrap().waiting.len(), 1);
+        let mut rpc_opt = match input.take() {
+            Some(RunnerTransport::PiRpc(r)) => Some(r),
+            _ => None,
+        };
+        assert_eq!(rpc_opt.as_ref().unwrap().waiting.len(), 1);
         let (events, reply) = parse_agent_frame(
+            AgentBackend::Emu,
             r#"{"type":"response","command":"compact","success":false,"error":"busy"}"#,
             true,
         );
-        apply_agent_frame(&mut input, &mut runner.state.lock(), false, events, reply);
+        apply_agent_frame(&mut rpc_opt, &mut runner.state.lock(), false, events, reply);
+        if let Some(r) = rpc_opt {
+            *input = Some(RunnerTransport::PiRpc(r));
+        }
         assert!(!runner.snapshot().pi_compaction.unwrap().active);
         input.take();
         let mut line = String::new();
@@ -10485,7 +12130,10 @@ done
             .spawn()
             .unwrap();
         runner.state.lock().status = AgentRunStatus::Running;
-        *runner.active_stdin.lock() = child.stdin.take().map(|writer| RpcInput::new(writer, true));
+        *runner.active_stdin.lock() = child
+            .stdin
+            .take()
+            .map(|writer| RunnerTransport::PiRpc(RpcInput::new(writer, true)));
         assert!(runner.send_steer("continue"));
         assert!(runner.send_steer("continue"));
         runner.active_stdin.lock().take();
@@ -10893,7 +12541,161 @@ done
         assert_eq!(a1, a2);
         assert_ne!(a1, b);
         assert_eq!(a1.split_whitespace().count(), 2);
-        assert_eq!(AgentBackend::ENABLED, &[AgentBackend::Emu]);
+        assert_eq!(AgentBackend::ENABLED.first(), Some(&AgentBackend::Omp));
+        assert!(AgentBackend::ENABLED.contains(&AgentBackend::Emu));
+    }
+
+    #[test]
+    fn multi_agent_cli_and_acp_commands_and_parsers_work() {
+        let cwd = Path::new("/tmp/project");
+        let cfg = AgentHarnessSettings::default();
+
+        // Claude CLI command
+        let claude_cmd = build_agent_command(
+            AgentBackend::ClaudeCode,
+            Path::new("/usr/local/bin/claude"),
+            AgentMode::Plan,
+            AgentEffort::Medium,
+            cwd,
+            Some("sess-c1"),
+            "review diff",
+            &cfg,
+        );
+        let claude_args: Vec<String> = claude_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(claude_args.contains(&"--output-format".to_string()));
+        assert!(claude_args.contains(&"stream-json".to_string()));
+        assert!(claude_args.contains(&"--permission-mode".to_string()));
+        assert!(claude_args.contains(&"plan".to_string()));
+        assert!(claude_args.contains(&"--resume".to_string()));
+        assert!(claude_args.contains(&"sess-c1".to_string()));
+
+        // Codex CLI command & parser
+        let codex_cmd = build_agent_command(
+            AgentBackend::Codex,
+            Path::new("/usr/local/bin/codex"),
+            AgentMode::Bypass,
+            AgentEffort::High,
+            cwd,
+            None,
+            "run tests",
+            &cfg,
+        );
+        let codex_args: Vec<String> = codex_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(codex_args[0], "exec");
+        assert!(codex_args.contains(&"--json".to_string()));
+        assert!(codex_args.contains(&"--full-auto".to_string()));
+
+        let codex_ev = parse_agent_jsonl_line(
+            AgentBackend::Codex,
+            r#"{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"All tests pass."}}"#,
+        );
+        assert!(codex_ev.iter().any(|e| matches!(e, AgentStreamEvent::TextDelta(t) if t == "All tests pass.")));
+
+        // OpenCode CLI parser
+        let oc_ev = parse_agent_jsonl_line(
+            AgentBackend::OpenCode,
+            r#"{"type":"text","sessionID":"oc-7","part":{"text":"Refactored cleanly"}}"#,
+        );
+        assert!(oc_ev.iter().any(|e| matches!(e, AgentStreamEvent::SessionStarted { session_id, .. } if session_id == "oc-7")));
+        assert!(oc_ev.iter().any(|e| matches!(e, AgentStreamEvent::TextDelta(t) if t == "Refactored cleanly")));
+
+        // Antigravity CLI & ACP command
+        let agy_cmd = build_agent_command(
+            AgentBackend::Antigravity,
+            Path::new("/usr/local/bin/agy"),
+            AgentMode::Bypass,
+            AgentEffort::XHigh,
+            cwd,
+            None,
+            "fix bug",
+            &cfg,
+        );
+        let agy_args: Vec<String> = agy_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert!(agy_args.contains(&"--print".to_string()));
+        assert!(agy_args.contains(&"stream-json".to_string()));
+        assert!(agy_args.contains(&"--dangerously-skip-permissions".to_string()));
+
+        // Interactive terminal TUI command
+        let tui = AgentBackend::Omp.interactive_terminal_command(
+            Path::new("/usr/local/bin/omp"),
+            AgentMode::Bypass,
+            Some("abc-123"),
+        );
+        assert!(tui.contains("--resume 'abc-123'"));
+        assert!(tui.contains("--auto-approve"));
+    }
+
+    #[test]
+    fn acp_stdio_handshake_load_fallback_streaming_and_permission_options() {
+        let writer: Vec<u8> = Vec::new();
+        let blocks = prepare_acp_prompt_blocks("hello acp", &[]);
+        let mut acp = AcpInput::new(
+            writer,
+            AgentBackend::Antigravity,
+            PathBuf::from("/tmp/repo"),
+            Some("old-sid".to_string()),
+            blocks,
+        );
+        assert!(acp.send_initialize());
+        let mut transport = Some(RunnerTransport::Acp(acp));
+        let state_mutex = running_state();
+        let mut state = state_mutex.lock();
+
+        // 1. Server replies to initialize advertising loadSession -> client sends session/load
+        assert!(handle_acp_stdout_line(
+            &mut transport,
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}"#,
+        ));
+        // 2. Server fails session/load -> client falls back to session/new
+        assert!(handle_acp_stdout_line(
+            &mut transport,
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32001,"message":"session not found"}}"#,
+        ));
+        // 3. Server replies to session/new -> client records session_id & sends session/prompt
+        assert!(handle_acp_stdout_line(
+            &mut transport,
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"sessionId":"live-acp-9"}}"#,
+        ));
+        assert_eq!(state.session_id.as_deref(), Some("live-acp-9"));
+
+        // 4. Server streams agent_message_chunk & permission request with custom optionId
+        assert!(handle_acp_stdout_line(
+            &mut transport,
+            &mut state,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"live-acp-9","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working..."}}}}"#,
+        ));
+        assert!(handle_acp_stdout_line(
+            &mut transport,
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":99,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"tc1","title":"Run cargo test"},"options":[{"optionId":"opt-allow","name":"Allow","kind":"allow_once"},{"optionId":"opt-reject","name":"Deny","kind":"reject_once"}]}}"#,
+        ));
+        assert_eq!(state.active_permissions.len(), 1);
+        let resp = build_permission_rpc_response(
+            &serde_json::json!(99),
+            "allow_once",
+            &state.active_permissions[0].options,
+        );
+        assert_eq!(resp["result"]["outcome"]["optionId"], "opt-allow");
+
+        // 5. Server finishes prompt -> TurnComplete transitions state to Idle
+        assert!(handle_acp_stdout_line(
+            &mut transport,
+            &mut state,
+            r#"{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}"#,
+        ));
+        assert_eq!(state.status, AgentRunStatus::Idle);
     }
 
     #[test]
@@ -11195,7 +12997,6 @@ done
             "emu-subagents.ts",
             "emu-background.ts",
             "emu-app.ts",
-            "emu-browser.ts",
             "emu-artifacts.ts",
             "emu-ask.ts",
             "emu-permissions.ts",
@@ -11960,11 +13761,13 @@ done
         let tmp = tempfile::tempdir().expect("tempdir");
         let cfg = AgentHarnessSettings::default();
 
+        // Custom Emu (`load_emu_extensions = true`) exports overlays for both pi and omp binaries.
         for bin_name in ["/usr/local/bin/pi", "/usr/local/bin/omp"] {
             let mut cmd = Command::new(bin_name);
             build_pi_or_omp_command(
                 &mut cmd,
                 Path::new(bin_name),
+                true,
                 AgentMode::Auto,
                 AgentEffort::Medium,
                 tmp.path(),
@@ -11986,13 +13789,50 @@ done
             assert!(
                 envs.get(TERMEMU_EMU_PROMPTS_FILE_ENV)
                     .is_some_and(|p| p.ends_with("termemu-prompts.json")),
-                "{bin_name} must receive TERMEMU_EMU_PROMPTS_FILE"
+                "{bin_name} must receive TERMEMU_EMU_PROMPTS_FILE when loading Emu harness"
             );
             assert!(
                 envs.get(TERMEMU_EMU_SETTINGS_FILE_ENV)
                     .is_some_and(|p| p.ends_with("termemu-emu-settings.json")),
-                "{bin_name} must receive TERMEMU_EMU_SETTINGS_FILE"
+                "{bin_name} must receive TERMEMU_EMU_SETTINGS_FILE when loading Emu harness"
             );
         }
+
+        // Vanilla OMP (`AgentBackend::Omp`, `load_emu_extensions = false`) stays clean without Emu overlays.
+        let vanilla_omp = build_agent_command(
+            AgentBackend::Omp,
+            Path::new("/usr/local/bin/omp"),
+            AgentMode::Auto,
+            AgentEffort::Medium,
+            tmp.path(),
+            None,
+            "hello",
+            &cfg,
+        );
+        let vanilla_envs: std::collections::HashMap<_, _> = vanilla_omp
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        assert!(
+            !vanilla_envs.contains_key(TERMEMU_EMU_PROMPTS_FILE_ENV),
+            "vanilla OMP must not inject TERMEMU_EMU_PROMPTS_FILE"
+        );
+        assert!(
+            !vanilla_envs.contains_key(TERMEMU_EMU_SETTINGS_FILE_ENV),
+            "vanilla OMP must not inject TERMEMU_EMU_SETTINGS_FILE"
+        );
+        let vanilla_args: Vec<String> = vanilla_omp
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !vanilla_args.iter().any(|a| a.contains("emu-core.ts")),
+            "vanilla OMP must not attach bundled Emu extensions"
+        );
     }
 }

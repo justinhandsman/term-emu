@@ -1,8 +1,8 @@
-// Shared helpers for the TermEmu "emu-*" extension pack (runs inside stock pi v1.8+).
+// Shared helpers for the TermEmu "emu-*" custom agent extension pack (runs on Pi 1.x / OMP).
 // Kept dependency-free: only `fetch`, `node:*` builtins, and plain JSON Schema objects.
 import { readFileSync, statSync } from "node:fs";
 
-export const EMU_VERSION = "0.2.0";
+export const EMU_VERSION = "0.3.0";
 
 const MAX_EMU_SETTINGS_BYTES = 256 * 1024;
 
@@ -76,7 +76,6 @@ export interface EmuRuntimeSettings {
 		glob: boolean;
 		grep: boolean;
 		ask: boolean;
-		browser: boolean;
 		todoReminders: boolean;
 		todoReminderLimit: number;
 		midRunTodoNudges: string;
@@ -84,8 +83,6 @@ export interface EmuRuntimeSettings {
 		todoAutoClearMins: number;
 		grepContextBefore: number;
 		grepContextAfter: number;
-		freezeBrowserOnTurnEnd: boolean;
-		browserIdleCloseMins: number;
 		artifactSpillKb: number;
 		artifactHeadKb: number;
 		artifactTailKb: number;
@@ -197,7 +194,6 @@ export const DEFAULT_EMU_SETTINGS: EmuRuntimeSettings = {
 		glob: true,
 		grep: true,
 		ask: true,
-		browser: true,
 		todoReminders: true,
 		todoReminderLimit: 3,
 		midRunTodoNudges: "Capped",
@@ -205,8 +201,6 @@ export const DEFAULT_EMU_SETTINGS: EmuRuntimeSettings = {
 		todoAutoClearMins: 1,
 		grepContextBefore: 0,
 		grepContextAfter: 0,
-		freezeBrowserOnTurnEnd: true,
-		browserIdleCloseMins: 30,
 		artifactSpillKb: 50,
 		artifactHeadKb: 20,
 		artifactTailKb: 20,

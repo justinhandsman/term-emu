@@ -18,6 +18,9 @@ pub enum TerminalSessionEvent {
     OutputActivity {
         pane_id: PaneId,
     },
+    CommandFinished {
+        pane_id: PaneId,
+    },
     Bell {
         pane_id: PaneId,
     },
@@ -114,6 +117,10 @@ impl TerminalSession {
                             }
                             TerminalNotification::OutputActivity => {
                                 saw_output = true;
+                            }
+                            TerminalNotification::CommandFinished => {
+                                saw_output = false;
+                                cx.emit(TerminalSessionEvent::CommandFinished { pane_id });
                             }
                         }
                     }

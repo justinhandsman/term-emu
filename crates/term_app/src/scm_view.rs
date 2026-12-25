@@ -38,6 +38,7 @@ pub enum ScmViewEvent {
         file_path: String,
         staged: bool,
     },
+    OpenInEditor(PathBuf),
     StatusChanged,
     Worktree(WorktreeViewEvent),
 }
@@ -586,33 +587,6 @@ impl ScmView {
         );
     }
 
-    fn open_path_in_system_editor(&mut self, rel_path: String, cx: &mut Context<Self>) {
-        let abs = self.repo_root.join(&rel_path);
-        let generation = self.target_generation;
-        cx.spawn(async move |this, cx| {
-            let err_msg = cx
-                .background_executor()
-                .spawn(async move {
-                    #[cfg(target_os = "macos")]
-                    let res = std::process::Command::new("open").arg(&abs).spawn();
-                    #[cfg(not(target_os = "macos"))]
-                    let res = std::process::Command::new("xdg-open").arg(&abs).spawn();
-                    res.err().map(|e| format!("Could not open {rel_path}: {e}"))
-                })
-                .await;
-            if let Some(msg) = err_msg {
-                let _ = this.update(cx, |view, cx| {
-                    if view.target_generation != generation {
-                        return;
-                    }
-                    view.banner = Some((NoticeTone::Danger, msg));
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
-
     fn open_row_context_menu(
         &mut self,
         section: ScmSection,
@@ -703,7 +677,7 @@ impl ScmView {
                         });
                     }
                     ScmContextAction::OpenInEditor { path } => {
-                        view.open_path_in_system_editor(path, cx);
+                        cx.emit(ScmViewEvent::OpenInEditor(view.repo_root.join(path)));
                     }
                     ScmContextAction::ToggleStage { path, staged } => {
                         view.toggle_stage_file(path, staged, cx);

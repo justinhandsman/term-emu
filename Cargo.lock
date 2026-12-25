@@ -517,19 +517,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bezel-editor"
-version = "0.2.35"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6de707168f42e8aababe2297fb205aedc4bfbde9ff40c911f83065bb543bdf9"
-dependencies = [
- "bezel-gpui",
- "bezel-icons",
- "bezel-markdown",
- "bezel-theme",
- "bezel-ui",
-]
-
-[[package]]
 name = "bezel-gpui"
 version = "0.3.34+zed.e4a373"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5996,18 +5983,15 @@ dependencies = [
  "anyhow",
  "bezel",
  "bezel-blocks",
- "bezel-editor",
  "bezel-gpui",
  "bezel-gpui-platform",
  "bezel-markdown",
  "bezel-syntax",
- "block",
  "cocoa 0.26.0",
  "dirs 6.0.0",
  "m3_color",
  "objc",
  "parking_lot",
- "raw-window-handle",
  "semver",
  "serde_json",
  "sha2",

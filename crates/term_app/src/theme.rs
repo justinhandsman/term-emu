@@ -8,9 +8,9 @@ use m3_color::{
 };
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use term_core::{
-    AccentPreset, AppSettings, AppearanceMode, ContrastLevel, DEFAULT_APP_ZOOM,
+    AccentPreset, AppSettings, AppearanceMode, ColorAdjustments, ContrastLevel, DEFAULT_APP_ZOOM,
     DEFAULT_CHROME_CONTRAST, MAX_APP_ZOOM, MAX_CHROME_CONTRAST, MIN_APP_ZOOM, MIN_CHROME_CONTRAST,
-    UiDensity,
+    UiDensity, WindowMaterial,
 };
 
 /// Bundled Bezel UI sans-serif face registered via `bezel::ui::init`.
@@ -814,16 +814,113 @@ pub fn bezel_brand_from_settings(settings: &AppSettings) -> bezel::theme::Brand 
         ContrastLevel::Medium | ContrastLevel::High => Ink::ACCESSIBLE,
     };
 
+    let vibrancy = match settings.window_material {
+        WindowMaterial::Solid => Vibrancy::Off,
+        WindowMaterial::LiquidGlass | WindowMaterial::Clear => {
+            if settings.window_opacity >= 0.99 {
+                Vibrancy::Off
+            } else {
+                Vibrancy::Auto
+            }
+        }
+    };
+
     Brand {
         tint: surface_tint,
         accent,
-        vibrancy: if settings.window_opacity >= 0.99 {
-            Vibrancy::Off
-        } else {
-            Vibrancy::Auto
-        },
+        vibrancy,
         ink,
         ..Brand::default()
+    }
+}
+
+/// Applies real-time Brightness, Contrast, Gamma, Saturation, Vibrance, and Warmth
+/// adjustments to a single [`Hsla`] color while preserving alpha.
+pub fn adjust_hsla(color: Hsla, adj: &ColorAdjustments) -> Hsla {
+    if adj.is_default() || color.a <= 0.001 {
+        return color;
+    }
+    let rgba: Rgba = color.into();
+    let mut r = rgba.r.clamp(0.0, 1.0);
+    let mut g = rgba.g.clamp(0.0, 1.0);
+    let mut b = rgba.b.clamp(0.0, 1.0);
+
+    // 1. Gamma curve
+    if (adj.gamma - 1.0).abs() > 0.005 {
+        let inv_gamma = 1.0 / adj.gamma.clamp(0.70, 1.40);
+        r = r.powf(inv_gamma);
+        g = g.powf(inv_gamma);
+        b = b.powf(inv_gamma);
+    }
+
+    // 2. Contrast around midpoint 0.5 + brightness shift
+    let contrast_mult = (1.0 + adj.contrast).clamp(0.5, 1.8);
+    let bright = adj.brightness * 0.55;
+    r = ((r - 0.5) * contrast_mult + 0.5 + bright).clamp(0.0, 1.0);
+    g = ((g - 0.5) * contrast_mult + 0.5 + bright).clamp(0.0, 1.0);
+    b = ((b - 0.5) * contrast_mult + 0.5 + bright).clamp(0.0, 1.0);
+
+    // 3. Warmth (cooler blue <-> warmer amber)
+    if adj.warmth.abs() > 0.001 {
+        let w = adj.warmth * 0.22;
+        r = (r + w).clamp(0.0, 1.0);
+        g = (g + w * 0.25).clamp(0.0, 1.0);
+        b = (b - w).clamp(0.0, 1.0);
+    }
+
+    // 4. Saturation & Vibrance (smart boost for lower-chroma colors)
+    if adj.saturation.abs() > 0.001 || adj.vibrance.abs() > 0.001 {
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let max_c = r.max(g).max(b);
+        let min_c = r.min(g).min(b);
+        let chroma = max_c - min_c;
+        let sat_factor = (1.0 + adj.saturation + adj.vibrance * (1.0 - chroma)).clamp(0.0, 2.2);
+        r = (luma + (r - luma) * sat_factor).clamp(0.0, 1.0);
+        g = (luma + (g - luma) * sat_factor).clamp(0.0, 1.0);
+        b = (luma + (b - luma) * sat_factor).clamp(0.0, 1.0);
+    }
+
+    let mut out: Hsla = Rgba {
+        r,
+        g,
+        b,
+        a: rgba.a,
+    }
+    .into();
+    out.a = color.a;
+    out
+}
+
+/// Applies [`ColorAdjustments`] across surfaces, inks, accents, semantic roles, and ANSI colors.
+pub fn apply_color_adjustments(bt: &mut bezel::theme::Theme, adj: &ColorAdjustments) {
+    if adj.is_default() {
+        return;
+    }
+    let f = |c: &mut Hsla| *c = adjust_hsla(*c, adj);
+    f(&mut bt.bg);
+    f(&mut bt.surface);
+    f(&mut bt.surface_card);
+    f(&mut bt.surface_overlay);
+    f(&mut bt.surface_raised);
+    f(&mut bt.surface_raised_hover);
+    f(&mut bt.surface_dialog);
+    f(&mut bt.input_bg);
+    f(&mut bt.vibrancy_tone);
+    f(&mut bt.terminal_bg);
+    f(&mut bt.text);
+    f(&mut bt.text_muted);
+    f(&mut bt.text_faint);
+    f(&mut bt.accent);
+    f(&mut bt.solid);
+    f(&mut bt.on_solid);
+    f(&mut bt.on_accent);
+    f(&mut bt.ring);
+    f(&mut bt.success);
+    f(&mut bt.warning);
+    f(&mut bt.danger);
+    f(&mut bt.danger_muted);
+    for ansi in &mut bt.terminal_ansi {
+        f(ansi);
     }
 }
 
@@ -863,6 +960,7 @@ pub fn bezel_theme_from_settings(settings: &AppSettings) -> bezel::theme::Theme 
     let brand = bezel_brand_from_settings(settings);
     let mut bt = bezel::theme::Theme::branded(&brand, bezel_appearance(settings.appearance_mode));
     apply_chrome_contrast(&mut bt, settings.chrome_contrast);
+    apply_color_adjustments(&mut bt, &settings.color_adjustments);
     apply_editorial_code_wash(&mut bt);
     bt.font_sans = SharedString::from(UI_FONT_SANS);
     bt.font_body = SharedString::from(UI_FONT_SANS);
@@ -953,10 +1051,12 @@ pub fn sync_bezel_theme(settings: &AppSettings, cx: &mut gpui::App) {
     };
     let next_brand = bezel_brand_from_settings(settings);
     let palette_brand = next_brand;
+    let color_adj = settings.color_adjustments;
 
     cx.set_palette(move |appearance| {
         let mut bt = bezel::theme::Theme::branded(&palette_brand, appearance);
         apply_chrome_contrast(&mut bt, contrast);
+        apply_color_adjustments(&mut bt, &color_adj);
         apply_editorial_code_wash(&mut bt);
         apply_bezel_font_overrides(&mut bt, bundled_fonts);
         bt
@@ -969,6 +1069,7 @@ pub fn sync_bezel_theme(settings: &AppSettings, cx: &mut gpui::App) {
     let mut bt =
         bezel::theme::Theme::branded(&next_brand, bezel_appearance(settings.appearance_mode));
     apply_chrome_contrast(&mut bt, contrast);
+    apply_color_adjustments(&mut bt, &color_adj);
     apply_editorial_code_wash(&mut bt);
     apply_bezel_font_overrides(&mut bt, bundled_fonts);
     bezel::theme::Theme::install_custom(bt, cx);
@@ -1126,13 +1227,21 @@ impl ThemeTokens {
         let info = bezel::theme::oklch(if is_dark { 0.74 } else { 0.52 }, 0.145, 240.0);
         let tertiary = bezel::theme::oklch(if is_dark { 0.72 } else { 0.52 }, 0.135, 205.0);
 
-        let win_alpha = settings.window_opacity.clamp(0.12, 1.0);
-        let pane_alpha = settings.pane_opacity.clamp(0.0, 1.0);
+        let win_alpha = match settings.window_material {
+            WindowMaterial::Solid => 1.0,
+            WindowMaterial::LiquidGlass => (settings.window_opacity * 0.72).clamp(0.12, 0.92),
+            WindowMaterial::Clear => settings.window_opacity.clamp(0.12, 1.0),
+        };
+        let pane_alpha = match settings.window_material {
+            WindowMaterial::Solid => 1.0,
+            WindowMaterial::LiquidGlass => (settings.pane_opacity * 0.86).clamp(0.0, 0.96),
+            WindowMaterial::Clear => settings.pane_opacity.clamp(0.0, 1.0),
+        };
 
         let ansi_palette = if is_dark {
             let mut palette = [Hsla::transparent_black(); 16];
             for (index, &hex) in pack.ansi.iter().enumerate() {
-                palette[index] = rgb_alpha(hex, 0xff);
+                palette[index] = adjust_hsla(rgb_alpha(hex, 0xff), &settings.color_adjustments);
             }
             palette[10] = bt.success;
             palette
@@ -1186,7 +1295,9 @@ impl ThemeTokens {
             warning_container: bt.warning.opacity(tint_alpha),
             info,
 
-            window_bg: if settings.window_opacity >= 0.99 {
+            window_bg: if settings.window_material == WindowMaterial::Solid
+                || settings.window_opacity >= 0.99
+            {
                 bt.surface
             } else {
                 bt.vibrancy_tone.opacity(win_alpha)

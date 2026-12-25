@@ -12,7 +12,6 @@ alacritty_terminal = "0.26"
 portable-pty = "0.9"
 bezel = { version = "0.2.35", features = ["geist-sans", "geist-mono", "platform"] }
 bezel_markdown = { package = "bezel-markdown", version = "0.2.35", features = ["gpui", "mermaid"] }
-bezel_editor = { package = "bezel-editor", version = "0.2.35" }
 bezel_blocks = { package = "bezel-blocks", version = "0.2.35", features = ["chart", "vega-lite"] }
 bezel_syntax = { package = "bezel-syntax", version = "0.2.35", features = ["rust", "typescript", "python"] }
 gpui = { package = "bezel-gpui", version = "0.3.34" }

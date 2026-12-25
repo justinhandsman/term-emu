@@ -432,9 +432,13 @@ impl FileExplorerView {
         let action_input =
             cx.new(|cx| TextInput::new("Enter name...", cx).with_font_size(px(12.0)));
 
-        let show_hidden = cx.global::<AppThemeState>().settings.show_hidden_roots.contains(&root_dir);
+        let settings = &cx.global::<AppThemeState>().settings;
+        let show_hidden = settings.files_show_hidden_default
+            || settings.show_hidden_roots.contains(&root_dir);
         let mut subscriptions = vec![cx.observe_global::<AppThemeState>(|this, cx| {
-            let show = cx.global::<AppThemeState>().settings.show_hidden_roots.contains(&this.root_dir);
+            let settings = &cx.global::<AppThemeState>().settings;
+            let show = settings.files_show_hidden_default
+                || settings.show_hidden_roots.contains(&this.root_dir);
             if this.show_hidden != show {
                 this.show_hidden = show;
                 this.refresh_all(cx);

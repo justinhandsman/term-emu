@@ -112,6 +112,18 @@ impl ActivityTracker {
         changed
     }
 
+    /// Immediately transitions `pane_id` from `Working` back to `Idle` (e.g., when a command
+    /// finishes via OSC 133;D or an agent turn ends while focused).
+    pub fn mark_idle(&mut self, pane_id: PaneId) -> bool {
+        if let Some(rec) = self.panes.get_mut(&pane_id)
+            && matches!(rec.state, ActivityState::Working)
+        {
+            rec.state = ActivityState::Idle;
+            return true;
+        }
+        false
+    }
+
     /// Triggers `NeedsAttention` (e.g. from BEL, OSC 9, or OSC 777) and appends a notification.
     /// If `is_focused` is true, records the notification as read without flagging the pane as needing attention.
     #[allow(clippy::too_many_arguments)]

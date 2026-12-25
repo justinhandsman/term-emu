@@ -1,9 +1,6 @@
-use crate::{AppBridgeGlobal, ToggleWhiteboard};
+use crate::AppBridgeGlobal;
 use crate::actions::*;
 use crate::agent_view::{AgentView, AgentViewEvent};
-use crate::api_client_view::{ApiClientView, ApiClientViewEvent};
-use crate::automations_view::{AutomationsView, AutomationsViewEvent};
-use crate::browser_view::{BrowserView, BrowserViewEvent};
 use crate::code_editor_view::{CodeEditorEvent, CodeEditorView};
 use crate::components::dev_hud::{DevHudState, render_dev_hud};
 use crate::components::pi_settings_modal::{
@@ -11,25 +8,16 @@ use crate::components::pi_settings_modal::{
     reset_pi_settings_transient_ui,
 };
 use crate::components::text_input::{TextInput, TextInputEvent};
-use crate::db_client_view::{DbClientView, DbClientViewEvent};
-use crate::design_view::{DesignStudioView, DesignViewEvent};
 use crate::diff_view::{DiffView, DiffViewEvent};
 use crate::file_explorer_view::{FileExplorerEvent, FileExplorerView};
-use crate::inbox_view::{InboxLiveFeed, InboxSpaceTasks, InboxView, InboxViewEvent};
-use crate::kanban_view::{
-    KanbanView, KanbanViewEvent, keychain_account_key, keychain_account_key_for_space,
-};
-use crate::markdown_editor_view::{MarkdownEditorView, MarkdownViewEvent};
 use crate::scm_view::{ScmView, ScmViewEvent};
 use crate::search_view::{ProjectSearchEvent, ProjectSearchView};
-use crate::surface_view::{SurfaceView, SurfaceViewEvent};
 use crate::terminal_session::{TerminalSession, TerminalSessionEvent};
 use crate::terminal_view::{TerminalView, TerminalViewEvent};
 use crate::theme::{AppThemeState, px};
-use crate::views::settings_studio::SettingsCategory;
+use crate::views::settings_studio::{AgentsSettingsTab, SettingsCategory};
 use crate::views::sidebar::DraggedSidebar;
-use crate::views::{activity_rail, overlays, sidebar, split_pane, titlebar};
-use crate::whiteboard_view::{WhiteboardView, WhiteboardViewEvent};
+use crate::views::{overlays, sidebar, split_pane, titlebar};
 use crate::worktree_view::WorktreeViewEvent;
 use bezel::icons::{self as bicons, glyph};
 use bezel::theme::Theme as BezelTheme;
@@ -37,156 +25,37 @@ use bezel::ui::tooltip::Tooltip;
 use bezel::ui::widgets::{Status as _, status_dot};
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, AppContext, Bounds, Context, CursorStyle, DragMoveEvent, Empty, Entity, EntityId,
+    AnyElement, AppContext, Bounds, Context, CursorStyle, DragMoveEvent, Empty, Entity,
     FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
 };
 use parking_lot::Mutex;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-use term_core::history::Uuid;
 use term_core::{
     APP_ZOOM_STEP, ActivityState, ActivityTracker, AgentBackend, AgentConfigDiscovery, AgentEffort,
-    AgentHarnessSettings, AppBridgeCommand, AppSettings, BellBehavior, BridgeDesignSummary,
-    BridgePaneSummary, BridgeSpaceSummary, BrowserBookmark, BrowserControlBridge, BuiltinExtension,
-    CloseOnExit, Direction, ExtensionRegistry, InboxAgentSnapshot, InboxItem,
-    InboxNotificationEntry, IssueSyncProvider, KanbanTask, LayoutNodeTemplate, LayoutPaneTemplate,
+    AgentHarnessSettings, AppBridgeCommand, AppSettings, BellBehavior, BridgePaneSummary,
+    BridgeSpaceSummary, CloseOnExit, Direction, LayoutNodeTemplate, LayoutPaneTemplate,
     MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, McpServerEntry, PaneDescriptor, PaneDropZone, PaneId,
     PersistedSession, PiResourceDiscovery, PiSettings, PiSettingsCategory, PiThinkingLevel,
     QuickTask, Rect, SavedWorkspaceLayout, SessionKind, SkillEntry, Space, SpaceId, SplitAxis,
-    SplitId, SplitNode, Tab, TabId, TaskColumn, TaskId, TermEmuAppBridge, TerminalPromptSettings,
-    TerminalRuntimeOptions, TerminalSpawnConfig, TmuxSessionInfo, Vec2, WhiteboardTemplate,
-    WorkspaceDiagnostics, WorkspaceModel, build_ssh_remote_command,
-    build_tmux_attach_command, builtin_workspace_layouts, capture_layout_from_split_tree,
-    collect_scm_status, collect_workspace_diagnostics, compile_mermaid_to_whiteboard,
-    create_git_worktree, create_whiteboard_file, default_bookmarks_path,
-    default_session_path, discover_agent_configs, discover_mcp_servers, discover_pi_resources,
-    discover_quick_tasks, discover_skills, extract_mermaid_block, fetch_jira_issues,
-    fetch_linear_sync_bundle, find_task_index_by_query, fun_agent_session_name, fuzzy_score_path,
-    global_omp_config_path,
-    global_pi_settings_path, inbox_items_from_agents, inbox_items_from_kanban,
-    inbox_items_from_notifications, inbox_items_from_task_subtasks, index_project_files,
-    keychain_get_secret, list_designs, list_notes, list_whiteboards, load_browser_bookmarks,
-    load_saved_layouts, load_whiteboard, local_task_inbox_items,
-    merge_synced_tasks, normalize_bookmark_url, notes_root, now_unix_ms, probe_tmux_sessions,
-    push_jira_issue_column, push_linear_issue_column, resolve_default_backend,
-    save_browser_bookmarks, save_custom_layouts, save_session, save_whiteboard,
-    scaffold_sample_extension, sync_termemu_agent_skills,
+    SplitId, SplitNode, Tab, TabId, TermEmuAppBridge, TerminalPromptSettings,
+    TerminalRuntimeOptions, TerminalSpawnConfig, TmuxSessionInfo, WorkspaceDiagnostics,
+    WorkspaceModel, build_ssh_remote_command, build_tmux_attach_command, builtin_workspace_layouts,
+    capture_layout_from_split_tree, collect_scm_status, collect_workspace_diagnostics,
+    create_git_worktree, default_session_path, discover_agent_configs, discover_mcp_servers,
+    discover_pi_resources, discover_quick_tasks, discover_skills, fun_agent_session_name,
+    fuzzy_score_path, global_omp_config_path, global_pi_settings_path, index_project_files,
+    load_saved_layouts, now_unix_ms, probe_tmux_sessions, resolve_default_backend,
+    save_custom_layouts, save_session, sync_termemu_agent_skills,
 };
 
-mod design_bridge;
-
-/// Tier 1 Full-Canvas Primary Views that replace the main workspace canvas cleanly
-/// while keeping all live Terminal/Agent tabs untouched underneath.
-/// Every app pinned to the left Activity Rail — built-in or user-added — opens here full-pane.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum PrimaryViewKind {
-    Inbox,
-    Notes,
-    Automations,
-    Kanban,
-    DesignStudio,
-    Whiteboard,
-    ApiClient,
-    DbClient,
-    Agent,
-    Browser,
-    CodeEditor,
-    Files,
-    SourceControl,
-    ProjectSearch,
-    Diff,
-    External(String),
-}
-
-impl PrimaryViewKind {
-    /// Maps default Tier-1 primary view extension IDs (used by non-rail `activate_extension`).
-    pub fn from_extension_id(id: &str) -> Option<Self> {
-        match id {
-            "builtin.inbox" => Some(Self::Inbox),
-            "builtin.markdown" => Some(Self::Notes),
-            "builtin.automations" => Some(Self::Automations),
-            "builtin.kanban" => Some(Self::Kanban),
-            "builtin.designs" => Some(Self::DesignStudio),
-            "builtin.whiteboard" => Some(Self::Whiteboard),
-            "builtin.api-client" => Some(Self::ApiClient),
-            "builtin.db-client" => Some(Self::DbClient),
-            _ => None,
-        }
-    }
-
-    /// Maps ANY sidebar Activity Rail app (built-in Primary Views, pinned Workspace Apps /
-    /// Inspectors, or user-added external extensions) to its full-pane `PrimaryViewKind`.
-    pub fn from_rail_extension_id(id: &str) -> Self {
-        match id {
-            "builtin.inbox" => Self::Inbox,
-            "builtin.markdown" => Self::Notes,
-            "builtin.automations" => Self::Automations,
-            "builtin.kanban" => Self::Kanban,
-            "builtin.designs" => Self::DesignStudio,
-            "builtin.whiteboard" => Self::Whiteboard,
-            "builtin.api-client" => Self::ApiClient,
-            "builtin.db-client" => Self::DbClient,
-            "builtin.agent" => Self::Agent,
-            "builtin.browser" => Self::Browser,
-            "builtin.editor" => Self::CodeEditor,
-            "builtin.files" => Self::Files,
-            "builtin.scm" | "builtin.worktrees" => Self::SourceControl,
-            "builtin.search" => Self::ProjectSearch,
-            "builtin.diff" => Self::Diff,
-            other => Self::External(other.to_string()),
-        }
-    }
-
-    pub fn extension_id(&self) -> &str {
-        match self {
-            Self::Inbox => "builtin.inbox",
-            Self::Notes => "builtin.markdown",
-            Self::Automations => "builtin.automations",
-            Self::Kanban => "builtin.kanban",
-            Self::DesignStudio => "builtin.designs",
-            Self::Whiteboard => "builtin.whiteboard",
-            Self::ApiClient => "builtin.api-client",
-            Self::DbClient => "builtin.db-client",
-            Self::Agent => "builtin.agent",
-            Self::Browser => "builtin.browser",
-            Self::CodeEditor => "builtin.editor",
-            Self::Files => "builtin.files",
-            Self::SourceControl => "builtin.scm",
-            Self::ProjectSearch => "builtin.search",
-            Self::Diff => "builtin.diff",
-            Self::External(id) => id.as_str(),
-        }
-    }
-
-    pub fn label(&self) -> &str {
-        match self {
-            Self::Inbox => "Inbox",
-            Self::Notes => "Notes",
-            Self::Automations => "Automations",
-            Self::Kanban => "Kanban",
-            Self::DesignStudio => "Design Studio",
-            Self::Whiteboard => "Whiteboard",
-            Self::ApiClient => "API Client",
-            Self::DbClient => "DB Client",
-            Self::Agent => "Emu Agent",
-            Self::Browser => "Browser",
-            Self::CodeEditor => "Code Editor",
-            Self::Files => "Files",
-            Self::SourceControl => "Git",
-            Self::ProjectSearch => "Search",
-            Self::Diff => "Git Diff",
-            Self::External(id) => id.as_str(),
-        }
-    }
-}
-
-/// Tier 2 Side Inspectors that swap cleanly inside a single auto-sized right panel
+/// Side inspectors that swap cleanly inside a single auto-sized right panel
 /// (~35% width) instead of stacking infinitely to the right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InspectorKind {
@@ -197,20 +66,12 @@ pub enum InspectorKind {
 }
 
 impl InspectorKind {
-    pub fn from_extension_id(id: &str) -> Option<Self> {
-        match id {
-            "builtin.files" => Some(Self::Files),
-            "builtin.scm" | "builtin.worktrees" => Some(Self::Scm),
-            "builtin.search" => Some(Self::Search),
-            "builtin.diff" => Some(Self::Diff),
-            _ => None,
-        }
-    }
-
     pub fn from_descriptor(desc: &PaneDescriptor) -> Option<Self> {
         match desc {
             PaneDescriptor::FileExplorer { .. } => Some(Self::Files),
-            PaneDescriptor::SourceControl { .. } | PaneDescriptor::Worktrees { .. } => Some(Self::Scm),
+            PaneDescriptor::SourceControl { .. } | PaneDescriptor::Worktrees { .. } => {
+                Some(Self::Scm)
+            }
             PaneDescriptor::ProjectSearch { .. } => Some(Self::Search),
             PaneDescriptor::DiffView { .. } => Some(Self::Diff),
             _ => None,
@@ -224,19 +85,9 @@ pub enum PaneSurface {
     Agent(Entity<AgentView>),
     Diff(Entity<DiffView>),
     FileExplorer(Entity<FileExplorerView>),
-    Kanban(Entity<KanbanView>),
-    DesignStudio(Entity<DesignStudioView>),
-    Whiteboard(Entity<WhiteboardView>),
-    ApiClient(Entity<ApiClientView>),
-    DbClient(Entity<DbClientView>),
-    MarkdownEditor(Entity<MarkdownEditorView>),
-    Browser(Entity<BrowserView>),
     SourceControl(Entity<ScmView>),
     CodeEditor(Entity<CodeEditorView>),
     ProjectSearch(Entity<ProjectSearchView>),
-    Inbox(Entity<InboxView>),
-    Automations(Entity<AutomationsView>),
-    SurfaceExtension(Entity<SurfaceView>),
 }
 
 impl PaneSurface {
@@ -246,19 +97,9 @@ impl PaneSurface {
             PaneSurface::Agent(view) => view.clone().into_any_element(),
             PaneSurface::Diff(view) => view.clone().into_any_element(),
             PaneSurface::FileExplorer(view) => view.clone().into_any_element(),
-            PaneSurface::Kanban(view) => view.clone().into_any_element(),
-            PaneSurface::DesignStudio(view) => view.clone().into_any_element(),
-            PaneSurface::Whiteboard(view) => view.clone().into_any_element(),
-            PaneSurface::ApiClient(view) => view.clone().into_any_element(),
-            PaneSurface::DbClient(view) => view.clone().into_any_element(),
-            PaneSurface::MarkdownEditor(view) => view.clone().into_any_element(),
-            PaneSurface::Browser(view) => view.clone().into_any_element(),
             PaneSurface::SourceControl(view) => view.clone().into_any_element(),
             PaneSurface::CodeEditor(view) => view.clone().into_any_element(),
             PaneSurface::ProjectSearch(view) => view.clone().into_any_element(),
-            PaneSurface::Inbox(view) => view.clone().into_any_element(),
-            PaneSurface::Automations(view) => view.clone().into_any_element(),
-            PaneSurface::SurfaceExtension(view) => view.clone().into_any_element(),
         }
     }
 }
@@ -299,21 +140,10 @@ pub enum PaletteAction {
     OpenDiffSplit,
     OpenFileExplorerSplit,
     OpenWorktreesSplit,
-    OpenKanban,
-    OpenKanbanSplit,
-    OpenDesignStudioSplit,
-    OpenWhiteboardSplit,
-    OpenApiClientSplit,
-    OpenDbClientSplit,
-    OpenMarkdownSplit,
-    OpenBrowserSplit,
     OpenScmSplit,
     OpenCodeEditorSplit,
     OpenProjectSearchSplit,
-    OpenInboxSplit,
-    OpenAutomationsSplit,
     OpenFileInEditor(PathBuf),
-    OpenExtension(String),
     NewWorktreeSpace,
     NewTab,
     NextTab,
@@ -356,140 +186,85 @@ pub fn build_palette_entries(
     query: &str,
     cx: &gpui::App,
 ) -> Vec<PaletteEntry> {
+    let default_backend = resolve_default_backend(&cx.global::<AppThemeState>().settings.agent_config);
     let mut all = vec![
         PaletteEntry {
             category: PaletteCategory::Command,
-            label: "New Coding Agent: Emu".into(),
-            detail: Some("Structured Emu agent canvas & composer split".into()),
+            label: format!("New Coding Agent ({})", default_backend.short_label()).into(),
+            detail: Some("Structured coding agent canvas (CLI + ACP) with runtime switcher".into()),
             shortcut: Some("⌘⇧A".into()),
-            action: PaletteAction::NewAgent(AgentBackend::Emu),
+            action: PaletteAction::NewAgent(default_backend),
         },
+    ];
+    for &backend in AgentBackend::ENABLED {
+        all.push(PaletteEntry {
+            category: PaletteCategory::Command,
+            label: format!("New Agent: {}", backend.display_name()).into(),
+            detail: Some(
+                format!(
+                    "Open {} in structured Agent UI (supports CLI & ACP)",
+                    backend.display_name()
+                )
+                .into(),
+            ),
+            shortcut: None,
+            action: PaletteAction::NewAgent(backend),
+        });
+    }
+    all.extend([
         PaletteEntry {
             category: PaletteCategory::Command,
-            label: "Open Git Diff Split".into(),
-            detail: Some("Live changed files & unified diff viewer".into()),
+            label: "Open Git Diff".into(),
+            detail: Some("Changed files, unified diff & GitHub PR review".into()),
             shortcut: Some("⌘⇧G".into()),
             action: PaletteAction::OpenDiffSplit,
         },
         PaletteEntry {
             category: PaletteCategory::Command,
-            label: "Open File Explorer".into(),
-            detail: Some("Browse workspace files, preview code, and ask agents".into()),
+            label: "Toggle File Explorer".into(),
+            detail: Some("Browse workspace files, preview code, and ask Emu".into()),
             shortcut: Some("⌘⇧E".into()),
             action: PaletteAction::OpenFileExplorerSplit,
         },
         PaletteEntry {
             category: PaletteCategory::Command,
             label: "Focus Git Worktrees".into(),
-            detail: Some("Manage isolated worktree branches and launch agents".into()),
+            detail: Some("Manage isolated worktree branches, checkouts & agents".into()),
             shortcut: Some("⌘⇧B".into()),
             action: PaletteAction::OpenWorktreesSplit,
         },
         PaletteEntry {
             category: PaletteCategory::Command,
-            label: "Open Task Kanban Board".into(),
-            detail: Some("Track todos and dispatch tasks directly to coding agents".into()),
-            shortcut: Some("⌘⇧T".into()),
-            action: PaletteAction::OpenKanban,
-        },
-        PaletteEntry {
-            category: PaletteCategory::Command,
-            label: "Open Kanban in Split".into(),
-            detail: Some("Keep the board beside the current pane".into()),
-            shortcut: None,
-            action: PaletteAction::OpenKanbanSplit,
-        },
-        PaletteEntry {
-            category: PaletteCategory::Command,
-            label: "Open Design Studio".into(),
-            detail: Some("Responsive HTML artboards across Desktop, Tablet, and Phone".into()),
-            shortcut: Some("⌘⇧U".into()),
-            action: PaletteAction::OpenDesignStudioSplit,
-        },
-        PaletteEntry {
-            category: PaletteCategory::Command,
-            label: "Open Whiteboard".into(),
-            detail: Some(
-                "Excalidraw-style infinite vector canvas with sketchy shapes & Emu diagramming"
-                    .into(),
-            ),
-            shortcut: Some("⌘⇧X".into()),
-            action: PaletteAction::OpenWhiteboardSplit,
-        },
-        PaletteEntry {
-            category: PaletteCategory::Command,
-            label: "Open API Client".into(),
-            detail: Some("Arc-inspired HTTP & GraphQL API client".into()),
-            shortcut: Some("⌘⇧H".into()),
-            action: PaletteAction::OpenApiClientSplit,
-        },
-        PaletteEntry {
-            category: PaletteCategory::Command,
-            label: "Open DB Client".into(),
-            detail: Some("DBDelve-inspired SQLite, Postgres, MySQL, DuckDB & Redis client".into()),
-            shortcut: Some("⌘⇧L".into()),
-            action: PaletteAction::OpenDbClientSplit,
-        },
-        PaletteEntry {
-            category: PaletteCategory::Command,
-            label: "Open Markdown Docs".into(),
-            detail: Some("Block-based Markdown notes and specifications".into()),
-            shortcut: Some("⌘⇧M".into()),
-            action: PaletteAction::OpenMarkdownSplit,
-        },
-        PaletteEntry {
-            category: PaletteCategory::Command,
-            label: "Open Meridian Browser".into(),
-            detail: Some("Native GPUI browser with live Coding Agent control API".into()),
-            shortcut: Some("⌘⇧O".into()),
-            action: PaletteAction::OpenBrowserSplit,
-        },
-        PaletteEntry {
-            category: PaletteCategory::Command,
-            label: "Open Git".into(),
-            detail: Some("Inspect worktrees, review changes, stage, commit and push".into()),
+            label: "Toggle Git Panel".into(),
+            detail: Some("Inspect worktrees, review changes, stage, commit & push".into()),
             shortcut: Some("⌘⇧S".into()),
             action: PaletteAction::OpenScmSplit,
         },
         PaletteEntry {
             category: PaletteCategory::Command,
             label: "Open Code Editor".into(),
-            detail: Some("Multi-tab syntax-highlighted GPUI code editor".into()),
+            detail: Some("Multi-tab syntax-highlighted editor & rich file previews".into()),
             shortcut: Some("⌘⇧C".into()),
             action: PaletteAction::OpenCodeEditorSplit,
         },
         PaletteEntry {
             category: PaletteCategory::Command,
-            label: "Open Project Search".into(),
+            label: "Toggle Project Search".into(),
             detail: Some("Ripgrep search across project files with jump-to-line".into()),
             shortcut: Some("⌘⇧F".into()),
             action: PaletteAction::OpenProjectSearchSplit,
         },
         PaletteEntry {
             category: PaletteCategory::Command,
-            label: "Open Work Inbox".into(),
-            detail: Some("Unified GitHub PRs, Linear, and Jira triage feed".into()),
-            shortcut: Some("⌘⇧I".into()),
-            action: PaletteAction::OpenInboxSplit,
-        },
-        PaletteEntry {
-            category: PaletteCategory::Command,
-            label: "Open Automations".into(),
-            detail: Some("Scheduled & one-click recurring agent automations".into()),
-            shortcut: Some("⌘⇧R".into()),
-            action: PaletteAction::OpenAutomationsSplit,
-        },
-        PaletteEntry {
-            category: PaletteCategory::Command,
-            label: "New Git Worktree Space".into(),
+            label: "New Git Worktree Workspace".into(),
             detail: Some("Create isolated Git branch worktree workspace".into()),
             shortcut: None,
             action: PaletteAction::NewWorktreeSpace,
         },
         PaletteEntry {
             category: PaletteCategory::Command,
-            label: "New Tab".into(),
-            detail: Some("Active Space".into()),
+            label: "New Terminal Tab".into(),
+            detail: Some("Active Workspace".into()),
             shortcut: Some("⌘T".into()),
             action: PaletteAction::NewTab,
         },
@@ -517,14 +292,14 @@ pub fn build_palette_entries(
         PaletteEntry {
             category: PaletteCategory::Command,
             label: "Next Tab".into(),
-            detail: Some("Cycle to next tab in active Space".into()),
+            detail: Some("Cycle to next tab in active Workspace".into()),
             shortcut: Some("⌘⇧]".into()),
             action: PaletteAction::NextTab,
         },
         PaletteEntry {
             category: PaletteCategory::Command,
             label: "Previous Tab".into(),
-            detail: Some("Cycle to previous tab in active Space".into()),
+            detail: Some("Cycle to previous tab in active Workspace".into()),
             shortcut: Some("⌘⇧[".into()),
             action: PaletteAction::PrevTab,
         },
@@ -565,8 +340,8 @@ pub fn build_palette_entries(
         },
         PaletteEntry {
             category: PaletteCategory::Command,
-            label: "New Space".into(),
-            detail: Some("Create workspace group".into()),
+            label: "New Workspace".into(),
+            detail: Some("Local folder, Git worktree, or Remote SSH".into()),
             shortcut: Some("⌘N".into()),
             action: PaletteAction::NewSpace,
         },
@@ -579,14 +354,14 @@ pub fn build_palette_entries(
         },
         PaletteEntry {
             category: PaletteCategory::Command,
-            label: "Find in Terminal".into(),
-            detail: None,
+            label: "Find in Active Pane".into(),
+            detail: Some("Search terminal, editor, or Emu transcript".into()),
             shortcut: Some("⌘F".into()),
             action: PaletteAction::ToggleFind,
         },
         PaletteEntry {
             category: PaletteCategory::Command,
-            label: "Appearance & Settings".into(),
+            label: "Settings Studio".into(),
             detail: None,
             shortcut: Some("⌘,".into()),
             action: PaletteAction::ToggleSettings,
@@ -616,7 +391,7 @@ pub fn build_palette_entries(
             category: PaletteCategory::Command,
             label: "Toggle Terminal IDE Composer".into(),
             detail: Some(
-                "Show or hide the bottom Terminaste-style command composer in terminals".into(),
+                "Show or hide the bottom command composer in terminals".into(),
             ),
             shortcut: None,
             action: PaletteAction::ToggleTerminalIdeComposer,
@@ -649,21 +424,7 @@ pub fn build_palette_entries(
             shortcut: Some("⌘0".into()),
             action: PaletteAction::ResetZoom,
         },
-    ];
-
-    let disabled_exts = &cx.global::<AppThemeState>().settings.disabled_extensions;
-    for ext in workspace.extension_registry.externals() {
-        if disabled_exts.iter().any(|d| d == &ext.id) {
-            continue;
-        }
-        all.push(PaletteEntry {
-            category: PaletteCategory::Command,
-            label: SharedString::from(format!("Extension: {}", ext.name)),
-            detail: Some(SharedString::from(ext.description.clone())),
-            shortcut: ext.shortcut.clone().map(SharedString::from),
-            action: PaletteAction::OpenExtension(ext.id.clone()),
-        });
-    }
+    ]);
 
     for space in &workspace.model.spaces {
         all.push(PaletteEntry {
@@ -745,35 +506,16 @@ struct StashedTerminal {
     descriptor: PaneDescriptor,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum BrowserBridgeScope {
-    Tab(TabId),
-    PrimarySpace(SpaceId),
-}
-
 pub struct WorkspaceView {
     pub model: WorkspaceModel,
     pub activity: ActivityTracker,
-    inbox_notifications: VecDeque<InboxNotificationEntry>,
-    agent_pane_updated_ms: HashMap<PaneId, u64>,
     agent_pane_was_running: HashSet<PaneId>,
-    pub extension_registry: ExtensionRegistry,
-    pub extension_notice: Option<String>,
-    pub browser_bridge: Option<Arc<BrowserControlBridge>>,
-    browser_bridges: HashMap<BrowserBridgeScope, Arc<BrowserControlBridge>>,
     pub app_bridge: Option<Arc<TermEmuAppBridge>>,
-    app_bridge_last_disk_root: Option<PathBuf>,
     _app_bridge_poll_task: Option<Task<()>>,
-    _app_bridge_disk_task: Option<Task<()>>,
-    _app_bridge_kanban_sync_task: Option<Task<()>>,
     pub titlebar_diff_stats: Option<(usize, usize)>,
     pub pane_surfaces: HashMap<PaneId, PaneSurface>,
     pub pane_sessions: HashMap<PaneId, Entity<TerminalSession>>,
     stashed_terminals: HashMap<PaneId, StashedTerminal>,
-    // Tier 1 full-canvas primary views (cached per space so switching back/forth is instant)
-    pub active_primary_view: Option<PrimaryViewKind>,
-    pub primary_view_surfaces: HashMap<(SpaceId, PrimaryViewKind), PaneSurface>,
-    primary_view_subscriptions: HashMap<(SpaceId, PrimaryViewKind), Vec<Subscription>>,
     pub maximized_pane: Option<PaneId>,
     pub mru_tabs: Vec<(SpaceId, TabId)>,
     pub confirming_delete_space: Option<SpaceId>,
@@ -793,6 +535,8 @@ pub struct WorkspaceView {
 
     // Settings Studio state & inputs
     pub settings_category: SettingsCategory,
+    pub settings_agents_tab: AgentsSettingsTab,
+    pub settings_preview_peek: bool,
     pub settings_focus_handle: FocusHandle,
     pub settings_search_input: Entity<TextInput>,
     pub settings_shell_input: Entity<TextInput>,
@@ -825,7 +569,6 @@ pub struct WorkspaceView {
     _settings_diagnostics_task: Option<Task<()>>,
     _settings_shells_task: Option<Task<()>>,
     _titlebar_diff_task: Option<Task<()>>,
-    kanban_worktree_inflight: HashSet<TaskId>,
 
     // Scroll handles for scrollable lists
     pub sidebar_scroll_handle: ScrollHandle,
@@ -884,11 +627,11 @@ impl WorkspaceView {
         let focus_handle = cx.focus_handle();
         let settings_focus_handle = cx.focus_handle();
         let filter_input =
-            cx.new(|cx| TextInput::new("Filter threads & apps…", cx).with_font_size(px(12.0)));
+            cx.new(|cx| TextInput::new("Filter tabs…", cx).with_font_size(px(12.0)));
         let rename_input =
-            cx.new(|cx| TextInput::new("Thread or group name…", cx).with_font_size(px(12.0)));
+            cx.new(|cx| TextInput::new("Tab name…", cx).with_font_size(px(12.0)));
         let palette_input = cx.new(|cx| {
-            TextInput::new("Type a command or jump to a Space / Tab...", cx)
+            TextInput::new("Type a command, file, or workspace…", cx)
                 .with_font_size(px(13.5))
         });
         let new_space_name_input =
@@ -1324,9 +1067,6 @@ impl WorkspaceView {
             }
         });
 
-        let initial_ext_root = model.active_space().map(|s| s.root_dir.clone());
-        let extension_registry = ExtensionRegistry::discover(initial_ext_root.as_deref());
-        let browser_bridge = BrowserControlBridge::start().ok().map(Arc::new);
         let app_bridge = cx
             .try_global::<AppBridgeGlobal>()
             .map(|g| Arc::clone(&g.0))
@@ -1363,13 +1103,6 @@ impl WorkspaceView {
                                 workspace.refresh_app_bridge_snapshot(cx);
                             } else if periodic_refresh {
                                 workspace.refresh_app_bridge_snapshot(cx);
-                                let current_root = workspace
-                                    .model
-                                    .active_space()
-                                    .map(|s| s.root_dir.clone());
-                                if current_root != workspace.app_bridge_last_disk_root {
-                                    workspace.refresh_app_bridge_disk_assets(cx);
-                                }
                             }
                             true
                         })
@@ -1389,25 +1122,13 @@ impl WorkspaceView {
         let mut workspace = Self {
             model,
             activity: ActivityTracker::new(),
-            inbox_notifications: VecDeque::new(),
-            agent_pane_updated_ms: HashMap::new(),
             agent_pane_was_running: HashSet::new(),
-            extension_registry,
-            extension_notice: None,
-            browser_bridge,
-            browser_bridges: HashMap::new(),
             app_bridge,
-            app_bridge_last_disk_root: None,
             _app_bridge_poll_task: app_bridge_poll_task,
-            _app_bridge_disk_task: None,
-            _app_bridge_kanban_sync_task: None,
             titlebar_diff_stats: None,
             pane_surfaces: HashMap::new(),
             pane_sessions: HashMap::new(),
             stashed_terminals: HashMap::new(),
-            active_primary_view: None,
-            primary_view_surfaces: HashMap::new(),
-            primary_view_subscriptions: HashMap::new(),
             maximized_pane: None,
             mru_tabs: initial_mru_tabs,
             confirming_delete_space: None,
@@ -1423,6 +1144,8 @@ impl WorkspaceView {
             new_space_branch_input,
             new_space_ssh_host_input,
             settings_category: SettingsCategory::default(),
+            settings_agents_tab: AgentsSettingsTab::default(),
+            settings_preview_peek: false,
             settings_focus_handle,
             settings_search_input,
             settings_shell_input,
@@ -1455,7 +1178,6 @@ impl WorkspaceView {
             _settings_diagnostics_task: None,
             _settings_shells_task: None,
             _titlebar_diff_task: None,
-            kanban_worktree_inflight: HashSet::new(),
             sidebar_scroll_handle: ScrollHandle::new(),
             palette_scroll_handle: ScrollHandle::new(),
             notifications_scroll_handle: ScrollHandle::new(),
@@ -1497,7 +1219,6 @@ impl WorkspaceView {
         workspace.focus_active_terminal(window, cx);
         workspace.refresh_titlebar_diff_stats(cx);
         workspace.refresh_app_bridge_snapshot(cx);
-        workspace.refresh_app_bridge_disk_assets(cx);
         workspace
     }
 
@@ -1538,31 +1259,20 @@ impl WorkspaceView {
         }));
     }
 
-    /// Synchronously flushes dirty markdown notes and session state to disk
+    /// Synchronously flushes active agent history and session state to disk
     /// (used strictly on window close / app quit).
     pub fn persist_sync(&mut self, cx: &mut Context<Self>) {
         self.persist_task = None;
-        for surface in self.pane_surfaces.values().chain(self.primary_view_surfaces.values()) {
+        for surface in self.pane_surfaces.values() {
             if let PaneSurface::Agent(view) = surface {
                 let agent = view.read(cx);
                 if let Some(id) = agent.flush_history()
-                    && let Some(PaneDescriptor::Agent { session_id, .. }) = self.model.panes.get_mut(&agent.pane_id)
+                    && let Some(PaneDescriptor::Agent { session_id, .. }) =
+                        self.model.panes.get_mut(&agent.pane_id)
                 {
                     *session_id = Some(id);
                 }
             }
-        }
-        let markdown_views: Vec<Entity<MarkdownEditorView>> = self
-            .pane_surfaces
-            .values()
-            .chain(self.primary_view_surfaces.values())
-            .filter_map(|surface| match surface {
-                PaneSurface::MarkdownEditor(view) => Some(view.clone()),
-                _ => None,
-            })
-            .collect();
-        for view in markdown_views {
-            view.update(cx, |md, cx| md.flush_sync(cx));
         }
 
         if let Some(path) = &self.session_path {
@@ -1654,14 +1364,10 @@ impl WorkspaceView {
                 effort,
                 session_id,
             } => {
-                let bridge = self.browser_bridge_for_pane(pane_id);
                 let app_bridge = self.app_bridge.clone();
                 let view = cx.new(|cx| {
                     let mut v =
                         AgentView::new(pane_id, cwd, backend, mode, effort, session_id, window, cx);
-                    if let Some(b) = bridge {
-                        v.set_browser_bridge(b);
-                    }
                     if let Some(ab) = app_bridge {
                         v.set_app_bridge(ab);
                     }
@@ -1670,10 +1376,8 @@ impl WorkspaceView {
                 let view_sub = cx.subscribe_in(&view, window, Self::on_agent_view_event);
 
                 self.activity.register_pane(pane_id);
-                self.agent_pane_updated_ms.insert(pane_id, now_unix_ms());
                 self.pane_surfaces.insert(pane_id, PaneSurface::Agent(view));
                 self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-                self.sync_all_inbox_views(cx);
             }
             PaneDescriptor::DiffView { repo_root } => {
                 let view = cx.new(|cx| DiffView::new(pane_id, repo_root, window, cx));
@@ -1691,113 +1395,6 @@ impl WorkspaceView {
                 self.pane_surfaces
                     .insert(pane_id, PaneSurface::FileExplorer(view));
                 self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-            }
-            PaneDescriptor::Kanban { .. } => {
-                let (space_id, space_name, initial_tasks, initial_sync) = self
-                    .model
-                    .find_pane_location(pane_id)
-                    .and_then(|(sid, _)| self.model.spaces.iter().find(|s| s.id == sid))
-                    .or_else(|| self.model.active_space())
-                    .map(|s| (s.id, s.name.clone(), s.tasks.clone(), s.kanban_sync.clone()))
-                    .unwrap_or_else(|| {
-                        (
-                            self.model.active_space_id,
-                            "Workspace".to_string(),
-                            Vec::new(),
-                            term_core::KanbanSyncConfig::default(),
-                        )
-                    });
-                let initial_running = self.collect_running_agent_panes(cx);
-
-                let view = cx.new(|cx| {
-                    KanbanView::new(
-                        pane_id,
-                        space_id,
-                        space_name,
-                        initial_tasks,
-                        initial_sync,
-                        window,
-                        cx,
-                    )
-                });
-                view.update(cx, |kb, cx| kb.set_running_panes(initial_running, cx));
-                let view_sub = cx.subscribe_in(&view, window, Self::on_kanban_event);
-
-                self.activity.register_pane(pane_id);
-                self.pane_surfaces
-                    .insert(pane_id, PaneSurface::Kanban(view));
-                self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-            }
-            PaneDescriptor::DesignStudio { root_dir } => {
-                let view = cx.new(|cx| DesignStudioView::new(pane_id, root_dir, window, cx));
-                let view_sub = cx.subscribe_in(&view, window, Self::on_design_event);
-
-                self.activity.register_pane(pane_id);
-                self.pane_surfaces
-                    .insert(pane_id, PaneSurface::DesignStudio(view));
-                self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-            }
-            PaneDescriptor::Whiteboard {
-                root_dir,
-                file_path,
-            } => {
-                let agent_config = cx.global::<AppThemeState>().settings.agent_config.clone();
-                let view = cx.new(|cx| {
-                    WhiteboardView::new(root_dir, file_path, agent_config, window, cx)
-                });
-                let view_sub = cx.subscribe_in(&view, window, Self::on_whiteboard_event);
-
-                self.activity.register_pane(pane_id);
-                self.pane_surfaces
-                    .insert(pane_id, PaneSurface::Whiteboard(view));
-                self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-            }
-            PaneDescriptor::ApiClient { root_dir } => {
-                let view = cx.new(|cx| ApiClientView::new(pane_id, root_dir, window, cx));
-                let view_sub = cx.subscribe_in(&view, window, Self::on_api_client_event);
-
-                self.activity.register_pane(pane_id);
-                self.pane_surfaces
-                    .insert(pane_id, PaneSurface::ApiClient(view));
-                self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-            }
-            PaneDescriptor::DbClient {
-                root_dir,
-                initial_path,
-            } => {
-                let view =
-                    cx.new(|cx| DbClientView::new(pane_id, root_dir, initial_path, window, cx));
-                let view_sub = cx.subscribe_in(&view, window, Self::on_db_client_event);
-
-                self.activity.register_pane(pane_id);
-                self.pane_surfaces
-                    .insert(pane_id, PaneSurface::DbClient(view));
-                self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-            }
-            PaneDescriptor::MarkdownEditor { root_dir } => {
-                let view = cx.new(|cx| MarkdownEditorView::new(pane_id, root_dir, window, cx));
-                let view_sub = cx.subscribe_in(&view, window, Self::on_markdown_event);
-
-                self.activity.register_pane(pane_id);
-                self.pane_surfaces
-                    .insert(pane_id, PaneSurface::MarkdownEditor(view));
-                self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-            }
-            PaneDescriptor::Browser {
-                root_dir,
-                initial_url,
-            } => {
-                if let Some(bridge) = self.browser_bridge_for_pane(pane_id) {
-                    let view = cx.new(|cx| {
-                        BrowserView::new(pane_id, root_dir, bridge, initial_url, window, cx)
-                    });
-                    let view_sub = cx.subscribe_in(&view, window, Self::on_browser_event);
-
-                    self.activity.register_pane(pane_id);
-                    self.pane_surfaces
-                        .insert(pane_id, PaneSurface::Browser(view));
-                    self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-                }
             }
             PaneDescriptor::SourceControl { repo_root } | PaneDescriptor::Worktrees { repo_root } => {
                 let view = cx.new(|cx| ScmView::new(pane_id, repo_root, window, cx));
@@ -1831,38 +1428,6 @@ impl WorkspaceView {
                 self.pane_surfaces
                     .insert(pane_id, PaneSurface::ProjectSearch(view));
                 self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-            }
-            PaneDescriptor::Inbox { root_dir } => {
-                let initial_feed = self.collect_inbox_live_feed(cx);
-                let view = cx.new(|cx| InboxView::new(pane_id, root_dir, initial_feed, cx));
-                let view_sub = cx.subscribe_in(&view, window, Self::on_inbox_event);
-
-                self.activity.register_pane(pane_id);
-                self.pane_surfaces.insert(pane_id, PaneSurface::Inbox(view));
-                self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-            }
-            PaneDescriptor::Automations { root_dir } => {
-                let view = cx.new(|cx| AutomationsView::new(pane_id, root_dir, window, cx));
-                let view_sub = cx.subscribe_in(&view, window, Self::on_automations_event);
-
-                self.activity.register_pane(pane_id);
-                self.pane_surfaces
-                    .insert(pane_id, PaneSurface::Automations(view));
-                self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-            }
-            PaneDescriptor::SurfaceExtension {
-                extension_id,
-                root_dir,
-            } => {
-                if let Some(manifest) = self.extension_registry.get(&extension_id).cloned() {
-                    let view = cx.new(|cx| SurfaceView::new(pane_id, manifest, root_dir, cx));
-                    let view_sub = cx.subscribe_in(&view, window, Self::on_surface_event);
-
-                    self.activity.register_pane(pane_id);
-                    self.pane_surfaces
-                        .insert(pane_id, PaneSurface::SurfaceExtension(view));
-                    self.pane_subscriptions.insert(pane_id, vec![view_sub]);
-                }
             }
         }
     }
@@ -1899,13 +1464,6 @@ impl WorkspaceView {
 
     fn focus_active_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.renaming_tab = None;
-        if let Some(kind) = self.active_primary_view.clone() {
-            let space_id = self.model.active_space_id;
-            self.ensure_primary_view_spawned(space_id, &kind, window, cx);
-            self.focus_primary_view(space_id, &kind, window, cx);
-            cx.notify();
-            return;
-        }
         self.record_active_tab_mru();
         self.ensure_active_tab_panes_spawned(window, cx);
         if let Some(pane_id) = self.model.focused_pane_id() {
@@ -1927,31 +1485,6 @@ impl WorkspaceView {
                         let handle = view.read(cx).focus_handle.clone();
                         window.focus(&handle, cx);
                     }
-                    PaneSurface::Kanban(view) => {
-                        view.update(cx, |kanban, cx| kanban.focus_new_task_input(window, cx));
-                    }
-                    PaneSurface::DesignStudio(view) => {
-                        let handle = view.read(cx).focus_handle.clone();
-                        window.focus(&handle, cx);
-                    }
-                    PaneSurface::Whiteboard(view) => {
-                        view.read(cx).focus(window);
-                    }
-                    PaneSurface::ApiClient(view) => {
-                        let handle = view.read(cx).focus_handle(cx);
-                        window.focus(&handle, cx);
-                    }
-                    PaneSurface::DbClient(view) => {
-                        view.update(cx, |db, cx| db.focus_view(window, cx));
-                    }
-                    PaneSurface::MarkdownEditor(view) => {
-                        let handle = view.read(cx).focus_handle.clone();
-                        window.focus(&handle, cx);
-                    }
-                    PaneSurface::Browser(view) => {
-                        let handle = view.read(cx).focus_handle.clone();
-                        window.focus(&handle, cx);
-                    }
                     PaneSurface::SourceControl(view) => {
                         let handle = view.read(cx).focus_handle.clone();
                         window.focus(&handle, cx);
@@ -1963,34 +1496,19 @@ impl WorkspaceView {
                     PaneSurface::ProjectSearch(view) => {
                         view.update(cx, |s, cx| s.focus_query(window, cx));
                     }
-                    PaneSurface::Inbox(view) => {
-                        let handle = view.read(cx).focus_handle.clone();
-                        window.focus(&handle, cx);
-                    }
-                    PaneSurface::Automations(view) => {
-                        let handle = view.read(cx).focus_handle.clone();
-                        window.focus(&handle, cx);
-                    }
-                    PaneSurface::SurfaceExtension(view) => {
-                        let handle = view.read(cx).focus_handle.clone();
-                        window.focus(&handle, cx);
-                    }
                 }
             }
         } else {
             // No-pane state: keep root focused so global shortcuts (⌘T, ⌘⇧A, ⌘K, etc.) work immediately
             window.focus(&self.focus_handle, cx);
         }
-        crate::macos_webview::focus_parent_window_view(window);
         self.sync_active_pane_flags(cx);
         cx.notify();
     }
 
     fn drop_panes(&mut self, pane_ids: &[PaneId], cx: &mut Context<Self>) {
-        let mut dropped_agent = false;
         for pane_id in pane_ids {
             self.pane_subscriptions.remove(pane_id);
-            self.agent_pane_updated_ms.remove(pane_id);
             self.agent_pane_was_running.remove(pane_id);
             if let Some(session) = self.pane_sessions.remove(pane_id) {
                 session.read(cx).engine.kill();
@@ -1998,19 +1516,9 @@ impl WorkspaceView {
             if let Some(stashed) = self.stashed_terminals.remove(pane_id) {
                 stashed.session.read(cx).engine.kill();
             }
-            match self.pane_surfaces.remove(pane_id) {
-                Some(PaneSurface::Agent(agent_view)) => {
-                    agent_view.read(cx).flush_history();
-                    agent_view.read(cx).stop();
-                    dropped_agent = true;
-                }
-                Some(PaneSurface::Browser(browser_view)) => {
-                    browser_view.update(cx, |bv, _cx| bv.detach_host());
-                }
-                Some(PaneSurface::DesignStudio(design_view)) => {
-                    design_view.update(cx, |dv, cx| dv.set_host_visible(false, cx));
-                }
-                _ => {}
+            if let Some(PaneSurface::Agent(agent_view)) = self.pane_surfaces.remove(pane_id) {
+                agent_view.read(cx).flush_history();
+                agent_view.read(cx).stop();
             }
             self.activity.remove_pane(*pane_id);
             if self.last_focused_pane == Some(*pane_id) {
@@ -2021,23 +1529,6 @@ impl WorkspaceView {
                 self.pane_drop_target = None;
             }
         }
-        let mut unlinked = false;
-        for space in &mut self.model.spaces {
-            unlinked |= unlink_closed_panes(&mut space.tasks, pane_ids);
-        }
-        if dropped_agent || unlinked {
-            for surface in self.pane_surfaces.values().chain(self.primary_view_surfaces.values()) {
-                if let PaneSurface::Kanban(board) = surface {
-                    board.update(cx, |kb, cx| {
-                        for &pid in pane_ids {
-                            kb.set_pane_running(pid, false, cx);
-                        }
-                    });
-                }
-            }
-            self.sync_all_kanban_views(None, cx);
-        }
-        self.prune_unused_browser_bridges();
     }
 
     fn transform_pane_to_agent(
@@ -2089,7 +1580,6 @@ impl WorkspaceView {
         };
         self.model.panes.insert(pane_id, agent_desc);
 
-        let bridge = self.browser_bridge_for_pane(pane_id);
         let app_bridge = self.app_bridge.clone();
         let view = cx.new(|cx| {
             let mut v = AgentView::new(
@@ -2102,9 +1592,6 @@ impl WorkspaceView {
                 window,
                 cx,
             );
-            if let Some(b) = bridge {
-                v.set_browser_bridge(b);
-            }
             if let Some(ab) = app_bridge {
                 v.set_app_bridge(ab);
             }
@@ -2116,12 +1603,10 @@ impl WorkspaceView {
             view.update(cx, |agent, cx| agent.send_initial_prompt(prompt, cx));
         }
 
-        self.agent_pane_updated_ms.insert(pane_id, now_unix_ms());
         self.pane_surfaces.insert(pane_id, PaneSurface::Agent(view));
         self.pane_subscriptions.insert(pane_id, vec![view_sub]);
         self.model.focus_pane(pane_id);
         self.focus_active_terminal(window, cx);
-        self.sync_all_inbox_views(cx);
         self.schedule_persist(cx);
     }
 
@@ -2197,7 +1682,7 @@ impl WorkspaceView {
                 );
             }
             TerminalViewEvent::OpenUrl(url) => {
-                self.open_browser_pane(Some(url.clone()), window, cx);
+                cx.open_url(url);
             }
             TerminalViewEvent::OpenFileAtLine { path, line } => {
                 self.open_file_in_code_editor(path.clone(), Some(*line), window, cx);
@@ -2206,11 +1691,12 @@ impl WorkspaceView {
     }
 
     fn refresh_live_chats(&self, cx: &mut Context<Self>) {
-        let agents = || self.pane_surfaces.values().chain(self.primary_view_surfaces.values())
-            .filter_map(|surface| match surface {
+        let agents = || {
+            self.pane_surfaces.values().filter_map(|surface| match surface {
                 PaneSurface::Agent(agent) => Some(agent),
                 _ => None,
-            });
+            })
+        };
         if !agents().any(|v| v.read(cx).history_visible()) {
             return;
         }
@@ -2225,7 +1711,7 @@ impl WorkspaceView {
 
     fn on_agent_view_event(
         &mut self,
-        view: &Entity<AgentView>,
+        _view: &Entity<AgentView>,
         event: &AgentViewEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -2243,24 +1729,26 @@ impl WorkspaceView {
             AgentViewEvent::OpenChat { cwd, backend, mode, effort, session_id } => {
                 if let Some(id) = session_id {
                     // The disk snapshot can lag a live turn. Focus its owner, never replay it.
-                    let owner = self.pane_surfaces.values().chain(self.primary_view_surfaces.values())
+                    let owner = self
+                        .pane_surfaces
+                        .values()
                         .find_map(|surface| match surface {
-                            PaneSurface::Agent(agent) if agent.read(cx).owns_chat(id) => Some(agent.read(cx).pane_id),
+                            PaneSurface::Agent(agent) if agent.read(cx).owns_chat(id) => {
+                                Some(agent.read(cx).pane_id)
+                            }
                             _ => None,
                         })
                         .or_else(|| find_saved_chat(&self.model, id));
                     if let Some(pane_id) = owner {
-                        if let Some(space) = self.find_primary_agent_space(pane_id, cx) {
-                            self.model.select_space(space);
-                            self.open_primary_view_non_toggling(PrimaryViewKind::Agent, window, cx);
-                        } else {
-                            self.jump_to_pane(pane_id, window, cx);
-                        }
+                        self.jump_to_pane(pane_id, window, cx);
                         return;
                     }
                 }
                 let desc = PaneDescriptor::Agent {
-                    cwd: cwd.clone(), backend: *backend, mode: *mode, effort: *effort,
+                    cwd: cwd.clone(),
+                    backend: *backend,
+                    mode: *mode,
+                    effort: *effort,
                     session_id: session_id.clone(),
                 };
                 let space = self.model.active_space_id;
@@ -2273,16 +1761,6 @@ impl WorkspaceView {
             }
             AgentViewEvent::OpenScm(repo_root) => {
                 self.open_scm_pane(repo_root.clone(), window, cx);
-            }
-            AgentViewEvent::OpenBrowser(url) => {
-                let emitter_pane_id = view.read(cx).pane_id;
-                self.open_browser_pane_for_pane(
-                    Some(emitter_pane_id),
-                    url.clone(),
-                    true,
-                    window,
-                    cx,
-                );
             }
             AgentViewEvent::OpenFile(path) => {
                 self.open_file_in_code_editor(path.clone(), None, window, cx);
@@ -2389,7 +1867,35 @@ impl WorkspaceView {
                 if !matches!(self.overlay, OverlayKind::Settings) {
                     self.toggle_settings(window, cx);
                 }
-                self.select_settings_category(SettingsCategory::Emu(*category), window, cx);
+                let (top_cat, agents_tab) = match *category {
+                    PiSettingsCategory::Appearance => {
+                        (SettingsCategory::Agents, Some(AgentsSettingsTab::Surface))
+                    }
+                    PiSettingsCategory::Model
+                    | PiSettingsCategory::Context
+                    | PiSettingsCategory::Memory => (
+                        SettingsCategory::Agents,
+                        Some(AgentsSettingsTab::ModelAndContext),
+                    ),
+                    PiSettingsCategory::Interaction
+                    | PiSettingsCategory::Tools
+                    | PiSettingsCategory::Tasks => (
+                        SettingsCategory::Agents,
+                        Some(AgentsSettingsTab::InteractionAndTools),
+                    ),
+                    PiSettingsCategory::Providers => {
+                        (SettingsCategory::Agents, Some(AgentsSettingsTab::Providers))
+                    }
+                    PiSettingsCategory::Files => (SettingsCategory::FilesAndEditor, None),
+                    PiSettingsCategory::Shell => (SettingsCategory::Terminal, None),
+                    PiSettingsCategory::InstalledPlugins => {
+                        (SettingsCategory::PluginsAndMcp, None)
+                    }
+                };
+                if let Some(tab) = agents_tab {
+                    self.settings_agents_tab = tab;
+                }
+                self.select_settings_category(top_cat, window, cx);
             }
             AgentViewEvent::SwitchToTerminal(pane_id) => {
                 self.switch_agent_pane_to_terminal(*pane_id, window, cx);
@@ -2428,79 +1934,27 @@ impl WorkspaceView {
                     *desc_session_id = session_id.clone();
                 }
                 let now_ms = now_unix_ms();
-                self.agent_pane_updated_ms.insert(*pane_id, now_ms);
                 if *running {
                     self.agent_pane_was_running.insert(*pane_id);
                     self.activity.mark_output(*pane_id, now_ms);
                 } else {
+                    self.activity.mark_idle(*pane_id);
                     if self.agent_pane_was_running.remove(pane_id) {
-                        let space_id = self.model.find_pane_location(*pane_id).map(|loc| loc.0);
-                        let space_name = space_id
-                            .and_then(|sid| self.model.space(sid))
-                            .map(|s| s.name.clone())
-                            .unwrap_or_default();
-                        let body = if space_name.is_empty() {
-                            format!("{} finished its turn.", backend.display_name())
-                        } else {
-                            format!(
-                                "{} finished its turn in space **{space_name}**.",
-                                backend.display_name()
-                            )
-                        };
-                        self.push_inbox_notification(
-                            InboxNotificationEntry {
-                                id: format!("agent-done-{}-{}", pane_id.0, now_ms),
-                                title: format!("{} completed", backend.display_name()),
-                                body,
-                                category: "Agent".to_string(),
-                                is_error: false,
-                                is_automation: false,
-                                pane_id: Some(*pane_id),
-                                space_id,
-                                timestamp_ms: now_ms,
-                            },
-                            cx,
+                        let location = self.model.find_pane_location(*pane_id);
+                        let is_focused = self.model.focused_pane_id() == Some(*pane_id);
+                        self.activity.mark_attention(
+                            *pane_id,
+                            location.map(|loc| loc.0),
+                            location.map(|loc| loc.1),
+                            Some(format!("{} completed", backend.display_name())),
+                            format!("{} finished its turn.", backend.display_name()),
+                            now_ms,
+                            is_focused,
                         );
                     }
-                    // Automatically advance linked InProgress Kanban tasks to Review when agent completes
-                    let mut advanced_tasks: Vec<(SpaceId, term_core::KanbanTask)> = Vec::new();
-                    for space in &mut self.model.spaces {
-                        for task in &mut space.tasks {
-                            if task.linked_pane_id == Some(*pane_id)
-                                && task.column == TaskColumn::InProgress
-                            {
-                                task.column = TaskColumn::Review;
-                                task.touch();
-                                advanced_tasks.push((space.id, task.clone()));
-                            }
-                        }
-                    }
-                    if !advanced_tasks.is_empty() {
-                        self.sync_all_kanban_views(None, cx);
-                        for (sid, advanced_task) in advanced_tasks {
-                            self.push_advanced_task_column_remote(
-                                sid,
-                                advanced_task,
-                                TaskColumn::Review,
-                                cx,
-                            );
-                        }
-                    }
-                }
-                for surface in self
-                    .pane_surfaces
-                    .values()
-                    .chain(self.primary_view_surfaces.values())
-                {
-                    if let PaneSurface::Kanban(kanban) = surface {
-                        kanban.update(cx, |view, cx| view.set_pane_running(*pane_id, *running, cx));
-                    }
-                }
-                if !*running {
                     self.refresh_titlebar_diff_stats(cx);
                 }
                 self.refresh_live_chats(cx);
-                self.sync_all_inbox_views(cx);
                 self.schedule_persist(cx);
                 cx.notify();
             }
@@ -2615,7 +2069,6 @@ impl WorkspaceView {
                 cx.notify();
             }
             WorktreeViewEvent::OpenSpace { path, name } => {
-                self.active_primary_view = None;
                 self.maximized_pane = None;
                 self.confirming_delete_space = None;
                 if let Some(existing) = self.model.spaces.iter().find(|s| s.root_dir == *path) {
@@ -2645,466 +2098,6 @@ impl WorkspaceView {
             }
             WorktreeViewEvent::OpenDiffInDir(dir) => {
                 self.open_git_preview(dir.clone(), None, None, window, cx);
-            }
-        }
-    }
-
-    pub(crate) fn open_kanban_task(
-        &mut self,
-        space_id: Option<SpaceId>,
-        task_id: TaskId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(space) = space_id
-            .and_then(|id| self.model.space(id))
-            .filter(|s| s.tasks.iter().any(|t| t.id == task_id))
-            .or_else(|| self.model.spaces.iter().find(|s| s.tasks.iter().any(|t| t.id == task_id)))
-        else {
-            self.sync_all_inbox_views(cx);
-            return;
-        };
-        let sid = space.id;
-        if sid != self.model.active_space_id {
-            self.model.select_space(sid);
-        }
-        self.open_primary_view_non_toggling(PrimaryViewKind::Kanban, window, cx);
-        self.sync_all_kanban_views(None, cx);
-        if let Some(PaneSurface::Kanban(board)) =
-            self.primary_view_surfaces.get(&(sid, PrimaryViewKind::Kanban))
-        {
-            board.update(cx, |kb, cx| kb.open_task_detail(task_id, cx));
-        }
-    }
-
-    fn on_kanban_event(
-        &mut self,
-        view: &Entity<KanbanView>,
-        event: &KanbanViewEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let kanban_pane_id = view.read(cx).pane_id;
-        let view_entity_id = view.entity_id();
-        let target_space_id = self
-            .primary_view_surfaces
-            .iter()
-            .find_map(|((sid, kind), surf)| match (kind, surf) {
-                (PrimaryViewKind::Kanban, PaneSurface::Kanban(v))
-                    if v.entity_id() == view_entity_id =>
-                {
-                    Some(*sid)
-                }
-                _ => None,
-            })
-            .or_else(|| self.model.find_pane_location(kanban_pane_id).map(|(sid, _)| sid))
-            .unwrap_or(self.model.active_space_id);
-
-        match event {
-            KanbanViewEvent::SaveViewDefaults(defaults) => {
-                self.mutate_settings(|s| {
-                    if let Some(value) = defaults {
-                        s.kanban_views.insert(target_space_id, *value);
-                    } else {
-                        s.kanban_views.remove(&target_space_id);
-                    }
-                }, cx);
-            }
-            KanbanViewEvent::Focused(pane_id) => {
-                self.renaming_tab = None;
-                self.overlay = OverlayKind::None;
-                self.confirming_delete_space = None;
-                self.model.focus_pane(*pane_id);
-                self.activity.mark_focused(*pane_id);
-                self.sync_active_pane_flags(cx);
-                cx.notify();
-            }
-            KanbanViewEvent::TasksChanged(tasks) => {
-                if let Some(space) = self
-                    .model
-                    .spaces
-                    .iter_mut()
-                    .find(|s| s.id == target_space_id)
-                {
-                    space.tasks = tasks.clone();
-                }
-                self.sync_all_kanban_views(Some(view_entity_id), cx);
-                self.schedule_persist(cx);
-            }
-            KanbanViewEvent::SyncConfigChanged(sync_cfg) => {
-                if let Some(space) = self
-                    .model
-                    .spaces
-                    .iter_mut()
-                    .find(|s| s.id == target_space_id)
-                {
-                    space.kanban_sync = (**sync_cfg).clone();
-                }
-                self.sync_kanban_configs_for_space(target_space_id, Some(view_entity_id), cx);
-                self.schedule_persist(cx);
-            }
-            KanbanViewEvent::DispatchTaskToAgent {
-                task_id,
-                backend,
-                prompt,
-            } => {
-                self.active_primary_view = None;
-                self.maximized_pane = None;
-                let cwd = self
-                    .model
-                    .spaces
-                    .iter()
-                    .find(|s| s.id == target_space_id)
-                    .map(|s| s.root_dir.clone())
-                    .unwrap_or_else(|| self.model.focused_pane_cwd());
-
-                if let Some(agent_pane_id) = self.spawn_agent_pane_with_prompt(
-                    *backend,
-                    cwd,
-                    Some(prompt.clone()),
-                    window,
-                    cx,
-                ) {
-                    if let Some(space) = self
-                        .model
-                        .spaces
-                        .iter_mut()
-                        .find(|s| s.id == target_space_id)
-                        && let Some(task) = space.tasks.iter_mut().find(|t| t.id == *task_id)
-                    {
-                        task.linked_pane_id = Some(agent_pane_id);
-                        task.linked_backend = Some(*backend);
-                        task.column = TaskColumn::InProgress;
-                        task.touch();
-                    }
-                    self.sync_all_kanban_views(None, cx);
-                    self.schedule_persist(cx);
-                }
-            }
-            KanbanViewEvent::SolveTicketInWorktree {
-                task_id,
-                branch_slug,
-                backend,
-                prompt,
-            } => {
-                let task_id = *task_id;
-                if !self.kanban_worktree_inflight.insert(task_id) {
-                    return;
-                }
-                let base_repo = self
-                    .model
-                    .spaces
-                    .iter()
-                    .find(|s| s.id == target_space_id)
-                    .and_then(|s| s.git.as_ref().map(|g| g.repo_root.clone()))
-                    .unwrap_or_else(|| self.model.focused_pane_cwd());
-
-                let wt_dir_name = format!(
-                    "{}-{}",
-                    base_repo
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("repo"),
-                    branch_slug.replace('/', "-")
-                );
-                let wt_target = base_repo
-                    .parent()
-                    .unwrap_or(base_repo.as_path())
-                    .join(wt_dir_name);
-                let branch_for_bg = branch_slug.clone();
-                let branch_for_err = branch_slug.clone();
-                let base_for_bg = base_repo.clone();
-                let target_for_bg = wt_target.clone();
-                let backend = *backend;
-                let prompt = prompt.clone();
-
-                cx.spawn_in(window, async move |this, cx| {
-                    let wt_result: Result<PathBuf, String> = cx
-                        .background_spawn(async move {
-                            create_git_worktree(&base_for_bg, &branch_for_bg, &target_for_bg)
-                                .map(|_| target_for_bg)
-                                .map_err(|err| err.to_string())
-                        })
-                        .await;
-
-                    let _ = this.update_in(cx, |ws, window, cx| {
-                        ws.kanban_worktree_inflight.remove(&task_id);
-                        match wt_result {
-                            Ok(work_dir) => {
-                                if !ws.model.spaces.iter().any(|s| s.id == target_space_id) {
-                                    cx.notify();
-                                    return;
-                                }
-                                if ws.model.active_space_id != target_space_id {
-                                    ws.model.select_space(target_space_id);
-                                }
-                                ws.active_primary_view = None;
-                                ws.maximized_pane = None;
-                                if let Some(agent_pane_id) = ws.spawn_agent_pane_with_prompt(
-                                    backend,
-                                    work_dir.clone(),
-                                    Some(prompt),
-                                    window,
-                                    cx,
-                                ) {
-                                    if let Some(space) = ws
-                                        .model
-                                        .spaces
-                                        .iter_mut()
-                                        .find(|s| s.id == target_space_id)
-                                        && let Some(task) =
-                                            space.tasks.iter_mut().find(|t| t.id == task_id)
-                                    {
-                                        task.linked_pane_id = Some(agent_pane_id);
-                                        task.linked_backend = Some(backend);
-                                        task.column = TaskColumn::InProgress;
-                                        task.touch();
-                                    }
-                                    ws.open_diff_pane(work_dir, window, cx);
-                                    ws.sync_all_kanban_views(None, cx);
-                                    ws.schedule_persist(cx);
-                                }
-                            }
-                            Err(err) => {
-                                let msg = format!(
-                                    "Failed to create git worktree '{branch_for_err}': {err}"
-                                );
-                                ws.notify_kanban_warning_for_space(
-                                    target_space_id,
-                                    msg.clone(),
-                                    cx,
-                                );
-                                let location = ws.model.find_pane_location(kanban_pane_id);
-                                let err_ts = now_unix_ms();
-                                ws.activity.mark_attention(
-                                    kanban_pane_id,
-                                    Some(target_space_id),
-                                    location.map(|loc| loc.1),
-                                    Some("Git Worktree Failed".to_string()),
-                                    msg.clone(),
-                                    err_ts,
-                                    false,
-                                );
-                                ws.push_inbox_notification(
-                                    InboxNotificationEntry {
-                                        id: format!("worktree-err-{}-{}", kanban_pane_id.0, err_ts),
-                                        title: "Git Worktree Failed".to_string(),
-                                        body: msg,
-                                        category: "Notification".to_string(),
-                                        is_error: true,
-                                        is_automation: false,
-                                        pane_id: Some(kanban_pane_id),
-                                        space_id: Some(target_space_id),
-                                        timestamp_ms: err_ts,
-                                    },
-                                    cx,
-                                );
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }
-            KanbanViewEvent::FocusLinkedPane(linked_pane_id) => {
-                if self.model.find_pane_location(*linked_pane_id).is_some() {
-                    self.jump_to_pane(*linked_pane_id, window, cx);
-                } else {
-                    self.notify_kanban_warning_for_space(
-                        target_space_id,
-                        "Agent pane closed. Re-dispatch the task to start a new session.".into(),
-                        cx,
-                    );
-                }
-            }
-            KanbanViewEvent::OpenDiff => {
-                self.open_inspector_non_toggling(InspectorKind::Diff, window, cx);
-            }
-        }
-    }
-
-    fn on_design_event(
-        &mut self,
-        view: &Entity<DesignStudioView>,
-        event: &DesignViewEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            DesignViewEvent::Focused(pane_id) => {
-                self.renaming_tab = None;
-                self.overlay = OverlayKind::None;
-                self.confirming_delete_space = None;
-                self.model.focus_pane(*pane_id);
-                self.activity.mark_focused(*pane_id);
-                self.sync_active_pane_flags(cx);
-                cx.notify();
-            }
-            DesignViewEvent::AskAgent { cwd, prompt, custom_request } => {
-                // Saving a draft can outlive the active space. Never launch an
-                // agent in another space or steal focus back from the user.
-                let pane = view.read(cx).pane_id;
-                let active = self.model.active_space_id;
-                let in_active_space = self.model.find_pane_location(pane).is_some_and(|(sid, _)| sid == active)
-                    || matches!(self.primary_view_surfaces.get(&(active, PrimaryViewKind::DesignStudio)),
-                        Some(PaneSurface::DesignStudio(studio)) if studio == view);
-                if !in_active_space {
-                    view.update(cx, |studio, cx| studio.agent_launch_cancelled(cx));
-                    return;
-                }
-                self.active_primary_view = None;
-                let backend = self.default_agent_backend(cx);
-                let launched = self.spawn_agent_pane_with_prompt(
-                    backend,
-                    cwd.clone(),
-                    Some(prompt.clone()),
-                    window,
-                    cx,
-                );
-                view.update(cx, |studio, cx| {
-                    if launched.is_some() {
-                        studio.agent_launched(custom_request, cx);
-                    } else {
-                        studio.agent_launch_cancelled(cx);
-                    }
-                });
-            }
-        }
-    }
-
-    fn on_whiteboard_event(
-        &mut self,
-        _view: &Entity<WhiteboardView>,
-        event: &WhiteboardViewEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            WhiteboardViewEvent::ToolLock(path, locked) => {
-                self.mutate_settings(|s| {
-                    s.whiteboard_lock_by_path.insert(path.clone(), *locked);
-                }, cx);
-            }
-            WhiteboardViewEvent::OpenFile(path) => {
-                self.open_file_in_code_editor(path.clone(), None, window, cx);
-            }
-            WhiteboardViewEvent::StatusNotice(msg) => {
-                tracing::info!(target: "term_app::whiteboard", "{}", msg);
-                cx.notify();
-            }
-        }
-    }
-
-    fn on_api_client_event(
-        &mut self,
-        _view: &Entity<ApiClientView>,
-        event: &ApiClientViewEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            ApiClientViewEvent::Focused(pane_id) => {
-                self.renaming_tab = None;
-                self.overlay = OverlayKind::None;
-                self.confirming_delete_space = None;
-                if self.model.focus_pane(*pane_id) {
-                    self.activity.mark_focused(*pane_id);
-                    self.sync_active_pane_flags(cx);
-                }
-                cx.notify();
-            }
-            ApiClientViewEvent::TitleChanged { pane_id, title } => {
-                tracing::trace!(target: "term_app::api_client", ?pane_id, %title, "API Client title changed");
-                cx.notify();
-            }
-        }
-    }
-
-    fn on_db_client_event(
-        &mut self,
-        _view: &Entity<DbClientView>,
-        event: &DbClientViewEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            DbClientViewEvent::Focused(pane_id) => {
-                self.renaming_tab = None;
-                self.overlay = OverlayKind::None;
-                self.confirming_delete_space = None;
-                if self.model.focus_pane(*pane_id) {
-                    self.activity.mark_focused(*pane_id);
-                    self.sync_active_pane_flags(cx);
-                }
-                cx.notify();
-            }
-            DbClientViewEvent::TitleChanged { pane_id, title } => {
-                tracing::trace!(target: "term_app::db_client", ?pane_id, %title, "DB Client title changed");
-                cx.notify();
-            }
-        }
-    }
-
-    fn on_markdown_event(
-        &mut self,
-        _view: &Entity<MarkdownEditorView>,
-        event: &MarkdownViewEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            MarkdownViewEvent::Focused(pane_id) => {
-                self.renaming_tab = None;
-                self.overlay = OverlayKind::None;
-                self.confirming_delete_space = None;
-                self.model.focus_pane(*pane_id);
-                self.activity.mark_focused(*pane_id);
-                self.sync_active_pane_flags(cx);
-                cx.notify();
-            }
-            MarkdownViewEvent::SendToAgent { cwd, prompt } => {
-                self.active_primary_view = None;
-                let backend = self.default_agent_backend(cx);
-                let _ = self.spawn_agent_pane_with_prompt(
-                    backend,
-                    cwd.clone(),
-                    Some(prompt.clone()),
-                    window,
-                    cx,
-                );
-            }
-        }
-    }
-
-    fn on_browser_event(
-        &mut self,
-        _view: &Entity<BrowserView>,
-        event: &BrowserViewEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            BrowserViewEvent::SetBookmarksBar(show) => {
-                self.mutate_settings(|s| s.browser_bookmarks_bar = Some(*show), cx);
-            }
-            BrowserViewEvent::Focused(pane_id) => {
-                self.renaming_tab = None;
-                self.overlay = OverlayKind::None;
-                self.confirming_delete_space = None;
-                self.model.focus_pane(*pane_id);
-                self.activity.mark_focused(*pane_id);
-                self.sync_active_pane_flags(cx);
-                cx.notify();
-            }
-            BrowserViewEvent::AskAgentWithBrowser { cwd, prompt } => {
-                let backend = self.default_agent_backend(cx);
-                let _ = self.spawn_agent_pane_with_prompt(
-                    backend,
-                    cwd.clone(),
-                    Some(prompt.clone()),
-                    window,
-                    cx,
-                );
             }
         }
     }
@@ -3148,6 +2141,9 @@ impl WorkspaceView {
                     cx,
                 );
             }
+            ScmViewEvent::OpenInEditor(path) => {
+                self.open_file_in_code_editor(path.clone(), None, window, cx);
+            }
             ScmViewEvent::StatusChanged => {
                 self.refresh_titlebar_diff_stats(cx);
             }
@@ -3162,7 +2158,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_primary_view = None;
         self.maximized_pane = None;
         self.renaming_tab = None;
         self.overlay = OverlayKind::None;
@@ -3286,9 +2281,6 @@ impl WorkspaceView {
                     cx,
                 );
             }
-            CodeEditorEvent::OpenInDbClient(path) => {
-                self.open_sqlite_in_db_client(path.clone(), window, cx);
-            }
             CodeEditorEvent::OpenTerminalInDir(dir) => {
                 if let Some(new_pane) = self
                     .model
@@ -3334,665 +2326,7 @@ impl WorkspaceView {
         }
     }
 
-    fn on_inbox_event(
-        &mut self,
-        view: &Entity<InboxView>,
-        event: &InboxViewEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let view_entity_id = view.entity_id();
-        let inbox_pane_id = view.read(cx).pane_id;
-        let inbox_space_id = self
-            .primary_view_surfaces
-            .iter()
-            .find_map(|((sid, kind), surf)| match (kind, surf) {
-                (PrimaryViewKind::Inbox, PaneSurface::Inbox(v))
-                    if v.entity_id() == view_entity_id =>
-                {
-                    Some(*sid)
-                }
-                _ => None,
-            })
-            .or_else(|| self.model.find_pane_location(inbox_pane_id).map(|(sid, _)| sid))
-            .unwrap_or(self.model.active_space_id);
-
-        match event {
-            InboxViewEvent::Focused(pane_id) => {
-                self.renaming_tab = None;
-                self.overlay = OverlayKind::None;
-                self.confirming_delete_space = None;
-                self.model.focus_pane(*pane_id);
-                self.activity.mark_focused(*pane_id);
-                self.sync_active_pane_flags(cx);
-                cx.notify();
-            }
-            InboxViewEvent::OpenSettings => {
-                if !matches!(self.overlay, OverlayKind::Settings) {
-                    self.toggle_settings(window, cx);
-                }
-                self.select_settings_category(SettingsCategory::Inbox, window, cx);
-            }
-            InboxViewEvent::DispatchToAgent { cwd, prompt } => {
-                self.active_primary_view = None;
-                let backend = self.default_agent_backend(cx);
-                let _ = self.spawn_agent_pane_with_prompt(
-                    backend,
-                    cwd.clone(),
-                    Some(prompt.clone()),
-                    window,
-                    cx,
-                );
-                self.sync_all_inbox_views(cx);
-            }
-            InboxViewEvent::FocusPane { space_id, pane_id } => {
-                self.active_primary_view = None;
-                self.overlay = OverlayKind::None;
-                self.confirming_delete_space = None;
-                if self.model.find_pane_location(*pane_id).is_some() {
-                    self.jump_to_pane(*pane_id, window, cx);
-                } else if let Some(sid) = space_id {
-                    self.model.select_space(*sid);
-                    self.focus_active_terminal(window, cx);
-                    self.schedule_persist(cx);
-                }
-                self.sync_all_inbox_views(cx);
-                cx.notify();
-            }
-            InboxViewEvent::OpenKanbanTask { space_id, task_id } => {
-                self.open_kanban_task(*space_id, *task_id, window, cx);
-            }
-            InboxViewEvent::QuickAddTodo { title } => {
-                let trimmed = title.trim();
-                if trimmed.is_empty() {
-                    return;
-                }
-                let target_sid = if self.model.space(inbox_space_id).is_some() {
-                    inbox_space_id
-                } else {
-                    self.model.active_space_id
-                };
-                if let Some(space) = self.model.space_mut(target_sid) {
-                    space.tasks.push(KanbanTask::new(trimmed, ""));
-                }
-                self.sync_all_kanban_views(None, cx);
-                self.schedule_persist(cx);
-                cx.notify();
-            }
-            InboxViewEvent::ToggleTaskComplete { space_id, task_id } => {
-                let mut updated: Option<(SpaceId, KanbanTask, TaskColumn)> = None;
-                if let Some(sid) = space_id
-                    && let Some(space) = self.model.spaces.iter_mut().find(|s| s.id == *sid)
-                    && let Some(task) = space.tasks.iter_mut().find(|t| t.id == *task_id)
-                {
-                    let next_col = if task.column == TaskColumn::Done {
-                        TaskColumn::Todo
-                    } else {
-                        TaskColumn::Done
-                    };
-                    task.column = next_col;
-                    task.touch();
-                    updated = Some((*sid, task.clone(), next_col));
-                }
-                if updated.is_none() {
-                    for space in &mut self.model.spaces {
-                        if let Some(task) = space.tasks.iter_mut().find(|t| t.id == *task_id) {
-                            let next_col = if task.column == TaskColumn::Done {
-                                TaskColumn::Todo
-                            } else {
-                                TaskColumn::Done
-                            };
-                            task.column = next_col;
-                            task.touch();
-                            updated = Some((space.id, task.clone(), next_col));
-                            break;
-                        }
-                    }
-                }
-                if let Some((sid, task, next_col)) = updated {
-                    self.sync_all_kanban_views(None, cx);
-                    self.push_advanced_task_column_remote(sid, task, next_col, cx);
-                    self.schedule_persist(cx);
-                    cx.notify();
-                }
-            }
-            InboxViewEvent::ClearNotifications => {
-                self.inbox_notifications.clear();
-                self.activity.clear_notifications();
-                self.sync_all_inbox_views(cx);
-                cx.notify();
-            }
-            InboxViewEvent::RefreshRequested => {
-                self.sync_all_inbox_views(cx);
-            }
-        }
-    }
-
-    fn on_automations_event(
-        &mut self,
-        view: &Entity<AutomationsView>,
-        event: &AutomationsViewEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            AutomationsViewEvent::Focused(pane_id) => {
-                self.renaming_tab = None;
-                self.overlay = OverlayKind::None;
-                self.confirming_delete_space = None;
-                self.model.focus_pane(*pane_id);
-                self.activity.mark_focused(*pane_id);
-                self.sync_active_pane_flags(cx);
-                cx.notify();
-            }
-            AutomationsViewEvent::OpenSettings => {
-                if !matches!(self.overlay, OverlayKind::Settings) {
-                    self.toggle_settings(window, cx);
-                }
-                self.select_settings_category(SettingsCategory::Automations, window, cx);
-            }
-            AutomationsViewEvent::RunAutomation { rule_id, scheduled } => {
-                let automation = view.read(cx);
-                let Some(rule) = automation.rule(*rule_id) else {
-                    return;
-                };
-                let name = rule.name.clone();
-                let backend = rule.backend;
-                let cwd = automation.root_dir.clone();
-                let prompt = rule.prompt.clone();
-                let previous_view = self.active_primary_view.take();
-                let spawned = self
-                    .spawn_agent_pane_with_prompt(backend, cwd, Some(prompt), window, cx)
-                    .filter(|id| matches!(self.pane_surfaces.get(id), Some(PaneSurface::Agent(_))));
-                if spawned.is_none() {
-                    self.active_primary_view = previous_view;
-                }
-                view.update(cx, |view, cx| {
-                    view.finish_launch(*rule_id, *scheduled, spawned.is_some(), cx);
-                });
-                if spawned.is_some() && !cx.global::<AppThemeState>().settings.automation_notify_on_launch {
-                    return;
-                }
-                let (title, body) = if spawned.is_some() {
-                    (format!("Automation launched: {name}"), format!("Dispatched to {}.", backend.display_name()))
-                } else {
-                    (format!("Automation launch failed: {name}"),
-                     "Could not open an agent pane. Retry using Run Now in Automations.".to_string())
-                };
-                self.push_inbox_notification(
-                    InboxNotificationEntry {
-                        id: format!("auto-run-{}", Uuid::new_v4()),
-                        title,
-                        body,
-                        category: "Automation launch".to_string(),
-                        is_error: spawned.is_none(),
-                        is_automation: true,
-                        pane_id: spawned,
-                        space_id: Some(self.model.active_space_id),
-                        timestamp_ms: now_unix_ms(),
-                    },
-                    cx,
-                );
-            }
-        }
-    }
-
-    fn on_surface_event(
-        &mut self,
-        _view: &Entity<SurfaceView>,
-        event: &SurfaceViewEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            SurfaceViewEvent::Focused(pane_id) => {
-                self.renaming_tab = None;
-                self.overlay = OverlayKind::None;
-                self.confirming_delete_space = None;
-                self.model.focus_pane(*pane_id);
-                self.activity.mark_focused(*pane_id);
-                self.sync_active_pane_flags(cx);
-                cx.notify();
-            }
-        }
-    }
-
-    fn collect_running_agent_panes(&self, cx: &gpui::App) -> HashSet<PaneId> {
-        self.pane_surfaces
-            .iter()
-            .filter_map(|(&pid, surf)| match surf {
-                PaneSurface::Agent(view) if view.read(cx).is_running() => Some(pid),
-                _ => None,
-            })
-            .collect()
-    }
-
-    fn push_advanced_task_column_remote(
-        &mut self,
-        space_id: SpaceId,
-        task: term_core::KanbanTask,
-        target_col: TaskColumn,
-        cx: &mut Context<Self>,
-    ) {
-        if task.external.is_none() {
-            return;
-        }
-        // Prefer delegating to an existing KanbanView in this Space (uses its live sync queue & secrets)
-        if let Some(PaneSurface::Kanban(view)) =
-            self.primary_view_surfaces.get(&(space_id, PrimaryViewKind::Kanban))
-        {
-            let task_id = task.id;
-            view.update(cx, |kb, cx| {
-                kb.push_task_column_remote(task_id, target_col, cx);
-            });
-            return;
-        }
-        for (&pid, surf) in &self.pane_surfaces {
-            if let PaneSurface::Kanban(view) = surf {
-                let sid = self
-                    .model
-                    .find_pane_location(pid)
-                    .map(|(s, _)| s)
-                    .unwrap_or(self.model.active_space_id);
-                if sid == space_id {
-                    let task_id = task.id;
-                    view.update(cx, |kb, cx| {
-                        kb.push_task_column_remote(task_id, target_col, cx);
-                    });
-                    return;
-                }
-            }
-        }
-
-        // Fallback: no KanbanView currently mounted for this Space — push asynchronously via Keychain
-        let Some(ext) = task.external.clone() else {
-            return;
-        };
-        let Some(space) = self.model.spaces.iter().find(|s| s.id == space_id) else {
-            return;
-        };
-        let mut cfg = space.kanban_sync.clone();
-        let kc_key = keychain_account_key_for_space(space_id, ext.provider);
-        let kc_legacy = keychain_account_key(&space.name, ext.provider);
-        cx.spawn(async move |_, cx| {
-            let _ = cx
-                .background_executor()
-                .spawn(async move {
-                    match ext.provider {
-                        IssueSyncProvider::Linear => {
-                            if cfg.linear.api_key.trim().is_empty()
-                                && let Some(secret) = keychain_get_secret(&kc_key)
-                                    .or_else(|| keychain_get_secret(&kc_legacy))
-                            {
-                                cfg.linear.api_key = secret;
-                            }
-                            let _ = push_linear_issue_column(
-                                &cfg.linear,
-                                &ext.external_id,
-                                target_col,
-                            );
-                        }
-                        IssueSyncProvider::Jira => {
-                            if cfg.jira.api_token.trim().is_empty()
-                                && let Some(secret) = keychain_get_secret(&kc_key)
-                                    .or_else(|| keychain_get_secret(&kc_legacy))
-                            {
-                                cfg.jira.api_token = secret;
-                            }
-                            let _ = push_jira_issue_column(&cfg.jira, &ext.key, target_col);
-                        }
-                    }
-                })
-                .await;
-        })
-        .detach();
-    }
-
-    fn notify_kanban_warning_for_space(
-        &self,
-        space_id: SpaceId,
-        message: String,
-        cx: &mut Context<Self>,
-    ) {
-        for (&pid, surf) in &self.pane_surfaces {
-            if let PaneSurface::Kanban(view) = surf {
-                let sid = self
-                    .model
-                    .find_pane_location(pid)
-                    .map(|(s, _)| s)
-                    .unwrap_or(self.model.active_space_id);
-                if sid == space_id {
-                    let msg = message.clone();
-                    view.update(cx, |kb, cx| kb.show_warning_banner(msg, cx));
-                }
-            }
-        }
-        if let Some(PaneSurface::Kanban(view)) =
-            self.primary_view_surfaces.get(&(space_id, PrimaryViewKind::Kanban))
-        {
-            view.update(cx, |kb, cx| kb.show_warning_banner(message, cx));
-        }
-    }
-
-    fn sync_kanban_configs_for_space(
-        &self,
-        space_id: SpaceId,
-        exclude_entity: Option<EntityId>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(space) = self.model.spaces.iter().find(|s| s.id == space_id) else {
-            return;
-        };
-        let cfg = space.kanban_sync.clone();
-
-        for (&pid, surf) in &self.pane_surfaces {
-            if let PaneSurface::Kanban(view) = surf {
-                if exclude_entity == Some(view.entity_id()) {
-                    continue;
-                }
-                let sid = self
-                    .model
-                    .find_pane_location(pid)
-                    .map(|(s, _)| s)
-                    .unwrap_or(self.model.active_space_id);
-                if sid == space_id {
-                    let c = cfg.clone();
-                    view.update(cx, |kb, cx| kb.sync_config(c, cx));
-                }
-            }
-        }
-        if let Some(PaneSurface::Kanban(view)) =
-            self.primary_view_surfaces.get(&(space_id, PrimaryViewKind::Kanban))
-            && exclude_entity != Some(view.entity_id())
-        {
-            view.update(cx, |kb, cx| kb.sync_config(cfg, cx));
-        }
-    }
-
-    fn push_inbox_notification(&mut self, entry: InboxNotificationEntry, cx: &mut Context<Self>) {
-        const MAX_INBOX_NOTIFICATIONS: usize = 60;
-        if self.inbox_notifications.len() >= MAX_INBOX_NOTIFICATIONS {
-            self.inbox_notifications.pop_back();
-        }
-        self.inbox_notifications.push_front(entry);
-        self.sync_all_inbox_views(cx);
-    }
-
-    fn collect_inbox_live_feed(&self, cx: &gpui::App) -> InboxLiveFeed {
-        let spaces_tasks: Vec<InboxSpaceTasks> = self
-            .model
-            .spaces
-            .iter()
-            .map(|space| InboxSpaceTasks {
-                space_id: space.id,
-                space_name: space.name.clone(),
-                tasks: space.tasks.clone(),
-            })
-            .collect();
-
-        let mut agents = Vec::new();
-        let mut seen_agent_panes = HashSet::new();
-
-        for (&pane_id, surface) in &self.pane_surfaces {
-            let PaneSurface::Agent(view) = surface else {
-                continue;
-            };
-            seen_agent_panes.insert(pane_id);
-            let agent = view.read(cx);
-            let (space_id, tab_id) = self
-                .model
-                .find_pane_location(pane_id)
-                .map(|(sid, tid)| (sid, Some(tid)))
-                .unwrap_or((self.model.active_space_id, None));
-            let space = self.model.space(space_id);
-            let space_name = space
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| "Workspace".to_string());
-            let linked_task_title = self.model.spaces.iter().find_map(|s| {
-                s.tasks
-                    .iter()
-                    .find(|t| t.linked_pane_id == Some(pane_id))
-                    .map(|t| t.title.clone())
-            });
-            let tab_custom_name = space.and_then(|s| {
-                tab_id.and_then(|tid| {
-                    s.tabs
-                        .iter()
-                        .find(|t| t.id == tid)
-                        .and_then(|t| t.custom_title.clone())
-                })
-            });
-            let dir_name = agent
-                .cwd
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| space_name.clone());
-            let title = linked_task_title
-                .or(tab_custom_name)
-                .unwrap_or_else(|| format!("{} · {}", agent.backend.display_name(), dir_name));
-
-            let pane_state = self.activity.pane_state(pane_id);
-            let (needs_attention, attention_msg, attention_ts) = match &pane_state {
-                ActivityState::NeedsAttention {
-                    message,
-                    timestamp_ms,
-                } => (true, Some(message.clone()), *timestamp_ms),
-                _ => (false, None, 0),
-            };
-            let is_error = matches!(pane_state, ActivityState::Exited(Some(code)) if code != 0);
-            let is_running = agent.is_running();
-            let status_label = if needs_attention {
-                "Needs Approval".to_string()
-            } else if is_error {
-                "Error".to_string()
-            } else if is_running {
-                "Running".to_string()
-            } else {
-                "Ready".to_string()
-            };
-
-            let mut summary_parts = vec![
-                format!("**Backend:** {}", agent.backend.display_name()),
-                format!(
-                    "**Mode:** {} · **Effort:** {}",
-                    agent.mode.label(),
-                    agent.effort.label()
-                ),
-                format!("**Directory:** `{}`", agent.cwd.display()),
-            ];
-            if let Some(msg) = attention_msg {
-                summary_parts.insert(0, format!("> {msg}"));
-            }
-
-            let updated_ms = self
-                .agent_pane_updated_ms
-                .get(&pane_id)
-                .copied()
-                .unwrap_or(0)
-                .max(attention_ts);
-
-            agents.push(InboxAgentSnapshot {
-                pane_id,
-                space_id,
-                space_name,
-                title,
-                backend_label: agent.backend.display_name().to_string(),
-                status_label,
-                summary: summary_parts.join("\n\n"),
-                needs_attention,
-                is_error,
-                is_running,
-                updated_ms,
-                plan_steps: Vec::new(),
-                subagent_count: 0,
-                running_subagents: 0,
-            });
-        }
-
-        // Also include persisted Agent panes in inactive tabs that haven't been mounted yet
-        for (&pane_id, desc) in &self.model.panes {
-            if seen_agent_panes.contains(&pane_id) {
-                continue;
-            }
-            let PaneDescriptor::Agent {
-                cwd,
-                backend,
-                mode,
-                effort,
-                ..
-            } = desc
-            else {
-                continue;
-            };
-            let space_id = self
-                .model
-                .find_pane_location(pane_id)
-                .map(|(sid, _)| sid)
-                .unwrap_or(self.model.active_space_id);
-            let space_name = self
-                .model
-                .space(space_id)
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| "Workspace".to_string());
-            let dir_name = cwd
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| space_name.clone());
-            agents.push(InboxAgentSnapshot {
-                pane_id,
-                space_id,
-                space_name,
-                title: format!("{} · {}", backend.display_name(), dir_name),
-                backend_label: backend.display_name().to_string(),
-                status_label: "Idle".to_string(),
-                summary: format!(
-                    "**Backend:** {}\n\n**Mode:** {} · **Effort:** {}\n\n**Directory:** `{}`",
-                    backend.display_name(),
-                    mode.label(),
-                    effort.label(),
-                    cwd.display()
-                ),
-                needs_attention: false,
-                is_error: false,
-                is_running: false,
-                updated_ms: self.agent_pane_updated_ms.get(&pane_id).copied().unwrap_or(0),
-                plan_steps: Vec::new(),
-                subagent_count: 0,
-                running_subagents: 0,
-            });
-        }
-
-        let mut notifications: Vec<InboxNotificationEntry> =
-            self.inbox_notifications.iter().cloned().collect();
-        let seen_ids: HashSet<String> = notifications.iter().map(|n| n.id.clone()).collect();
-        for ev in self.activity.notifications() {
-            let id = format!("att-{}", ev.id);
-            if seen_ids.contains(&id) {
-                continue;
-            }
-            // Avoid duplicating notifications already captured in inbox_notifications around the same timestamp & pane
-            let already_tracked = notifications.iter().any(|existing| {
-                existing.pane_id == Some(ev.pane_id)
-                    && existing.timestamp_ms == ev.timestamp_ms
-                    && existing.body == ev.message
-            });
-            if already_tracked {
-                continue;
-            }
-            notifications.push(InboxNotificationEntry {
-                id,
-                title: ev
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| "Workspace Attention".to_string()),
-                body: ev.message.clone(),
-                category: "Notification".to_string(),
-                is_error: false,
-                is_automation: false,
-                pane_id: Some(ev.pane_id),
-                space_id: ev.space_id,
-                timestamp_ms: ev.timestamp_ms,
-            });
-        }
-
-        InboxLiveFeed {
-            spaces_tasks,
-            agents,
-            notifications,
-        }
-    }
-
-    fn sync_all_inbox_views(&self, cx: &mut Context<Self>) {
-        let mut inbox_views: Vec<Entity<InboxView>> = self
-            .pane_surfaces
-            .values()
-            .filter_map(|surf| match surf {
-                PaneSurface::Inbox(v) => Some(v.clone()),
-                _ => None,
-            })
-            .collect();
-        for ((_, kind), surf) in &self.primary_view_surfaces {
-            if let (PrimaryViewKind::Inbox, PaneSurface::Inbox(v)) = (kind, surf) {
-                inbox_views.push(v.clone());
-            }
-        }
-        if inbox_views.is_empty() {
-            self.refresh_app_bridge_snapshot(cx);
-            return;
-        }
-        let feed = self.collect_inbox_live_feed(cx);
-        for view in inbox_views {
-            let feed_clone = feed.clone();
-            view.update(cx, |inbox, cx| inbox.sync_live_feed(feed_clone, cx));
-        }
-        self.refresh_app_bridge_snapshot(cx);
-    }
-
-    fn sync_all_kanban_views(&self, exclude_entity: Option<EntityId>, cx: &mut Context<Self>) {
-        let kanban_panes: Vec<(PaneId, Entity<KanbanView>)> = self
-            .pane_surfaces
-            .iter()
-            .filter_map(|(&pid, surf)| match surf {
-                PaneSurface::Kanban(v) => Some((pid, v.clone())),
-                _ => None,
-            })
-            .collect();
-
-        for (pid, view) in kanban_panes {
-            if exclude_entity == Some(view.entity_id()) {
-                continue;
-            }
-            let sid = self
-                .model
-                .find_pane_location(pid)
-                .map(|(s, _)| s)
-                .unwrap_or(self.model.active_space_id);
-            if let Some(space) = self.model.spaces.iter().find(|s| s.id == sid) {
-                let tasks = space.tasks.clone();
-                view.update(cx, |kb, cx| kb.sync_tasks(tasks, cx));
-            }
-        }
-
-        // Also keep full-canvas Primary View Kanban surfaces synced per space
-        for ((sid, kind), surf) in &self.primary_view_surfaces {
-            let Some(space) = self.model.spaces.iter().find(|s| s.id == *sid) else {
-                continue;
-            };
-            if let (PrimaryViewKind::Kanban, PaneSurface::Kanban(view)) = (kind, surf) {
-                if exclude_entity == Some(view.entity_id()) {
-                    continue;
-                }
-                let tasks = space.tasks.clone();
-                view.update(cx, |kb, cx| kb.sync_tasks(tasks, cx));
-            }
-        }
-
-        self.sync_all_inbox_views(cx);
-    }
-
-    /// Publishes fast in-memory workspace state (spaces, open panes, tasks, inbox items, active view)
+    /// Publishes fast in-memory workspace state (spaces, open panes, cwd, git branch)
     /// into `TermEmuAppBridge` without touching disk.
     pub fn refresh_app_bridge_snapshot(&self, cx: &gpui::App) {
         let Some(bridge) = self.app_bridge.as_ref() else {
@@ -4008,24 +2342,6 @@ impl WorkspaceView {
         let git_branch = active_space
             .and_then(|s| s.git.as_ref())
             .and_then(|g| g.branch.clone());
-        let active_primary_view = self.active_primary_view.as_ref().map(|kind| match kind {
-            PrimaryViewKind::Inbox => "inbox".to_string(),
-            PrimaryViewKind::Notes => "notes".to_string(),
-            PrimaryViewKind::Automations => "automations".to_string(),
-            PrimaryViewKind::Kanban => "kanban".to_string(),
-            PrimaryViewKind::DesignStudio => "design".to_string(),
-            PrimaryViewKind::Whiteboard => "whiteboard".to_string(),
-            PrimaryViewKind::ApiClient => "api".to_string(),
-            PrimaryViewKind::DbClient => "db".to_string(),
-            PrimaryViewKind::Agent => "agent".to_string(),
-            PrimaryViewKind::Browser => "browser".to_string(),
-            PrimaryViewKind::CodeEditor => "editor".to_string(),
-            PrimaryViewKind::Files => "files".to_string(),
-            PrimaryViewKind::SourceControl => "scm".to_string(),
-            PrimaryViewKind::ProjectSearch => "search".to_string(),
-            PrimaryViewKind::Diff => "diff".to_string(),
-            PrimaryViewKind::External(id) => id.clone(),
-        });
 
         let spaces: Vec<BridgeSpaceSummary> = self
             .model
@@ -4036,7 +2352,6 @@ impl WorkspaceView {
                 name: s.name.clone(),
                 cwd: s.root_dir.to_string_lossy().to_string(),
                 tab_count: s.tabs.len(),
-                task_count: s.tasks.len(),
             })
             .collect();
 
@@ -4053,34 +2368,31 @@ impl WorkspaceView {
                             PaneDescriptor::Agent { .. } => "agent",
                             PaneDescriptor::DiffView { .. } => "diff",
                             PaneDescriptor::FileExplorer { .. } => "files",
-                            PaneDescriptor::Worktrees { .. } => "scm",
-                            PaneDescriptor::Kanban { .. } => "kanban",
-                            PaneDescriptor::DesignStudio { .. } => "design",
-                            PaneDescriptor::Whiteboard { .. } => "whiteboard",
-                            PaneDescriptor::ApiClient { .. } => "api",
-                            PaneDescriptor::DbClient { .. } => "db",
-                            PaneDescriptor::MarkdownEditor { .. } => "notes",
-                            PaneDescriptor::Browser { .. } => "browser",
-                            PaneDescriptor::SourceControl { .. } => "scm",
+                            PaneDescriptor::Worktrees { .. }
+                            | PaneDescriptor::SourceControl { .. } => "scm",
                             PaneDescriptor::CodeEditor { .. } => "editor",
                             PaneDescriptor::ProjectSearch { .. } => "search",
-                            PaneDescriptor::Inbox { .. } => "inbox",
-                            PaneDescriptor::Automations { .. } => "automations",
-                            PaneDescriptor::SurfaceExtension { extension_id, .. } => {
-                                extension_id.as_str()
-                            }
                         }
                         .to_string();
                         let title = match self.pane_surfaces.get(&pid) {
-                            Some(PaneSurface::Terminal(v)) => v.read(cx).session.read(cx).display_title().to_string(),
+                            Some(PaneSurface::Terminal(v)) => {
+                                v.read(cx).session.read(cx).display_title().to_string()
+                            }
                             Some(PaneSurface::Agent(v)) => v.read(cx).display_title().to_string(),
-                            Some(PaneSurface::Browser(v)) => v.read(cx).display_title().to_string(),
-                            Some(PaneSurface::CodeEditor(v)) => v.read(cx).display_title().to_string(),
-                            Some(PaneSurface::Kanban(v)) => v.read(cx).display_title().to_string(),
-                            Some(PaneSurface::DesignStudio(v)) => v.read(cx).display_title().to_string(),
-                            Some(PaneSurface::MarkdownEditor(v)) => v.read(cx).display_title().to_string(),
-                            Some(PaneSurface::Inbox(v)) => v.read(cx).display_title().to_string(),
-                            _ => kind.clone(),
+                            Some(PaneSurface::CodeEditor(v)) => {
+                                v.read(cx).display_title().to_string()
+                            }
+                            Some(PaneSurface::Diff(v)) => v.read(cx).display_title().to_string(),
+                            Some(PaneSurface::FileExplorer(v)) => {
+                                v.read(cx).display_title().to_string()
+                            }
+                            Some(PaneSurface::SourceControl(v)) => {
+                                v.read(cx).display_title().to_string()
+                            }
+                            Some(PaneSurface::ProjectSearch(v)) => {
+                                v.read(cx).display_title().to_string()
+                            }
+                            None => kind.clone(),
                         };
                         let pane_cwd = desc.cwd().to_string_lossy().to_string();
                         Some(BridgePaneSummary {
@@ -4094,117 +2406,14 @@ impl WorkspaceView {
             })
             .unwrap_or_default();
 
-        let tasks = active_space.map(|s| s.tasks.clone()).unwrap_or_default();
-
-        let feed = self.collect_inbox_live_feed(cx);
-        let mut inbox_items: Vec<InboxItem> = Vec::new();
-        inbox_items.extend(inbox_items_from_agents(&feed.agents));
-        inbox_items.extend(inbox_items_from_notifications(&feed.notifications));
-        for space_tasks in &feed.spaces_tasks {
-            inbox_items.extend(inbox_items_from_kanban(&space_tasks.tasks));
-            inbox_items.extend(local_task_inbox_items(&space_tasks.tasks));
-            inbox_items.extend(inbox_items_from_task_subtasks(
-                &space_tasks.tasks,
-                space_tasks.space_id,
-            ));
-        }
-
-        let browser_bridge_url = self.active_browser_bridge_url();
-
         bridge.update_live_state(
             active_space_id,
             active_space_name,
             cwd,
             git_branch,
-            active_primary_view,
             spaces,
             open_panes,
-            tasks,
-            inbox_items,
-            browser_bridge_url,
         );
-    }
-
-    /// Scans workspace notes, designs, whiteboards, and bookmarks on a background thread
-    /// and updates the disk-backed portion of `TermEmuAppBridge`.
-    fn refresh_app_bridge_disk_assets(&mut self, cx: &mut Context<Self>) {
-        let Some(bridge) = self.app_bridge.clone() else {
-            return;
-        };
-        let root_dir = self
-            .model
-            .active_space()
-            .map(|s| s.root_dir.clone())
-            .unwrap_or_else(|| self.model.focused_pane_cwd());
-        self.app_bridge_last_disk_root = Some(root_dir.clone());
-
-        self._app_bridge_disk_task = Some(cx.spawn(async move |_this, cx| {
-            let (notes, designs, whiteboards, bookmarks) = cx
-                .background_executor()
-                .spawn(async move {
-                    let notes: Vec<String> = list_notes(&root_dir)
-                        .into_iter()
-                        .map(|n| {
-                            n.path
-                                .file_name()
-                                .and_then(|f| f.to_str())
-                                .map(ToString::to_string)
-                                .unwrap_or(n.title)
-                        })
-                        .collect();
-                    let designs: Vec<BridgeDesignSummary> = list_designs(&root_dir)
-                        .into_iter()
-                        .map(|doc| {
-                            let vp = doc.viewport;
-                            let artboards = doc
-                                .artboards
-                                .into_iter()
-                                .map(|ab| (ab.id, ab.title, vp))
-                                .collect();
-                            BridgeDesignSummary {
-                                id: doc.id,
-                                title: doc.title,
-                                artboards,
-                            }
-                        })
-                        .collect();
-                    let whiteboards: Vec<String> = list_whiteboards(&root_dir)
-                        .into_iter()
-                        .map(|wb| wb.name)
-                        .collect();
-                    let bookmarks = default_bookmarks_path()
-                        .map(|p| load_browser_bookmarks(&p))
-                        .unwrap_or_default();
-                    (notes, designs, whiteboards, bookmarks)
-                })
-                .await;
-            bridge.update_disk_assets(notes, designs, whiteboards, bookmarks);
-        }));
-    }
-
-    fn open_primary_view_non_toggling(
-        &mut self,
-        kind: PrimaryViewKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.renaming_tab = None;
-        self.overlay = OverlayKind::None;
-        self.confirming_delete_space = None;
-        if self.pane_launcher_popup.get().is_some() {
-            bezel::ui::popover::close_popup(self, cx, |v| &mut v.pane_launcher_popup);
-        }
-        let space_id = self.model.active_space_id;
-        self.ensure_primary_view_spawned(space_id, &kind, window, cx);
-        if !self.primary_view_surfaces.contains_key(&(space_id, kind.clone())) {
-            return;
-        }
-        if kind == PrimaryViewKind::Inbox {
-            self.sync_all_inbox_views(cx);
-        }
-        self.focus_primary_view(space_id, &kind, window, cx);
-        self.active_primary_view = Some(kind);
-        cx.notify();
     }
 
     fn open_inspector_non_toggling(
@@ -4213,7 +2422,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_primary_view = None;
         self.maximized_pane = None;
         self.renaming_tab = None;
         self.overlay = OverlayKind::None;
@@ -4239,102 +2447,6 @@ impl WorkspaceView {
         self.toggle_or_swap_inspector(kind, window, cx);
     }
 
-    fn trigger_app_bridge_kanban_sync(&mut self, cx: &mut Context<Self>) {
-        let Some(space) = self.model.active_space() else {
-            return;
-        };
-        let space_id = space.id;
-        let space_name = space.name.clone();
-        let mut cfg = space.kanban_sync.clone();
-
-        self._app_bridge_kanban_sync_task = Some(cx.spawn(async move |this, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    let lin_key = keychain_account_key_for_space(space_id, IssueSyncProvider::Linear);
-                    let lin_legacy = keychain_account_key(&space_name, IssueSyncProvider::Linear);
-                    if cfg.linear.api_key.trim().is_empty()
-                        && let Some(secret) =
-                            keychain_get_secret(&lin_key).or_else(|| keychain_get_secret(&lin_legacy))
-                    {
-                        cfg.linear.api_key = secret;
-                    }
-
-                    let jira_key = keychain_account_key_for_space(space_id, IssueSyncProvider::Jira);
-                    let jira_legacy = keychain_account_key(&space_name, IssueSyncProvider::Jira);
-                    if cfg.jira.api_token.trim().is_empty()
-                        && let Some(secret) =
-                            keychain_get_secret(&jira_key).or_else(|| keychain_get_secret(&jira_legacy))
-                    {
-                        cfg.jira.api_token = secret;
-                    }
-
-                    let mut incoming = Vec::new();
-                    let mut summaries = Vec::new();
-                    let mut linear_viewer = None;
-                    let mut known_members = Vec::new();
-
-                    if cfg.linear.is_configured() {
-                        match fetch_linear_sync_bundle(&cfg.linear) {
-                            Ok(bundle) => {
-                                summaries.push(format!("Linear: {}", bundle.tasks.len()));
-                                incoming.extend(bundle.tasks);
-                                if bundle.viewer.is_some() {
-                                    linear_viewer = bundle.viewer;
-                                }
-                                if !bundle.members.is_empty() {
-                                    known_members = bundle.members;
-                                }
-                            }
-                            Err(err) => {
-                                summaries.push(format!("Linear error: {err}"));
-                            }
-                        }
-                    }
-
-                    if cfg.jira.is_configured() {
-                        match fetch_jira_issues(&cfg.jira) {
-                            Ok(tasks) => {
-                                summaries.push(format!("Jira: {}", tasks.len()));
-                                incoming.extend(tasks);
-                            }
-                            Err(err) => {
-                                summaries.push(format!("Jira error: {err}"));
-                            }
-                        }
-                    }
-
-                    (incoming, summaries, linear_viewer, known_members)
-                })
-                .await;
-
-            let (incoming, summaries, linear_viewer, known_members) = outcome;
-            let _ = this.update(cx, |workspace, cx| {
-                if let Some(space) = workspace.model.space_mut(space_id) {
-                    if !incoming.is_empty() {
-                        let (merged, _stats) = merge_synced_tasks(&space.tasks, incoming);
-                        space.tasks = merged;
-                    }
-                    if let Some(viewer) = linear_viewer {
-                        space.kanban_sync.linear_viewer = Some(viewer);
-                    }
-                    if !known_members.is_empty() {
-                        space.kanban_sync.known_members = known_members;
-                    }
-                    space.kanban_sync.last_sync_ms = Some(now_unix_ms());
-                    if !summaries.is_empty() {
-                        space.kanban_sync.last_sync_summary = Some(summaries.join(" · "));
-                    }
-                }
-                workspace.sync_kanban_configs_for_space(space_id, None, cx);
-                workspace.sync_all_kanban_views(None, cx);
-                workspace.schedule_persist(cx);
-                workspace.refresh_app_bridge_snapshot(cx);
-                cx.notify();
-            });
-        }));
-    }
-
     fn execute_app_bridge_command(
         &mut self,
         cmd: AppBridgeCommand,
@@ -4345,7 +2457,6 @@ impl WorkspaceView {
             AppBridgeCommand::Navigate { target } => match target.as_str() {
                 "terminal" => {
                     self.overlay = OverlayKind::None;
-                    self.exit_primary_view(window, cx);
                     if let Some(pid) = self.model.active_tab().and_then(|tab| {
                         tab.pane_ids()
                             .into_iter()
@@ -4355,45 +2466,22 @@ impl WorkspaceView {
                     }
                     self.focus_active_terminal(window, cx);
                 }
-                "agent" => {
+                "agent" | "emu" => {
                     self.overlay = OverlayKind::None;
-                    self.exit_primary_view(window, cx);
-                    if let Some(pid) = self.find_extension_pane_in_active_tab("builtin.agent") {
+                    if let Some(pid) = self
+                        .find_pane_in_active_tab(|d| matches!(d, PaneDescriptor::Agent { .. }))
+                    {
                         self.model.focus_pane(pid);
                         self.focus_active_terminal(window, cx);
                     } else {
                         self.spawn_default_agent_pane(window, cx);
                     }
                 }
-                "kanban" => self.open_primary_view_non_toggling(PrimaryViewKind::Kanban, window, cx),
-                "inbox" => self.open_primary_view_non_toggling(PrimaryViewKind::Inbox, window, cx),
-                "design" | "designs" | "design_studio" => {
-                    self.open_primary_view_non_toggling(PrimaryViewKind::DesignStudio, window, cx);
-                }
-                "notes" | "markdown" => {
-                    self.open_primary_view_non_toggling(PrimaryViewKind::Notes, window, cx);
-                }
-                "whiteboard" => {
-                    self.open_primary_view_non_toggling(PrimaryViewKind::Whiteboard, window, cx);
-                }
-                "api" | "api_client" => {
-                    self.open_primary_view_non_toggling(PrimaryViewKind::ApiClient, window, cx);
-                }
-                "db" | "db_client" => {
-                    self.open_primary_view_non_toggling(PrimaryViewKind::DbClient, window, cx);
-                }
-                "automations" => {
-                    self.open_primary_view_non_toggling(PrimaryViewKind::Automations, window, cx);
-                }
-                "browser" => {
-                    self.overlay = OverlayKind::None;
-                    self.active_primary_view = None;
-                    self.open_browser_pane(None, window, cx);
-                }
                 "editor" | "code_editor" => {
                     self.overlay = OverlayKind::None;
-                    self.active_primary_view = None;
-                    if let Some(pid) = self.find_extension_pane_in_active_tab("builtin.editor") {
+                    if let Some(pid) = self
+                        .find_pane_in_active_tab(|d| matches!(d, PaneDescriptor::CodeEditor { .. }))
+                    {
                         self.model.focus_pane(pid);
                         self.focus_active_terminal(window, cx);
                     } else {
@@ -4413,96 +2501,15 @@ impl WorkspaceView {
                 _ => {}
             },
 
-            AppBridgeCommand::KanbanCreate {
-                title,
-                description,
-                column,
-                priority,
-                assignee,
-                labels,
-            } => {
-                if let Some(space) = self.model.active_space_mut() {
-                    let mut task = KanbanTask::new(title, description);
-                    task.column = column;
-                    task.priority = priority;
-                    task.assignee = assignee;
-                    task.labels = labels;
-                    space.tasks.push(task);
-                }
-                self.sync_all_kanban_views(None, cx);
-                self.schedule_persist(cx);
-                cx.notify();
-            }
-
-            AppBridgeCommand::KanbanUpdate {
-                task_id,
-                column,
-                priority,
-                title,
-                description,
-                assignee,
-            } => {
-                let space_id = self.model.active_space_id;
-                let mut remote_column_push: Option<(KanbanTask, TaskColumn)> = None;
-                if let Some(space) = self.model.active_space_mut()
-                    && let Some(idx) = find_task_index_by_query(&space.tasks, &task_id)
-                    && let Some(task) = space.tasks.get_mut(idx)
-                {
-                    if let Some(col) = column {
-                        if task.column != col && task.external.is_some() {
-                            remote_column_push = Some((task.clone(), col));
-                        }
-                        task.column = col;
-                    }
-                    if let Some(prio) = priority {
-                        task.priority = prio;
-                    }
-                    if let Some(t) = title {
-                        task.title = t;
-                    }
-                    if let Some(d) = description {
-                        task.description = d;
-                    }
-                    if let Some(a) = assignee {
-                        task.assignee = if a.is_empty() { None } else { Some(a) };
-                    }
-                    task.touch();
-                }
-                if let Some((task_snapshot, col)) = remote_column_push {
-                    self.push_advanced_task_column_remote(space_id, task_snapshot, col, cx);
-                }
-                self.sync_all_kanban_views(None, cx);
-                self.schedule_persist(cx);
-                cx.notify();
-            }
-
-            AppBridgeCommand::KanbanSync => {
-                self.trigger_app_bridge_kanban_sync(cx);
-            }
-
             AppBridgeCommand::Notify {
                 title,
                 body,
-                is_error,
+                is_error: _,
             } => {
                 let ts = now_unix_ms();
                 let pane_id = self.model.focused_pane_id();
                 let space_id = Some(self.model.active_space_id);
                 let tab_id = self.model.active_tab().map(|t| t.id);
-                self.push_inbox_notification(
-                    InboxNotificationEntry {
-                        id: format!("bridge-notif-{}-{ts}", Uuid::new_v4()),
-                        title: title.clone(),
-                        body: body.clone(),
-                        category: "Agent".to_string(),
-                        is_error,
-                        is_automation: false,
-                        pane_id,
-                        space_id,
-                        timestamp_ms: ts,
-                    },
-                    cx,
-                );
                 if let Some(pid) = pane_id {
                     self.activity.mark_attention(
                         pid,
@@ -4533,46 +2540,6 @@ impl WorkspaceView {
 
             AppBridgeCommand::DiffOpen => {
                 self.open_inspector_non_toggling(InspectorKind::Diff, window, cx);
-            }
-
-            AppBridgeCommand::BrowserNavigate { url, pane_id } => {
-                self.open_browser_pane_for_pane(pane_id, Some(url), false, window, cx);
-            }
-
-            AppBridgeCommand::BrowserBookmarkAdd {
-                title,
-                url,
-                folder,
-                pinned_to_bar,
-            } => {
-                if let Some(path) = default_bookmarks_path() {
-                    let mut bookmarks = load_browser_bookmarks(&path);
-                    let normalized = normalize_bookmark_url(&url);
-                    if !normalized.is_empty() {
-                        if let Some(existing) = bookmarks
-                            .iter_mut()
-                            .find(|b| normalize_bookmark_url(&b.url) == normalized)
-                        {
-                            existing.title = title;
-                            existing.url = normalized;
-                            existing.folder = folder;
-                            existing.pinned_to_bar = pinned_to_bar;
-                        } else {
-                            bookmarks.push(BrowserBookmark {
-                                id: Uuid::new_v4(),
-                                title,
-                                url: normalized,
-                                folder,
-                                pinned_to_bar,
-                                created_ms: now_unix_ms(),
-                            });
-                        }
-                        if let Err(err) = save_browser_bookmarks(&path, &bookmarks) {
-                            tracing::warn!("AppBridge failed to save browser bookmark: {err}");
-                        }
-                    }
-                }
-                self.refresh_app_bridge_disk_assets(cx);
             }
 
             AppBridgeCommand::TerminalRun { command, new_tab } => {
@@ -4609,100 +2576,6 @@ impl WorkspaceView {
                     session.read(cx).engine.write_bytes(payload.as_bytes());
                 }
             }
-
-            AppBridgeCommand::Design {
-                request_id,
-                space_id,
-                implicit_space,
-                pane_id,
-                action,
-                args,
-            } => self.handle_design_request(
-                design_bridge::Request { request_id, space_id, implicit_space, pane_id, action, args }, window, cx,
-            ),
-
-            AppBridgeCommand::WhiteboardMermaid {
-                board_name,
-                mermaid,
-            } => {
-                let space_id = self.model.active_space_id;
-                let root_dir = self
-                    .model
-                    .active_space()
-                    .map(|s| s.root_dir.clone())
-                    .unwrap_or_else(|| self.model.focused_pane_cwd());
-                let source = extract_mermaid_block(&mermaid).unwrap_or(mermaid);
-                let compiled = compile_mermaid_to_whiteboard(&source, Vec2::new(120.0, 120.0));
-
-                let target_board_path = if let Some(ref desired) = board_name {
-                    let existing = list_whiteboards(&root_dir)
-                        .into_iter()
-                        .find(|wb| wb.name.eq_ignore_ascii_case(desired))
-                        .map(|wb| wb.path);
-                    match existing {
-                        Some(p) => Some(p),
-                        None => create_whiteboard_file(&root_dir, desired, WhiteboardTemplate::Blank)
-                            .ok()
-                            .map(|(p, _)| p),
-                    }
-                } else {
-                    create_whiteboard_file(&root_dir, "Agent Diagram", WhiteboardTemplate::Blank)
-                        .ok()
-                        .map(|(p, _)| p)
-                };
-
-                if let Some(path) = target_board_path {
-                    let mut doc = load_whiteboard(&path).unwrap_or_default();
-                    if !compiled.is_empty() {
-                        doc.elements = compiled;
-                    }
-                    if let Err(err) = save_whiteboard(&path, &doc) {
-                        tracing::warn!("AppBridge failed to save whiteboard: {err}");
-                    }
-                    let agent_config = cx.global::<AppThemeState>().settings.agent_config.clone();
-                    let view = cx.new(|cx| {
-                        WhiteboardView::new(root_dir, Some(path), agent_config, window, cx)
-                    });
-                    let sub = cx.subscribe_in(&view, window, Self::on_whiteboard_event);
-                    self.primary_view_surfaces.insert(
-                        (space_id, PrimaryViewKind::Whiteboard),
-                        PaneSurface::Whiteboard(view),
-                    );
-                    self.primary_view_subscriptions
-                        .insert((space_id, PrimaryViewKind::Whiteboard), vec![sub]);
-                }
-
-                self.open_primary_view_non_toggling(PrimaryViewKind::Whiteboard, window, cx);
-                self.refresh_app_bridge_disk_assets(cx);
-            }
-
-            AppBridgeCommand::NoteWrite {
-                title,
-                content,
-                open,
-            } => {
-                let space_id = self.model.active_space_id;
-                let root_dir = self
-                    .model
-                    .active_space()
-                    .map(|s| s.root_dir.clone())
-                    .unwrap_or_else(|| self.model.focused_pane_cwd());
-                let slug = term_core::markdown_doc::slugify_note(&title);
-                let note_path = notes_root(&root_dir).join(format!("{slug}.md"));
-                if let Err(err) = term_core::markdown_doc::save_note_raw(&note_path, &title, &content)
-                {
-                    tracing::warn!("AppBridge failed to write note '{}': {err}", title);
-                }
-
-                if open {
-                    self.primary_view_surfaces
-                        .remove(&(space_id, PrimaryViewKind::Notes));
-                    self.primary_view_subscriptions
-                        .remove(&(space_id, PrimaryViewKind::Notes));
-                    self.open_primary_view_non_toggling(PrimaryViewKind::Notes, window, cx);
-                }
-                self.refresh_app_bridge_disk_assets(cx);
-            }
         }
     }
 
@@ -4725,6 +2598,11 @@ impl WorkspaceView {
             }
             TerminalSessionEvent::OutputActivity { pane_id } => {
                 if self.activity.mark_output(*pane_id, now_unix_ms()) {
+                    cx.notify();
+                }
+            }
+            TerminalSessionEvent::CommandFinished { pane_id } => {
+                if self.activity.mark_idle(*pane_id) {
                     cx.notify();
                 }
             }
@@ -4756,24 +2634,10 @@ impl WorkspaceView {
                     *pane_id,
                     location.map(|loc| loc.0),
                     location.map(|loc| loc.1),
-                    title.clone(),
-                    bell_msg.clone(),
+                    title,
+                    bell_msg,
                     ts,
                     is_focused,
-                );
-                self.push_inbox_notification(
-                    InboxNotificationEntry {
-                        id: format!("bell-{}-{ts}", pane_id.0),
-                        title: title.unwrap_or_else(|| "Terminal Bell".to_string()),
-                        body: bell_msg,
-                        category: "Terminal".to_string(),
-                        is_error: false,
-                        is_automation: false,
-                        pane_id: Some(*pane_id),
-                        space_id: location.map(|loc| loc.0),
-                        timestamp_ms: ts,
-                    },
-                    cx,
                 );
                 cx.notify();
             }
@@ -4794,54 +2658,15 @@ impl WorkspaceView {
                     *pane_id,
                     location.map(|loc| loc.0),
                     location.map(|loc| loc.1),
-                    resolved_title.clone(),
+                    resolved_title,
                     body.clone(),
                     ts,
                     is_focused,
-                );
-                self.push_inbox_notification(
-                    InboxNotificationEntry {
-                        id: format!("osc-{}-{ts}", pane_id.0),
-                        title: resolved_title.unwrap_or_else(|| "Terminal Notification".to_string()),
-                        body: body.clone(),
-                        category: "Notification".to_string(),
-                        is_error: false,
-                        is_automation: false,
-                        pane_id: Some(*pane_id),
-                        space_id: location.map(|loc| loc.0),
-                        timestamp_ms: ts,
-                    },
-                    cx,
                 );
                 cx.notify();
             }
             TerminalSessionEvent::Exited { pane_id, exit_code } => {
                 self.activity.mark_exited(*pane_id, *exit_code);
-                if let Some(code) = exit_code
-                    && *code != 0
-                {
-                    let location = self.model.find_pane_location(*pane_id);
-                    let term_title = self
-                        .pane_sessions
-                        .get(pane_id)
-                        .map(|session| session.read(cx).display_title().to_string())
-                        .unwrap_or_else(|| "Terminal".to_string());
-                    let ts = now_unix_ms();
-                    self.push_inbox_notification(
-                        InboxNotificationEntry {
-                            id: format!("exit-{}-{ts}", pane_id.0),
-                            title: format!("{term_title} exited ({code})"),
-                            body: format!("Shell process exited with non-zero status code `{code}`."),
-                            category: "Terminal".to_string(),
-                            is_error: true,
-                            is_automation: false,
-                            pane_id: Some(*pane_id),
-                            space_id: location.map(|loc| loc.0),
-                            timestamp_ms: ts,
-                        },
-                        cx,
-                    );
-                }
                 let close_policy = cx.global::<AppThemeState>().settings.close_on_exit;
                 let should_close = match close_policy {
                     CloseOnExit::KeepOpen => false,
@@ -4875,33 +2700,6 @@ impl WorkspaceView {
                 PaneSurface::FileExplorer(view) => {
                     titles.insert(pane_id, view.read(cx).display_title().to_string());
                 }
-                PaneSurface::Kanban(view) => {
-                    titles.insert(pane_id, view.read(cx).display_title().to_string());
-                }
-                PaneSurface::DesignStudio(view) => {
-                    titles.insert(pane_id, view.read(cx).display_title().to_string());
-                }
-                PaneSurface::Whiteboard(view) => {
-                    let count = view.read(cx).element_count();
-                    let title = if count > 0 {
-                        format!("Whiteboard ({count})")
-                    } else {
-                        "Whiteboard".to_string()
-                    };
-                    titles.insert(pane_id, title);
-                }
-                PaneSurface::ApiClient(view) => {
-                    titles.insert(pane_id, view.read(cx).summary_title());
-                }
-                PaneSurface::DbClient(view) => {
-                    titles.insert(pane_id, view.read(cx).summary_title());
-                }
-                PaneSurface::MarkdownEditor(view) => {
-                    titles.insert(pane_id, view.read(cx).display_title().to_string());
-                }
-                PaneSurface::Browser(view) => {
-                    titles.insert(pane_id, view.read(cx).display_title().to_string());
-                }
                 PaneSurface::SourceControl(view) => {
                     titles.insert(pane_id, view.read(cx).display_title().to_string());
                 }
@@ -4909,15 +2707,6 @@ impl WorkspaceView {
                     titles.insert(pane_id, view.read(cx).display_title().to_string());
                 }
                 PaneSurface::ProjectSearch(view) => {
-                    titles.insert(pane_id, view.read(cx).display_title().to_string());
-                }
-                PaneSurface::Inbox(view) => {
-                    titles.insert(pane_id, view.read(cx).display_title().to_string());
-                }
-                PaneSurface::Automations(view) => {
-                    titles.insert(pane_id, view.read(cx).display_title().to_string());
-                }
-                PaneSurface::SurfaceExtension(view) => {
                     titles.insert(pane_id, view.read(cx).display_title().to_string());
                 }
             }
@@ -4936,29 +2725,9 @@ impl WorkspaceView {
                 PaneSurface::Agent(view) => return view.read(cx).display_title(),
                 PaneSurface::Diff(view) => return view.read(cx).display_title(),
                 PaneSurface::FileExplorer(view) => return view.read(cx).display_title(),
-                PaneSurface::Kanban(view) => return view.read(cx).display_title(),
-                PaneSurface::DesignStudio(view) => return view.read(cx).display_title(),
-                PaneSurface::Whiteboard(view) => {
-                    let count = view.read(cx).element_count();
-                    if count > 0 {
-                        return SharedString::from(format!("whiteboard ({count})"));
-                    }
-                    return SharedString::from("whiteboard");
-                }
-                PaneSurface::ApiClient(view) => {
-                    return SharedString::from(view.read(cx).summary_title());
-                }
-                PaneSurface::DbClient(view) => {
-                    return SharedString::from(view.read(cx).summary_title());
-                }
-                PaneSurface::MarkdownEditor(view) => return view.read(cx).display_title(),
-                PaneSurface::Browser(view) => return view.read(cx).display_title(),
                 PaneSurface::SourceControl(view) => return view.read(cx).display_title(),
                 PaneSurface::CodeEditor(view) => return view.read(cx).display_title(),
                 PaneSurface::ProjectSearch(view) => return view.read(cx).display_title(),
-                PaneSurface::Inbox(view) => return view.read(cx).display_title(),
-                PaneSurface::Automations(view) => return view.read(cx).display_title(),
-                PaneSurface::SurfaceExtension(view) => return view.read(cx).display_title(),
             }
         }
         if let Some(desc) = self.model.panes.get(&pane_id) {
@@ -4982,29 +2751,7 @@ impl WorkspaceView {
                         .unwrap_or("files");
                     return SharedString::from(format!("files · {name}"));
                 }
-                PaneDescriptor::Worktrees { .. } => return SharedString::from("Git"),
-                PaneDescriptor::Kanban { .. } => {
-                    return SharedString::from("tasks");
-                }
-                PaneDescriptor::DesignStudio { .. } => {
-                    return SharedString::from("design studio");
-                }
-                PaneDescriptor::Whiteboard { .. } => {
-                    return SharedString::from("whiteboard");
-                }
-                PaneDescriptor::ApiClient { .. } => {
-                    return SharedString::from("API Client");
-                }
-                PaneDescriptor::DbClient { .. } => {
-                    return SharedString::from("DB Client");
-                }
-                PaneDescriptor::MarkdownEditor { .. } => {
-                    return SharedString::from("notes");
-                }
-                PaneDescriptor::Browser { .. } => {
-                    return SharedString::from("meridian browser");
-                }
-                PaneDescriptor::SourceControl { .. } => {
+                PaneDescriptor::Worktrees { .. } | PaneDescriptor::SourceControl { .. } => {
                     return SharedString::from("Git");
                 }
                 PaneDescriptor::CodeEditor { .. } => {
@@ -5012,20 +2759,6 @@ impl WorkspaceView {
                 }
                 PaneDescriptor::ProjectSearch { .. } => {
                     return SharedString::from("search");
-                }
-                PaneDescriptor::Inbox { .. } => {
-                    return SharedString::from("inbox");
-                }
-                PaneDescriptor::Automations { .. } => {
-                    return SharedString::from("automations");
-                }
-                PaneDescriptor::SurfaceExtension { extension_id, .. } => {
-                    let title = self
-                        .extension_registry
-                        .get(extension_id)
-                        .map(|m| m.name.clone())
-                        .unwrap_or_else(|| extension_id.clone());
-                    return SharedString::from(title);
                 }
                 PaneDescriptor::Terminal { cwd, .. } => {
                     if let Some(name) = cwd.file_name().and_then(|n| n.to_str()) {
@@ -5064,21 +2797,12 @@ impl WorkspaceView {
     pub fn pane_session_kind(&self, pane_id: PaneId, cx: &gpui::App) -> SessionKind {
         if let Some(surface) = self.pane_surfaces.get(&pane_id) {
             match surface {
-                PaneSurface::Agent(_) | PaneSurface::Kanban(_) => return SessionKind::Agent,
+                PaneSurface::Agent(_) => return SessionKind::Agent,
                 PaneSurface::Diff(_)
                 | PaneSurface::FileExplorer(_)
-                | PaneSurface::DesignStudio(_)
-                | PaneSurface::Whiteboard(_)
-                | PaneSurface::ApiClient(_)
-                | PaneSurface::DbClient(_)
-                | PaneSurface::MarkdownEditor(_)
-                | PaneSurface::Browser(_)
                 | PaneSurface::SourceControl(_)
                 | PaneSurface::CodeEditor(_)
-                | PaneSurface::ProjectSearch(_)
-                | PaneSurface::Inbox(_)
-                | PaneSurface::Automations(_)
-                | PaneSurface::SurfaceExtension(_) => {
+                | PaneSurface::ProjectSearch(_) => {
                     return SessionKind::Editor;
                 }
                 PaneSurface::Terminal(_) => {
@@ -5089,25 +2813,14 @@ impl WorkspaceView {
             }
         }
         match self.model.panes.get(&pane_id) {
-            Some(PaneDescriptor::Agent { .. } | PaneDescriptor::Kanban { .. }) => {
-                SessionKind::Agent
-            }
+            Some(PaneDescriptor::Agent { .. }) => SessionKind::Agent,
             Some(
                 PaneDescriptor::DiffView { .. }
                 | PaneDescriptor::FileExplorer { .. }
                 | PaneDescriptor::Worktrees { .. }
-                | PaneDescriptor::DesignStudio { .. }
-                | PaneDescriptor::Whiteboard { .. }
-                | PaneDescriptor::ApiClient { .. }
-                | PaneDescriptor::DbClient { .. }
-                | PaneDescriptor::MarkdownEditor { .. }
-                | PaneDescriptor::Browser { .. }
                 | PaneDescriptor::SourceControl { .. }
                 | PaneDescriptor::CodeEditor { .. }
-                | PaneDescriptor::ProjectSearch { .. }
-                | PaneDescriptor::Inbox { .. }
-                | PaneDescriptor::Automations { .. }
-                | PaneDescriptor::SurfaceExtension { .. },
+                | PaneDescriptor::ProjectSearch { .. },
             ) => SessionKind::Editor,
             _ => SessionKind::Shell,
         }
@@ -5217,7 +2930,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_primary_view = None;
         self.maximized_pane = None;
         self.confirming_delete_space = None;
         if let Some((_tab_id, pane_id)) = self.model.create_tab(space_id, cwd) {
@@ -5241,7 +2953,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_primary_view = None;
         self.maximized_pane = None;
         self.confirming_delete_space = None;
         let cwd = self
@@ -5250,9 +2961,10 @@ impl WorkspaceView {
             .map(|s| s.root_dir.clone())
             .unwrap_or_else(|| self.model.focused_pane_cwd());
         let agent_cfg = cx.global::<AppThemeState>().settings.agent_config.clone();
+        let backend = resolve_default_backend(&agent_cfg);
         let desc = PaneDescriptor::Agent {
             cwd,
-            backend: AgentBackend::Emu,
+            backend,
             mode: agent_cfg.default_mode,
             effort: agent_cfg.default_effort,
             session_id: None,
@@ -5285,13 +2997,12 @@ impl WorkspaceView {
 
     pub fn spawn_agent_pane_with_prompt(
         &mut self,
-        _backend: AgentBackend,
+        backend: AgentBackend,
         cwd: PathBuf,
         initial_prompt: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
-        let backend = AgentBackend::Emu;
         let agent_cfg = cx.global::<AppThemeState>().settings.agent_config.clone();
         let desc = PaneDescriptor::Agent {
             cwd,
@@ -5342,15 +3053,24 @@ impl WorkspaceView {
 
     fn focus_git_worktrees(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_inspector_non_toggling(InspectorKind::Scm, window, cx);
-        if let Some(pid) = self.find_extension_pane_in_active_tab("builtin.scm")
-            && let Some(PaneSurface::SourceControl(view)) = self.pane_surfaces.get(&pid)
+        if let Some(pid) = self.find_pane_in_active_tab(|d| {
+            matches!(
+                d,
+                PaneDescriptor::SourceControl { .. } | PaneDescriptor::Worktrees { .. }
+            )
+        }) && let Some(PaneSurface::SourceControl(view)) = self.pane_surfaces.get(&pid)
         {
             view.update(cx, |panel, cx| panel.focus_worktrees(window, cx));
         }
     }
 
     fn preview_selected_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(pid) = self.find_extension_pane_in_active_tab("builtin.scm") else {
+        let Some(pid) = self.find_pane_in_active_tab(|d| {
+            matches!(
+                d,
+                PaneDescriptor::SourceControl { .. } | PaneDescriptor::Worktrees { .. }
+            )
+        }) else {
             return false;
         };
         let Some(PaneSurface::SourceControl(view)) = self.pane_surfaces.get(&pid) else {
@@ -5358,373 +3078,6 @@ impl WorkspaceView {
         };
         self.open_git_preview(view.read(cx).repo_root.clone(), None, None, window, cx);
         true
-    }
-
-    pub fn open_kanban_pane_for_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root_dir = self
-            .model
-            .active_space()
-            .map(|s| s.root_dir.clone())
-            .unwrap_or_else(|| self.model.focused_pane_cwd());
-        let desc = PaneDescriptor::kanban(root_dir);
-        if let Some(new_pane) = self
-            .model
-            .split_active_pane_with(SplitAxis::Horizontal, desc)
-        {
-            self.ensure_pane_spawned(new_pane, window, cx);
-            self.focus_active_terminal(window, cx);
-            self.schedule_persist(cx);
-        }
-    }
-
-    pub fn open_design_studio_pane_for_active(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let root_dir = self
-            .model
-            .active_space()
-            .map(|s| s.root_dir.clone())
-            .unwrap_or_else(|| self.model.focused_pane_cwd());
-        let desc = PaneDescriptor::design_studio(root_dir);
-        if let Some(new_pane) = self
-            .model
-            .split_active_pane_with(SplitAxis::Horizontal, desc)
-        {
-            self.ensure_pane_spawned(new_pane, window, cx);
-            self.focus_active_terminal(window, cx);
-            self.schedule_persist(cx);
-        }
-    }
-
-    pub fn open_whiteboard_pane_for_active(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let root_dir = self
-            .model
-            .active_space()
-            .map(|s| s.root_dir.clone())
-            .unwrap_or_else(|| self.model.focused_pane_cwd());
-        let desc = PaneDescriptor::whiteboard(root_dir, None);
-        if let Some(new_pane) = self
-            .model
-            .split_active_pane_with(SplitAxis::Horizontal, desc)
-        {
-            self.ensure_pane_spawned(new_pane, window, cx);
-            self.focus_active_terminal(window, cx);
-            self.schedule_persist(cx);
-        }
-    }
-
-    pub fn open_api_client_pane_for_active(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let root_dir = self
-            .model
-            .active_space()
-            .map(|s| s.root_dir.clone())
-            .unwrap_or_else(|| self.model.focused_pane_cwd());
-        let desc = PaneDescriptor::api_client(root_dir);
-        if let Some(new_pane) = self
-            .model
-            .split_active_pane_with(SplitAxis::Horizontal, desc)
-        {
-            self.ensure_pane_spawned(new_pane, window, cx);
-            self.focus_active_terminal(window, cx);
-            self.schedule_persist(cx);
-        }
-    }
-
-    pub fn open_db_client_pane_for_active(
-        &mut self,
-        initial_path: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let root_dir = self
-            .model
-            .active_space()
-            .map(|s| s.root_dir.clone())
-            .unwrap_or_else(|| self.model.focused_pane_cwd());
-        let desc = PaneDescriptor::db_client(root_dir, initial_path);
-        if let Some(new_pane) = self
-            .model
-            .split_active_pane_with(SplitAxis::Horizontal, desc)
-        {
-            self.ensure_pane_spawned(new_pane, window, cx);
-            self.focus_active_terminal(window, cx);
-            self.schedule_persist(cx);
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn open_sqlite_in_db_client(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.active_primary_view = None;
-        self.maximized_pane = None;
-        if let Some(tab) = self.model.active_tab() {
-            for pid in tab.pane_ids() {
-                if let Some(PaneSurface::DbClient(db)) = self.pane_surfaces.get(&pid).cloned() {
-                    db.update(cx, |view, cx| view.open_sqlite_file(path, cx));
-                    self.model.focus_pane(pid);
-                    self.focus_active_terminal(window, cx);
-                    return;
-                }
-            }
-        }
-        self.open_db_client_pane_for_active(Some(path), window, cx);
-    }
-
-    pub fn open_markdown_pane_for_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root_dir = self
-            .model
-            .active_space()
-            .map(|s| s.root_dir.clone())
-            .unwrap_or_else(|| self.model.focused_pane_cwd());
-        let desc = PaneDescriptor::markdown_editor(root_dir);
-        if let Some(new_pane) = self
-            .model
-            .split_active_pane_with(SplitAxis::Horizontal, desc)
-        {
-            self.ensure_pane_spawned(new_pane, window, cx);
-            self.focus_active_terminal(window, cx);
-            self.schedule_persist(cx);
-        }
-    }
-
-    fn browser_bridge_for_scope(
-        &mut self,
-        scope: BrowserBridgeScope,
-    ) -> Option<Arc<BrowserControlBridge>> {
-        if let Some(existing) = self.browser_bridges.get(&scope) {
-            return Some(Arc::clone(existing));
-        }
-        if let Ok(created) = BrowserControlBridge::start() {
-            let arc = Arc::new(created);
-            self.browser_bridges.insert(scope, Arc::clone(&arc));
-            return Some(arc);
-        }
-        if self.browser_bridge.is_none() {
-            self.browser_bridge = BrowserControlBridge::start().ok().map(Arc::new);
-        }
-        self.browser_bridge.clone()
-    }
-
-    fn browser_bridge_for_pane(&mut self, pane_id: PaneId) -> Option<Arc<BrowserControlBridge>> {
-        if let Some((_, tab_id)) = self.model.find_pane_location(pane_id) {
-            return self.browser_bridge_for_scope(BrowserBridgeScope::Tab(tab_id));
-        }
-        if self.browser_bridge.is_none() {
-            self.browser_bridge = BrowserControlBridge::start().ok().map(Arc::new);
-        }
-        self.browser_bridge.clone()
-    }
-
-    fn active_browser_bridge_url(&self) -> Option<String> {
-        if matches!(
-            self.active_primary_view,
-            Some(PrimaryViewKind::Browser | PrimaryViewKind::Agent)
-        ) && let Some(bridge) = self
-            .browser_bridges
-            .get(&BrowserBridgeScope::PrimarySpace(self.model.active_space_id))
-        {
-            return Some(bridge.endpoint_url.clone());
-        }
-        if let Some(tab) = self.model.active_tab()
-            && let Some(bridge) = self.browser_bridges.get(&BrowserBridgeScope::Tab(tab.id))
-        {
-            return Some(bridge.endpoint_url.clone());
-        }
-        self.browser_bridge
-            .as_ref()
-            .map(|b| b.endpoint_url.clone())
-    }
-
-    fn prune_unused_browser_bridges(&mut self) {
-        self.browser_bridges.retain(|scope, _| match scope {
-            BrowserBridgeScope::Tab(tid) => self
-                .model
-                .spaces
-                .iter()
-                .any(|s| s.tabs.iter().any(|t| t.id == *tid)),
-            BrowserBridgeScope::PrimarySpace(sid) => self.model.space(*sid).is_some(),
-        });
-    }
-
-    fn find_primary_agent_space(&self, pane_id: PaneId, cx: &gpui::App) -> Option<SpaceId> {
-        self.primary_view_surfaces.iter().find_map(|((sid, kind), surface)| {
-            if *kind == PrimaryViewKind::Agent
-                && let PaneSurface::Agent(agent) = surface
-                && agent.read(cx).pane_id == pane_id
-            {
-                Some(*sid)
-            } else {
-                None
-            }
-        })
-    }
-
-    pub fn open_browser_pane(
-        &mut self,
-        initial_url: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.open_browser_pane_for_pane(None, initial_url, true, window, cx);
-    }
-
-    fn open_browser_pane_for_pane(
-        &mut self,
-        source_pane_id: Option<PaneId>,
-        initial_url: Option<String>,
-        user_initiated: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // 1. If triggered by a specific pane belonging to a workspace tab, strictly scope
-        //    browser reuse/creation to that exact tab so agents in separate tabs/spaces
-        //    never hijack each other's browser.
-        if let Some(src_pid) = source_pane_id {
-            if let Some((space_id, tab_id)) = self.model.find_pane_location(src_pid) {
-                let is_active_tab = self.model.active_space_id == space_id
-                    && self.model.active_tab().map(|t| t.id) == Some(tab_id);
-                let existing_browser = self
-                    .model
-                    .space(space_id)
-                    .and_then(|s| s.tabs.iter().find(|t| t.id == tab_id))
-                    .and_then(|tab| {
-                        tab.pane_ids().into_iter().find_map(|pid| {
-                            if let Some(PaneSurface::Browser(browser)) =
-                                self.pane_surfaces.get(&pid).cloned()
-                            {
-                                Some((pid, browser))
-                            } else {
-                                None
-                            }
-                        })
-                    });
-
-                if let Some((browser_pid, browser)) = existing_browser {
-                    if let Some(url) = initial_url {
-                        browser.update(cx, |view, cx| view.navigate_in_window(url, window, cx));
-                    }
-                    if is_active_tab && user_initiated {
-                        self.overlay = OverlayKind::None;
-                        self.active_primary_view = None;
-                        self.model.focus_pane(browser_pid);
-                        self.focus_active_terminal(window, cx);
-                    }
-                    cx.notify();
-                    return;
-                }
-
-                let root_dir = self
-                    .model
-                    .space(space_id)
-                    .map(|s| s.root_dir.clone())
-                    .unwrap_or_else(|| self.model.focused_pane_cwd());
-                let desc = PaneDescriptor::browser(root_dir, initial_url);
-                if let Some(new_pane) = self.model.split_pane_in_tab_with(
-                    space_id,
-                    tab_id,
-                    Some(src_pid),
-                    SplitAxis::Horizontal,
-                    desc,
-                ) {
-                    self.ensure_pane_spawned(new_pane, window, cx);
-                    if is_active_tab {
-                        if user_initiated {
-                            self.overlay = OverlayKind::None;
-                            self.active_primary_view = None;
-                            self.model.focus_pane(new_pane);
-                            self.focus_active_terminal(window, cx);
-                        }
-                    } else if let Some(PaneSurface::Browser(browser)) =
-                        self.pane_surfaces.get(&new_pane).cloned()
-                    {
-                        browser.update(cx, |bv, cx| bv.set_host_visible(false, cx));
-                    }
-                    self.schedule_persist(cx);
-                    cx.notify();
-                }
-                return;
-            }
-
-            // 2. If triggered by a Tier 1 Primary Agent view, attach/navigate that space's
-            //    own Primary Browser (sharing `PrimarySpace(space_id)`'s isolated bridge).
-            if let Some(space_id) = self.find_primary_agent_space(src_pid, cx) {
-                self.ensure_primary_view_spawned(space_id, &PrimaryViewKind::Browser, window, cx);
-                if let Some(PaneSurface::Browser(browser)) = self
-                    .primary_view_surfaces
-                    .get(&(space_id, PrimaryViewKind::Browser))
-                    .cloned()
-                {
-                    if let Some(url) = initial_url {
-                        browser.update(cx, |view, cx| view.navigate_in_window(url, window, cx));
-                    }
-                    let should_reveal = user_initiated && self.model.active_space_id == space_id;
-                    if should_reveal {
-                        self.overlay = OverlayKind::None;
-                        self.active_primary_view = Some(PrimaryViewKind::Browser);
-                    } else if self.active_primary_view != Some(PrimaryViewKind::Browser)
-                        || self.model.active_space_id != space_id
-                    {
-                        browser.update(cx, |bv, cx| bv.set_host_visible(false, cx));
-                    }
-                    cx.notify();
-                }
-                return;
-            }
-        }
-
-        // 3. Fallback (no source pane ID — user shortcut, command palette, or external CLI):
-        //    reuse an existing Browser pane in the active tab or split the active tab.
-        if user_initiated {
-            self.overlay = OverlayKind::None;
-            self.active_primary_view = None;
-        }
-        if let Some(tab) = self.model.active_tab() {
-            for pid in tab.pane_ids() {
-                if let Some(PaneSurface::Browser(browser)) = self.pane_surfaces.get(&pid).cloned() {
-                    if let Some(url) = initial_url {
-                        browser.update(cx, |view, cx| view.navigate_in_window(url, window, cx));
-                    }
-                    if user_initiated {
-                        self.model.focus_pane(pid);
-                        self.focus_active_terminal(window, cx);
-                    }
-                    return;
-                }
-            }
-        }
-        let root_dir = self
-            .model
-            .active_space()
-            .map(|s| s.root_dir.clone())
-            .unwrap_or_else(|| self.model.focused_pane_cwd());
-        let desc = PaneDescriptor::browser(root_dir, initial_url);
-        let prev_focused = self.model.active_tab().map(|t| t.focused_pane_id);
-        if let Some(new_pane) = self
-            .model
-            .split_active_pane_with(SplitAxis::Horizontal, desc)
-        {
-            self.ensure_pane_spawned(new_pane, window, cx);
-            if user_initiated {
-                self.focus_active_terminal(window, cx);
-            } else if let Some(prev) = prev_focused {
-                self.model.focus_pane(prev);
-            }
-            self.schedule_persist(cx);
-        }
     }
 
     pub fn open_scm_pane_for_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5761,7 +3114,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_primary_view = None;
         self.maximized_pane = None;
         // Reuse an existing CodeEditor pane in the active tab if one is already open
         if let Some(tab) = self.model.active_tab() {
@@ -5774,17 +3126,49 @@ impl WorkspaceView {
                 }
             }
         }
+        let has_standalone_files = self
+            .find_pane_in_active_tab(|d| matches!(d, PaneDescriptor::FileExplorer { .. }))
+            .is_some();
+
+        // If the focused pane is a narrow side inspector (Files / Search / Git), anchor the
+        // split off a main pane so we never crush the inspector in half.
+        let focused_is_inspector = self
+            .model
+            .focused_pane_id()
+            .and_then(|pid| self.model.panes.get(&pid))
+            .and_then(InspectorKind::from_descriptor)
+            .is_some();
+        if focused_is_inspector
+            && let Some(main_pid) = self.find_pane_in_active_tab(|d| {
+                InspectorKind::from_descriptor(d).is_none()
+            })
+        {
+            self.model.focus_pane(main_pid);
+        }
+
         let root_dir = self
             .model
             .active_space()
             .map(|s| s.root_dir.clone())
             .unwrap_or_else(|| self.model.focused_pane_cwd());
         let desc = PaneDescriptor::code_editor(root_dir, Some(file_path), line);
-        if let Some(new_pane) = self
+        let new_pane = self
             .model
-            .split_active_pane_with(SplitAxis::Horizontal, desc)
-        {
+            .split_active_pane_with(SplitAxis::Horizontal, desc.clone())
+            .or_else(|| {
+                self.model
+                    .create_tab_with_pane(self.model.active_space_id, desc)
+                    .map(|(_, pid)| pid)
+            });
+        if let Some(new_pane) = new_pane {
             self.ensure_pane_spawned(new_pane, window, cx);
+            // Collapse the editor's embedded file tree when a standalone FileExplorer is already visible
+            if has_standalone_files
+                && let Some(PaneSurface::CodeEditor(ed)) =
+                    self.pane_surfaces.get(&new_pane).cloned()
+            {
+                ed.update(cx, |view, cx| view.set_sidebar_open(false, cx));
+            }
             self.focus_active_terminal(window, cx);
             self.schedule_persist(cx);
         }
@@ -5795,17 +3179,31 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let has_standalone_files = self
+            .find_pane_in_active_tab(|d| matches!(d, PaneDescriptor::FileExplorer { .. }))
+            .is_some();
         let root_dir = self
             .model
             .active_space()
             .map(|s| s.root_dir.clone())
             .unwrap_or_else(|| self.model.focused_pane_cwd());
         let desc = PaneDescriptor::code_editor(root_dir, None, None);
-        if let Some(new_pane) = self
+        let new_pane = self
             .model
-            .split_active_pane_with(SplitAxis::Horizontal, desc)
-        {
+            .split_active_pane_with(SplitAxis::Horizontal, desc.clone())
+            .or_else(|| {
+                self.model
+                    .create_tab_with_pane(self.model.active_space_id, desc)
+                    .map(|(_, pid)| pid)
+            });
+        if let Some(new_pane) = new_pane {
             self.ensure_pane_spawned(new_pane, window, cx);
+            if has_standalone_files
+                && let Some(PaneSurface::CodeEditor(ed)) =
+                    self.pane_surfaces.get(&new_pane).cloned()
+            {
+                ed.update(cx, |view, cx| view.set_sidebar_open(false, cx));
+            }
             self.focus_active_terminal(window, cx);
             self.schedule_persist(cx);
         }
@@ -5832,86 +3230,14 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn open_notification_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_primary_view_non_toggling(PrimaryViewKind::Inbox, window, cx);
-        let key = (self.model.active_space_id, PrimaryViewKind::Inbox);
-        if let Some(PaneSurface::Inbox(view)) = self.primary_view_surfaces.get(&key) {
-            view.update(cx, |inbox, cx| inbox.show_notifications(cx));
-        }
-    }
-
-    pub fn open_inbox_pane_for_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let root_dir = self
-            .model
-            .active_space()
-            .map(|s| s.root_dir.clone())
-            .unwrap_or_else(|| self.model.focused_pane_cwd());
-        let desc = PaneDescriptor::inbox(root_dir);
-        if let Some(new_pane) = self
-            .model
-            .split_active_pane_with(SplitAxis::Horizontal, desc)
-        {
-            self.ensure_pane_spawned(new_pane, window, cx);
-            self.focus_active_terminal(window, cx);
-            self.schedule_persist(cx);
-        }
-    }
-
-    pub fn open_automations_pane_for_active(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let root_dir = self
-            .model
-            .active_space()
-            .map(|s| s.root_dir.clone())
-            .unwrap_or_else(|| self.model.focused_pane_cwd());
-        let desc = PaneDescriptor::automations(root_dir);
-        if let Some(new_pane) = self
-            .model
-            .split_active_pane_with(SplitAxis::Horizontal, desc)
-        {
-            self.ensure_pane_spawned(new_pane, window, cx);
-            self.focus_active_terminal(window, cx);
-            self.schedule_persist(cx);
-        }
-    }
-
-    fn pane_matches_extension(desc: &PaneDescriptor, extension_id: &str) -> bool {
-        match extension_id {
-            "builtin.agent" => matches!(desc, PaneDescriptor::Agent { .. }),
-            "builtin.browser" => matches!(desc, PaneDescriptor::Browser { .. }),
-            "builtin.editor" => matches!(desc, PaneDescriptor::CodeEditor { .. }),
-            "builtin.search" => matches!(desc, PaneDescriptor::ProjectSearch { .. }),
-            "builtin.scm" | "builtin.worktrees" => matches!(
-                desc, PaneDescriptor::SourceControl { .. } | PaneDescriptor::Worktrees { .. }
-            ),
-            "builtin.files" => matches!(desc, PaneDescriptor::FileExplorer { .. }),
-            "builtin.diff" => matches!(desc, PaneDescriptor::DiffView { .. }),
-            "builtin.kanban" => matches!(desc, PaneDescriptor::Kanban { .. }),
-            "builtin.designs" => matches!(desc, PaneDescriptor::DesignStudio { .. }),
-            "builtin.whiteboard" => matches!(desc, PaneDescriptor::Whiteboard { .. }),
-            "builtin.api-client" => matches!(desc, PaneDescriptor::ApiClient { .. }),
-            "builtin.db-client" => matches!(desc, PaneDescriptor::DbClient { .. }),
-            "builtin.markdown" => matches!(desc, PaneDescriptor::MarkdownEditor { .. }),
-            "builtin.inbox" => matches!(desc, PaneDescriptor::Inbox { .. }),
-            "builtin.automations" => matches!(desc, PaneDescriptor::Automations { .. }),
-            other => matches!(
-                desc,
-                PaneDescriptor::SurfaceExtension {
-                    extension_id: id,
-                    ..
-                } if id == other
-            ),
-        }
-    }
-
-    pub fn find_extension_pane_in_active_tab(&self, extension_id: &str) -> Option<PaneId> {
+    pub fn find_pane_in_active_tab(
+        &self,
+        predicate: impl Fn(&PaneDescriptor) -> bool,
+    ) -> Option<PaneId> {
         let tab = self.model.active_tab()?;
         for pid in tab.pane_ids() {
             if let Some(desc) = self.model.panes.get(&pid)
-                && Self::pane_matches_extension(desc, extension_id)
+                && predicate(desc)
             {
                 return Some(pid);
             }
@@ -5919,329 +3245,124 @@ impl WorkspaceView {
         None
     }
 
-    pub fn is_extension_open_in_active_tab(&self, extension_id: &str) -> bool {
-        self.find_extension_pane_in_active_tab(extension_id)
-            .is_some()
+    pub fn is_tool_open_in_active_tab(&self, tool_id: &str) -> bool {
+        match tool_id {
+            "files" => self
+                .find_pane_in_active_tab(|d| matches!(d, PaneDescriptor::FileExplorer { .. }))
+                .is_some(),
+            "editor" => self
+                .find_pane_in_active_tab(|d| matches!(d, PaneDescriptor::CodeEditor { .. }))
+                .is_some(),
+            "search" => self
+                .find_pane_in_active_tab(|d| matches!(d, PaneDescriptor::ProjectSearch { .. }))
+                .is_some(),
+            "git" => self
+                .find_pane_in_active_tab(|d| {
+                    matches!(
+                        d,
+                        PaneDescriptor::SourceControl { .. } | PaneDescriptor::Worktrees { .. }
+                    )
+                })
+                .is_some(),
+            "diff" => self
+                .find_pane_in_active_tab(|d| matches!(d, PaneDescriptor::DiffView { .. }))
+                .is_some(),
+            _ => false,
+        }
     }
 
-    /// Unified 3-Tier navigation controller used by Sidebar, Titlebar, Shortcuts, Command Palette,
-    /// and the empty Launchpad:
-    /// - Tier 1 (`Inbox`, `Notes`, `Automations`, `Kanban`, `DesignStudio`, `Whiteboard`, `ApiClient`, `DbClient`): replaces the full canvas
-    ///   while keeping live split tabs untouched underneath (unless `force_split` via Option+Click).
-    /// - Tier 2 (`Files`, `Scm`, `Search`, `Diff`): swaps cleanly inside a single
-    ///   auto-sized right inspector panel (~35% width), or toggles closed on repeat click.
-    /// - Tier 3 (`Agent`, `CodeEditor`, `Browser`, external TSP extensions): toggles/focuses
-    ///   in the active tab with automatic `1/N` equal-width split rebalancing.
-    pub fn activate_extension(
+    pub fn toggle_files_inspector(
         &mut self,
-        extension_id: &str,
         force_split: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(extension_id, "builtin.scm" | "builtin.worktrees" | "builtin.diff")
-            && cx.global::<AppThemeState>().settings.disabled_extensions.iter().any(|id| id == "builtin.scm")
-        {
-            return;
-        }
         self.confirming_delete_space = None;
-        if !force_split {
-            if extension_id == "builtin.worktrees" {
-                self.focus_git_worktrees(window, cx);
-                return;
-            }
-            if let Some(kind) = PrimaryViewKind::from_extension_id(extension_id) {
-                self.toggle_or_open_primary_view(kind, window, cx);
-                return;
-            }
-            if let Some(inspector) = InspectorKind::from_extension_id(extension_id) {
-                self.toggle_or_swap_inspector(inspector, window, cx);
-                return;
-            }
+        if force_split {
+            self.maximized_pane = None;
+            self.open_file_explorer_pane_for_active(window, cx);
+        } else {
+            self.toggle_or_swap_inspector(InspectorKind::Files, window, cx);
         }
-        self.active_primary_view = None;
+    }
+
+    pub fn toggle_search_inspector(
+        &mut self,
+        force_split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirming_delete_space = None;
+        if force_split {
+            self.maximized_pane = None;
+            self.open_project_search_pane_for_active(window, cx);
+        } else {
+            self.toggle_or_swap_inspector(InspectorKind::Search, window, cx);
+        }
+    }
+
+    pub fn toggle_git_panel(
+        &mut self,
+        force_split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirming_delete_space = None;
+        if force_split {
+            self.maximized_pane = None;
+            self.open_scm_pane_for_active(window, cx);
+        } else {
+            self.toggle_or_swap_inspector(InspectorKind::Scm, window, cx);
+        }
+    }
+
+    pub fn open_git_diff(
+        &mut self,
+        force_split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirming_delete_space = None;
+        if force_split {
+            self.maximized_pane = None;
+            self.open_diff_pane_for_active(window, cx);
+        } else {
+            self.toggle_or_swap_inspector(InspectorKind::Diff, window, cx);
+        }
+    }
+
+    pub fn open_or_focus_code_editor(
+        &mut self,
+        force_split: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirming_delete_space = None;
         self.maximized_pane = None;
         if force_split {
-            self.open_extension_pane(extension_id, window, cx);
-        } else {
-            self.toggle_or_open_extension_pane(extension_id, window, cx);
-        }
-    }
-
-    /// Activates any sidebar Activity Rail app (built-in OR user-added extension) full-pane
-    /// by default, keeping all live Workspace tabs untouched underneath (⌥+Click splits instead).
-    pub fn activate_rail_extension(
-        &mut self,
-        extension_id: &str,
-        force_split: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.confirming_delete_space = None;
-        if matches!(extension_id, "builtin.scm" | "builtin.worktrees") {
-            self.activate_extension(extension_id, force_split, window, cx);
+            self.open_code_editor_pane_for_active(window, cx);
             return;
         }
-        if !force_split {
-            let kind = PrimaryViewKind::from_rail_extension_id(extension_id);
-            self.toggle_or_open_primary_view(kind, window, cx);
+        if let Some(existing_pane) =
+            self.find_pane_in_active_tab(|d| matches!(d, PaneDescriptor::CodeEditor { .. }))
+        {
+            let (is_focused, pane_count) = self
+                .model
+                .active_tab()
+                .map(|tab| (tab.focused_pane_id == existing_pane, tab.pane_ids().len()))
+                .unwrap_or((false, 0));
+            if is_focused && pane_count > 1 {
+                self.close_specific_pane(existing_pane, window, cx);
+            } else {
+                self.model.focus_pane(existing_pane);
+                self.activity.mark_focused(existing_pane);
+                self.sync_active_pane_flags(cx);
+                self.focus_active_terminal(window, cx);
+                cx.notify();
+            }
             return;
         }
-        self.activate_extension(extension_id, true, window, cx);
-    }
-
-    pub fn toggle_or_open_primary_view(
-        &mut self,
-        kind: PrimaryViewKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.renaming_tab = None;
-        self.overlay = OverlayKind::None;
-        self.confirming_delete_space = None;
-        if self.pane_launcher_popup.get().is_some() {
-            bezel::ui::popover::close_popup(self, cx, |v| &mut v.pane_launcher_popup);
-        }
-
-        if self.active_primary_view.as_ref() == Some(&kind) {
-            self.exit_primary_view(window, cx);
-            return;
-        }
-
-        let space_id = self.model.active_space_id;
-        self.ensure_primary_view_spawned(space_id, &kind, window, cx);
-        if !self.primary_view_surfaces.contains_key(&(space_id, kind.clone())) {
-            return;
-        }
-        if kind == PrimaryViewKind::Inbox {
-            self.sync_all_inbox_views(cx);
-        }
-        self.focus_primary_view(space_id, &kind, window, cx);
-        self.active_primary_view = Some(kind);
-        cx.notify();
-    }
-
-    pub fn exit_primary_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_primary_view.take().is_some() {
-            self.focus_active_terminal(window, cx);
-            cx.notify();
-        }
-    }
-
-    fn ensure_primary_view_spawned(
-        &mut self,
-        space_id: SpaceId,
-        kind: &PrimaryViewKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.primary_view_surfaces.contains_key(&(space_id, kind.clone())) {
-            return;
-        }
-        let space = self.model.space(space_id);
-        let root_dir = space
-            .map(|s| s.root_dir.clone())
-            .unwrap_or_else(|| self.model.focused_pane_cwd());
-        let repo_root = space
-            .and_then(|s| s.git.as_ref())
-            .map(|g| g.repo_root.clone())
-            .unwrap_or_else(|| root_dir.clone());
-        let space_name = space
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| "Workspace".to_string());
-        let initial_tasks = space.map(|s| s.tasks.clone()).unwrap_or_default();
-        let initial_sync = space.map(|s| s.kanban_sync.clone()).unwrap_or_default();
-        let synthetic_pane_id = PaneId::new();
-
-        let spawned: Option<(PaneSurface, Subscription)> = match kind {
-            PrimaryViewKind::Inbox => {
-                let initial_feed = self.collect_inbox_live_feed(cx);
-                let view =
-                    cx.new(|cx| InboxView::new(synthetic_pane_id, root_dir, initial_feed, cx));
-                let sub = cx.subscribe_in(&view, window, Self::on_inbox_event);
-                Some((PaneSurface::Inbox(view), sub))
-            }
-            PrimaryViewKind::Notes => {
-                let view = cx
-                    .new(|cx| MarkdownEditorView::new(synthetic_pane_id, root_dir, window, cx));
-                let sub = cx.subscribe_in(&view, window, Self::on_markdown_event);
-                Some((PaneSurface::MarkdownEditor(view), sub))
-            }
-            PrimaryViewKind::Automations => {
-                let view =
-                    cx.new(|cx| AutomationsView::new(synthetic_pane_id, root_dir, window, cx));
-                let sub = cx.subscribe_in(&view, window, Self::on_automations_event);
-                Some((PaneSurface::Automations(view), sub))
-            }
-            PrimaryViewKind::Kanban => {
-                let initial_running = self.collect_running_agent_panes(cx);
-                let view = cx.new(|cx| {
-                    KanbanView::new(
-                        synthetic_pane_id,
-                        space_id,
-                        space_name,
-                        initial_tasks,
-                        initial_sync,
-                        window,
-                        cx,
-                    )
-                });
-                view.update(cx, |kb, cx| kb.set_running_panes(initial_running, cx));
-                let sub = cx.subscribe_in(&view, window, Self::on_kanban_event);
-                Some((PaneSurface::Kanban(view), sub))
-            }
-            PrimaryViewKind::DesignStudio => {
-                let view =
-                    cx.new(|cx| DesignStudioView::new(synthetic_pane_id, root_dir, window, cx));
-                let sub = cx.subscribe_in(&view, window, Self::on_design_event);
-                Some((PaneSurface::DesignStudio(view), sub))
-            }
-            PrimaryViewKind::Whiteboard => {
-                let agent_config = cx.global::<AppThemeState>().settings.agent_config.clone();
-                let view = cx.new(|cx| {
-                    WhiteboardView::new(root_dir, None, agent_config, window, cx)
-                });
-                let sub = cx.subscribe_in(&view, window, Self::on_whiteboard_event);
-                Some((PaneSurface::Whiteboard(view), sub))
-            }
-            PrimaryViewKind::ApiClient => {
-                let view =
-                    cx.new(|cx| ApiClientView::new(synthetic_pane_id, root_dir, window, cx));
-                let sub = cx.subscribe_in(&view, window, Self::on_api_client_event);
-                Some((PaneSurface::ApiClient(view), sub))
-            }
-            PrimaryViewKind::DbClient => {
-                let view =
-                    cx.new(|cx| DbClientView::new(synthetic_pane_id, root_dir, None, window, cx));
-                let sub = cx.subscribe_in(&view, window, Self::on_db_client_event);
-                Some((PaneSurface::DbClient(view), sub))
-            }
-            PrimaryViewKind::Agent => {
-                let agent_cfg = cx.global::<AppThemeState>().settings.agent_config.clone();
-                let bridge =
-                    self.browser_bridge_for_scope(BrowserBridgeScope::PrimarySpace(space_id));
-                let app_bridge = self.app_bridge.clone();
-                let view = cx.new(|cx| {
-                    let mut v = AgentView::new(
-                        synthetic_pane_id,
-                        root_dir,
-                        AgentBackend::Emu,
-                        agent_cfg.default_mode,
-                        agent_cfg.default_effort,
-                        None,
-                        window,
-                        cx,
-                    );
-                    if let Some(b) = bridge {
-                        v.set_browser_bridge(b);
-                    }
-                    if let Some(ab) = app_bridge {
-                        v.set_app_bridge(ab);
-                    }
-                    v
-                });
-                let sub = cx.subscribe_in(&view, window, Self::on_agent_view_event);
-                Some((PaneSurface::Agent(view), sub))
-            }
-            PrimaryViewKind::Browser => self
-                .browser_bridge_for_scope(BrowserBridgeScope::PrimarySpace(space_id))
-                .map(|bridge| {
-                    let view = cx.new(|cx| {
-                        BrowserView::new(synthetic_pane_id, root_dir, bridge, None, window, cx)
-                    });
-                    let sub = cx.subscribe_in(&view, window, Self::on_browser_event);
-                    (PaneSurface::Browser(view), sub)
-                }),
-            PrimaryViewKind::CodeEditor => {
-                let view = cx.new(|cx| {
-                    CodeEditorView::new(synthetic_pane_id, root_dir, None, None, window, cx)
-                });
-                let sub = cx.subscribe_in(&view, window, Self::on_code_editor_event);
-                Some((PaneSurface::CodeEditor(view), sub))
-            }
-            PrimaryViewKind::Files => {
-                let view =
-                    cx.new(|cx| FileExplorerView::new(synthetic_pane_id, root_dir, window, cx));
-                let sub = cx.subscribe_in(&view, window, Self::on_file_explorer_event);
-                Some((PaneSurface::FileExplorer(view), sub))
-            }
-            PrimaryViewKind::SourceControl => {
-                let view = cx.new(|cx| ScmView::new(synthetic_pane_id, repo_root, window, cx));
-                let sub = cx.subscribe_in(&view, window, Self::on_scm_event);
-                Some((PaneSurface::SourceControl(view), sub))
-            }
-            PrimaryViewKind::ProjectSearch => {
-                let view =
-                    cx.new(|cx| ProjectSearchView::new(synthetic_pane_id, root_dir, window, cx));
-                let sub = cx.subscribe_in(&view, window, Self::on_project_search_event);
-                Some((PaneSurface::ProjectSearch(view), sub))
-            }
-            PrimaryViewKind::Diff => {
-                let view = cx.new(|cx| DiffView::new(synthetic_pane_id, repo_root, window, cx));
-                let sub = cx.subscribe_in(&view, window, Self::on_diff_view_event);
-                Some((PaneSurface::Diff(view), sub))
-            }
-            PrimaryViewKind::External(extension_id) => {
-                self.extension_registry.get(extension_id).cloned().map(|manifest| {
-                    let view = cx.new(|cx| {
-                        SurfaceView::new(synthetic_pane_id, manifest, root_dir, cx)
-                    });
-                    let sub = cx.subscribe_in(&view, window, Self::on_surface_event);
-                    (PaneSurface::SurfaceExtension(view), sub)
-                })
-            }
-        };
-
-        if let Some((surface, sub)) = spawned {
-            self.primary_view_surfaces
-                .insert((space_id, kind.clone()), surface);
-            self.primary_view_subscriptions
-                .insert((space_id, kind.clone()), vec![sub]);
-        }
-    }
-
-    fn focus_primary_view(
-        &self,
-        space_id: SpaceId,
-        kind: &PrimaryViewKind,
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) {
-        crate::macos_webview::focus_parent_window_view(window);
-        if let Some(surface) = self.primary_view_surfaces.get(&(space_id, kind.clone())) {
-            if let PaneSurface::Whiteboard(v) = surface {
-                v.read(cx).focus(window);
-                return;
-            }
-            if let PaneSurface::DbClient(v) = surface {
-                v.update(cx, |db, cx| db.focus_view(window, cx));
-                return;
-            }
-            if let PaneSurface::Agent(v) = surface {
-                v.update(cx, |agent, cx| agent.focus_composer(window, cx));
-                return;
-            }
-            if let PaneSurface::ProjectSearch(v) = surface {
-                v.update(cx, |s, cx| s.focus_query(window, cx));
-                return;
-            }
-            let handle = match surface {
-                PaneSurface::Inbox(v) => v.read(cx).focus_handle(cx),
-                PaneSurface::MarkdownEditor(v) => v.read(cx).focus_handle(cx),
-                PaneSurface::Automations(v) => v.read(cx).focus_handle(cx),
-                PaneSurface::Kanban(v) => v.read(cx).focus_handle(cx),
-                PaneSurface::DesignStudio(v) => v.read(cx).focus_handle(cx),
-                PaneSurface::ApiClient(v) => v.read(cx).focus_handle(cx),
-                PaneSurface::Browser(v) => v.read(cx).focus_handle.clone(),
-                PaneSurface::CodeEditor(v) => v.read(cx).focus_handle.clone(),
-                PaneSurface::FileExplorer(v) => v.read(cx).focus_handle.clone(),
-                PaneSurface::SourceControl(v) => v.read(cx).focus_handle.clone(),
-                PaneSurface::Diff(v) => v.read(cx).focus_handle.clone(),
-                PaneSurface::SurfaceExtension(v) => v.read(cx).focus_handle.clone(),
-                _ => self.focus_handle.clone(),
-            };
-            window.focus(&handle, cx);
-        }
+        self.open_code_editor_pane_for_active(window, cx);
     }
 
     fn descriptor_for_inspector(&self, kind: InspectorKind) -> PaneDescriptor {
@@ -6272,7 +3393,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_primary_view = None;
         self.maximized_pane = None;
         self.renaming_tab = None;
         self.overlay = OverlayKind::None;
@@ -6318,7 +3438,15 @@ impl WorkspaceView {
         }
 
         let new_desc = self.descriptor_for_inspector(kind);
-        if let Some(new_pid) = self.model.split_root_right_with(new_desc, 0.65) {
+        let new_pid = self
+            .model
+            .split_root_right_with(new_desc.clone(), 0.65)
+            .or_else(|| {
+                self.model
+                    .create_tab_with_pane(self.model.active_space_id, new_desc)
+                    .map(|(_, pid)| pid)
+            });
+        if let Some(new_pid) = new_pid {
             self.ensure_pane_spawned(new_pid, window, cx);
             self.focus_active_terminal(window, cx);
             self.schedule_persist(cx);
@@ -6370,113 +3498,6 @@ impl WorkspaceView {
         self.delete_space(space_id, window, cx);
     }
 
-    /// Toggles or focuses an extension pane inside the active tab without spawning duplicate
-    /// splits or extra tabs:
-    /// - If already open (with another pane present), focuses or closes it cleanly.
-    /// - If not open yet, opens it cleanly in the active tab with `1/N` auto-rebalancing.
-    pub fn toggle_or_open_extension_pane(
-        &mut self,
-        extension_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.active_primary_view = None;
-        self.maximized_pane = None;
-        if let Some(existing_pane) = self.find_extension_pane_in_active_tab(extension_id) {
-            let (is_focused, pane_count) = self
-                .model
-                .active_tab()
-                .map(|tab| (tab.focused_pane_id == existing_pane, tab.pane_ids().len()))
-                .unwrap_or((false, 0));
-            if is_focused && pane_count > 1 {
-                self.close_specific_pane(existing_pane, window, cx);
-            } else {
-                self.model.focus_pane(existing_pane);
-                self.activity.mark_focused(existing_pane);
-                self.sync_active_pane_flags(cx);
-                self.focus_active_terminal(window, cx);
-                cx.notify();
-            }
-            return;
-        }
-        self.open_extension_pane(extension_id, window, cx);
-    }
-
-    pub fn open_extension_pane(
-        &mut self,
-        extension_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(manifest) = self.extension_registry.get(extension_id).cloned() else {
-            return;
-        };
-        if let Some(builtin) = manifest.builtin() {
-            match builtin {
-                BuiltinExtension::Agent => self.spawn_default_agent_pane(window, cx),
-                BuiltinExtension::Browser => self.open_browser_pane(None, window, cx),
-                BuiltinExtension::Editor => self.open_code_editor_pane_for_active(window, cx),
-                BuiltinExtension::Search => self.open_project_search_pane_for_active(window, cx),
-                BuiltinExtension::Scm => self.open_scm_pane_for_active(window, cx),
-                BuiltinExtension::Files => self.open_file_explorer_pane_for_active(window, cx),
-                BuiltinExtension::Diff => self.open_diff_pane_for_active(window, cx),
-                BuiltinExtension::Worktrees => self.open_scm_pane_for_active(window, cx),
-                BuiltinExtension::Kanban => self.open_kanban_pane_for_active(window, cx),
-                BuiltinExtension::Designs => self.open_design_studio_pane_for_active(window, cx),
-                BuiltinExtension::Whiteboard => self.open_whiteboard_pane_for_active(window, cx),
-                BuiltinExtension::ApiClient => self.open_api_client_pane_for_active(window, cx),
-                BuiltinExtension::DbClient => self.open_db_client_pane_for_active(None, window, cx),
-                BuiltinExtension::Markdown => self.open_markdown_pane_for_active(window, cx),
-                BuiltinExtension::Inbox => self.open_inbox_pane_for_active(window, cx),
-                BuiltinExtension::Automations => self.open_automations_pane_for_active(window, cx),
-            }
-            return;
-        }
-        let root_dir = self
-            .model
-            .active_space()
-            .map(|s| s.root_dir.clone())
-            .unwrap_or_else(|| self.model.focused_pane_cwd());
-        let desc = PaneDescriptor::surface_extension(manifest.id, root_dir);
-        if let Some(new_pane) = self
-            .model
-            .split_active_pane_with(SplitAxis::Horizontal, desc)
-        {
-            self.ensure_pane_spawned(new_pane, window, cx);
-            self.focus_active_terminal(window, cx);
-            self.schedule_persist(cx);
-        }
-    }
-
-    pub fn reload_extensions(&mut self, cx: &mut Context<Self>) {
-        let root = self.model.active_space().map(|s| s.root_dir.clone());
-        self.extension_registry = ExtensionRegistry::discover(root.as_deref());
-        let ext_count = self.extension_registry.externals().count();
-        self.extension_notice = Some(format!(
-            "Loaded {} built-in and {} external extension(s)",
-            BuiltinExtension::ALL.len(),
-            ext_count
-        ));
-        cx.notify();
-    }
-
-    pub fn scaffold_sample_extension_action(&mut self, cx: &mut Context<Self>) {
-        match scaffold_sample_extension() {
-            Ok(path) => {
-                let root = self.model.active_space().map(|s| s.root_dir.clone());
-                self.extension_registry = ExtensionRegistry::discover(root.as_deref());
-                self.extension_notice = Some(format!(
-                    "Created sample TSP extension at {}",
-                    path.display()
-                ));
-            }
-            Err(err) => {
-                self.extension_notice = Some(format!("Failed to create sample extension: {err}"));
-            }
-        }
-        cx.notify();
-    }
-
     pub fn open_diff_pane_for_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let repo_root = self
             .model
@@ -6510,7 +3531,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_primary_view = None;
         self.maximized_pane = None;
         self.confirming_delete_space = None;
         let cwd = if cx.global::<AppThemeState>().settings.inherit_cwd {
@@ -6550,7 +3570,6 @@ impl WorkspaceView {
                 self.maximized_pane = None;
             }
             self.drop_panes(&removed, cx);
-            self.prune_unused_browser_bridges();
             if let Some((_, new_pane_id)) = spawned {
                 self.ensure_pane_spawned(new_pane_id, window, cx);
             }
@@ -6566,7 +3585,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_primary_view = None;
         if let Some((removed, spawned)) = self.model.close_tab(space_id, tab_id) {
             self.collapsed_pane_groups.remove(&tab_id);
             self.mru_tabs
@@ -6577,7 +3595,6 @@ impl WorkspaceView {
                 self.maximized_pane = None;
             }
             self.drop_panes(&removed, cx);
-            self.prune_unused_browser_bridges();
             if let Some((_, new_pane_id)) = spawned {
                 self.ensure_pane_spawned(new_pane_id, window, cx);
             }
@@ -6609,8 +3626,6 @@ impl WorkspaceView {
         let space_id = space.id;
         if let Some(next_tab_id) = next_cycle_tab_id(space, delta) {
             self.select_tab(space_id, next_tab_id, window, cx);
-        } else if self.active_primary_view.is_some() {
-            self.exit_primary_view(window, cx);
         }
     }
 
@@ -6618,8 +3633,6 @@ impl WorkspaceView {
         self.record_active_tab_mru();
         if let Some((space_id, tab_id)) = resolve_mru_target(&self.mru_tabs, &self.model) {
             self.select_tab(space_id, tab_id, window, cx);
-        } else if self.active_primary_view.is_some() {
-            self.exit_primary_view(window, cx);
         }
     }
 
@@ -6718,7 +3731,6 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.model.select_tab(space_id, tab_id) {
-            self.active_primary_view = None;
             self.maximized_pane = None;
             self.confirming_delete_space = None;
             self.focus_active_terminal(window, cx);
@@ -6729,7 +3741,6 @@ impl WorkspaceView {
 
     pub fn select_tab_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.model.select_tab_by_index(index).is_some() {
-            self.active_primary_view = None;
             self.maximized_pane = None;
             self.focus_active_terminal(window, cx);
             self.schedule_persist(cx);
@@ -6747,14 +3758,9 @@ impl WorkspaceView {
             self.renaming_tab = None;
         }
         if self.model.active_space_id == space_id {
-            if self.active_primary_view.is_some() {
-                self.exit_primary_view(window, cx);
-            } else {
-                cx.notify();
-            }
+            cx.notify();
             return;
         }
-        self.active_primary_view = None;
         self.maximized_pane = None;
         self.model.select_space(space_id);
         self.ensure_active_tab_panes_spawned(window, cx);
@@ -6788,47 +3794,8 @@ impl WorkspaceView {
         self.confirming_delete_space = None;
         if let Some(removed) = self.model.delete_space(space_id) {
             self.mru_tabs.retain(|&(sid, _)| sid != space_id);
-            let removed_design_views: Vec<Entity<DesignStudioView>> = self
-                .primary_view_surfaces
-                .iter()
-                .filter_map(|((sid, _), surface)| match surface {
-                    PaneSurface::DesignStudio(view) if *sid == space_id => Some(view.clone()),
-                    _ => None,
-                })
-                .collect();
-            for view in removed_design_views {
-                view.update(cx, |dv, cx| dv.set_host_visible(false, cx));
-            }
-            let removed_browser_views: Vec<Entity<BrowserView>> = self
-                .primary_view_surfaces
-                .iter()
-                .filter_map(|((sid, _), surface)| match surface {
-                    PaneSurface::Browser(view) if *sid == space_id => Some(view.clone()),
-                    _ => None,
-                })
-                .collect();
-            for view in removed_browser_views {
-                view.update(cx, |bv, _cx| bv.detach_host());
-            }
-            let removed_agent_views: Vec<Entity<AgentView>> = self
-                .primary_view_surfaces
-                .iter()
-                .filter_map(|((sid, _), surface)| match surface {
-                    PaneSurface::Agent(view) if *sid == space_id => Some(view.clone()),
-                    _ => None,
-                })
-                .collect();
-            for view in removed_agent_views {
-                view.read(cx).flush_history();
-                view.read(cx).stop();
-            }
-            self.primary_view_surfaces.retain(|(sid, _), _| *sid != space_id);
-            self.primary_view_subscriptions
-                .retain(|(sid, _), _| *sid != space_id);
-            self.active_primary_view = None;
             self.maximized_pane = None;
             self.drop_panes(&removed, cx);
-            self.prune_unused_browser_bridges();
             self.focus_active_terminal(window, cx);
             self.refresh_titlebar_diff_stats(cx);
             self.schedule_persist(cx);
@@ -6836,7 +3803,6 @@ impl WorkspaceView {
     }
 
     pub fn jump_to_pane(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_primary_view = None;
         self.confirming_delete_space = None;
         if self.maximized_pane != Some(pane_id) {
             self.maximized_pane = None;
@@ -6867,9 +3833,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_primary_view.is_some() {
-            return;
-        }
         self.maximized_pane = None;
         let bounds = self.current_canvas_rect();
         let gutter = f32::from(cx.global::<AppThemeState>().theme.pane_gutter);
@@ -6889,9 +3852,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_primary_view.is_some() {
-            return;
-        }
         self.maximized_pane = None;
         let bounds = self.current_canvas_rect();
         let gutter = f32::from(cx.global::<AppThemeState>().theme.pane_gutter);
@@ -6983,7 +3943,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        crate::macos_webview::focus_parent_window_view(window);
         let default_dir = self.model.focused_pane_cwd().display().to_string();
         self.renaming_tab = None;
         self.overlay = OverlayKind::NewSpace {
@@ -7098,7 +4057,6 @@ impl WorkspaceView {
             {
                 *command = Some(ssh_cmd);
             }
-            self.active_primary_view = None;
             self.maximized_pane = None;
             self.confirming_delete_space = None;
             self.overlay = OverlayKind::None;
@@ -7182,7 +4140,6 @@ impl WorkspaceView {
         };
 
         let (_, _, pane_id) = self.model.create_space(name, target_dir, None);
-        self.active_primary_view = None;
         self.maximized_pane = None;
         self.confirming_delete_space = None;
         self.overlay = OverlayKind::None;
@@ -7193,7 +4150,6 @@ impl WorkspaceView {
     }
 
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        crate::macos_webview::focus_parent_window_view(window);
         self.renaming_tab = None;
         self.confirming_delete_space = None;
         self.overlay = OverlayKind::CommandPalette { selected_idx: 0 };
@@ -7294,37 +4250,28 @@ impl WorkspaceView {
     }
 
     pub(crate) fn active_app_surface(&self) -> Option<&PaneSurface> {
-        match &self.active_primary_view {
-            Some(kind) => self.primary_view_surfaces.get(&(self.model.active_space_id, kind.clone())),
-            None => self.pane_surfaces.get(&self.model.focused_pane_id()?),
-        }
+        self.pane_surfaces.get(&self.model.focused_pane_id()?)
     }
 
     pub(crate) fn active_app_settings(&self) -> Option<SettingsCategory> {
         Some(match self.active_app_surface()? {
-            PaneSurface::Terminal(_) => SettingsCategory::TerminalAndInput,
+            PaneSurface::Terminal(_) => SettingsCategory::Terminal,
             PaneSurface::Agent(_) => SettingsCategory::Agents,
-            PaneSurface::Diff(_) => SettingsCategory::Diff,
-            PaneSurface::FileExplorer(_) | PaneSurface::CodeEditor(_) => SettingsCategory::Files,
-            PaneSurface::Kanban(_) => SettingsCategory::Kanban,
-            PaneSurface::DesignStudio(_) => SettingsCategory::DesignStudio,
-            PaneSurface::Whiteboard(_) => SettingsCategory::Whiteboard,
-            PaneSurface::MarkdownEditor(_) => SettingsCategory::Notes,
-            PaneSurface::Browser(_) => SettingsCategory::Browser,
-            PaneSurface::SourceControl(_) => SettingsCategory::SourceControl,
-            PaneSurface::Inbox(_) => SettingsCategory::Inbox,
-            PaneSurface::Automations(_) => SettingsCategory::Automations,
-            _ => return None,
+            PaneSurface::Diff(_) | PaneSurface::SourceControl(_) => SettingsCategory::Git,
+            PaneSurface::FileExplorer(_)
+            | PaneSurface::CodeEditor(_)
+            | PaneSurface::ProjectSearch(_) => SettingsCategory::FilesAndEditor,
         })
     }
 
     pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.overlay, OverlayKind::Settings) {
+            self.settings_preview_peek = false;
             self.close_overlay(window, cx);
         } else {
-            crate::macos_webview::focus_parent_window_view(window);
             self.renaming_tab = None;
             reset_pi_settings_transient_ui(0);
+            self.settings_preview_peek = false;
             self.settings_reset_confirm = false;
             self.settings_agent_reset_confirm = false;
             self.sync_settings_inputs_from_app(cx);
@@ -7482,7 +4429,7 @@ impl WorkspaceView {
                 .background_executor()
                 .spawn(async move {
                     let is_omp = term_core::resolve_agent_binary_with_config(
-                        AgentBackend::Emu,
+                        AgentBackend::Omp,
                         &agent_cfg,
                     )
                     .is_some_and(|p| term_core::is_omp_binary(&p));
@@ -7544,21 +4491,6 @@ impl WorkspaceView {
                                 s.agent_config.pi.model.omit_thinking_summaries;
                             let _ = term_core::write_emu_settings_overlay(&s.agent_config.pi);
                         });
-                        let next_agent_config =
-                            cx.global::<AppThemeState>().settings.agent_config.clone();
-                        let whiteboard_views: Vec<Entity<WhiteboardView>> = workspace
-                            .pane_surfaces
-                            .values()
-                            .chain(workspace.primary_view_surfaces.values())
-                            .filter_map(|surface| match surface {
-                                PaneSurface::Whiteboard(view) => Some(view.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        for view in whiteboard_views {
-                            let cfg = next_agent_config.clone();
-                            view.update(cx, |wb, cx| wb.set_agent_config(cfg, cx));
-                        }
                         workspace.sync_settings_inputs_from_app(cx);
                         workspace.schedule_persist(cx);
                         workspace.pi_sync_status =
@@ -7628,7 +4560,7 @@ impl WorkspaceView {
                         );
                     }
                     PiProviderModalAction::RefreshModels => {
-                        for surface in this.pane_surfaces.values().chain(this.primary_view_surfaces.values()) {
+                        for surface in this.pane_surfaces.values() {
                             if let PaneSurface::Agent(view) = surface {
                                 view.update(cx, |v, cx| v.refresh_available_models(cx));
                             }
@@ -7701,11 +4633,7 @@ impl WorkspaceView {
         );
         let next_pi = cx.global::<AppThemeState>().settings.agent_config.pi.clone();
         let next_surface = cx.global::<AppThemeState>().settings.agent_surface.clone();
-        for surface in self
-            .pane_surfaces
-            .values()
-            .chain(self.primary_view_surfaces.values())
-        {
+        for surface in self.pane_surfaces.values() {
             if let PaneSurface::Agent(view) = surface {
                 view.update(cx, |v, cx| {
                     v.apply_external_pi_settings_sync(&prev_pi, &next_pi, &next_surface, cx);
@@ -7722,33 +4650,42 @@ impl WorkspaceView {
         self.settings_agent_reset_confirm = false;
         self.settings_reset_confirm = false;
         match category {
-            SettingsCategory::Kanban => {
-                let id = self.model.active_space_id;
-                self.mutate_settings(|s| { s.kanban_views.remove(&id); }, cx);
-            }
-            SettingsCategory::Files => {
+            SettingsCategory::FilesAndEditor => {
                 if let Some(root) = self.model.active_space().map(|s| s.root_dir.clone()) {
                     self.set_hidden_files(&root, false, cx);
                 }
-            }
-            SettingsCategory::Diff => self.mutate_settings(|s| s.diff_file_rail = None, cx),
-            SettingsCategory::Browser => self.mutate_settings(|s| s.browser_bookmarks_bar = None, cx),
-            SettingsCategory::SourceControl => self.mutate_settings(|s| s.scm_collapse_untracked = AppSettings::default().scm_collapse_untracked, cx),
-            SettingsCategory::Notes => self.mutate_settings(|s| s.notes_wide = AppSettings::default().notes_wide, cx),
-            SettingsCategory::DesignStudio => self.mutate_settings(|s| s.design_manual_preview = AppSettings::default().design_manual_preview, cx),
-            SettingsCategory::Whiteboard => self.mutate_settings(|s| s.whiteboard_tool_lock = AppSettings::default().whiteboard_tool_lock, cx),
-            SettingsCategory::Inbox => {
                 self.mutate_settings(
-                    |s| s.inbox_start_unread = AppSettings::default().inbox_start_unread,
+                    |s| {
+                        let d = AppSettings::default();
+                        s.files_show_hidden_default = d.files_show_hidden_default;
+                        s.editor_font_size = d.editor_font_size;
+                        s.editor_tab_size = d.editor_tab_size;
+                        s.editor_insert_spaces = d.editor_insert_spaces;
+                        s.editor_word_wrap = d.editor_word_wrap;
+                        s.editor_line_numbers = d.editor_line_numbers;
+                        s.editor_trim_trailing_whitespace = d.editor_trim_trailing_whitespace;
+                        s.editor_insert_final_newline = d.editor_insert_final_newline;
+                        s.editor_auto_hide_tree = d.editor_auto_hide_tree;
+                        s.search_case_sensitive_default = d.search_case_sensitive_default;
+                        s.search_respect_gitignore = d.search_respect_gitignore;
+                    },
                     cx,
                 );
             }
-            SettingsCategory::Automations => {
-                self.mutate_settings(
-                    |s| s.automation_notify_on_launch = AppSettings::default().automation_notify_on_launch,
-                    cx,
-                );
-            }
+            SettingsCategory::Git => self.mutate_settings(
+                |s| {
+                    let d = AppSettings::default();
+                    s.scm_collapse_untracked = d.scm_collapse_untracked;
+                    s.git_auto_refresh = d.git_auto_refresh;
+                    s.git_confirm_destructive = d.git_confirm_destructive;
+                    s.diff_file_rail = d.diff_file_rail;
+                    s.diff_default_split = d.diff_default_split;
+                    s.diff_word_level = d.diff_word_level;
+                    s.diff_ignore_whitespace = d.diff_ignore_whitespace;
+                    s.diff_context_lines = d.diff_context_lines;
+                },
+                cx,
+            ),
             SettingsCategory::Agents => {
                 self.mutate_settings(
                     |s| {
@@ -7761,7 +4698,7 @@ impl WorkspaceView {
                 );
                 self.sync_settings_inputs_from_app(cx);
             }
-            SettingsCategory::TerminalAndInput => {
+            SettingsCategory::Terminal => {
                 self.mutate_settings(
                     |s| {
                         let defaults = AppSettings::default();
@@ -7832,13 +4769,15 @@ impl WorkspaceView {
             .update(cx, |input, cx| input.clear(cx));
         self.settings_scroll_handle.scroll_to_item(0);
         window.focus(&self.settings_focus_handle, cx);
-        if matches!(category, SettingsCategory::Agents) {
+        if matches!(category, SettingsCategory::Agents | SettingsCategory::Sessions) {
             self.refresh_agent_configs(cx);
             self.refresh_pi_resources(cx);
-        } else if matches!(category, SettingsCategory::McpAndSkills) {
+        } else if matches!(category, SettingsCategory::PluginsAndMcp) {
             self.refresh_mcp_and_skills(cx);
-        } else if matches!(category, SettingsCategory::ShellAndBehavior) {
+            self.refresh_pi_resources(cx);
+        } else if matches!(category, SettingsCategory::Diagnostics) {
             self.refresh_diagnostics(cx);
+            self.refresh_agent_configs(cx);
         }
         cx.notify();
     }
@@ -7920,7 +4859,6 @@ impl WorkspaceView {
         if matches!(self.overlay, OverlayKind::Notifications) {
             self.close_overlay(window, cx);
         } else {
-            crate::macos_webview::focus_parent_window_view(window);
             self.renaming_tab = None;
             self.overlay = OverlayKind::Notifications;
             window.focus(&self.focus_handle, cx);
@@ -7964,7 +4902,6 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        crate::macos_webview::focus_parent_window_view(window);
         self.renaming_tab = None;
         self.layouts_status = None;
         self.tmux_error = None;
@@ -8164,7 +5101,6 @@ impl WorkspaceView {
             return;
         }
 
-        self.active_primary_view = None;
         self.maximized_pane = None;
         self.confirming_delete_space = None;
         self.overlay = OverlayKind::None;
@@ -8189,7 +5125,6 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.overlay = OverlayKind::None;
-        self.active_primary_view = None;
         self.maximized_pane = None;
 
         // Reuse focused terminal pane if it is a live primary-screen terminal, otherwise any live
@@ -8273,7 +5208,6 @@ impl WorkspaceView {
         };
 
         self.overlay = OverlayKind::None;
-        self.active_primary_view = None;
         self.maximized_pane = None;
 
         let cwd = self
@@ -8361,22 +5295,6 @@ impl WorkspaceView {
         if prev_shell != next_settings.default_shell {
             self.refresh_shell_status(cx);
         }
-        if prev_agent_config != next_settings.agent_config {
-            let next_agent_config = next_settings.agent_config.clone();
-            let whiteboard_views: Vec<Entity<WhiteboardView>> = self
-                .pane_surfaces
-                .values()
-                .chain(self.primary_view_surfaces.values())
-                .filter_map(|surface| match surface {
-                    PaneSurface::Whiteboard(view) => Some(view.clone()),
-                    _ => None,
-                })
-                .collect();
-            for view in whiteboard_views {
-                let cfg = next_agent_config.clone();
-                view.update(cx, |wb, cx| wb.set_agent_config(cfg, cx));
-            }
-        }
         let next_pi = &next_settings.agent_config.pi;
         if *next_pi != prev_pi {
             let _ = term_core::write_emu_settings_overlay(next_pi);
@@ -8397,70 +5315,18 @@ impl WorkspaceView {
         self.overlay = OverlayKind::None;
         match action {
             PaletteAction::NewAgent(backend) => {
-                self.active_primary_view = None;
                 self.spawn_agent_pane(backend, window, cx);
             }
-            PaletteAction::OpenDiffSplit => {
-                self.activate_extension("builtin.diff", false, window, cx)
-            }
-            PaletteAction::OpenFileExplorerSplit => {
-                self.activate_extension("builtin.files", false, window, cx)
-            }
-            PaletteAction::OpenWorktreesSplit => {
-                self.activate_extension("builtin.worktrees", false, window, cx)
-            }
-            PaletteAction::OpenKanban => self.activate_extension("builtin.kanban", false, window, cx),
-            PaletteAction::OpenKanbanSplit => {
-                self.activate_extension("builtin.kanban", true, window, cx)
-            }
-            PaletteAction::OpenDesignStudioSplit => {
-                self.activate_extension("builtin.designs", false, window, cx)
-            }
-            PaletteAction::OpenWhiteboardSplit => self.activate_extension(
-                PrimaryViewKind::Whiteboard.extension_id(),
-                false,
-                window,
-                cx,
-            ),
-            PaletteAction::OpenApiClientSplit => self.activate_extension(
-                PrimaryViewKind::ApiClient.extension_id(),
-                false,
-                window,
-                cx,
-            ),
-            PaletteAction::OpenDbClientSplit => self.activate_extension(
-                PrimaryViewKind::DbClient.extension_id(),
-                false,
-                window,
-                cx,
-            ),
-            PaletteAction::OpenMarkdownSplit => {
-                self.activate_extension("builtin.markdown", false, window, cx)
-            }
-            PaletteAction::OpenBrowserSplit => {
-                self.activate_extension("builtin.browser", false, window, cx)
-            }
-            PaletteAction::OpenScmSplit => {
-                self.activate_extension("builtin.scm", false, window, cx)
-            }
-            PaletteAction::OpenCodeEditorSplit => {
-                self.activate_extension("builtin.editor", false, window, cx)
-            }
+            PaletteAction::OpenDiffSplit => self.open_git_diff(false, window, cx),
+            PaletteAction::OpenFileExplorerSplit => self.toggle_files_inspector(false, window, cx),
+            PaletteAction::OpenWorktreesSplit => self.focus_git_worktrees(window, cx),
+            PaletteAction::OpenScmSplit => self.toggle_git_panel(false, window, cx),
+            PaletteAction::OpenCodeEditorSplit => self.open_or_focus_code_editor(false, window, cx),
             PaletteAction::OpenProjectSearchSplit => {
-                self.activate_extension("builtin.search", false, window, cx)
-            }
-            PaletteAction::OpenInboxSplit => {
-                self.activate_extension("builtin.inbox", false, window, cx)
-            }
-            PaletteAction::OpenAutomationsSplit => {
-                self.activate_extension("builtin.automations", false, window, cx)
+                self.toggle_search_inspector(false, window, cx)
             }
             PaletteAction::OpenFileInEditor(path) => {
-                self.active_primary_view = None;
                 self.open_file_in_code_editor(path, Some(1), window, cx);
-            }
-            PaletteAction::OpenExtension(ext_id) => {
-                self.activate_extension(&ext_id, false, window, cx);
             }
             PaletteAction::NewWorktreeSpace => {
                 self.open_new_space_modal_with_worktree(true, window, cx)
@@ -8470,14 +5336,10 @@ impl WorkspaceView {
             PaletteAction::PrevTab => self.cycle_tab(-1, window, cx),
             PaletteAction::MruSwitchTab => self.mru_switch_tab(window, cx),
             PaletteAction::ToggleMaximizePane => {
-                if self.active_primary_view.is_none() {
-                    if let Some(max_id) = self.maximized_pane {
-                        self.toggle_maximize_pane(max_id, window, cx);
-                    } else if let Some(pane_id) = self.model.focused_pane_id() {
-                        self.toggle_maximize_pane(pane_id, window, cx);
-                    } else {
-                        self.focus_active_terminal(window, cx);
-                    }
+                if let Some(max_id) = self.maximized_pane {
+                    self.toggle_maximize_pane(max_id, window, cx);
+                } else if let Some(pane_id) = self.model.focused_pane_id() {
+                    self.toggle_maximize_pane(pane_id, window, cx);
                 } else {
                     self.focus_active_terminal(window, cx);
                 }
@@ -8523,7 +5385,6 @@ impl WorkspaceView {
                 self.focus_active_terminal(window, cx);
             }
             PaletteAction::SelectSpace(space_id) => {
-                self.active_primary_view = None;
                 self.maximized_pane = None;
                 self.model.select_space(space_id);
                 self.focus_active_terminal(window, cx);
@@ -8583,11 +5444,6 @@ impl WorkspaceView {
             }
             if self.is_overlay_open() {
                 self.close_overlay(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if self.active_primary_view.is_some() {
-                self.exit_primary_view(window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -8651,7 +5507,7 @@ impl WorkspaceView {
         }
     }
 
-    // ---- GPUI Action Bindings (Modal-safe, routed through 3-Tier model) ----
+    // ---- GPUI Action Bindings (Modal-safe) ----
 
     fn act_new_agent_pane(
         &mut self,
@@ -8671,7 +5527,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if !self.is_overlay_open() {
-            self.activate_extension("builtin.diff", false, window, cx);
+            self.open_git_diff(false, window, cx);
         }
     }
 
@@ -8682,7 +5538,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if !self.is_overlay_open() {
-            self.activate_extension("builtin.files", false, window, cx);
+            self.toggle_files_inspector(false, window, cx);
         }
     }
 
@@ -8693,84 +5549,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if !self.is_overlay_open() {
-            self.activate_extension("builtin.worktrees", false, window, cx);
-        }
-    }
-
-    fn act_open_kanban_pane(
-        &mut self,
-        _: &OpenKanbanPane,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_overlay_open() {
-            self.activate_extension("builtin.kanban", false, window, cx);
-        }
-    }
-
-    fn act_open_design_studio_pane(
-        &mut self,
-        _: &OpenDesignStudioPane,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_overlay_open() {
-            self.activate_extension("builtin.designs", false, window, cx);
-        }
-    }
-
-    fn act_toggle_whiteboard(
-        &mut self,
-        _: &ToggleWhiteboard,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_overlay_open() {
-            self.activate_extension(PrimaryViewKind::Whiteboard.extension_id(), false, window, cx);
-        }
-    }
-
-    fn act_open_api_client_pane(
-        &mut self,
-        _: &OpenApiClientPane,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_overlay_open() {
-            self.activate_extension(PrimaryViewKind::ApiClient.extension_id(), false, window, cx);
-        }
-    }
-
-    fn act_open_db_client_pane(
-        &mut self,
-        _: &OpenDbClientPane,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_overlay_open() {
-            self.activate_extension(PrimaryViewKind::DbClient.extension_id(), false, window, cx);
-        }
-    }
-
-    fn act_open_markdown_pane(
-        &mut self,
-        _: &OpenMarkdownPane,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_overlay_open() {
-            self.activate_extension("builtin.markdown", false, window, cx);
-        }
-    }
-
-    fn act_open_browser_pane(
-        &mut self,
-        _: &OpenBrowserPane,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_overlay_open() {
-            self.activate_extension("builtin.browser", false, window, cx);
+            self.focus_git_worktrees(window, cx);
         }
     }
 
@@ -8781,7 +5560,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if !self.is_overlay_open() {
-            self.activate_extension("builtin.scm", false, window, cx);
+            self.toggle_git_panel(false, window, cx);
         }
     }
 
@@ -8792,7 +5571,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if !self.is_overlay_open() {
-            self.activate_extension("builtin.editor", false, window, cx);
+            self.open_or_focus_code_editor(false, window, cx);
         }
     }
 
@@ -8803,35 +5582,12 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if !self.is_overlay_open() {
-            self.activate_extension("builtin.search", false, window, cx);
-        }
-    }
-
-    fn act_open_inbox_pane(
-        &mut self,
-        _: &OpenInboxPane,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_overlay_open() {
-            self.activate_extension("builtin.inbox", false, window, cx);
-        }
-    }
-
-    fn act_open_automations_pane(
-        &mut self,
-        _: &OpenAutomationsPane,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_overlay_open() {
-            self.activate_extension("builtin.automations", false, window, cx);
+            self.toggle_search_inspector(false, window, cx);
         }
     }
 
     fn act_new_tab(&mut self, _: &NewTab, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_overlay_open() {
-            self.active_primary_view = None;
             self.maximized_pane = None;
             self.spawn_new_tab_in_active_space(window, cx);
         }
@@ -8839,10 +5595,6 @@ impl WorkspaceView {
 
     fn act_close_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_overlay_open() {
-            if self.active_primary_view.is_some() {
-                self.exit_primary_view(window, cx);
-                return;
-            }
             self.maximized_pane = None;
             self.close_focused_pane(window, cx);
         }
@@ -8875,7 +5627,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.is_overlay_open() && self.active_primary_view.is_none() {
+        if !self.is_overlay_open() {
             if let Some(max_id) = self.maximized_pane {
                 self.toggle_maximize_pane(max_id, window, cx);
             } else if let Some(pane_id) = self.model.focused_pane_id() {
@@ -8958,7 +5710,6 @@ impl WorkspaceView {
 
     fn act_prev_space(&mut self, _: &PrevSpace, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_overlay_open() && self.model.cycle_space(-1).is_some() {
-            self.active_primary_view = None;
             self.maximized_pane = None;
             self.confirming_delete_space = None;
             self.focus_active_terminal(window, cx);
@@ -8969,7 +5720,6 @@ impl WorkspaceView {
 
     fn act_next_space(&mut self, _: &NextSpace, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_overlay_open() && self.model.cycle_space(1).is_some() {
-            self.active_primary_view = None;
             self.maximized_pane = None;
             self.confirming_delete_space = None;
             self.focus_active_terminal(window, cx);
@@ -9141,7 +5891,6 @@ impl WorkspaceView {
             .unwrap_or(0);
         let focused_pane_id = self.model.focused_pane_id();
         let maximized_pane = self.maximized_pane;
-        let primary_view_open = self.active_primary_view.is_some();
 
         div()
             .id("workspace-status-bar")
@@ -9247,7 +5996,7 @@ impl WorkspaceView {
                                     )
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.activate_extension("builtin.scm", false, window, cx);
+                                    this.toggle_git_panel(false, window, cx);
                                     cx.stop_propagation();
                                 }))
                                 .when_some(git_branch, |git_el, branch| {
@@ -9334,50 +6083,49 @@ impl WorkspaceView {
                                 ),
                         )
                     })
-                    .when(!primary_view_open, |el| {
+                    .child(
                         if let Some(max_id) = maximized_pane.filter(|_| active_pane_count > 1) {
                             let raised_hover_bg = bt.surface_raised_hover;
-                            el.child(
-                                div()
-                                    .id("status-bar-maximized")
-                                    .h(px(18.0))
-                                    .px(px(6.0))
-                                    .rounded(px(4.0))
-                                    .bg(bt.surface_raised)
-                                    .border_1()
-                                    .border_color(bt.border)
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(raised_hover_bg))
-                                    .tooltip(|window, cx| {
-                                        Tooltip::with_keystroke(
-                                            "Restore split layout",
-                                            "⌘⇧↵",
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.toggle_maximize_pane(max_id, window, cx);
-                                        cx.stop_propagation();
-                                    }))
-                                    .child(
-                                        bicons::icon(glyph::Minimize2)
-                                            .size(px(10.5))
-                                            .text_color(bt.text),
+                            div()
+                                .id("status-bar-maximized")
+                                .h(px(18.0))
+                                .px(px(6.0))
+                                .rounded(px(4.0))
+                                .bg(bt.surface_raised)
+                                .border_1()
+                                .border_color(bt.border)
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(raised_hover_bg))
+                                .tooltip(|window, cx| {
+                                    Tooltip::with_keystroke(
+                                        "Restore split layout",
+                                        "⌘⇧↵",
+                                        window,
+                                        cx,
                                     )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(bt.text)
-                                            .whitespace_nowrap()
-                                            .child("Maximized"),
-                                    ),
-                            )
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.toggle_maximize_pane(max_id, window, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(
+                                    bicons::icon(glyph::Minimize2)
+                                        .size(px(10.5))
+                                        .text_color(bt.text),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(bt.text)
+                                        .whitespace_nowrap()
+                                        .child("Maximized"),
+                                )
+                                .into_any_element()
                         } else if active_pane_count > 0 {
                             let pane_label = if active_pane_count == 1 {
                                 "1 pane".to_string()
@@ -9385,52 +6133,51 @@ impl WorkspaceView {
                                 format!("{active_pane_count} panes")
                             };
                             let can_zoom = active_pane_count > 1 && focused_pane_id.is_some();
-                            el.child(
-                                div()
-                                    .id("status-bar-pane-count")
-                                    .h(px(18.0))
-                                    .px(px(5.0))
-                                    .rounded(px(4.0))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .when(can_zoom, |btn| {
-                                        let target_pane = focused_pane_id;
-                                        btn.cursor_pointer()
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .tooltip(|window, cx| {
-                                                Tooltip::with_keystroke(
-                                                    "Maximize focused pane",
-                                                    "⌘⇧↵",
-                                                    window,
-                                                    cx,
-                                                )
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                if let Some(pid) = target_pane {
-                                                    this.toggle_maximize_pane(pid, window, cx);
-                                                }
-                                                cx.stop_propagation();
-                                            }))
-                                    })
-                                    .child(
-                                        bicons::icon(glyph::Columns2)
-                                            .size(px(10.5))
-                                            .text_color(bt.text_faint),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(bt.text_muted)
-                                            .whitespace_nowrap()
-                                            .child(pane_label),
-                                    ),
-                            )
+                            div()
+                                .id("status-bar-pane-count")
+                                .h(px(18.0))
+                                .px(px(5.0))
+                                .rounded(px(4.0))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .when(can_zoom, |btn| {
+                                    let target_pane = focused_pane_id;
+                                    btn.cursor_pointer()
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .tooltip(|window, cx| {
+                                            Tooltip::with_keystroke(
+                                                "Maximize focused pane",
+                                                "⌘⇧↵",
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(pid) = target_pane {
+                                                this.toggle_maximize_pane(pid, window, cx);
+                                            }
+                                            cx.stop_propagation();
+                                        }))
+                                })
+                                .child(
+                                    bicons::icon(glyph::Columns2)
+                                        .size(px(10.5))
+                                        .text_color(bt.text_faint),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(bt.text_muted)
+                                        .whitespace_nowrap()
+                                        .child(pane_label),
+                                )
+                                .into_any_element()
                         } else {
-                            el
-                        }
-                    })
+                            div().into_any_element()
+                        },
+                    )
                     .when(app_zoom_pct != 100, |el| {
                         let raised_hover_bg = bt.surface_raised_hover;
                         el.child(
@@ -9559,99 +6306,13 @@ impl WorkspaceView {
 
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Keep native macOS WKWebView subviews hidden whenever obscured by overlays,
-        // Primary Views, maximized other panes, or inactive tabs/spaces.
         let active_tab_pane_ids = self
             .model
             .active_tab()
             .map(term_core::Tab::pane_ids)
             .unwrap_or_default();
-        let browser_panes: Vec<(PaneId, Entity<BrowserView>)> = self
-            .pane_surfaces
-            .iter()
-            .filter_map(|(pid, surface)| match surface {
-                PaneSurface::Browser(view) => Some((*pid, view.clone())),
-                _ => None,
-            })
-            .collect();
-        let design_panes: Vec<(PaneId, Entity<DesignStudioView>)> = self
-            .pane_surfaces
-            .iter()
-            .filter_map(|(pid, surface)| match surface {
-                PaneSurface::DesignStudio(view) => Some((*pid, view.clone())),
-                _ => None,
-            })
-            .collect();
-        let primary_browser_panes: Vec<((SpaceId, PrimaryViewKind), Entity<BrowserView>)> = self
-            .primary_view_surfaces
-            .iter()
-            .filter_map(|(key, surface)| match surface {
-                PaneSurface::Browser(view) => Some((key.clone(), view.clone())),
-                _ => None,
-            })
-            .collect();
-        let primary_design_panes: Vec<((SpaceId, PrimaryViewKind), Entity<DesignStudioView>)> = self
-            .primary_view_surfaces
-            .iter()
-            .filter_map(|(key, surface)| match surface {
-                PaneSurface::DesignStudio(view) => Some((key.clone(), view.clone())),
-                _ => None,
-            })
-            .collect();
-        let overlay_open = self.is_overlay_open();
-        let primary_view_open = self.active_primary_view.is_some();
-        let pane_launcher_open =
-            !overlay_open && !primary_view_open && self.pane_launcher_popup.get().is_some();
-        let active_primary_view = self.active_primary_view.clone();
-        let active_space_id = self.model.active_space_id;
-        let maximized_pane = self.maximized_pane;
-        let active_split_resize_none = self.active_split_resize.is_none();
-        let dragged_pane_source_none = self.dragged_pane_source.is_none();
-        let no_active_drag = !cx.has_active_drag();
-        if no_active_drag && self.dragging_sidebar {
+        if !cx.has_active_drag() && self.dragging_sidebar {
             self.dragging_sidebar = false;
-        }
-        for (pid, view) in browser_panes {
-            let visible = !overlay_open
-                && !pane_launcher_open
-                && !primary_view_open
-                && active_split_resize_none
-                && dragged_pane_source_none
-                && no_active_drag
-                && active_tab_pane_ids.contains(&pid)
-                && (maximized_pane.is_none() || maximized_pane == Some(pid));
-            view.update(cx, |bv, cx| bv.set_host_visible(visible, cx));
-        }
-        for ((sid, kind), view) in primary_browser_panes {
-            let visible = !overlay_open
-                && !pane_launcher_open
-                && active_split_resize_none
-                && dragged_pane_source_none
-                && no_active_drag
-                && active_primary_view.as_ref() == Some(&kind)
-                && active_space_id == sid;
-            view.update(cx, |bv, cx| bv.set_host_visible(visible, cx));
-        }
-        for (pid, view) in design_panes {
-            let visible = !overlay_open
-                && !pane_launcher_open
-                && !primary_view_open
-                && active_split_resize_none
-                && dragged_pane_source_none
-                && no_active_drag
-                && active_tab_pane_ids.contains(&pid)
-                && (maximized_pane.is_none() || maximized_pane == Some(pid));
-            view.update(cx, |dv, cx| dv.set_host_visible(visible, cx));
-        }
-        for ((sid, kind), view) in primary_design_panes {
-            let visible = !overlay_open
-                && !pane_launcher_open
-                && active_split_resize_none
-                && dragged_pane_source_none
-                && no_active_drag
-                && active_primary_view.as_ref() == Some(&kind)
-                && active_space_id == sid;
-            view.update(cx, |dv, cx| dv.set_host_visible(visible, cx));
         }
 
         let bt = BezelTheme::of(cx).clone();
@@ -9663,7 +6324,7 @@ impl Render for WorkspaceView {
         }
         let window_opacity = settings.window_opacity;
         let vibrant_shell = bt.vibrancy && window_opacity < 0.99;
-        // Single unified frosted-glass shell tint so titlebar, rail, and sidebar
+        // Single unified frosted-glass shell tint so titlebar and sidebar
         // never double-stack opacity into a muddy slab.
         let root_bg = if vibrant_shell {
             let glass_alpha = (window_opacity * 0.62).clamp(0.20, 0.78);
@@ -9671,16 +6332,14 @@ impl Render for WorkspaceView {
         } else {
             bt.surface
         };
-        let has_framed_panes = !primary_view_open
-            && (settings.pane_margin > 0.5 || active_tab_pane_ids.len() > 1);
+        let has_framed_panes = settings.pane_margin > 0.5 || active_tab_pane_ids.len() > 1;
         // Terminal cards and agents supply their own tint even without a frame.
-        let pane_supplies_background = !primary_view_open
-            && active_tab_pane_ids.first().is_some_and(|id| {
-                matches!(
-                    self.model.panes.get(id),
-                    Some(PaneDescriptor::Agent { .. } | PaneDescriptor::Terminal { .. })
-                )
-            });
+        let pane_supplies_background = active_tab_pane_ids.first().is_some_and(|id| {
+            matches!(
+                self.model.panes.get(id),
+                Some(PaneDescriptor::Agent { .. } | PaneDescriptor::Terminal { .. })
+            )
+        });
         let main_canvas_bg = if has_framed_panes || pane_supplies_background {
             // Inherit the exact same unified shell color as the top bar and sidebar so
             // gutters around & between panes never differentiate awkwardly.
@@ -9699,25 +6358,13 @@ impl Render for WorkspaceView {
             .font_family(bt.font_sans.clone())
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
-            .capture_any_mouse_down(|_, window, _| {
-                crate::macos_webview::focus_parent_window_view(window);
-            })
             .on_action(cx.listener(Self::act_new_agent_pane))
             .on_action(cx.listener(Self::act_open_diff_pane))
             .on_action(cx.listener(Self::act_open_file_explorer_pane))
             .on_action(cx.listener(Self::act_open_worktrees_pane))
-            .on_action(cx.listener(Self::act_open_kanban_pane))
-            .on_action(cx.listener(Self::act_open_design_studio_pane))
-            .on_action(cx.listener(Self::act_toggle_whiteboard))
-            .on_action(cx.listener(Self::act_open_api_client_pane))
-            .on_action(cx.listener(Self::act_open_db_client_pane))
-            .on_action(cx.listener(Self::act_open_markdown_pane))
-            .on_action(cx.listener(Self::act_open_browser_pane))
             .on_action(cx.listener(Self::act_open_scm_pane))
             .on_action(cx.listener(Self::act_open_code_editor_pane))
             .on_action(cx.listener(Self::act_open_project_search_pane))
-            .on_action(cx.listener(Self::act_open_inbox_pane))
-            .on_action(cx.listener(Self::act_open_automations_pane))
             .on_action(cx.listener(Self::act_new_tab))
             .on_action(cx.listener(Self::act_close_pane))
             .on_action(cx.listener(Self::act_close_tab))
@@ -9762,9 +6409,8 @@ impl Render for WorkspaceView {
             .on_drag_move::<DraggedSidebar>(cx.listener(
                 |this, event: &DragMoveEvent<DraggedSidebar>, _, cx| {
                     let zoom = crate::theme::app_zoom().max(0.1);
-                    let next_width = ((f32::from(event.event.position.x - event.bounds.origin.x)
+                    let next_width = (f32::from(event.event.position.x - event.bounds.origin.x)
                         / zoom)
-                        - activity_rail::ACTIVITY_RAIL_WIDTH)
                         .clamp(170.0, 360.0);
                     let width_changed = (this.model.sidebar_width - next_width).abs() > 0.5;
                     if !this.dragging_sidebar || width_changed {
@@ -9794,15 +6440,14 @@ impl Render for WorkspaceView {
         // (Close / Minimize / Zoom) sit uninterrupted in one continuous 38px bar.
         root = root.child(titlebar::render_titlebar(self, window, cx));
 
-        // Body row beneath titlebar: far-left Slack-style icon rail + Workspaces sidebar + main canvas
+        // Body row beneath titlebar: Workspaces sidebar + main split canvas
         let mut body_row = div()
             .flex_1()
             .min_h_0()
             .w_full()
             .relative()
             .flex()
-            .flex_row()
-            .child(activity_rail::render_activity_rail(self, cx));
+            .flex_row();
 
         if self.model.sidebar_visible {
             body_row = body_row.child(sidebar::render_sidebar(self, cx));
@@ -9843,9 +6488,7 @@ impl Render for WorkspaceView {
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left(px(
-                        activity_rail::ACTIVITY_RAIL_WIDTH + self.model.sidebar_width - 1.0,
-                    ))
+                    .left(px(self.model.sidebar_width - 1.0))
                     .w(px(5.0))
                     .flex()
                     .items_center()
@@ -9872,9 +6515,7 @@ impl Render for WorkspaceView {
         if self.dev_hud_open {
             self.dev_hud.record_frame(std::time::Instant::now());
             self.dev_hud.app_zoom_pct = settings.app_zoom_percent() as u32;
-            self.dev_hud.active_pane_label = if let Some(ref primary) = self.active_primary_view {
-                primary.label().to_string()
-            } else if let Some(pid) = self.model.focused_pane_id() {
+            self.dev_hud.active_pane_label = if let Some(pid) = self.model.focused_pane_id() {
                 self.model
                     .panes
                     .get(&pid)
@@ -9982,23 +6623,14 @@ fn instantiate_layout_node(
 fn pane_descriptor_hud_label(desc: &PaneDescriptor) -> String {
     match desc {
         PaneDescriptor::Terminal { .. } => "Terminal".to_string(),
-        PaneDescriptor::Agent { backend, .. } => format!("Agent ({})", backend.short_label()),
+        PaneDescriptor::Agent { backend, .. } => format!("{} Agent", backend.short_label()),
         PaneDescriptor::DiffView { .. } => "Git Diff".to_string(),
         PaneDescriptor::FileExplorer { .. } => "File Explorer".to_string(),
-        PaneDescriptor::Worktrees { .. } => "Git".to_string(),
-        PaneDescriptor::Kanban { .. } => "Kanban".to_string(),
-        PaneDescriptor::DesignStudio { .. } => "Design Studio".to_string(),
-        PaneDescriptor::Whiteboard { .. } => "Whiteboard".to_string(),
-        PaneDescriptor::ApiClient { .. } => "API Client".to_string(),
-        PaneDescriptor::DbClient { .. } => "DB Client".to_string(),
-        PaneDescriptor::MarkdownEditor { .. } => "Markdown".to_string(),
-        PaneDescriptor::Browser { .. } => "Browser".to_string(),
-        PaneDescriptor::SourceControl { .. } => "Git".to_string(),
+        PaneDescriptor::Worktrees { .. } | PaneDescriptor::SourceControl { .. } => {
+            "Git".to_string()
+        }
         PaneDescriptor::CodeEditor { .. } => "Code Editor".to_string(),
         PaneDescriptor::ProjectSearch { .. } => "Project Search".to_string(),
-        PaneDescriptor::Inbox { .. } => "Inbox".to_string(),
-        PaneDescriptor::Automations { .. } => "Automations".to_string(),
-        PaneDescriptor::SurfaceExtension { extension_id, .. } => format!("Ext ({extension_id})"),
     }
 }
 
@@ -10177,35 +6809,45 @@ fn trigger_system_beep() {
 #[cfg(not(target_os = "macos"))]
 fn trigger_system_beep() {}
 
-// A pane link is local session metadata, not a change to the remote ticket.
-fn unlink_closed_panes(tasks: &mut [KanbanTask], closed: &[PaneId]) -> bool {
-    let mut changed = false;
-    for task in tasks {
-        if task.linked_pane_id.is_some_and(|id| closed.contains(&id)) {
-            task.linked_pane_id = None;
-            changed = true;
-        }
-    }
-    changed
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn closing_agent_unlinks_only_its_cards_without_moving_them() {
-        let closed = PaneId::new();
-        let live = PaneId::new();
-        let mut tasks = [KanbanTask::new("A", ""), KanbanTask::new("B", "")];
-        tasks[0].linked_pane_id = Some(closed);
-        tasks[0].column = TaskColumn::InProgress;
-        tasks[1].linked_pane_id = Some(live);
-        assert!(unlink_closed_panes(&mut tasks, &[closed]));
-        assert_eq!(tasks[0].linked_pane_id, None);
-        assert_eq!(tasks[0].column, TaskColumn::InProgress);
-        assert_eq!(tasks[1].linked_pane_id, Some(live));
-        assert!(!unlink_closed_panes(&mut tasks, &[closed]));
+    fn inspector_kind_matches_only_side_inspectors() {
+        let dir = PathBuf::from("/tmp/repo");
+        assert_eq!(
+            InspectorKind::from_descriptor(&PaneDescriptor::file_explorer(dir.clone())),
+            Some(InspectorKind::Files)
+        );
+        assert_eq!(
+            InspectorKind::from_descriptor(&PaneDescriptor::source_control(dir.clone())),
+            Some(InspectorKind::Scm)
+        );
+        assert_eq!(
+            InspectorKind::from_descriptor(&PaneDescriptor::worktrees(dir.clone())),
+            Some(InspectorKind::Scm)
+        );
+        assert_eq!(
+            InspectorKind::from_descriptor(&PaneDescriptor::project_search(dir.clone())),
+            Some(InspectorKind::Search)
+        );
+        assert_eq!(
+            InspectorKind::from_descriptor(&PaneDescriptor::diff_view(dir.clone())),
+            Some(InspectorKind::Diff)
+        );
+        assert_eq!(
+            InspectorKind::from_descriptor(&PaneDescriptor::terminal(dir.clone())),
+            None
+        );
+        assert_eq!(
+            InspectorKind::from_descriptor(&PaneDescriptor::agent(dir.clone(), AgentBackend::Emu)),
+            None
+        );
+        assert_eq!(
+            InspectorKind::from_descriptor(&PaneDescriptor::code_editor(dir, None, None)),
+            None
+        );
     }
 
     #[test]
@@ -10318,76 +6960,6 @@ mod tests {
         ];
         assert_eq!(extract_ssh_host(&cmd), Some("dev@prod-box".to_string()));
         assert_eq!(extract_ssh_host(&["zsh".to_string()]), None);
-    }
-
-    #[test]
-    fn primary_view_kind_whiteboard_round_trips_extension_id() {
-        assert_eq!(
-            PrimaryViewKind::from_extension_id("builtin.whiteboard"),
-            Some(PrimaryViewKind::Whiteboard)
-        );
-        assert_eq!(
-            PrimaryViewKind::Whiteboard.extension_id(),
-            "builtin.whiteboard"
-        );
-        assert_eq!(PrimaryViewKind::Whiteboard.label(), "Whiteboard");
-    }
-
-    #[test]
-    fn primary_view_kind_api_and_db_client_round_trip_extension_ids() {
-        assert_eq!(
-            PrimaryViewKind::from_extension_id("builtin.api-client"),
-            Some(PrimaryViewKind::ApiClient)
-        );
-        assert_eq!(
-            PrimaryViewKind::ApiClient.extension_id(),
-            "builtin.api-client"
-        );
-        assert_eq!(PrimaryViewKind::ApiClient.label(), "API Client");
-
-        assert_eq!(
-            PrimaryViewKind::from_extension_id("builtin.db-client"),
-            Some(PrimaryViewKind::DbClient)
-        );
-        assert_eq!(
-            PrimaryViewKind::DbClient.extension_id(),
-            "builtin.db-client"
-        );
-        assert_eq!(PrimaryViewKind::DbClient.label(), "DB Client");
-    }
-
-    #[test]
-    fn primary_view_kind_maps_all_rail_and_custom_extensions_to_full_pane() {
-        assert_eq!(
-            PrimaryViewKind::from_rail_extension_id("builtin.browser"),
-            PrimaryViewKind::Browser
-        );
-        assert_eq!(
-            PrimaryViewKind::from_rail_extension_id("builtin.editor"),
-            PrimaryViewKind::CodeEditor
-        );
-        assert_eq!(
-            PrimaryViewKind::from_rail_extension_id("builtin.files"),
-            PrimaryViewKind::Files
-        );
-        assert_eq!(
-            PrimaryViewKind::from_rail_extension_id("builtin.scm"),
-            PrimaryViewKind::SourceControl
-        );
-        assert_eq!(
-            PrimaryViewKind::from_rail_extension_id("builtin.diff"),
-            PrimaryViewKind::Diff
-        );
-        assert_eq!(
-            PrimaryViewKind::from_rail_extension_id("builtin.agent"),
-            PrimaryViewKind::Agent
-        );
-        let custom = PrimaryViewKind::from_rail_extension_id("community.my-dashboard");
-        assert_eq!(
-            custom,
-            PrimaryViewKind::External("community.my-dashboard".to_string())
-        );
-        assert_eq!(custom.extension_id(), "community.my-dashboard");
     }
 
     #[test]

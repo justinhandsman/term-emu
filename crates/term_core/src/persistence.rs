@@ -18,152 +18,6 @@ pub const DEFAULT_CHROME_CONTRAST: f32 = 1.0;
 pub const MIN_CHROME_CONTRAST: f32 = 0.7;
 pub const MAX_CHROME_CONTRAST: f32 = 1.4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RailItemGroup {
-    PrimaryViews,
-    WorkspaceApps,
-    Inspectors,
-}
-
-impl RailItemGroup {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::PrimaryViews => "Primary View",
-            Self::WorkspaceApps => "App",
-            Self::Inspectors => "Inspector",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RailItemSpec {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub group: RailItemGroup,
-    pub default_visible: bool,
-}
-
-const GIT_RAIL_ITEM_ID: &str = "builtin.scm";
-const LEGACY_GIT_RAIL_ITEM_IDS: [&str; 3] = ["scm", "worktrees", "diff"];
-
-pub const RAIL_ITEM_SPECS: &[RailItemSpec] = &[
-    // Primary Views
-    RailItemSpec {
-        id: "inbox",
-        label: "Inbox",
-        group: RailItemGroup::PrimaryViews,
-        default_visible: true,
-    },
-    RailItemSpec {
-        id: "notes",
-        label: "Notes",
-        group: RailItemGroup::PrimaryViews,
-        default_visible: true,
-    },
-    RailItemSpec {
-        id: "automations",
-        label: "Automations",
-        group: RailItemGroup::PrimaryViews,
-        default_visible: true,
-    },
-    RailItemSpec {
-        id: "kanban",
-        label: "Kanban",
-        group: RailItemGroup::PrimaryViews,
-        default_visible: true,
-    },
-    RailItemSpec {
-        id: "design",
-        label: "Design Studio",
-        group: RailItemGroup::PrimaryViews,
-        default_visible: true,
-    },
-    RailItemSpec {
-        id: "whiteboard",
-        label: "Whiteboard",
-        group: RailItemGroup::PrimaryViews,
-        default_visible: true,
-    },
-    RailItemSpec {
-        id: "api-client",
-        label: "API Client",
-        group: RailItemGroup::PrimaryViews,
-        default_visible: true,
-    },
-    RailItemSpec {
-        id: "db-client",
-        label: "DB Client",
-        group: RailItemGroup::PrimaryViews,
-        default_visible: true,
-    },
-    // Workspace Apps (hidden in rail by default for Pure Destination Rail; toggleable in Settings)
-    RailItemSpec {
-        id: "agent",
-        label: "Coding Agent",
-        group: RailItemGroup::WorkspaceApps,
-        default_visible: false,
-    },
-    RailItemSpec {
-        id: "browser",
-        label: "Browser",
-        group: RailItemGroup::WorkspaceApps,
-        default_visible: false,
-    },
-    RailItemSpec {
-        id: "editor",
-        label: "Code Editor",
-        group: RailItemGroup::WorkspaceApps,
-        default_visible: false,
-    },
-    // Inspectors (hidden in rail by default since they also live in the Titlebar)
-    RailItemSpec {
-        id: "files",
-        label: "Files",
-        group: RailItemGroup::Inspectors,
-        default_visible: false,
-    },
-    RailItemSpec {
-        id: GIT_RAIL_ITEM_ID,
-        label: "Git",
-        group: RailItemGroup::Inspectors,
-        default_visible: false,
-    },
-    RailItemSpec {
-        id: "search",
-        label: "Search",
-        group: RailItemGroup::Inspectors,
-        default_visible: false,
-    },
-];
-
-pub fn default_hidden_rail_items() -> Vec<String> {
-    RAIL_ITEM_SPECS
-        .iter()
-        .filter(|spec| !spec.default_visible)
-        .map(|spec| spec.id.to_string())
-        .collect()
-}
-
-fn deserialize_hidden_rail_items<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Vec<String>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let mut hidden_items = Vec::<String>::deserialize(deserializer)?;
-    // Keep Git pinned if any of its old entries was pinned. The new ID keeps
-    // that migration unambiguous even when both Worktrees and Diff were visible.
-    let all_legacy_git_items_hidden = LEGACY_GIT_RAIL_ITEM_IDS
-        .iter()
-        .all(|legacy| hidden_items.iter().any(|id| id.trim() == *legacy));
-    hidden_items.retain(|id| !LEGACY_GIT_RAIL_ITEM_IDS.contains(&id.trim()));
-    if all_legacy_git_items_hidden && !hidden_items.iter().any(|id| id.trim() == GIT_RAIL_ITEM_ID) {
-        hidden_items.push(GIT_RAIL_ITEM_ID.to_string());
-    }
-    Ok(hidden_items)
-}
-
 fn default_pane_padding_y() -> f32 {
     12.0
 }
@@ -190,6 +44,95 @@ fn default_scroll_speed_percent() -> u16 {
 
 fn default_fold_output_lines() -> usize {
     100_000
+}
+
+fn default_editor_font_size() -> f32 {
+    13.0
+}
+
+fn default_editor_tab_size() -> u8 {
+    4
+}
+
+fn default_diff_context_lines() -> u8 {
+    3
+}
+
+/// Window surface material preset controlling native macOS vibrancy vs translucent/solid backing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowMaterial {
+    LiquidGlass,
+    #[default]
+    Clear,
+    Solid,
+}
+
+impl WindowMaterial {
+    pub const ALL: &[Self] = &[Self::LiquidGlass, Self::Clear, Self::Solid];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LiquidGlass => "Liquid Glass",
+            Self::Clear => "Clear",
+            Self::Solid => "Solid",
+        }
+    }
+}
+
+/// Real-time display color adjustments applied across chrome, surfaces, and ANSI palettes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorAdjustments {
+    /// Relative lightness shift (`-0.30..=0.30`, default `0.0`).
+    pub brightness: f32,
+    /// Relative contrast shift (`-0.30..=0.40`, default `0.0`).
+    pub contrast: f32,
+    /// Tone curve gamma (`0.70..=1.40`, default `1.0`).
+    pub gamma: f32,
+    /// Saturation shift (`-0.50..=0.50`, default `0.0`).
+    pub saturation: f32,
+    /// Smart saturation boost for muted colors (`-0.50..=0.50`, default `0.0`).
+    pub vibrance: f32,
+    /// Color temperature shift (`-0.30..=0.30`, default `0.0`).
+    pub warmth: f32,
+}
+
+impl Default for ColorAdjustments {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 0.0,
+            gamma: 1.0,
+            saturation: 0.0,
+            vibrance: 0.0,
+            warmth: 0.0,
+        }
+    }
+}
+
+impl ColorAdjustments {
+    pub fn is_default(&self) -> bool {
+        self.brightness.abs() <= 0.001
+            && self.contrast.abs() <= 0.001
+            && (self.gamma - 1.0).abs() <= 0.005
+            && self.saturation.abs() <= 0.001
+            && self.vibrance.abs() <= 0.001
+            && self.warmth.abs() <= 0.001
+    }
+
+    pub fn clamp(&mut self) {
+        let fix = |v: f32, min: f32, max: f32, fallback: f32| {
+            let safe = if v.is_finite() { v } else { fallback };
+            (safe.clamp(min, max) * 100.0).round() / 100.0
+        };
+        self.brightness = fix(self.brightness, -0.30, 0.30, 0.0);
+        self.contrast = fix(self.contrast, -0.30, 0.40, 0.0);
+        self.gamma = fix(self.gamma, 0.70, 1.40, 1.0);
+        self.saturation = fix(self.saturation, -0.50, 0.50, 0.0);
+        self.vibrance = fix(self.vibrance, -0.50, 0.50, 0.0);
+        self.warmth = fix(self.warmth, -0.30, 0.30, 0.0);
+    }
 }
 
 fn default_prompt_left_segments() -> Vec<PromptSegment> {
@@ -964,6 +907,7 @@ pub enum AgentProtocolMode {
     #[default]
     Auto,
     Acp,
+    #[serde(alias = "cli")]
     JsonStream,
 }
 
@@ -973,8 +917,16 @@ impl AgentProtocolMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
-            Self::Acp => "ACP (JSON-RPC)",
-            Self::JsonStream => "JSON Stream",
+            Self::Acp => "ACP",
+            Self::JsonStream => "CLI",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "Best native protocol per agent (OMP/Pi RPC, native ACP, or CLI JSON)",
+            Self::Acp => "Agent Client Protocol (JSON-RPC 2.0 stdio with live approvals)",
+            Self::JsonStream => "Headless CLI JSON streaming mode",
         }
     }
 }
@@ -1030,7 +982,7 @@ pub struct AgentHarnessSettings {
 impl Default for AgentHarnessSettings {
     fn default() -> Self {
         Self {
-            default_backend: AgentBackend::Emu,
+            default_backend: AgentBackend::Omp,
             default_mode: AgentMode::default(),
             default_effort: AgentEffort::default(),
             default_model: String::new(),
@@ -1092,6 +1044,10 @@ pub struct AppSettings {
     pub appearance_mode: AppearanceMode,
     pub m3_contrast: ContrastLevel,
     pub floating_cards: bool,
+    #[serde(default)]
+    pub window_material: WindowMaterial,
+    #[serde(default)]
+    pub color_adjustments: ColorAdjustments,
 
     // Terminal ANSI Theme, Accent & Frosted Glass
     pub theme_id: String,
@@ -1160,21 +1116,52 @@ pub struct AppSettings {
     #[serde(default)]
     pub prompt: TerminalPromptSettings,
 
-    // Behavior, Notifications & Shell
-    #[serde(default = "default_true")]
-    pub automation_notify_on_launch: bool,
+    // Files, Code Editor & Project Search
     #[serde(default)]
-    pub inbox_start_unread: bool,
-    pub kanban_views: HashMap<crate::SpaceId, crate::kanban::KanbanViewDefaults>,
-    pub notes_wide: bool,
-    pub whiteboard_tool_lock: bool,
-    pub design_manual_preview: bool,
+    pub files_show_hidden_default: bool,
+    #[serde(default = "default_editor_font_size")]
+    pub editor_font_size: f32,
+    #[serde(default = "default_editor_tab_size")]
+    pub editor_tab_size: u8,
+    #[serde(default = "default_true")]
+    pub editor_insert_spaces: bool,
+    #[serde(default)]
+    pub editor_word_wrap: bool,
+    #[serde(default = "default_true")]
+    pub editor_line_numbers: bool,
+    #[serde(default)]
+    pub editor_trim_trailing_whitespace: bool,
+    #[serde(default = "default_true")]
+    pub editor_insert_final_newline: bool,
+    #[serde(default = "default_true")]
+    pub editor_auto_hide_tree: bool,
+    #[serde(default)]
+    pub search_case_sensitive_default: bool,
+    #[serde(default = "default_true")]
+    pub search_respect_gitignore: bool,
+
+    // Git & Diff
+    #[serde(default = "default_true")]
+    pub git_auto_refresh: bool,
+    #[serde(default = "default_true")]
+    pub git_confirm_destructive: bool,
+    #[serde(default)]
+    pub diff_default_split: bool,
+    #[serde(default = "default_true")]
+    pub diff_word_level: bool,
+    #[serde(default)]
+    pub diff_ignore_whitespace: bool,
+    #[serde(default = "default_diff_context_lines")]
+    pub diff_context_lines: u8,
+
+    // Sessions & Persistence
+    #[serde(default = "default_true")]
+    pub restore_session_on_launch: bool,
+
+    // Behavior, Notifications & Shell
     pub scm_collapse_untracked: bool,
     pub confirm_multiline_paste: bool,
-    /// None follows pinned bookmarks; an explicit choice survives reloads.
-    pub browser_bookmarks_bar: Option<bool>,
     pub scm_untracked_by_root: HashMap<PathBuf, bool>,
-    pub whiteboard_lock_by_path: HashMap<PathBuf, bool>,
     pub diff_file_rail: Option<bool>,
     pub search_exclusions: HashMap<PathBuf, String>,
     pub show_hidden_roots: HashSet<PathBuf>,
@@ -1183,16 +1170,6 @@ pub struct AppSettings {
     pub inherit_cwd: bool,
     pub idle_timeout_ms: u64,
     pub default_shell: Option<String>,
-
-    // Enabled/disabled pane extensions (empty = all enabled)
-    pub disabled_extensions: Vec<String>,
-
-    // Hidden items in the Slack-style vertical icon rail (by stable RailItemSpec::id)
-    #[serde(
-        default = "default_hidden_rail_items",
-        deserialize_with = "deserialize_hidden_rail_items"
-    )]
-    pub hidden_rail_items: Vec<String>,
 
     // Coding Agent Harness (OMP & Claude ACP)
     #[serde(default)]
@@ -1211,6 +1188,8 @@ impl Default for AppSettings {
             appearance_mode: AppearanceMode::Dark,
             m3_contrast: ContrastLevel::Standard,
             floating_cards: true,
+            window_material: WindowMaterial::Clear,
+            color_adjustments: ColorAdjustments::default(),
             theme_id: "tokyo-night-glass".to_string(),
             accent_preset: AccentPreset::ThemeDefault,
             window_opacity: 0.78,
@@ -1249,17 +1228,27 @@ impl Default for AppSettings {
             terminal_ide_composer_enabled: true,
             autocorrect_in_chat: true,
             prompt: TerminalPromptSettings::default(),
-            automation_notify_on_launch: true,
-            inbox_start_unread: false,
-            kanban_views: HashMap::new(),
-            notes_wide: false,
-            whiteboard_tool_lock: false,
-            design_manual_preview: false,
+            files_show_hidden_default: false,
+            editor_font_size: default_editor_font_size(),
+            editor_tab_size: default_editor_tab_size(),
+            editor_insert_spaces: true,
+            editor_word_wrap: false,
+            editor_line_numbers: true,
+            editor_trim_trailing_whitespace: false,
+            editor_insert_final_newline: true,
+            editor_auto_hide_tree: true,
+            search_case_sensitive_default: false,
+            search_respect_gitignore: true,
+            git_auto_refresh: true,
+            git_confirm_destructive: true,
+            diff_default_split: false,
+            diff_word_level: true,
+            diff_ignore_whitespace: false,
+            diff_context_lines: default_diff_context_lines(),
+            restore_session_on_launch: true,
             scm_collapse_untracked: false,
             confirm_multiline_paste: true,
-            browser_bookmarks_bar: None,
             scm_untracked_by_root: HashMap::new(),
-            whiteboard_lock_by_path: HashMap::new(),
             diff_file_rail: None,
             search_exclusions: HashMap::new(),
             show_hidden_roots: HashSet::new(),
@@ -1268,8 +1257,6 @@ impl Default for AppSettings {
             inherit_cwd: true,
             idle_timeout_ms: 1500,
             default_shell: None,
-            disabled_extensions: Vec::new(),
-            hidden_rail_items: default_hidden_rail_items(),
             agent_config: AgentHarnessSettings::default(),
             agent_surface: AgentSurfaceConfig::default(),
         }
@@ -1277,42 +1264,6 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
-    pub fn is_extension_enabled(&self, id: &str) -> bool {
-        !self.disabled_extensions.iter().any(|d| d == id)
-    }
-
-    pub fn toggle_extension(&mut self, id: &str) {
-        if let Some(pos) = self.disabled_extensions.iter().position(|d| d == id) {
-            self.disabled_extensions.remove(pos);
-        } else {
-            self.disabled_extensions.push(id.to_string());
-        }
-    }
-
-    pub fn is_rail_item_visible(&self, id: &str) -> bool {
-        !self.hidden_rail_items.iter().any(|hidden| hidden == id)
-    }
-
-    pub fn set_rail_item_visible(&mut self, id: &str, visible: bool) {
-        let trimmed = id.trim();
-        if trimmed.is_empty() {
-            return;
-        }
-        if visible {
-            self.hidden_rail_items.retain(|hidden| hidden != trimmed);
-        } else if !self
-            .hidden_rail_items
-            .iter()
-            .any(|hidden| hidden == trimmed)
-        {
-            self.hidden_rail_items.push(trimmed.to_string());
-        }
-    }
-
-    pub fn reset_rail_items(&mut self) {
-        self.hidden_rail_items = default_hidden_rail_items();
-    }
-
     pub fn app_zoom_percent(&self) -> u16 {
         let zoom = if self.app_zoom.is_finite() {
             self.app_zoom.clamp(MIN_APP_ZOOM, MAX_APP_ZOOM)
@@ -1391,16 +1342,16 @@ impl AppSettings {
                 self.default_shell = Some(trimmed.to_string());
             }
         }
-        let mut seen_rail = HashSet::new();
-        self.hidden_rail_items = self
-            .hidden_rail_items
-            .iter()
-            .map(|id| id.trim().to_string())
-            .filter(|id| !id.is_empty() && seen_rail.insert(id.clone()))
-            .collect();
         self.agent_config.sanitize();
         self.agent_surface.sanitize();
         self.prompt.sanitize();
+        self.color_adjustments.clamp();
+        if !self.editor_font_size.is_finite() {
+            self.editor_font_size = default_editor_font_size();
+        }
+        self.editor_font_size = (self.editor_font_size.clamp(10.0, 24.0) * 2.0).round() / 2.0;
+        self.editor_tab_size = self.editor_tab_size.clamp(2, 8);
+        self.diff_context_lines = self.diff_context_lines.clamp(1, 15);
     }
 }
 
@@ -1461,51 +1412,31 @@ mod tests {
 
     #[test]
     fn app_defaults_preserve_legacy_behavior_and_isolate_projects() {
-        let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+        let mut settings: AppSettings = serde_json::from_str(
+            r#"{
+                "hidden_rail_items": ["agent", "files"],
+                "disabled_extensions": ["builtin.browser"],
+                "kanban_views": {},
+                "browser_bookmarks_bar": false,
+                "notes_wide": true,
+                "whiteboard_tool_lock": true,
+                "whiteboard_lock_by_path": {"/one/board": true},
+                "design_manual_preview": true,
+                "inbox_start_unread": true,
+                "automation_notify_on_launch": false
+            }"#,
+        )
+        .expect("legacy settings with removed keys still deserialize");
         assert!(settings.confirm_multiline_paste);
-        assert_eq!(settings.browser_bookmarks_bar, None);
-        assert!(!settings.notes_wide && !settings.design_manual_preview);
-        let id = crate::SpaceId(uuid::Uuid::new_v4());
-        settings.kanban_views.insert(id, crate::kanban::KanbanViewDefaults {
-            compact: true,
-            ..Default::default()
-        });
-        settings.browser_bookmarks_bar = Some(false);
         settings.scm_untracked_by_root.insert(PathBuf::from("/one"), true);
-        settings.whiteboard_lock_by_path.insert(PathBuf::from("/one/board"), false);
         settings.diff_file_rail = Some(false);
         settings.show_hidden_roots.insert(PathBuf::from("/one"));
         let saved = serde_json::to_string(&settings).unwrap();
         let restored: AppSettings = serde_json::from_str(&saved).unwrap();
         assert_eq!(restored.diff_file_rail, Some(false));
         assert_eq!(restored.scm_untracked_by_root, settings.scm_untracked_by_root);
-        assert_eq!(restored.whiteboard_lock_by_path, settings.whiteboard_lock_by_path);
-        assert_eq!(restored.browser_bookmarks_bar, Some(false));
-        assert!(restored.kanban_views[&id].compact);
         assert!(restored.show_hidden_roots.contains(Path::new("/one")));
         assert!(!restored.show_hidden_roots.contains(Path::new("/two")));
-    }
-
-    #[test]
-    fn inbox_start_unread_defaults_off_and_preserves_opt_in() {
-        assert!(!AppSettings::default().inbox_start_unread);
-        let mut legacy: AppSettings = serde_json::from_str("{}").unwrap();
-        assert!(!legacy.inbox_start_unread);
-        legacy.inbox_start_unread = true;
-        let saved = serde_json::to_value(legacy).unwrap();
-        let restored: AppSettings = serde_json::from_value(saved).unwrap();
-        assert!(restored.inbox_start_unread);
-    }
-
-    #[test]
-    fn automation_launch_notifications_default_on_and_preserve_opt_out() {
-        assert!(AppSettings::default().automation_notify_on_launch);
-        let mut legacy: AppSettings = serde_json::from_str("{}").unwrap();
-        assert!(legacy.automation_notify_on_launch);
-        legacy.automation_notify_on_launch = false;
-        let saved = serde_json::to_value(legacy).unwrap();
-        let restored: AppSettings = serde_json::from_value(saved).unwrap();
-        assert!(!restored.automation_notify_on_launch);
     }
 
     #[test]
@@ -1594,111 +1525,7 @@ mod tests {
         }"#;
         let legacy: AgentHarnessSettings =
             serde_json::from_str(legacy_json).expect("legacy agent_config deserializes");
-        assert_eq!(legacy.default_backend, AgentBackend::Emu);
-    }
-
-    #[test]
-    fn rail_item_defaults_toggle_dedup_and_reset() {
-        let mut settings = AppSettings::default();
-        // Pure Destination Rail: no "terminal" spec; only Primary Views are visible by default.
-        assert!(!RAIL_ITEM_SPECS.iter().any(|spec| spec.id == "terminal"));
-        assert!(settings.is_rail_item_visible("inbox"));
-        assert!(settings.is_rail_item_visible("notes"));
-        assert!(settings.is_rail_item_visible("automations"));
-        assert!(settings.is_rail_item_visible("kanban"));
-        assert!(settings.is_rail_item_visible("design"));
-        assert!(settings.is_rail_item_visible("whiteboard"));
-        assert!(settings.is_rail_item_visible("api-client"));
-        assert!(settings.is_rail_item_visible("db-client"));
-        assert!(!settings.is_rail_item_visible("agent"));
-        assert!(!settings.is_rail_item_visible("browser"));
-        assert!(!settings.is_rail_item_visible("editor"));
-        assert!(!settings.is_rail_item_visible("files"));
-        assert!(!settings.is_rail_item_visible(GIT_RAIL_ITEM_ID));
-        assert!(!settings.is_rail_item_visible("search"));
-
-        // Toggle show on an inspector and hide on a primary view (idempotent / no duplicates)
-        settings.set_rail_item_visible("files", true);
-        assert!(settings.is_rail_item_visible("files"));
-        settings.set_rail_item_visible("inbox", false);
-        settings.set_rail_item_visible("inbox", false);
-        assert!(!settings.is_rail_item_visible("inbox"));
-        assert_eq!(
-            settings
-                .hidden_rail_items
-                .iter()
-                .filter(|id| id.as_str() == "inbox")
-                .count(),
-            1
-        );
-
-        // Clamp sanitizes whitespace, empties, and duplicate entries
-        settings.hidden_rail_items.push(format!("  {GIT_RAIL_ITEM_ID}  "));
-        settings.hidden_rail_items.push("   ".to_string());
-        settings.hidden_rail_items.push("inbox".to_string());
-        settings.clamp();
-        assert_eq!(
-            settings
-                .hidden_rail_items
-                .iter()
-                .filter(|id| id.as_str() == GIT_RAIL_ITEM_ID)
-                .count(),
-            1
-        );
-        assert_eq!(
-            settings
-                .hidden_rail_items
-                .iter()
-                .filter(|id| id.as_str() == "inbox")
-                .count(),
-            1
-        );
-        assert!(!settings.hidden_rail_items.iter().any(|id| id.is_empty()));
-
-        // Reset restores defaults
-        settings.reset_rail_items();
-        assert_eq!(settings.hidden_rail_items, default_hidden_rail_items());
-        assert!(settings.is_rail_item_visible("inbox"));
-        assert!(!settings.is_rail_item_visible("agent"));
-        assert!(!settings.is_rail_item_visible("files"));
-    }
-
-    #[test]
-    fn app_settings_backwards_compatible_with_missing_hidden_rail_items() {
-        let legacy_json =
-            r#"{"m3_theme":"baseline","theme_id":"tokyo-night-glass","font_size":13.5}"#;
-        let mut parsed: AppSettings =
-            serde_json::from_str(legacy_json).expect("legacy app settings");
-        parsed.clamp();
-        assert_eq!(parsed.hidden_rail_items, default_hidden_rail_items());
-        assert!(parsed.is_rail_item_visible("inbox"));
-        assert!(!parsed.is_rail_item_visible("agent"));
-        assert!(!parsed.is_rail_item_visible("files"));
-        assert!(!parsed.is_rail_item_visible(GIT_RAIL_ITEM_ID));
-    }
-
-    #[test]
-    fn git_rail_visibility_preserves_legacy_pins_across_saves() {
-        for (legacy_hidden, git_visible) in [
-            (&["scm", "worktrees", "diff"][..], false),
-            (&["worktrees", "diff"][..], true),
-            (&["scm", "diff"][..], true),
-            (&["scm", "worktrees"][..], true),
-            (&["scm"][..], true),
-        ] {
-            let hidden: Vec<_> = legacy_hidden.iter().copied().chain(["example.pane"]).collect();
-            let old_settings = serde_json::json!({ "hidden_rail_items": hidden });
-            let mut settings: AppSettings =
-                serde_json::from_value(old_settings).expect("legacy rail visibility");
-            assert_eq!(settings.is_rail_item_visible(GIT_RAIL_ITEM_ID), git_visible);
-            assert!(!settings.is_rail_item_visible("example.pane"));
-
-            settings.set_rail_item_visible(GIT_RAIL_ITEM_ID, !git_visible);
-            let saved = serde_json::to_value(&settings).expect("serialize rail visibility");
-            let restored: AppSettings = serde_json::from_value(saved).expect("restore settings");
-            assert_eq!(restored.is_rail_item_visible(GIT_RAIL_ITEM_ID), !git_visible);
-            assert!(!restored.is_rail_item_visible("example.pane"));
-        }
+        assert_eq!(legacy.default_backend, AgentBackend::ClaudeCode);
     }
 
     #[test]

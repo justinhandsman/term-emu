@@ -17,33 +17,26 @@ const MAX_TMUX_SESSION_NAME_LEN: usize = 128;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutPaneTemplate {
-    Terminal,
     Agent,
-    ApiClient,
-    DbClient,
     DiffView,
     FileExplorer,
     CodeEditor,
-    Browser,
-    Kanban,
-    Whiteboard,
-    MarkdownEditor,
+    SourceControl,
+    ProjectSearch,
+    #[serde(other)]
+    Terminal,
 }
 
 impl LayoutPaneTemplate {
     pub fn label(self) -> &'static str {
         match self {
             Self::Terminal => "Terminal",
-            Self::Agent => "Agent",
-            Self::ApiClient => "API Client",
-            Self::DbClient => "DB Client",
+            Self::Agent => "Emu",
             Self::DiffView => "Git Diff",
             Self::FileExplorer => "File Explorer",
             Self::CodeEditor => "Code Editor",
-            Self::Browser => "Browser",
-            Self::Kanban => "Kanban",
-            Self::Whiteboard => "Whiteboard",
-            Self::MarkdownEditor => "Markdown",
+            Self::SourceControl => "Git",
+            Self::ProjectSearch => "Search",
         }
     }
 
@@ -51,23 +44,13 @@ impl LayoutPaneTemplate {
         match desc {
             PaneDescriptor::Terminal { .. } => Self::Terminal,
             PaneDescriptor::Agent { .. } => Self::Agent,
-            PaneDescriptor::ApiClient { .. } => Self::ApiClient,
-            PaneDescriptor::DbClient { .. } => Self::DbClient,
-            PaneDescriptor::DiffView { .. }
-            | PaneDescriptor::SourceControl { .. }
-            | PaneDescriptor::Worktrees { .. } => Self::DiffView,
-            PaneDescriptor::FileExplorer { .. } => Self::FileExplorer,
-            PaneDescriptor::CodeEditor { .. } | PaneDescriptor::ProjectSearch { .. } => {
-                Self::CodeEditor
+            PaneDescriptor::DiffView { .. } => Self::DiffView,
+            PaneDescriptor::SourceControl { .. } | PaneDescriptor::Worktrees { .. } => {
+                Self::SourceControl
             }
-            PaneDescriptor::Browser { .. } => Self::Browser,
-            PaneDescriptor::Kanban { .. } => Self::Kanban,
-            PaneDescriptor::Whiteboard { .. } => Self::Whiteboard,
-            PaneDescriptor::MarkdownEditor { .. } => Self::MarkdownEditor,
-            PaneDescriptor::DesignStudio { .. }
-            | PaneDescriptor::Inbox { .. }
-            | PaneDescriptor::Automations { .. }
-            | PaneDescriptor::SurfaceExtension { .. } => Self::Terminal,
+            PaneDescriptor::FileExplorer { .. } => Self::FileExplorer,
+            PaneDescriptor::CodeEditor { .. } => Self::CodeEditor,
+            PaneDescriptor::ProjectSearch { .. } => Self::ProjectSearch,
         }
     }
 
@@ -75,15 +58,11 @@ impl LayoutPaneTemplate {
         match self {
             Self::Terminal => PaneDescriptor::terminal(root_dir),
             Self::Agent => PaneDescriptor::agent(root_dir, AgentBackend::default()),
-            Self::ApiClient => PaneDescriptor::api_client(root_dir),
-            Self::DbClient => PaneDescriptor::db_client(root_dir, None),
             Self::DiffView => PaneDescriptor::diff_view(root_dir),
             Self::FileExplorer => PaneDescriptor::file_explorer(root_dir),
             Self::CodeEditor => PaneDescriptor::code_editor(root_dir, None, None),
-            Self::Browser => PaneDescriptor::browser(root_dir, None),
-            Self::Kanban => PaneDescriptor::kanban(root_dir),
-            Self::Whiteboard => PaneDescriptor::whiteboard(root_dir, None),
-            Self::MarkdownEditor => PaneDescriptor::markdown_editor(root_dir),
+            Self::SourceControl => PaneDescriptor::source_control(root_dir),
+            Self::ProjectSearch => PaneDescriptor::project_search(root_dir),
         }
     }
 }
@@ -169,30 +148,30 @@ pub struct SavedWorkspaceLayout {
     pub root: LayoutNodeTemplate,
 }
 
-/// Returns the built-in Termy-inspired reusable split layouts.
+/// Returns the built-in reusable split layouts.
 pub fn builtin_workspace_layouts() -> Vec<SavedWorkspaceLayout> {
     vec![
         SavedWorkspaceLayout {
-            id: "builtin-full-stack-dev".to_string(),
-            name: "Full-Stack Dev".to_string(),
-            description: "Terminal alongside stacked API Client and DB Client".to_string(),
+            id: "builtin-emu-code".to_string(),
+            name: "Emu + Code".to_string(),
+            description: "Emu alongside stacked Code Editor and Terminal".to_string(),
             builtin: true,
             root: LayoutNodeTemplate::split(
                 true,
-                0.5,
-                LayoutNodeTemplate::leaf(LayoutPaneTemplate::Terminal),
+                0.45,
+                LayoutNodeTemplate::leaf(LayoutPaneTemplate::Agent),
                 LayoutNodeTemplate::split(
                     false,
-                    0.5,
-                    LayoutNodeTemplate::leaf(LayoutPaneTemplate::ApiClient),
-                    LayoutNodeTemplate::leaf(LayoutPaneTemplate::DbClient),
+                    0.6,
+                    LayoutNodeTemplate::leaf(LayoutPaneTemplate::CodeEditor),
+                    LayoutNodeTemplate::leaf(LayoutPaneTemplate::Terminal),
                 ),
             ),
         },
         SavedWorkspaceLayout {
             id: "builtin-agent-review".to_string(),
-            name: "Agent + Review".to_string(),
-            description: "Coding Agent paired with Git Diff and Terminal".to_string(),
+            name: "Emu + Review".to_string(),
+            description: "Emu paired with Git Diff and Terminal".to_string(),
             builtin: true,
             root: LayoutNodeTemplate::split(
                 true,
@@ -852,8 +831,8 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "Full-Stack Dev",
-                "Agent + Review",
+                "Emu + Code",
+                "Emu + Review",
                 "Code + Terminal",
                 "Tri-Pane Focus",
             ]
@@ -891,14 +870,14 @@ mod tests {
         assert_eq!(initial.len(), 4);
 
         let custom = SavedWorkspaceLayout {
-            id: "custom-api-lab".to_string(),
-            name: "API Lab".to_string(),
-            description: "2 panes: API Client · Terminal".to_string(),
+            id: "custom-git-lab".to_string(),
+            name: "Git Lab".to_string(),
+            description: "2 panes: Git · Terminal".to_string(),
             builtin: false,
             root: LayoutNodeTemplate::split(
                 true,
                 0.99, // intentionally out of bounds to verify sanitization
-                LayoutNodeTemplate::leaf(LayoutPaneTemplate::ApiClient),
+                LayoutNodeTemplate::leaf(LayoutPaneTemplate::SourceControl),
                 LayoutNodeTemplate::leaf(LayoutPaneTemplate::Terminal),
             ),
         };
@@ -914,23 +893,50 @@ mod tests {
         let on_disk: Vec<SavedWorkspaceLayout> =
             serde_json::from_str(&raw).expect("parse layouts.json");
         assert_eq!(on_disk.len(), 1);
-        assert_eq!(on_disk[0].id, "custom-api-lab");
+        assert_eq!(on_disk[0].id, "custom-git-lab");
 
         // Loading merges built-ins + custom layout with sanitized split ratio
         let loaded = load_saved_layouts(dir.path());
         assert_eq!(loaded.len(), 5);
         let found = loaded
             .iter()
-            .find(|l| l.id == "custom-api-lab")
+            .find(|l| l.id == "custom-git-lab")
             .expect("custom layout present");
         assert!(!found.builtin);
-        assert_eq!(found.name, "API Lab");
+        assert_eq!(found.name, "Git Lab");
         match &found.root {
             LayoutNodeTemplate::Split { ratio, .. } => {
                 assert!((*ratio - MAX_SPLIT_RATIO).abs() < 1e-6);
             }
             LayoutNodeTemplate::Leaf(_) => panic!("expected split root"),
         }
+
+        // Legacy layout JSON referencing removed pane types falls back cleanly to Terminal
+        let legacy_json = r#"[{
+            "id": "custom-old",
+            "name": "Old Stack",
+            "description": "Legacy",
+            "root": {
+                "Split": {
+                    "horizontal": true,
+                    "ratio": 0.5,
+                    "first": { "Leaf": "browser" },
+                    "second": { "Leaf": "kanban" }
+                }
+            }
+        }]"#;
+        fs::write(layouts_storage_path(dir.path()), legacy_json).expect("write legacy layouts");
+        let migrated = load_saved_layouts(dir.path());
+        let old = migrated
+            .iter()
+            .find(|l| l.id == "custom-old")
+            .expect("legacy layout loaded");
+        let mut tpls = Vec::new();
+        old.root.collect_templates(&mut tpls);
+        assert_eq!(
+            tpls,
+            vec![LayoutPaneTemplate::Terminal, LayoutPaneTemplate::Terminal]
+        );
     }
 
     #[test]

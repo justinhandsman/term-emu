@@ -6,10 +6,9 @@
 //! - JSON documents -> collapsible flattened [`GlimJsonNode`] tree
 //! - PNG / GIF / JPEG / WebP / BMP / SVG -> pure-Rust [`GlimImageMeta`] dimension & format parser
 //! - PDF -> pure-Rust page-count/title scanner + optional `mdls` / `pdftotext` bounded preview
-//! - SQLite -> read-only [`GlimSqlitePreview`] via [`crate::db_client::introspect_db_schema`]
+//! - SQLite -> read-only [`GlimSqlitePreview`] via `sqlite3`
 
 use crate::data_grid::DataGridModel;
-use crate::db_client::{DbConnection, introspect_db_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
@@ -882,17 +881,63 @@ fn extract_pdf_text_preview(path: &Path) -> Option<String> {
 // ============================================================================
 
 fn inspect_sqlite_file(path: &Path, file_size: u64) -> (Option<GlimSqlitePreview>, Option<String>) {
-    let conn = DbConnection::sqlite("Glim SQLite Preview", path);
-    let snapshot = introspect_db_schema(&conn, None);
-    let tables = snapshot
-        .tables
-        .into_iter()
-        .map(|t| (t.name, t.row_count))
-        .collect();
-    (
-        Some(GlimSqlitePreview { file_size, tables }),
-        snapshot.error,
-    )
+    let Some(sqlite_bin) = resolve_tool_binary("sqlite3") else {
+        return (
+            Some(GlimSqlitePreview {
+                file_size,
+                tables: Vec::new(),
+            }),
+            Some("sqlite3 CLI not found on PATH".to_string()),
+        );
+    };
+    let Some(path_arg) = validate_safe_file_arg(path) else {
+        return (
+            Some(GlimSqlitePreview {
+                file_size,
+                tables: Vec::new(),
+            }),
+            Some("Invalid SQLite database path".to_string()),
+        );
+    };
+    let list_args = vec![
+        "-readonly".to_string(),
+        path_arg.clone(),
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;"
+            .to_string(),
+    ];
+    let Some(stdout) = run_bounded_subprocess(&sqlite_bin, &list_args, 64 * 1024) else {
+        return (
+            Some(GlimSqlitePreview {
+                file_size,
+                tables: Vec::new(),
+            }),
+            Some("Failed to inspect SQLite schema".to_string()),
+        );
+    };
+    let mut tables = Vec::new();
+    for raw_name in String::from_utf8_lossy(&stdout).lines() {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let escaped = name.replace('"', "\"\"");
+        let count_args = vec![
+            "-readonly".to_string(),
+            path_arg.clone(),
+            format!("SELECT COUNT(*) FROM \"{escaped}\";"),
+        ];
+        let row_count = run_bounded_subprocess(&sqlite_bin, &count_args, 1024).and_then(|out| {
+            String::from_utf8_lossy(&out)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        });
+        tables.push((name.to_string(), row_count));
+        if tables.len() >= 256 {
+            break;
+        }
+    }
+    (Some(GlimSqlitePreview { file_size, tables }), None)
 }
 
 // ============================================================================
@@ -1161,7 +1206,6 @@ fn empty_inspection_error(kind: GlimFileKind, file_size: u64, error: String) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db_client::{DbEngine, execute_db_query};
 
     #[test]
     fn classify_file_kind_covers_twenty_plus_extensions_and_special_names() {
@@ -1356,25 +1400,21 @@ mod tests {
 
     #[test]
     fn inspect_glim_file_previews_sqlite_tables() {
-        if !DbEngine::Sqlite.is_cli_available() {
+        let Some(sqlite_bin) = resolve_tool_binary("sqlite3") else {
             return;
-        }
+        };
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("demo.sqlite3");
 
-        let mut writer = DbConnection::sqlite("Temp Writer", &db_path);
-        writer.read_only = false;
-        let create_res = execute_db_query(
-            &writer,
-            "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT); \
-             INSERT INTO items (label) VALUES ('alpha'), ('beta'), ('gamma');",
-            None,
-        );
-        assert!(
-            create_res.error.is_none(),
-            "seed sqlite failed: {:?}",
-            create_res.error
-        );
+        let status = Command::new(&sqlite_bin)
+            .arg(&db_path)
+            .arg(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT); \
+                 INSERT INTO items (label) VALUES ('alpha'), ('beta'), ('gamma');",
+            )
+            .status()
+            .expect("run sqlite3");
+        assert!(status.success(), "seed sqlite failed: {status}");
 
         let insp = inspect_glim_file(&db_path);
         assert_eq!(insp.kind, GlimFileKind::Sqlite);

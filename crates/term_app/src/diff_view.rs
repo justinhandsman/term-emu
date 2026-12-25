@@ -1102,7 +1102,11 @@ impl DiffView {
             review: None,
             source_mode: DiffSourceMode::Local,
             scope: DiffScope::All,
-            view_mode: DiffViewMode::Unified,
+            view_mode: if cx.global::<AppThemeState>().settings.diff_default_split {
+                DiffViewMode::Split
+            } else {
+                DiffViewMode::Unified
+            },
             snapshot: None,
             file_cache: Arc::new(Vec::new()),
             selected_file_idx: 0,

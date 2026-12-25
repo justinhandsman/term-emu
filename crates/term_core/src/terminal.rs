@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
 const MAX_COMMAND_BLOCKS: usize = 200;
@@ -117,6 +117,7 @@ pub enum TerminalNotification {
     ClipboardStore(String),
     Exited(Option<i32>),
     OutputActivity,
+    CommandFinished,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,6 +240,8 @@ struct Osc133BlockTracker {
     next_block_id: u64,
     input_start: Option<GridAnchor>,
     blocks: Vec<TrackedCommandBlock>,
+    saw_osc133: bool,
+    finished_in_chunk: bool,
 }
 
 impl Osc133BlockTracker {
@@ -249,7 +252,13 @@ impl Osc133BlockTracker {
             next_block_id: 1,
             input_start: None,
             blocks: Vec::new(),
+            saw_osc133: false,
+            finished_in_chunk: false,
         }
+    }
+
+    fn has_running_block(&self) -> bool {
+        self.blocks.last().is_some_and(|b| b.is_running)
     }
 
     fn process_bytes(
@@ -258,6 +267,7 @@ impl Osc133BlockTracker {
         term: &mut Term<TermEventProxy>,
         bytes: &[u8],
     ) {
+        self.finished_in_chunk = false;
         let mut seg_start = 0usize;
         for (idx, &b) in bytes.iter().enumerate() {
             let mut completed_marker: Option<Osc133Marker> = None;
@@ -335,12 +345,14 @@ impl Osc133BlockTracker {
     }
 
     fn handle_marker(&mut self, term: &Term<TermEventProxy>, marker: Osc133Marker) {
+        self.saw_osc133 = true;
         let anchor = Self::current_anchor(term);
         match marker {
             Osc133Marker::PromptStart => {
                 // Finalize any still-running block if the shell skipped 133;D.
                 self.finalize_running_block(term, anchor, None);
                 self.input_start = None;
+                self.finished_in_chunk = true;
             }
             Osc133Marker::CommandStart => {
                 self.input_start = Some(anchor);
@@ -379,6 +391,7 @@ impl Osc133BlockTracker {
             }
             Osc133Marker::CommandFinished { exit_code } => {
                 self.finalize_running_block(term, anchor, exit_code);
+                self.finished_in_chunk = true;
             }
         }
     }
@@ -710,6 +723,98 @@ pub struct TerminalEngine {
     live_title: Arc<Mutex<Option<String>>>,
     live_cwd: Arc<Mutex<PathBuf>>,
     exited: Arc<AtomicBool>,
+    last_input_ms: Arc<AtomicU64>,
+}
+
+/// Counts visible non-whitespace characters in a raw PTY chunk after skipping ANSI CSI/OSC/DCS
+/// escape sequences and control characters.
+fn count_visible_non_ws_bytes(chunk: &[u8]) -> usize {
+    #[derive(Clone, Copy)]
+    enum State {
+        Ground,
+        Esc,
+        Csi,
+        Osc,
+        OscEsc,
+        Dcs,
+        DcsEsc,
+    }
+    let mut state = State::Ground;
+    let mut visible = 0usize;
+    for &b in chunk {
+        match state {
+            State::Ground => match b {
+                0x1b => state = State::Esc,
+                0x00..=0x20 | 0x7f => {}
+                _ => visible += 1,
+            },
+            State::Esc => match b {
+                b'[' => state = State::Csi,
+                b']' => state = State::Osc,
+                b'P' | b'_' | b'^' => state = State::Dcs,
+                _ => state = State::Ground,
+            },
+            State::Csi => {
+                if (0x40..=0x7e).contains(&b) {
+                    state = State::Ground;
+                }
+            }
+            State::Osc => match b {
+                0x07 => state = State::Ground,
+                0x1b => state = State::OscEsc,
+                _ => {}
+            },
+            State::OscEsc => {
+                state = if b == b'\\' { State::Ground } else { State::Osc };
+            }
+            State::Dcs => match b {
+                0x1b => state = State::DcsEsc,
+                _ => {}
+            },
+            State::DcsEsc => {
+                state = if b == b'\\' { State::Ground } else { State::Dcs };
+            }
+        }
+    }
+    visible
+}
+
+/// Decides whether a PTY output chunk indicates real background/command execution rather than
+/// echoed keystrokes, idle shell prompt updates, or interactive TUI status/cursor repaints.
+fn should_report_output_activity(
+    chunk: &[u8],
+    mode: TermMode,
+    saw_osc133: bool,
+    has_running_block: bool,
+    ms_since_input: u64,
+) -> bool {
+    // Ignore immediate echoes/redraws caused by user keyboard or mouse input.
+    if ms_since_input < 450 {
+        return false;
+    }
+    // If shell integration (OSC 133) is active and no command is currently running,
+    // any bytes arriving are idle prompt redraws (e.g., clock tick or completions).
+    if saw_osc133 && !has_running_block {
+        return false;
+    }
+    let visible = count_visible_non_ws_bytes(chunk);
+    if visible == 0 {
+        return false;
+    }
+    // Interactive TUIs (OMP, Claude Code, Vim, Htop, Tmux) frequently repaint cursors,
+    // status bars, and focus/mouse chrome while sitting idle at a prompt.
+    let interactive_tui = mode.intersects(
+        TermMode::ALT_SCREEN
+            | TermMode::MOUSE_MODE
+            | TermMode::FOCUS_IN_OUT
+            | TermMode::KITTY_KEYBOARD_PROTOCOL,
+    );
+    if interactive_tui {
+        // Only treat an interactive TUI as actively "running" on substantial streaming bursts
+        // that aren't immediately following user input.
+        return ms_since_input >= 650 && visible >= 128;
+    }
+    true
 }
 
 impl TerminalEngine {
@@ -756,6 +861,7 @@ impl TerminalEngine {
             live_title,
             live_cwd,
             exited: Arc::new(AtomicBool::new(false)),
+            last_input_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -834,6 +940,7 @@ impl TerminalEngine {
         let processor = Arc::new(Mutex::new(Processor::new()));
         let osc_scanner = Arc::new(Mutex::new(OscScanner::new()));
         let block_tracker = Arc::new(Mutex::new(Osc133BlockTracker::new()));
+        let last_input_ms = Arc::new(AtomicU64::new(0));
         let child_arc: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>> =
             Arc::new(Mutex::new(Some(child)));
 
@@ -849,6 +956,7 @@ impl TerminalEngine {
             let wakeup_pending = Arc::clone(&wakeup_pending);
             let child_arc = Arc::clone(&child_arc);
             let exited = Arc::clone(&exited);
+            let last_input_ms = Arc::clone(&last_input_ms);
 
             thread::Builder::new()
                 .name("term-pty-reader".to_string())
@@ -860,15 +968,38 @@ impl TerminalEngine {
                             Ok(n) => {
                                 let chunk = &buf[..n];
                                 let osc_events = osc_scanner.lock().advance(chunk);
-                                {
+                                let (term_mode, saw_osc133, has_running_block, finished_in_chunk) = {
                                     let mut proc = processor.lock();
                                     let mut term_guard = term.lock();
                                     let mut tracker = block_tracker.lock();
                                     tracker.process_bytes(&mut proc, &mut term_guard, chunk);
-                                }
+                                    (
+                                        *term_guard.mode(),
+                                        tracker.saw_osc133,
+                                        tracker.has_running_block(),
+                                        tracker.finished_in_chunk,
+                                    )
+                                };
+                                let now_ms = now_unix_ms();
+                                let last_in = last_input_ms.load(Ordering::Relaxed);
+                                let ms_since_input = if last_in == 0 {
+                                    u64::MAX
+                                } else {
+                                    now_ms.saturating_sub(last_in)
+                                };
                                 {
                                     let mut ev = events.lock();
-                                    ev.push(TerminalNotification::OutputActivity);
+                                    if finished_in_chunk && !has_running_block {
+                                        ev.push(TerminalNotification::CommandFinished);
+                                    } else if should_report_output_activity(
+                                        chunk,
+                                        term_mode,
+                                        saw_osc133,
+                                        has_running_block,
+                                        ms_since_input,
+                                    ) {
+                                        ev.push(TerminalNotification::OutputActivity);
+                                    }
                                     for oe in osc_events {
                                         match oe {
                                             OscEvent::CwdChanged(path) => {
@@ -932,6 +1063,7 @@ impl TerminalEngine {
             live_title,
             live_cwd,
             exited,
+            last_input_ms,
         })
     }
 
@@ -964,6 +1096,7 @@ impl TerminalEngine {
         if bytes.is_empty() {
             return;
         }
+        self.last_input_ms.store(now_unix_ms(), Ordering::Relaxed);
         if let Some(writer) = self.pty_writer.lock().as_mut() {
             let _ = writer.write_all(bytes);
             let _ = writer.flush();

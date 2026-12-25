@@ -1,26 +1,13 @@
-#[cfg(target_os = "macos")]
-mod abkit;
 mod actions;
 mod agent_view;
-mod api_client_view;
 mod assets;
-mod automations_view;
-mod browser_view;
 mod checkout_view;
 mod code_editor_view;
 mod components;
-mod db_client_view;
-mod design_capture;
-mod design_view;
 mod diff_view;
 mod file_explorer_view;
-mod inbox_view;
-mod kanban_view;
-mod macos_webview;
-mod markdown_editor_view;
 mod scm_view;
 mod search_view;
-mod surface_view;
 mod terminal_element;
 mod terminal_session;
 mod terminal_view;
@@ -30,23 +17,13 @@ mod update_install;
 #[cfg(target_os = "macos")]
 mod updater;
 mod views;
-mod whiteboard_view;
 mod workspace_view;
 mod worktree_view;
 
 use actions::Quit;
 use gpui::{
-    App, AppContext, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, actions,
-    point, px, size,
+    App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
 };
-
-actions!(
-    term_emu,
-    [
-        /// Toggle the Excalidraw-style Whiteboard surface.
-        ToggleWhiteboard,
-    ]
-);
 use std::path::PathBuf;
 use std::sync::Arc;
 use term_core::{AppSettings, TermEmuAppBridge, WorkspaceModel, default_session_path, load_session};
@@ -120,19 +97,7 @@ fn main() {
         init_bezel(&settings, cx);
         cx.set_global(AppThemeState::new(settings));
         actions::register_keybindings(cx);
-        cx.bind_keys([KeyBinding::new(
-            "cmd-shift-x",
-            ToggleWhiteboard,
-            Some("Workspace"),
-        )]);
         actions::register_menus(cx);
-        macos_webview::install_webview_key_monitor();
-        cx.intercept_keystrokes(|event, window, cx| {
-            if macos_webview::handle_webview_keystroke(window, &event.keystroke) {
-                cx.stop_propagation();
-            }
-        })
-        .detach();
         cx.on_action::<Quit>(|_, cx| cx.quit());
 
         open_workspace_window(workspace_model, cx);
@@ -155,7 +120,6 @@ fn init_bezel(settings: &AppSettings, cx: &mut App) {
         }
     }
     theme::sync_bezel_theme(settings, cx);
-    bezel_editor::init(cx);
     bezel_syntax::grammars::install();
     bezel_markdown::AppExt::set_highlighter(
         cx,

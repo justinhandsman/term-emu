@@ -87,7 +87,6 @@ pub enum CodeEditorEvent {
     SetHiddenFiles(PathBuf, bool),
     Focused(PaneId),
     AskAgentAboutFile { cwd: PathBuf, prompt: String },
-    OpenInDbClient(PathBuf),
     OpenTerminalInDir(PathBuf),
 }
 
@@ -297,13 +296,14 @@ impl CodeEditorView {
         let bt = bezel_theme(cx);
         let mono_font = ui_font_mono(&bt);
 
+        let app_settings = cx.global::<AppThemeState>().settings.clone();
         let editor = cx.new(|cx| {
             TextArea::new("Start typing...", cx)
-                .with_font_size(px(12.5))
+                .with_font_size(px(app_settings.editor_font_size))
                 .monospace(true)
                 .submit_mode(SubmitMode::CmdEnter)
                 .fill_height(true)
-                .show_line_numbers(true)
+                .show_line_numbers(app_settings.editor_line_numbers)
         });
         let find_input = cx.new(|cx| {
             TextInput::new("Find in file…", cx)
@@ -938,6 +938,13 @@ impl CodeEditorView {
         });
     }
 
+    pub fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.sidebar_open != open {
+            self.sidebar_open = open;
+            cx.notify();
+        }
+    }
+
     fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         self.sidebar_dragging = false;
@@ -1288,10 +1295,25 @@ impl CodeEditorView {
             );
             return;
         }
+        let app_settings = cx.global::<AppThemeState>().settings.clone();
+        let mut content_to_save = buf.content.clone();
+        if app_settings.editor_trim_trailing_whitespace {
+            content_to_save = content_to_save
+                .split('\n')
+                .map(|line| line.trim_end_matches([' ', '\t']))
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if app_settings.editor_insert_final_newline
+            && !content_to_save.is_empty()
+            && !content_to_save.ends_with('\n')
+        {
+            content_to_save.push('\n');
+        }
         let path = buf.path.clone();
-        let snapshot = buf.content.clone();
+        let snapshot = content_to_save.clone();
         let expected_mtime = buf.disk_mtime;
-        let disk_payload = encode_for_disk(&buf.content, buf.line_ending);
+        let disk_payload = encode_for_disk(&content_to_save, buf.line_ending);
         let file_name = file_name_str(&path).to_string();
 
         let task_path = path.clone();
@@ -3101,7 +3123,6 @@ impl CodeEditorView {
     ) -> AnyElement {
         let font_mono = ui_font_mono(bt);
         let file_name = file_name_str(&buf.path).to_string();
-        let db_path_open = buf.path.clone();
         let db_path_reveal = buf.path.clone();
         let fallback_preview = GlimSqlitePreview {
             file_size: buf.file_size,
@@ -3326,22 +3347,6 @@ impl CodeEditorView {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
-                                            .child(
-                                                bt.button(
-                                                    "Open in DB Client",
-                                                    ButtonStyle::Prominent,
-                                                    None,
-                                                )
-                                                .id(("glim-sqlite-open-db", pane_key))
-                                                .h(px(28.0))
-                                                .px(px(12.0))
-                                                .gap(px(6.0))
-                                                .on_click(cx.listener(move |_, _, _, cx| {
-                                                    cx.emit(CodeEditorEvent::OpenInDbClient(
-                                                        db_path_open.clone(),
-                                                    ));
-                                                })),
-                                            )
                                             .child(
                                                 bt.ghost(("glim-sqlite-reveal", pane_key))
                                                     .h(px(28.0))

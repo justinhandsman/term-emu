@@ -443,24 +443,6 @@ pub(crate) fn from_ordered_json_items(items: &[OrderedJsonItem]) -> Option<DataG
     Some(DataGridModel::new(columns, rows))
 }
 
-/// Parses a stream of one or more concatenated JSON arrays (as emitted by
-/// `sqlite3 -json` or `duckdb -json`) and returns the last non-empty tabular
-/// grid while preserving exact SQL column order.
-pub(crate) fn parse_last_json_array_preserving_order(raw: &str) -> Option<DataGridModel> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut last_grid = None;
-    let stream = serde_json::Deserializer::from_str(trimmed).into_iter::<Vec<OrderedJsonItem>>();
-    for items in stream.flatten() {
-        if let Some(grid) = from_ordered_json_items(&items) {
-            last_grid = Some(grid);
-        }
-    }
-    last_grid
-}
-
 pub(crate) fn json_value_to_cell(val: &Value) -> String {
     match val {
         Value::Null => String::new(),

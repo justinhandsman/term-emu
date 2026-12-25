@@ -3,38 +3,22 @@ use gpui::{App, KeyBinding, Menu, MenuItem, OsAction, actions};
 actions!(
     term_emu,
     [
-        /// Create a new terminal tab in the active Space.
+        /// Create a new terminal tab in the active Workspace.
         NewTab,
-        /// Open a native Coding Agent split pane in the active tab.
+        /// Open a native Emu coding agent pane in the active tab.
         NewAgentPane,
-        /// Open a live Git Diff review split pane in the active tab.
+        /// Open a live Git Diff review pane in the active tab.
         OpenDiffPane,
-        /// Open a File Explorer & code preview split pane in the active tab.
+        /// Open a File Explorer & code preview pane in the active tab.
         OpenFileExplorerPane,
         /// Focus the worktree list in the Git panel.
         OpenWorktreesPane,
-        /// Open a Task Kanban board split pane linked to Coding Agents.
-        OpenKanbanPane,
-        /// Open the Cydonia-style Design Studio artboard pane.
-        OpenDesignStudioPane,
-        /// Open the Arc-inspired HTTP & GraphQL API Client pane.
-        OpenApiClientPane,
-        /// Open the DBDelve-inspired Database Client pane.
-        OpenDbClientPane,
-        /// Open the block-based Markdown Docs & Notes pane.
-        OpenMarkdownPane,
-        /// Open the Meridian Browser pane with live Coding Agent control.
-        OpenBrowserPane,
         /// Toggle the Git panel.
         OpenScmPane,
         /// Open the native GPUI Code Editor pane.
         OpenCodeEditorPane,
         /// Open the Ripgrep Project Search pane.
         OpenProjectSearchPane,
-        /// Open the Unified Work Inbox pane (GitHub PRs, Linear, Jira).
-        OpenInboxPane,
-        /// Open the Automations & Cron Scheduler pane.
-        OpenAutomationsPane,
         /// Close the focused split pane (or tab if it is the last pane).
         ClosePane,
         /// Close the active tab and all of its panes.
@@ -135,23 +119,15 @@ actions!(
 pub fn register_keybindings(cx: &mut App) {
     cx.bind_keys([
         // Workspace & layout (guarded with !TextInput on destructive/nav chords so typing never leaks)
-        KeyBinding::new("cmd-t", NewTab, Some("Workspace && !TextInput && !Browser")),
+        KeyBinding::new("cmd-t", NewTab, Some("Workspace && !TextInput")),
         KeyBinding::new("cmd-shift-a", NewAgentPane, Some("Workspace")),
         KeyBinding::new("cmd-shift-g", OpenDiffPane, Some("Workspace")),
         KeyBinding::new("cmd-shift-e", OpenFileExplorerPane, Some("Workspace")),
         KeyBinding::new("cmd-shift-b", OpenWorktreesPane, Some("Workspace")),
-        KeyBinding::new("cmd-shift-t", OpenKanbanPane, Some("Workspace")),
-        KeyBinding::new("cmd-shift-u", OpenDesignStudioPane, Some("Workspace")),
-        KeyBinding::new("cmd-shift-h", OpenApiClientPane, Some("Workspace")),
-        KeyBinding::new("cmd-shift-l", OpenDbClientPane, Some("Workspace")),
-        KeyBinding::new("cmd-shift-m", OpenMarkdownPane, Some("Workspace")),
-        KeyBinding::new("cmd-shift-o", OpenBrowserPane, Some("Workspace")),
         KeyBinding::new("cmd-shift-s", OpenScmPane, Some("Workspace")),
         KeyBinding::new("cmd-shift-c", OpenCodeEditorPane, Some("Workspace")),
         KeyBinding::new("cmd-shift-f", OpenProjectSearchPane, Some("Workspace")),
-        KeyBinding::new("cmd-shift-i", OpenInboxPane, Some("Workspace")),
-        KeyBinding::new("cmd-shift-r", OpenAutomationsPane, Some("Workspace")),
-        KeyBinding::new("cmd-w", ClosePane, Some("Workspace && !TextInput && !Browser")),
+        KeyBinding::new("cmd-w", ClosePane, Some("Workspace && !TextInput")),
         KeyBinding::new("cmd-shift-w", CloseTab, Some("Workspace && !TextInput")),
         KeyBinding::new("cmd-d", SplitRight, Some("Workspace && !TextInput")),
         KeyBinding::new("cmd-shift-d", SplitDown, Some("Workspace && !TextInput")),
@@ -171,47 +147,47 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new(
             "cmd-1",
             SelectTab1,
-            Some("Workspace && !TextInput && !Browser && !Overlay"),
+            Some("Workspace && !TextInput && !Overlay"),
         ),
         KeyBinding::new(
             "cmd-2",
             SelectTab2,
-            Some("Workspace && !TextInput && !Browser && !Overlay"),
+            Some("Workspace && !TextInput && !Overlay"),
         ),
         KeyBinding::new(
             "cmd-3",
             SelectTab3,
-            Some("Workspace && !TextInput && !Browser && !Overlay"),
+            Some("Workspace && !TextInput && !Overlay"),
         ),
         KeyBinding::new(
             "cmd-4",
             SelectTab4,
-            Some("Workspace && !TextInput && !Browser && !Overlay"),
+            Some("Workspace && !TextInput && !Overlay"),
         ),
         KeyBinding::new(
             "cmd-5",
             SelectTab5,
-            Some("Workspace && !TextInput && !Browser && !Overlay"),
+            Some("Workspace && !TextInput && !Overlay"),
         ),
         KeyBinding::new(
             "cmd-6",
             SelectTab6,
-            Some("Workspace && !TextInput && !Browser && !Overlay"),
+            Some("Workspace && !TextInput && !Overlay"),
         ),
         KeyBinding::new(
             "cmd-7",
             SelectTab7,
-            Some("Workspace && !TextInput && !Browser && !Overlay"),
+            Some("Workspace && !TextInput && !Overlay"),
         ),
         KeyBinding::new(
             "cmd-8",
             SelectTab8,
-            Some("Workspace && !TextInput && !Browser && !Overlay"),
+            Some("Workspace && !TextInput && !Overlay"),
         ),
         KeyBinding::new(
             "cmd-9",
             SelectTab9,
-            Some("Workspace && !TextInput && !Browser && !Overlay"),
+            Some("Workspace && !TextInput && !Overlay"),
         ),
         KeyBinding::new("cmd-shift-[", PrevTab, Some("Workspace")),
         KeyBinding::new("cmd-{", PrevTab, Some("Workspace")),
@@ -257,38 +233,30 @@ pub struct KeybindingDoc {
 }
 
 pub const KEYBINDING_DOCS: &[KeybindingDoc] = &[
-    // Tabs & Spaces
-    KeybindingDoc { group: "Tabs & Spaces", label: "New Tab", shortcut: "⌘T" },
-    KeybindingDoc { group: "Tabs & Spaces", label: "Close Active Tab", shortcut: "⌘⇧W" },
-    KeybindingDoc { group: "Tabs & Spaces", label: "Switch to Tab 1–9", shortcut: "⌘1…9" },
-    KeybindingDoc { group: "Tabs & Spaces", label: "Previous / Next Tab", shortcut: "⌘⇧[ / ⌘⇧]" },
-    KeybindingDoc { group: "Tabs & Spaces", label: "Recent Tab (MRU Switch)", shortcut: "⌃Tab" },
-    KeybindingDoc { group: "Tabs & Spaces", label: "New Space", shortcut: "⌘N" },
-    KeybindingDoc { group: "Tabs & Spaces", label: "Previous / Next Space", shortcut: "⌘⌥[ / ⌘⌥]" },
-    KeybindingDoc { group: "Tabs & Spaces", label: "Toggle Sidebar", shortcut: "⌘B" },
-    // Panes & Splits
-    KeybindingDoc { group: "Panes & Splits", label: "New Coding Agent Pane", shortcut: "⌘⇧A" },
-    KeybindingDoc { group: "Panes & Splits", label: "Exit Agent to Terminal", shortcut: "⌃C" },
-    KeybindingDoc { group: "Panes & Splits", label: "Open Git Diff Split", shortcut: "⌘⇧G" },
-    KeybindingDoc { group: "Panes & Splits", label: "Open File Explorer Split", shortcut: "⌘⇧E" },
-    KeybindingDoc { group: "Panes & Splits", label: "Focus Git Worktrees", shortcut: "⌘⇧B" },
-    KeybindingDoc { group: "Panes & Splits", label: "Open Task Kanban Board", shortcut: "⌘⇧T" },
-    KeybindingDoc { group: "Panes & Splits", label: "Open Design Studio", shortcut: "⌘⇧U" },
-    KeybindingDoc { group: "Panes & Splits", label: "Open API Client", shortcut: "⌘⇧H" },
-    KeybindingDoc { group: "Panes & Splits", label: "Open DB Client", shortcut: "⌘⇧L" },
-    KeybindingDoc { group: "Panes & Splits", label: "Open Markdown Docs", shortcut: "⌘⇧M" },
-    KeybindingDoc { group: "Panes & Splits", label: "Open Meridian Browser", shortcut: "⌘⇧O" },
-    KeybindingDoc { group: "Panes & Splits", label: "Toggle Git Panel", shortcut: "⌘⇧S" },
-    KeybindingDoc { group: "Panes & Splits", label: "Open Code Editor", shortcut: "⌘⇧C" },
-    KeybindingDoc { group: "Panes & Splits", label: "Open Project Search", shortcut: "⌘⇧F" },
-    KeybindingDoc { group: "Panes & Splits", label: "Open Work Inbox", shortcut: "⌘⇧I" },
-    KeybindingDoc { group: "Panes & Splits", label: "Open Automations", shortcut: "⌘⇧R" },
-    KeybindingDoc { group: "Panes & Splits", label: "Split Right (Horizontal)", shortcut: "⌘D" },
-    KeybindingDoc { group: "Panes & Splits", label: "Split Down (Vertical)", shortcut: "⌘⇧D" },
-    KeybindingDoc { group: "Panes & Splits", label: "Toggle Maximize Pane", shortcut: "⌘⇧↵" },
-    KeybindingDoc { group: "Panes & Splits", label: "Close Focused Pane", shortcut: "⌘W" },
-    KeybindingDoc { group: "Panes & Splits", label: "Focus Neighbor Pane", shortcut: "⌘⌥←/→/↑/↓" },
-    KeybindingDoc { group: "Panes & Splits", label: "Swap Pane with Neighbor", shortcut: "⌘⌥⇧←/→/↑/↓" },
+    // Tabs & Workspaces
+    KeybindingDoc { group: "Tabs & Workspaces", label: "New Terminal Tab", shortcut: "⌘T" },
+    KeybindingDoc { group: "Tabs & Workspaces", label: "Close Active Tab", shortcut: "⌘⇧W" },
+    KeybindingDoc { group: "Tabs & Workspaces", label: "Switch to Tab 1–9", shortcut: "⌘1…9" },
+    KeybindingDoc { group: "Tabs & Workspaces", label: "Previous / Next Tab", shortcut: "⌘⇧[ / ⌘⇧]" },
+    KeybindingDoc { group: "Tabs & Workspaces", label: "Recent Tab (MRU Switch)", shortcut: "⌃Tab" },
+    KeybindingDoc { group: "Tabs & Workspaces", label: "New Workspace", shortcut: "⌘N" },
+    KeybindingDoc { group: "Tabs & Workspaces", label: "Previous / Next Workspace", shortcut: "⌘⌥[ / ⌘⌥]" },
+    KeybindingDoc { group: "Tabs & Workspaces", label: "Toggle Sidebar", shortcut: "⌘B" },
+    // Panes & Tools
+    KeybindingDoc { group: "Panes & Tools", label: "New Emu Pane", shortcut: "⌘⇧A" },
+    KeybindingDoc { group: "Panes & Tools", label: "Exit Emu to Terminal", shortcut: "⌃C" },
+    KeybindingDoc { group: "Panes & Tools", label: "Open Code Editor", shortcut: "⌘⇧C" },
+    KeybindingDoc { group: "Panes & Tools", label: "Toggle File Explorer", shortcut: "⌘⇧E" },
+    KeybindingDoc { group: "Panes & Tools", label: "Toggle Project Search", shortcut: "⌘⇧F" },
+    KeybindingDoc { group: "Panes & Tools", label: "Toggle Git Panel", shortcut: "⌘⇧S" },
+    KeybindingDoc { group: "Panes & Tools", label: "Open Git Diff", shortcut: "⌘⇧G" },
+    KeybindingDoc { group: "Panes & Tools", label: "Focus Git Worktrees", shortcut: "⌘⇧B" },
+    KeybindingDoc { group: "Panes & Tools", label: "Split Right (Horizontal)", shortcut: "⌘D" },
+    KeybindingDoc { group: "Panes & Tools", label: "Split Down (Vertical)", shortcut: "⌘⇧D" },
+    KeybindingDoc { group: "Panes & Tools", label: "Toggle Maximize Pane", shortcut: "⌘⇧↵" },
+    KeybindingDoc { group: "Panes & Tools", label: "Close Focused Pane", shortcut: "⌘W" },
+    KeybindingDoc { group: "Panes & Tools", label: "Focus Neighbor Pane", shortcut: "⌘⌥←/→/↑/↓" },
+    KeybindingDoc { group: "Panes & Tools", label: "Swap Pane with Neighbor", shortcut: "⌘⌥⇧←/→/↑/↓" },
     // Terminal & Find
     KeybindingDoc { group: "Terminal & Find", label: "Find in Terminal", shortcut: "⌘F" },
     KeybindingDoc { group: "Terminal & Find", label: "Next / Previous Match", shortcut: "⌘G / ⌘⇧G" },
@@ -322,23 +290,15 @@ pub fn register_menus(cx: &mut App) {
         Menu {
             name: "File".into(),
             items: vec![
-                MenuItem::action("New Tab", NewTab),
-                MenuItem::action("New Coding Agent Pane", NewAgentPane),
-                MenuItem::action("Open Git Diff Split", OpenDiffPane),
-                MenuItem::action("Open File Explorer", OpenFileExplorerPane),
-                MenuItem::action("Focus Git Worktrees", OpenWorktreesPane),
-                MenuItem::action("Open Task Kanban", OpenKanbanPane),
-                MenuItem::action("Open Design Studio", OpenDesignStudioPane),
-                MenuItem::action("Open API Client", OpenApiClientPane),
-                MenuItem::action("Open DB Client", OpenDbClientPane),
-                MenuItem::action("Open Markdown Docs", OpenMarkdownPane),
-                MenuItem::action("Open Meridian Browser", OpenBrowserPane),
-                MenuItem::action("Toggle Git Panel", OpenScmPane),
+                MenuItem::action("New Terminal Tab", NewTab),
+                MenuItem::action("New Emu Pane", NewAgentPane),
                 MenuItem::action("Open Code Editor", OpenCodeEditorPane),
-                MenuItem::action("Open Project Search", OpenProjectSearchPane),
-                MenuItem::action("Open Work Inbox", OpenInboxPane),
-                MenuItem::action("Open Automations", OpenAutomationsPane),
-                MenuItem::action("New Space...", NewSpace),
+                MenuItem::action("Toggle File Explorer", OpenFileExplorerPane),
+                MenuItem::action("Toggle Project Search", OpenProjectSearchPane),
+                MenuItem::action("Toggle Git Panel", OpenScmPane),
+                MenuItem::action("Open Git Diff", OpenDiffPane),
+                MenuItem::action("Focus Git Worktrees", OpenWorktreesPane),
+                MenuItem::action("New Workspace...", NewSpace),
                 MenuItem::separator(),
                 MenuItem::action("Split Right", SplitRight),
                 MenuItem::action("Split Down", SplitDown),
