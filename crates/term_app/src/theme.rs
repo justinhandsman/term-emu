@@ -1433,6 +1433,7 @@ pub struct ThemeTokens {
     pub row_height: Pixels,
     pub ui_sans: SharedString,
     pub ui_mono: SharedString,
+    pub is_dark: bool,
 }
 
 impl ThemeTokens {
@@ -1627,6 +1628,7 @@ impl ThemeTokens {
             row_height,
             ui_sans: SharedString::from(UI_FONT_SANS),
             ui_mono: SharedString::from(UI_FONT_MONO),
+            is_dark,
         }
     }
 

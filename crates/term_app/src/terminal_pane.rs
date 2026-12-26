@@ -20,10 +20,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use term_core::{
-    BellBehavior, KeyInput, KeyModifiers, MouseAction, MouseButton as CoreMouseButton, OscUrgency,
-    PaneId, SearchMatch, SearchOptions, TabId, TerminalEngine, TerminalLinkTarget,
-    TerminalNotification, TerminalSpawnConfig, encode_key, encode_mouse, encode_paste,
-    extract_terminal_link_span_at_col, pixel_to_grid_point, should_report_mouse,
+    AgentInterfaceMode, BellBehavior, KeyInput, KeyModifiers, MouseAction,
+    MouseButton as CoreMouseButton, OscUrgency, PaneId, SearchMatch, SearchOptions, TabId,
+    TerminalEngine, TerminalLinkTarget, TerminalNotification, TerminalSpawnConfig, encode_key,
+    encode_mouse, encode_paste, extract_terminal_link_span_at_col, parse_omp_shell_invocation,
+    pixel_to_grid_point, should_report_mouse,
 };
 
 #[derive(Debug, Clone)]
@@ -47,6 +48,11 @@ pub enum TerminalPaneEvent {
     OpenFileAtLine {
         path: PathBuf,
         line: usize,
+    },
+    LaunchOmpVisual {
+        pane_id: PaneId,
+        initial_prompt: Option<String>,
+        resume_session_id: Option<String>,
     },
     Exited { pane_id: PaneId, exit_code: Option<i32> },
     ContextMenu { pane_id: PaneId, position: Point<Pixels> },
@@ -92,6 +98,7 @@ pub struct TerminalPaneView {
     metrics: Arc<Mutex<PaneMetrics>>,
     pub focus_handle: FocusHandle,
     marked_text: Option<String>,
+    command_buf: String,
     selecting: bool,
     dragging_scrollbar: bool,
     scrollbar_hovered: bool,
@@ -246,6 +253,7 @@ impl TerminalPaneView {
             metrics: Arc::new(Mutex::new(PaneMetrics::default())),
             focus_handle,
             marked_text: None,
+            command_buf: String::new(),
             selecting: false,
             dragging_scrollbar: false,
             scrollbar_hovered: false,
@@ -369,6 +377,11 @@ impl TerminalPaneView {
     }
 
     fn execute_paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.engine.is_alt_screen() || text.contains(['\r', '\n']) {
+            self.command_buf.clear();
+        } else if self.command_buf.len() + text.len() <= 512 {
+            self.command_buf.push_str(text);
+        }
         let bytes = encode_paste(text, self.engine.mode());
         self.engine.write_bytes(&bytes);
         self.reset_blink_solid(cx);
@@ -519,6 +532,42 @@ impl TerminalPaneView {
 
         if ks.modifiers.platform {
             return;
+        }
+
+        if self.engine.is_alt_screen() {
+            self.command_buf.clear();
+        } else {
+            let no_mods =
+                !ks.modifiers.control && !ks.modifiers.alt && !ks.modifiers.shift;
+            match ks.key.as_str() {
+                "enter" if no_mods => {
+                    let typed = std::mem::take(&mut self.command_buf);
+                    if cx.global::<AppThemeState>().settings.agent_interface_mode
+                        == AgentInterfaceMode::AcpFrontend
+                        && let Some(launch) = parse_omp_shell_invocation(&typed)
+                    {
+                        // Clear the typed `omp` command line without executing the CLI binary.
+                        self.engine.write_bytes(b"\x15");
+                        cx.emit(TerminalPaneEvent::LaunchOmpVisual {
+                            pane_id: self.pane_id,
+                            initial_prompt: launch.initial_prompt,
+                            resume_session_id: launch.resume_session_id,
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                "backspace" if !ks.modifiers.control && !ks.modifiers.alt => {
+                    self.command_buf.pop();
+                }
+                "up" | "down" | "tab" | "escape" => {
+                    self.command_buf.clear();
+                }
+                "c" | "u" | "d" | "l" | "w" if ks.modifiers.control => {
+                    self.command_buf.clear();
+                }
+                _ => {}
+            }
         }
 
         let mods = KeyModifiers {
@@ -850,6 +899,11 @@ impl EntityInputHandler for TerminalPaneView {
             return;
         }
         if !text.is_empty() {
+            if self.engine.is_alt_screen() || text.contains(['\r', '\n']) {
+                self.command_buf.clear();
+            } else if self.command_buf.len() + text.len() <= 512 {
+                self.command_buf.push_str(text);
+            }
             self.engine.clear_selection();
             self.engine.write_bytes(text.as_bytes());
             self.reset_blink_solid(cx);

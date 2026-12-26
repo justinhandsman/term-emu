@@ -362,7 +362,7 @@ impl AgentInterfaceMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::AcpFrontend => "ACP Frontend",
+            Self::AcpFrontend => "Visual Agent (ACP)",
             Self::CliTerminal => "CLI Terminal",
         }
     }
@@ -376,7 +376,7 @@ impl AgentInterfaceMode {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::AcpFrontend => "Native editorial chat UI powered by omp --mode acp with MCP servers, live diffs, and model/mode controls.",
+            Self::AcpFrontend => "Open TermEmu's translucent Teal Sky editorial UI backed by omp --mode acp, MCP, and LayerFS.",
             Self::CliTerminal => "Launch the interactive omp command-line interface directly inside a terminal pane.",
         }
     }
@@ -387,6 +387,324 @@ impl AgentInterfaceMode {
             Self::CliTerminal => Self::AcpFrontend,
         }
     }
+}
+
+/// Visual atmospheric backdrop style for the native Agent pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentBackdropStyle {
+    /// Animated translucent teal-sky + warm peach clouds + halftone shimmer over horizon hills.
+    #[default]
+    TealSkyGlow,
+    /// Subtle soft atmospheric horizon glow without halftone grid.
+    SoftHorizon,
+    /// Minimal pure glass surface matching the active TermEmu theme.
+    MinimalGlass,
+}
+
+impl AgentBackdropStyle {
+    pub const ALL: &[Self] = &[Self::TealSkyGlow, Self::SoftHorizon, Self::MinimalGlass];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TealSkyGlow => "Teal Sky Glow",
+            Self::SoftHorizon => "Soft Horizon",
+            Self::MinimalGlass => "Minimal Glass",
+        }
+    }
+}
+
+/// Diff presentation style inside Agent edit/write tool cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentDiffViewStyle {
+    #[default]
+    Unified,
+    Split,
+    Compact,
+}
+
+impl AgentDiffViewStyle {
+    pub const ALL: &[Self] = &[Self::Unified, Self::Split, Self::Compact];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unified => "Unified",
+            Self::Split => "Split",
+            Self::Compact => "Compact",
+        }
+    }
+}
+
+/// Welcome / empty-state hero presentation for the native Agent pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHeroStyle {
+    /// Animated dot-matrix `TermEmu` wordmark with 4 color-coded quick-action cards.
+    #[default]
+    DotMatrixCards,
+    /// Quiet editorial greeting and composer without quick-action cards.
+    EditorialMinimal,
+    /// Clean translucent glass canvas with only the composer.
+    Blank,
+}
+
+impl AgentHeroStyle {
+    pub const ALL: &[Self] = &[Self::DotMatrixCards, Self::EditorialMinimal, Self::Blank];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DotMatrixCards => "Wordmark & Cards",
+            Self::EditorialMinimal => "Editorial Minimal",
+            Self::Blank => "Clean Blank",
+        }
+    }
+}
+
+/// Maximum readable measure of the Agent transcript and composer column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTranscriptWidth {
+    Focused,
+    #[default]
+    Balanced,
+    Wide,
+    Full,
+}
+
+impl AgentTranscriptWidth {
+    pub const ALL: &[Self] = &[Self::Focused, Self::Balanced, Self::Wide, Self::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Focused => "Focused",
+            Self::Balanced => "Balanced",
+            Self::Wide => "Wide",
+            Self::Full => "Full",
+        }
+    }
+
+    pub fn max_width_px(self) -> Option<f32> {
+        match self {
+            Self::Focused => Some(660.0),
+            Self::Balanced => Some(780.0),
+            Self::Wide => Some(960.0),
+            Self::Full => None,
+        }
+    }
+}
+
+/// Vertical rhythm and spacing density inside the Agent transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentDensity {
+    Compact,
+    #[default]
+    Comfortable,
+    Spacious,
+}
+
+impl AgentDensity {
+    pub const ALL: &[Self] = &[Self::Compact, Self::Comfortable, Self::Spacious];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Comfortable => "Comfortable",
+            Self::Spacious => "Spacious",
+        }
+    }
+
+    pub fn item_gap_px(self) -> f32 {
+        match self {
+            Self::Compact => 5.5,
+            Self::Comfortable => 9.0,
+            Self::Spacious => 14.0,
+        }
+    }
+}
+
+/// Visual framing of user prompt turns inside the Agent transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentUserBubbleStyle {
+    #[default]
+    RightPill,
+    EditorialLeft,
+    MinimalText,
+}
+
+impl AgentUserBubbleStyle {
+    pub const ALL: &[Self] = &[Self::RightPill, Self::EditorialLeft, Self::MinimalText];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RightPill => "Right Pill",
+            Self::EditorialLeft => "Editorial Bar",
+            Self::MinimalText => "Minimal",
+        }
+    }
+}
+
+/// Composer container silhouette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentComposerShape {
+    #[default]
+    FloatingCard,
+    DockedFlat,
+}
+
+impl AgentComposerShape {
+    pub const ALL: &[Self] = &[Self::FloatingCard, Self::DockedFlat];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FloatingCard => "Floating Card",
+            Self::DockedFlat => "Docked Bar",
+        }
+    }
+}
+
+/// How completed tool calls render inside the Agent transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentToolDisplay {
+    #[default]
+    CompactRows,
+    DetailedCards,
+}
+
+impl AgentToolDisplay {
+    pub const ALL: &[Self] = &[Self::CompactRows, Self::DetailedCards];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CompactRows => "Compact Rows",
+            Self::DetailedCards => "Framed Cards",
+        }
+    }
+}
+
+fn default_agent_font_size() -> f32 {
+    13.5
+}
+
+fn default_agent_thought_lines() -> u8 {
+    2
+}
+
+fn default_agent_visible_turns() -> u16 {
+    8
+}
+
+/// Where a new Agent block opens when invoked from a terminal or shortcut (`⇧⌘A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentOpenPlacement {
+    Split,
+    /// Takes the tab's only pane when it is an idle shell at its prompt, and splits otherwise.
+    #[default]
+    Replace,
+    NewTab,
+}
+
+impl AgentOpenPlacement {
+    pub const ALL: &[Self] = &[Self::Split, Self::Replace, Self::NewTab];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Split => "Split",
+            Self::Replace => "Replace",
+            Self::NewTab => "New tab",
+        }
+    }
+}
+
+/// How OMP's conversation transcript reads inside the native Agent pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentChatStyle {
+    /// Clean centered editorial column.
+    #[default]
+    Reader,
+    /// Vertical timeline spine of steps, thoughts, and tool milestones.
+    Spine,
+    /// Monospace terminal-native console transcript look.
+    Console,
+}
+
+impl AgentChatStyle {
+    pub const ALL: &[Self] = &[Self::Reader, Self::Spine, Self::Console];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Reader => "Reader",
+            Self::Spine => "Spine",
+            Self::Console => "Console",
+        }
+    }
+}
+
+/// Preferred workspace isolation backend for Agent sessions (Ephemeral AI Lab LayerFS / Sandbox).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentIsolationMode {
+    /// Automatically initializes & mounts LayerFS and starts Ephemeral Sandbox gateway when installed.
+    #[default]
+    Auto,
+    /// Work directly in the current workspace folder without isolation.
+    DirectCheckout,
+    /// Fork & mount an isolated zero-copy LayerFS host workspace per agent session.
+    LayerFsHost,
+    /// Run isolated sessions via Ephemeral Sandbox gateway & MCP.
+    EphemeralSandbox,
+}
+
+impl AgentIsolationMode {
+    pub const ALL: &[Self] = &[
+        Self::Auto,
+        Self::DirectCheckout,
+        Self::LayerFsHost,
+        Self::EphemeralSandbox,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic",
+            Self::DirectCheckout => "Direct",
+            Self::LayerFsHost => "LayerFS",
+            Self::EphemeralSandbox => "Sandbox",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::DirectCheckout => "Direct",
+            Self::LayerFsHost => "LayerFS",
+            Self::EphemeralSandbox => "Sandbox",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Auto => {
+                "Automatically run LayerFS host workspaces & Ephemeral Sandbox gateway whenever installed."
+            }
+            Self::DirectCheckout => "Run OMP directly in the current checkout directory.",
+            Self::LayerFsHost => {
+                "Fork & mount an isolated zero-copy LayerFS host workspace per session."
+            }
+            Self::EphemeralSandbox => {
+                "Auto-start Ephemeral Sandbox gateway & attach sandbox tools over MCP."
+            }
+        }
+    }
+}
+
+fn default_layerfs_store() -> String {
+    "termemu".to_string()
 }
 
 /// User-defined MCP server entry persisted in `settings.json` and passed to ACP `session/new`.
@@ -1211,9 +1529,69 @@ pub struct AppSettings {
     #[serde(default)]
     pub files_auto_hide_on_open: bool,
 
-    // OMP Agent (CLI vs ACP + MCP Frontend)
+    // OMP Agent (CLI vs ACP + MCP Frontend, Chat, Appearance & LayerFS/Ephemeral Sandbox Isolation)
     #[serde(default)]
     pub agent_interface_mode: AgentInterfaceMode,
+    #[serde(default)]
+    pub agent_open_placement: AgentOpenPlacement,
+    #[serde(default)]
+    pub agent_chat_style: AgentChatStyle,
+    #[serde(default = "default_true")]
+    pub agent_fold_work: bool,
+    #[serde(default)]
+    pub agent_fold_finished_work: bool,
+    #[serde(default = "default_true")]
+    pub agent_fold_thinking: bool,
+    #[serde(default = "default_agent_thought_lines")]
+    pub agent_thought_lines: u8,
+    #[serde(default = "default_agent_visible_turns")]
+    pub agent_visible_turns: u16,
+    #[serde(default = "default_true")]
+    pub agent_show_context_line: bool,
+    #[serde(default = "default_true")]
+    pub agent_keep_composer_open: bool,
+    #[serde(default = "default_true")]
+    pub agent_show_provider_icon: bool,
+    #[serde(default)]
+    pub agent_backdrop_style: AgentBackdropStyle,
+    #[serde(default)]
+    pub agent_hero_style: AgentHeroStyle,
+    #[serde(default)]
+    pub agent_transcript_width: AgentTranscriptWidth,
+    #[serde(default)]
+    pub agent_density: AgentDensity,
+    #[serde(default = "default_agent_font_size")]
+    pub agent_font_size: f32,
+    #[serde(default)]
+    pub agent_user_bubble_style: AgentUserBubbleStyle,
+    #[serde(default)]
+    pub agent_composer_shape: AgentComposerShape,
+    #[serde(default)]
+    pub agent_tool_display: AgentToolDisplay,
+    #[serde(default)]
+    pub agent_diff_style: AgentDiffViewStyle,
+    #[serde(default = "default_true")]
+    pub agent_show_live_workers: bool,
+    #[serde(default = "default_true")]
+    pub agent_group_file_reads: bool,
+    #[serde(default = "default_true")]
+    pub agent_show_prompt_rail: bool,
+    #[serde(default = "default_true")]
+    pub agent_show_context_ring: bool,
+    #[serde(default)]
+    pub agent_isolation_mode: AgentIsolationMode,
+    #[serde(default = "default_layerfs_store")]
+    pub agent_layerfs_store: String,
+    #[serde(default)]
+    pub agent_attach_layerfs_mcp: bool,
+    #[serde(default)]
+    pub agent_layerfs_mcp_admin: bool,
+    #[serde(default)]
+    pub agent_attach_sandbox_mgmt_mcp: bool,
+    #[serde(default)]
+    pub agent_attach_sandbox_runtime_mcp: bool,
+    #[serde(default)]
+    pub agent_attach_sandbox_obs_mcp: bool,
     #[serde(default)]
     pub agent_omp_binary: Option<String>,
     #[serde(default)]
@@ -1290,6 +1668,36 @@ impl Default for AppSettings {
             editor_keymap: EditorKeymap::Direct,
             files_auto_hide_on_open: false,
             agent_interface_mode: AgentInterfaceMode::AcpFrontend,
+            agent_open_placement: AgentOpenPlacement::Replace,
+            agent_chat_style: AgentChatStyle::Reader,
+            agent_fold_work: true,
+            agent_fold_finished_work: false,
+            agent_fold_thinking: true,
+            agent_thought_lines: default_agent_thought_lines(),
+            agent_visible_turns: default_agent_visible_turns(),
+            agent_show_context_line: true,
+            agent_keep_composer_open: true,
+            agent_show_provider_icon: true,
+            agent_backdrop_style: AgentBackdropStyle::TealSkyGlow,
+            agent_hero_style: AgentHeroStyle::DotMatrixCards,
+            agent_transcript_width: AgentTranscriptWidth::Balanced,
+            agent_density: AgentDensity::Comfortable,
+            agent_font_size: default_agent_font_size(),
+            agent_user_bubble_style: AgentUserBubbleStyle::RightPill,
+            agent_composer_shape: AgentComposerShape::FloatingCard,
+            agent_tool_display: AgentToolDisplay::CompactRows,
+            agent_diff_style: AgentDiffViewStyle::Unified,
+            agent_show_live_workers: true,
+            agent_group_file_reads: true,
+            agent_show_prompt_rail: true,
+            agent_show_context_ring: true,
+            agent_isolation_mode: AgentIsolationMode::Auto,
+            agent_layerfs_store: default_layerfs_store(),
+            agent_attach_layerfs_mcp: false,
+            agent_layerfs_mcp_admin: false,
+            agent_attach_sandbox_mgmt_mcp: false,
+            agent_attach_sandbox_runtime_mcp: false,
+            agent_attach_sandbox_obs_mcp: false,
             agent_omp_binary: None,
             agent_custom_mcp_servers: Vec::new(),
             agent_disabled_mcp_servers: Vec::new(),
@@ -1335,6 +1743,12 @@ impl AppSettings {
         self.files_panel_width = self.files_panel_width.clamp(170.0, 420.0);
         self.viewer_panel_width = self.viewer_panel_width.clamp(280.0, 900.0);
         self.viewer_font_size = self.viewer_font_size.clamp(10.0, 22.0);
+        if !self.agent_font_size.is_finite() {
+            self.agent_font_size = default_agent_font_size();
+        }
+        self.agent_font_size = self.agent_font_size.clamp(11.5, 16.5);
+        self.agent_thought_lines = self.agent_thought_lines.clamp(1, 12);
+        self.agent_visible_turns = self.agent_visible_turns.clamp(2, 100);
         self.editor_tab_size = match self.editor_tab_size {
             2 | 4 | 8 => self.editor_tab_size,
             _ => 4,

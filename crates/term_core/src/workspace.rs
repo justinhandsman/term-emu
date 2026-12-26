@@ -435,15 +435,15 @@ impl WorkspaceState {
         None
     }
 
-    /// Opens Settings as a split pane beside the focused pane (or focuses any existing
-    /// Settings pane without duplicating it). Returns `(pane_id, created_new)`.
+    /// Opens Settings full-page in the active tab (maximizing it over any active splits
+    /// so closing Settings restores all terminal panes cleanly). Returns `(pane_id, created_new)`.
     pub fn open_settings_pane(&mut self, axis: SplitAxis) -> Option<(PaneId, bool)> {
         if let Some((tab_id, existing_id)) = self.find_settings_pane() {
             self.select_tab(tab_id);
             if let Some(tab) = self.active_tab_mut() {
                 tab.focused_pane = existing_id;
-                if tab.maximized_pane.is_some_and(|m| m != existing_id) {
-                    tab.maximized_pane = None;
+                if tab.panes.len() > 1 {
+                    tab.maximized_pane = Some(existing_id);
                 }
             }
             return Some((existing_id, false));
@@ -461,15 +461,8 @@ impl WorkspaceState {
                     kind: PaneKind::Settings,
                 },
             );
-            // Give Settings a comfortable 62% width on horizontal splits beside a terminal.
-            if axis == SplitAxis::Horizontal
-                && let SplitNode::Split { id, .. } = &tab.root
-            {
-                let root_split_id = *id;
-                tab.root.set_ratio(root_split_id, 0.38);
-            }
             tab.focused_pane = new_pane;
-            tab.maximized_pane = None;
+            tab.maximized_pane = Some(new_pane);
             Some((new_pane, true))
         } else {
             None

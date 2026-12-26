@@ -1,4 +1,6 @@
 use crate::actions::{SHORTCUT_DEFS, effective_binding, format_keystroke_display};
+use crate::agent_canvas::thinking_effort_colors;
+use crate::agent_pane::infer_provider_meta;
 use crate::motion::{fade_transition, nav_spring, spring_f32, transition_f32};
 use crate::shell::{ShellView, UpdateState};
 use crate::theme::{
@@ -20,12 +22,16 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 use term_core::{
-    AccentPreset, AgentInterfaceMode, AppSettings, AppearanceMode, BellBehavior, CloseOnExit,
-    ColorAdjustments, CursorStyleSetting, DEFAULT_SEMANTIC_ESCAPE_CHARS, EditorKeymap, LayoutMode,
+    AccentPreset, AgentBackdropStyle, AgentChatStyle, AgentComposerShape, AgentDensity,
+    AgentDiffViewStyle, AgentHeroStyle, AgentInterfaceMode, AgentIsolationMode, AgentOpenPlacement,
+    AgentToolDisplay, AgentTranscriptWidth, AgentUserBubbleStyle, AppSettings, AppearanceMode,
+    BellBehavior, CloseOnExit, ColorAdjustments, CursorStyleSetting, DEFAULT_SEMANTIC_ESCAPE_CHARS,
+    EPHEMERAL_SANDBOX_INSTALL_CMD, EditorKeymap, LAYERFS_INSTALL_CMD, LayoutMode,
     NOTIFICATION_SOUNDS, PaneId, PromptClockStyle, PromptColorScheme, PromptDirectoryStyle,
     PromptFill, PromptFrame, PromptGitStyle, PromptPreset, PromptSegment, PromptSeparator,
-    PromptShape, ScrollbarVisibility, UiDensity, WindowMaterial, default_settings_path,
-    discover_mcp_servers, play_notification_sound, resolve_notify_binary_path, resolve_omp_binary,
+    PromptShape, ScrollbarVisibility, UiDensity, WindowMaterial, build_isolation_mcp_servers,
+    default_settings_path, discover_mcp_servers, play_notification_sound,
+    resolve_notify_binary_path, resolve_omp_binary,
 };
 
 const CURATED_MONO_FONTS: &[&str] = &[
@@ -40,10 +46,51 @@ const CURATED_MONO_FONTS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentSettingsTab {
+    #[default]
+    Chat,
+    Appearance,
+    Providers,
+    Compaction,
+    Isolation,
+}
+
+impl AgentSettingsTab {
+    pub const ALL: &[Self] = &[
+        Self::Chat,
+        Self::Appearance,
+        Self::Providers,
+        Self::Compaction,
+        Self::Isolation,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Chat => "Chat & General",
+            Self::Appearance => "Appearance",
+            Self::Providers => "Models & Providers",
+            Self::Compaction => "Compaction",
+            Self::Isolation => "Tools & Isolation",
+        }
+    }
+
+    pub fn icon(self) -> IconName {
+        match self {
+            Self::Chat => IconName::MessageCircle,
+            Self::Appearance => IconName::Palette,
+            Self::Providers => IconName::Cpu,
+            Self::Compaction => IconName::Gauge,
+            Self::Isolation => IconName::Layers,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsCategory {
     #[default]
     Appearance,
     Terminal,
+    Agent,
     FilesAndViewer,
     Notifications,
     Keyboard,
@@ -54,6 +101,7 @@ impl SettingsCategory {
     pub const ALL: &[Self] = &[
         Self::Appearance,
         Self::Terminal,
+        Self::Agent,
         Self::FilesAndViewer,
         Self::Notifications,
         Self::Keyboard,
@@ -64,10 +112,11 @@ impl SettingsCategory {
         match self {
             Self::Appearance => 0,
             Self::Terminal => 1,
-            Self::FilesAndViewer => 2,
-            Self::Notifications => 3,
-            Self::Keyboard => 4,
-            Self::Sessions => 5,
+            Self::Agent => 2,
+            Self::FilesAndViewer => 3,
+            Self::Notifications => 4,
+            Self::Keyboard => 5,
+            Self::Sessions => 6,
         }
     }
 
@@ -75,6 +124,7 @@ impl SettingsCategory {
         match self {
             Self::Appearance => "Appearance",
             Self::Terminal => "Terminal",
+            Self::Agent => "Agent",
             Self::FilesAndViewer => "Files & Editor",
             Self::Notifications => "Notifications",
             Self::Keyboard => "Keyboard",
@@ -86,6 +136,7 @@ impl SettingsCategory {
         match self {
             Self::Appearance => "Layouts, visual presets, color schemes, accent, and calibration.",
             Self::Terminal => "Typography, Native Prompt Studio, cursor, links, and shell defaults.",
+            Self::Agent => "Chat style, folding, Agent appearance, models & providers, compaction, and LayerFS isolation.",
             Self::FilesAndViewer => "Explorer sidebar and built-in code editor behavior.",
             Self::Notifications => "Agent lifecycle hooks, floating toasts, macOS banners, and sounds.",
             Self::Keyboard => "Click any shortcut to customize keybindings live across all 8 layouts.",
@@ -96,7 +147,8 @@ impl SettingsCategory {
     pub fn icon(self) -> IconName {
         match self {
             Self::Appearance => IconName::Palette,
-            Self::Terminal => IconName::Terminal,
+            Self::Terminal => IconName::SquareTerminal,
+            Self::Agent => IconName::Cpu,
             Self::FilesAndViewer => IconName::FileCode,
             Self::Notifications => IconName::Bell,
             Self::Keyboard => IconName::Keyboard,
@@ -108,10 +160,11 @@ impl SettingsCategory {
         match self {
             Self::Appearance => "⌘1",
             Self::Terminal => "⌘2",
-            Self::FilesAndViewer => "⌘3",
-            Self::Notifications => "⌘4",
-            Self::Keyboard => "⌘5",
-            Self::Sessions => "⌘6",
+            Self::Agent => "⌘3",
+            Self::FilesAndViewer => "⌘4",
+            Self::Notifications => "⌘5",
+            Self::Keyboard => "⌘6",
+            Self::Sessions => "⌘7",
         }
     }
 }
@@ -468,21 +521,21 @@ impl SettingsControls {
     }
 }
 
-/// Renders Settings as a first-class native workspace pane with:
-/// - Slim left navigation rail with spring-animated active pill (`nav_spring()`)
-/// - Integrated sticky top header with active theme pill, one-click Split Terminal, and Close
+/// Renders Settings as a full-page native workspace view with:
+/// - Left navigation rail with spring-animated active pill (`nav_spring()`) and single-line search
+/// - Integrated sticky top header with a high-visibility red `×` Close button
 /// - Airy centered content canvas organized into elevated macOS-style grouped cards & 2-column grids
 pub fn render_settings_pane(
     shell: &ShellView,
     pane_id: PaneId,
-    pane_count: usize,
+    full_page: bool,
     window: &mut Window,
     cx: &mut Context<ShellView>,
 ) -> AnyElement {
     let settings = cx.global::<AppThemeState>().settings.clone();
     let tokens = cx.global::<AppThemeState>().tokens.clone();
+    let kt = cx.theme().clone();
     let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
-    let pack = theme_pack_by_id(&settings.theme_id);
 
     // Sliding sidebar active indicator offset (matches 32px row + 3px gap = 35px pitch).
     let active_idx = shell.settings_category.index() as f32;
@@ -595,7 +648,7 @@ pub fn render_settings_pane(
     };
 
     let sidebar = div()
-        .w(px(208.0))
+        .w(px(220.0))
         .h_full()
         .flex_none()
         .bg(nav_rail_bg)
@@ -645,13 +698,19 @@ pub fn render_settings_pane(
                 ),
         )
         .child(
-            Input::new(&shell.settings_controls.search_input)
-                .small()
-                .cleanable(true)
-                .prefix(
-                    Icon::new(IconName::Search)
-                        .size(px(12.5))
-                        .text_color(tokens.text_faint),
+            div()
+                .w_full()
+                .flex_none()
+                .whitespace_nowrap()
+                .child(
+                    Input::new(&shell.settings_controls.search_input)
+                        .small()
+                        .cleanable(true)
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .size(px(12.5))
+                                .text_color(tokens.text_faint),
+                        ),
                 ),
         )
         .child(nav_group)
@@ -786,60 +845,32 @@ pub fn render_settings_pane(
                         ),
                 ),
         )
-        .child(
+        .child({
+            let danger_bg = kt.danger.opacity(0.18);
+            let danger_hover = kt.danger.opacity(0.32);
+            let danger_border = kt.danger.opacity(0.48);
+            let danger_fg = kt.danger;
             div()
+                .id("settings-close-btn")
+                .w(px(28.0))
+                .h(px(28.0))
+                .flex_none()
+                .rounded(px(8.0))
+                .bg(danger_bg)
+                .border_1()
+                .border_color(danger_border)
+                .hover(move |s| s.bg(danger_hover))
                 .flex()
                 .items_center()
-                .gap(px(7.0))
-                .flex_none()
-                .child(
-                    div()
-                        .h(px(24.0))
-                        .px(px(9.0))
-                        .rounded_full()
-                        .bg(tokens.hover_bg.opacity(0.65))
-                        .border_1()
-                        .border_color(border_subtle)
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(accent))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.text_muted)
-                                .child(format!("{} · {}", pack.name, settings.layout.label())),
-                        ),
-                )
-                .when(pane_count == 1, |d| {
-                    d.child(
-                        Button::new("settings-split-term-btn")
-                            .outline()
-                            .xsmall()
-                            .icon(IconName::Columns2)
-                            .label("Split terminal")
-                            .tooltip("Open a live terminal beside Settings (⌘D)")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.split_terminal_beside_settings(pane_id, window, cx);
-                            })),
-                    )
-                })
-                .child(
-                    Button::new("settings-close-btn")
-                        .outline()
-                        .xsmall()
-                        .icon(IconName::X)
-                        .label("Close")
-                        .tooltip("Close Settings pane (Esc or ⌘,)")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.recording_shortcut_id = None;
-                            this.close_pane_by_id(pane_id, window, cx);
-                        })),
-                ),
-        );
+                .justify_center()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.recording_shortcut_id = None;
+                    this.close_pane_by_id(pane_id, window, cx);
+                }))
+                .child(Icon::new(IconName::X).size(px(14.0)).text_color(danger_fg))
+        });
 
-    let compact_split = pane_count > 1;
+    let compact_split = !full_page;
     let compact_nav_bar = compact_split.then(|| {
         div()
             .w_full()
@@ -850,16 +881,17 @@ pub fn render_settings_pane(
             .border_b_1()
             .border_color(border_subtle)
             .flex()
-            .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(px(10.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .gap(px(3.0))
+                    .overflow_x_hidden()
                     .children(SettingsCategory::ALL.iter().copied().map(|cat| {
                         let selected = !is_searching && active_cat == cat;
                         div()
@@ -902,7 +934,7 @@ pub fn render_settings_pane(
                     })),
             )
             .child(
-                div().w(px(160.0)).child(
+                div().w(px(184.0)).flex_none().whitespace_nowrap().child(
                     Input::new(&shell.settings_controls.search_input)
                         .small()
                         .cleanable(true)
@@ -924,6 +956,7 @@ pub fn render_settings_pane(
                 render_appearance_page(shell, &settings, &tokens, cx)
             }
             SettingsCategory::Terminal => render_terminal_page(shell, &settings, &tokens, cx),
+            SettingsCategory::Agent => render_agent_page(shell, &settings, &tokens, cx),
             SettingsCategory::FilesAndViewer => render_files_page(shell, &settings, &tokens, cx),
             SettingsCategory::Notifications => {
                 render_notifications_page(shell, &settings, &tokens, cx)
@@ -3295,108 +3328,12 @@ fn render_terminal_page(
     let c = &shell.settings_controls;
     let p = &settings.prompt;
     let active_font = settings.font_family.as_str();
-    let omp_bin = resolve_omp_binary(settings.agent_omp_binary.as_deref());
-    let cwd = shell.workspace.focused_cwd();
-    let mcp_servers = discover_mcp_servers(
-        Some(&cwd),
-        &settings.agent_custom_mcp_servers,
-        &settings.agent_disabled_mcp_servers,
-    );
-    let enabled_mcp = mcp_servers.iter().filter(|s| s.enabled).count();
-    let kt = cx.theme().clone();
 
     div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(24.0))
-        .child(section_block(
-            "OMP Agent & MCP Interface",
-            Some("Choose between launching the interactive omp CLI in a terminal or opening TermEmu's native ACP + MCP graphical frontend."),
-            tokens,
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(setting_row(
-                    "Default agent interface",
-                    Some(settings.agent_interface_mode.description()),
-                    tokens,
-                    segmented_control(
-                        "set-agent-interface-mode",
-                        [
-                            (
-                                "ACP Frontend",
-                                settings.agent_interface_mode == AgentInterfaceMode::AcpFrontend,
-                            ),
-                            (
-                                "CLI Terminal",
-                                settings.agent_interface_mode == AgentInterfaceMode::CliTerminal,
-                            ),
-                        ],
-                        |this, idx, cx| {
-                            let mode = if idx == 0 {
-                                AgentInterfaceMode::AcpFrontend
-                            } else {
-                                AgentInterfaceMode::CliTerminal
-                            };
-                            this.mutate_settings(|s| s.agent_interface_mode = mode, cx);
-                        },
-                        tokens,
-                        cx,
-                    ),
-                ))
-                .child(setting_row(
-                    "OMP runtime & MCP status",
-                    Some(if omp_bin.is_some() {
-                        "Detected local omp binary · ACP 1.0 + MCP ready."
-                    } else {
-                        "Install omp to enable native ACP + MCP sessions."
-                    }),
-                    tokens,
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .px(px(7.0))
-                                .h(px(20.0))
-                                .rounded_full()
-                                .bg(if omp_bin.is_some() {
-                                    kt.success.opacity(0.14)
-                                } else {
-                                    kt.warning.opacity(0.16)
-                                })
-                                .flex()
-                                .items_center()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if omp_bin.is_some() {
-                                    kt.success
-                                } else {
-                                    kt.warning
-                                })
-                                .child(if omp_bin.is_some() {
-                                    format!("OMP ready · {enabled_mcp} MCP")
-                                } else {
-                                    "OMP not found".to_string()
-                                }),
-                        )
-                        .child(
-                            Button::new("settings-open-agent-btn")
-                                .primary()
-                                .xsmall()
-                                .icon(IconName::Sparkles)
-                                .label("Open Agent")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_omp_agent(window, cx);
-                                })),
-                        )
-                        .into_any_element(),
-                ))
-                .into_any_element(),
-        ))
         .child(section_block(
             "Typography",
             Some("Pick a curated coding font or enter any macOS monospace font family."),
@@ -4056,6 +3993,2409 @@ fn render_terminal_page(
                 ))
                 .into_any_element(),
         ))
+        .into_any_element()
+}
+
+fn omp_switch_row(
+    id: &'static str,
+    label: &'static str,
+    desc: &'static str,
+    checked: bool,
+    omp_key: &'static str,
+    omp_available: bool,
+    tokens: &crate::theme::ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    setting_row(
+        label,
+        Some(desc),
+        tokens,
+        Switch::new(id)
+            .checked(checked)
+            .disabled(!omp_available)
+            .on_click(cx.listener(move |this, val: &bool, _, cx| {
+                this.set_omp_setting(
+                    omp_key,
+                    if *val { "true" } else { "false" }.to_string(),
+                    label,
+                    cx,
+                );
+            }))
+            .into_any_element(),
+    )
+}
+
+fn omp_pill_group(
+    id_prefix: &'static str,
+    omp_key: &'static str,
+    setting_label: &'static str,
+    current: &str,
+    options: &[(&'static str, &'static str)],
+    omp_available: bool,
+    tokens: &crate::theme::ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_wrap()
+        .gap(px(4.0))
+        .children(options.iter().map(|&(val, display)| {
+            let selected = current.eq_ignore_ascii_case(val);
+            pill_button(
+                SharedString::from(format!("{id_prefix}-{val}")),
+                display,
+                selected,
+                tokens,
+                cx.listener(move |this, _, _, cx| {
+                    if omp_available {
+                        this.set_omp_setting(omp_key, val.to_string(), setting_label, cx);
+                    }
+                }),
+            )
+        }))
+        .into_any_element()
+}
+
+fn card_divider(tokens: &crate::theme::ThemeTokens) -> AnyElement {
+    div()
+        .h(px(1.0))
+        .w_full()
+        .bg(tokens.border_subtle.opacity(0.75))
+        .into_any_element()
+}
+
+fn footnote_lines(lines: &[&'static str], tokens: &crate::theme::ThemeTokens) -> AnyElement {
+    div()
+        .px(px(6.0))
+        .pt(px(2.0))
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .children(lines.iter().map(|line| {
+            div()
+                .text_size(px(11.0))
+                .line_height(px(16.0))
+                .text_color(tokens.text_faint)
+                .child(*line)
+        }))
+        .into_any_element()
+}
+
+fn stepper_control(
+    id_prefix: &'static str,
+    value_label: String,
+    can_dec: bool,
+    can_inc: bool,
+    on_dec: impl Fn(&mut ShellView, &mut Context<ShellView>) + 'static,
+    on_inc: impl Fn(&mut ShellView, &mut Context<ShellView>) + 'static,
+    tokens: &crate::theme::ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let hover_bg = tokens.hover_bg;
+    div()
+        .h(px(28.0))
+        .rounded(px(8.0))
+        .bg(tokens.hover_bg.opacity(0.60))
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-dec")))
+                .when(can_dec, |d| d.cursor_pointer().hover(move |s| s.bg(hover_bg)))
+                .w(px(28.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(if can_dec {
+                    tokens.text
+                } else {
+                    tokens.text_faint.opacity(0.45)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if can_dec {
+                        on_dec(this, cx);
+                    }
+                }))
+                .child("−"),
+        )
+        .child(
+            div()
+                .min_w(px(52.0))
+                .px(px(8.0))
+                .h_full()
+                .border_l_1()
+                .border_r_1()
+                .border_color(tokens.border_subtle.opacity(0.65))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(tokens.ui_mono.clone())
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(tokens.text)
+                .child(value_label),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-inc")))
+                .when(can_inc, |d| d.cursor_pointer().hover(move |s| s.bg(hover_bg)))
+                .w(px(28.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.0))
+                .text_color(if can_inc {
+                    tokens.text
+                } else {
+                    tokens.text_faint.opacity(0.45)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if can_inc {
+                        on_inc(this, cx);
+                    }
+                }))
+                .child("+"),
+        )
+        .into_any_element()
+}
+
+fn render_agent_appearance_preview(
+    settings: &AppSettings,
+    tokens: &crate::theme::ThemeTokens,
+) -> AnyElement {
+    let is_dark = tokens.is_dark;
+    let base_bg = match settings.agent_backdrop_style {
+        AgentBackdropStyle::TealSkyGlow => {
+            if is_dark {
+                rgb_hex(0x132224)
+            } else {
+                rgb_hex(0xE6F1F0)
+            }
+        }
+        AgentBackdropStyle::SoftHorizon => {
+            if is_dark {
+                rgb_hex(0x151B1F)
+            } else {
+                rgb_hex(0xECEFF2)
+            }
+        }
+        AgentBackdropStyle::MinimalGlass => tokens.term_bg.opacity(0.85),
+    };
+    let is_spine = settings.agent_chat_style == AgentChatStyle::Spine;
+    let is_console = settings.agent_chat_style == AgentChatStyle::Console;
+    let font_sz = (settings.agent_font_size - 2.0).clamp(10.0, 13.5);
+    let inner_max_w = match settings.agent_transcript_width {
+        AgentTranscriptWidth::Focused => px(320.0),
+        AgentTranscriptWidth::Balanced => px(390.0),
+        AgentTranscriptWidth::Wide => px(460.0),
+        AgentTranscriptWidth::Full => px(560.0),
+    };
+    let gap_px = match settings.agent_density {
+        AgentDensity::Compact => 4.0,
+        AgentDensity::Comfortable => 7.0,
+        AgentDensity::Spacious => 11.0,
+    };
+    let docked = settings.agent_composer_shape == AgentComposerShape::DockedFlat;
+    let framed_tools = settings.agent_tool_display == AgentToolDisplay::DetailedCards;
+
+    div()
+        .w_full()
+        .rounded(px(12.0))
+        .bg(base_bg)
+        .border_1()
+        .border_color(tokens.border_strong)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        // Mini agent header bar
+        .child(
+            div()
+                .h(px(28.0))
+                .px(px(12.0))
+                .border_b_1()
+                .border_color(tokens.border_subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Icon::new(IconName::Cpu)
+                                .size(px(11.5))
+                                .text_color(rgb_hex(0x8AC5BD)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text)
+                                .child("Live Agent Preview"),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(9.8))
+                        .text_color(tokens.text_faint)
+                        .child(format!(
+                            "{} · {} · {:.1}px",
+                            settings.agent_chat_style.label(),
+                            settings.agent_backdrop_style.label(),
+                            settings.agent_font_size
+                        )),
+                ),
+        )
+        // Mini transcript area
+        .child(
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(12.0))
+                .when(is_console, |d| d.font_family(tokens.ui_mono.clone()))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(inner_max_w)
+                        .mx_auto()
+                        .flex()
+                        .flex_col()
+                        .gap(px(gap_px))
+                        // User prompt
+                        .child(match settings.agent_user_bubble_style {
+                            AgentUserBubbleStyle::RightPill => div()
+                                .w_full()
+                                .flex()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(px(10.0))
+                                        .bg(Hsla::white().opacity(if is_dark { 0.08 } else { 0.55 }))
+                                        .border_1()
+                                        .border_color(tokens.border_subtle)
+                                        .text_size(px(font_sz))
+                                        .text_color(tokens.text)
+                                        .child("Refactor model picker & icons"),
+                                )
+                                .into_any_element(),
+                            AgentUserBubbleStyle::EditorialLeft => div()
+                                .w_full()
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(Hsla::white().opacity(if is_dark { 0.06 } else { 0.45 }))
+                                .border_l_2()
+                                .border_color(rgb_hex(0x8AC5BD))
+                                .text_size(px(font_sz))
+                                .text_color(tokens.text)
+                                .child("Refactor model picker & icons")
+                                .into_any_element(),
+                            AgentUserBubbleStyle::MinimalText => div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(font_sz))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text)
+                                .child(
+                                    Icon::new(IconName::ChevronRight)
+                                        .size(px(11.0))
+                                        .text_color(rgb_hex(0x8AC5BD)),
+                                )
+                                .child("Refactor model picker & icons")
+                                .into_any_element(),
+                        })
+                        // Work row (folded or detailed)
+                        .child(
+                            div()
+                                .when(is_spine, |d| {
+                                    d.pl(px(12.0))
+                                        .border_l_2()
+                                        .border_color(rgb_hex(0x8AC5BD).opacity(0.45))
+                                })
+                                .when(framed_tools, |d| {
+                                    d.px(px(8.0))
+                                        .py(px(4.5))
+                                        .rounded(px(7.0))
+                                        .bg(Hsla::black().opacity(if is_dark { 0.28 } else { 0.05 }))
+                                        .border_1()
+                                        .border_color(tokens.border_subtle)
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px((font_sz - 1.0).max(9.5)))
+                                .text_color(tokens.text_muted)
+                                .child(
+                                    Icon::new(IconName::Brain)
+                                        .size(px(11.0))
+                                        .text_color(rgb_hex(0xD4A263)),
+                                )
+                                .child(
+                                    Icon::new(IconName::FileText)
+                                        .size(px(11.0))
+                                        .text_color(rgb_hex(0x8AC5BD)),
+                                )
+                                .child(
+                                    Icon::new(IconName::SquareTerminal)
+                                        .size(px(11.0))
+                                        .text_color(rgb_hex(0x8AC5BD)),
+                                )
+                                .child(if settings.agent_fold_work {
+                                    "Worked for 12.4s · +3"
+                                } else {
+                                    "Read agent_pane.rs · 24ms"
+                                }),
+                        )
+                        // Assistant reply snippet
+                        .child(
+                            div()
+                                .when(is_spine, |d| {
+                                    d.pl(px(12.0))
+                                        .border_l_2()
+                                        .border_color(rgb_hex(0x5EB878).opacity(0.55))
+                                })
+                                .text_size(px(font_sz))
+                                .text_color(tokens.text)
+                                .child("Updated the model & provider selector with colored badges and zero scroll-yank."),
+                        )
+                        // Mini Context Line
+                        .when(settings.agent_show_context_line, |el| {
+                            el.child(
+                                div()
+                                    .pt(px(2.0))
+                                    .w_full()
+                                    .h(px(2.5))
+                                    .rounded_full()
+                                    .bg(Hsla::white().opacity(0.10))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui_kit::relative(0.32))
+                                            .rounded_full()
+                                            .bg(rgb_hex(0x8AC5BD)),
+                                    ),
+                            )
+                        })
+                        // Mini Composer silhouette
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(6.5))
+                                .rounded(px(if docked { 6.0 } else { 11.0 }))
+                                .bg(if is_dark {
+                                    rgb_hex(0x16181B).opacity(0.90)
+                                } else {
+                                    Hsla::white().opacity(0.92)
+                                })
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .when(settings.agent_show_provider_icon, |p| {
+                                            p.child(
+                                                div()
+                                                    .w(px(14.0))
+                                                    .h(px(14.0))
+                                                    .rounded_full()
+                                                    .bg(rgb_hex(0x38BDF8).opacity(0.24))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(8.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb_hex(0x38BDF8))
+                                                    .child("G"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(tokens.text)
+                                                .child("Gemini 4 Neon"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb_hex(0xF59E0B))
+                                                .child("high"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .rounded_full()
+                                        .bg(if is_dark {
+                                            rgb_hex(0xEDEDEB)
+                                        } else {
+                                            rgb_hex(0x181A1C)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Icon::new(IconName::ArrowUp)
+                                                .size(px(10.0))
+                                                .text_color(if is_dark {
+                                                    rgb_hex(0x141517)
+                                                } else {
+                                                    Hsla::white()
+                                                }),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn render_agent_page(
+    shell: &ShellView,
+    settings: &AppSettings,
+    tokens: &crate::theme::ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let kt = cx.theme().clone();
+    let omp = &shell.omp_live_config;
+    let infra = &shell.isolation_infra;
+    let omp_bin = resolve_omp_binary(settings.agent_omp_binary.as_deref());
+    let omp_ok = omp_bin.is_some();
+    let active_tab = shell.agent_settings_tab;
+
+    let cwd = shell.workspace.focused_cwd();
+    let mut mcp_servers = discover_mcp_servers(
+        Some(&cwd),
+        &settings.agent_custom_mcp_servers,
+        &settings.agent_disabled_mcp_servers,
+    );
+    mcp_servers.extend(build_isolation_mcp_servers(
+        settings.agent_attach_layerfs_mcp,
+        settings.agent_layerfs_mcp_admin,
+        settings.agent_attach_sandbox_mgmt_mcp,
+        settings.agent_attach_sandbox_runtime_mcp,
+        settings.agent_attach_sandbox_obs_mcp,
+    ));
+    let enabled_mcp = mcp_servers.iter().filter(|s| s.enabled).count();
+    let config_path_for_open = omp.config_path.clone();
+
+    let tab_bar = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(10.0))
+        .child(
+            div()
+                .p(px(3.0))
+                .rounded(px(9.0))
+                .bg(tokens.hover_bg.opacity(0.45))
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(2.0))
+                .children(AgentSettingsTab::ALL.iter().copied().map(|tab| {
+                    let selected = tab == active_tab;
+                    let active_bg = tokens.active_bg;
+                    let hover_bg = tokens.hover_bg;
+                    div()
+                        .id(SharedString::from(format!("agent-subtab-{}", tab.label())))
+                        .cursor_pointer()
+                        .h(px(27.0))
+                        .px(px(10.0))
+                        .rounded(px(6.5))
+                        .when(selected, |d| d.bg(active_bg))
+                        .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(px(11.5))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if selected {
+                            tokens.text
+                        } else {
+                            tokens.text_muted
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.agent_settings_tab = tab;
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(tab.icon())
+                                .size(px(12.0))
+                                .text_color(if selected {
+                                    rgb_hex(0x8AC5BD)
+                                } else {
+                                    tokens.text_muted
+                                }),
+                        )
+                        .child(tab.label())
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .h(px(23.0))
+                        .rounded_full()
+                        .bg(if omp_ok {
+                            kt.success.opacity(0.14)
+                        } else {
+                            kt.warning.opacity(0.16)
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if omp_ok { kt.success } else { kt.warning })
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(if omp_ok { kt.success } else { kt.warning }),
+                        )
+                        .child(if omp_ok {
+                            format!("OMP · {enabled_mcp} MCP")
+                        } else {
+                            "OMP not found".to_string()
+                        }),
+                )
+                .child(
+                    Button::new("agent-cfg-refresh")
+                        .icon(IconName::RefreshCw)
+                        .outline()
+                        .xsmall()
+                        .label(if shell.omp_config_loading {
+                            "Syncing…"
+                        } else {
+                            "Sync"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.refresh_agent_config_async(cx);
+                        })),
+                )
+                .child(
+                    Button::new("agent-open-now")
+                        .primary()
+                        .xsmall()
+                        .icon(IconName::Cpu)
+                        .label("Open Agent")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_omp_agent(window, cx);
+                        })),
+                ),
+        );
+
+    let tab_body: AnyElement = match active_tab {
+        // ── TAB 1: Chat & General (matches Screenshot 11.32.52 & 11.33.18 PM!) ──
+        AgentSettingsTab::Chat => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(section_block(
+                        "Default",
+                        None,
+                        tokens,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(setting_row(
+                                "Agent",
+                                Some("What agent blocks (⇧⌘A) and typing `omp` run."),
+                                tokens,
+                                segmented_control(
+                                    "agent-interface-mode",
+                                    [
+                                        (
+                                            "Visual Agent (ACP)",
+                                            settings.agent_interface_mode
+                                                == AgentInterfaceMode::AcpFrontend,
+                                        ),
+                                        (
+                                            "CLI Terminal",
+                                            settings.agent_interface_mode
+                                                == AgentInterfaceMode::CliTerminal,
+                                        ),
+                                    ],
+                                    |this, idx, cx| {
+                                        let mode = if idx == 0 {
+                                            AgentInterfaceMode::AcpFrontend
+                                        } else {
+                                            AgentInterfaceMode::CliTerminal
+                                        };
+                                        this.mutate_settings(|s| s.agent_interface_mode = mode, cx);
+                                    },
+                                    tokens,
+                                    cx,
+                                ),
+                            ))
+                            .child(card_divider(tokens))
+                            .child(setting_row(
+                                "Agent opens",
+                                Some("Where a new agent block goes."),
+                                tokens,
+                                segmented_control(
+                                    "agent-open-placement",
+                                    [
+                                        (
+                                            "Split",
+                                            settings.agent_open_placement
+                                                == AgentOpenPlacement::Split,
+                                        ),
+                                        (
+                                            "Replace",
+                                            settings.agent_open_placement
+                                                == AgentOpenPlacement::Replace,
+                                        ),
+                                        (
+                                            "New tab",
+                                            settings.agent_open_placement
+                                                == AgentOpenPlacement::NewTab,
+                                        ),
+                                    ],
+                                    |this, idx, cx| {
+                                        let p = match idx {
+                                            0 => AgentOpenPlacement::Split,
+                                            1 => AgentOpenPlacement::Replace,
+                                            _ => AgentOpenPlacement::NewTab,
+                                        };
+                                        this.mutate_settings(|s| s.agent_open_placement = p, cx);
+                                    },
+                                    tokens,
+                                    cx,
+                                ),
+                            ))
+                            .into_any_element(),
+                    ))
+                    .child(footnote_lines(
+                        &["Agent opens: Replace takes the tab's only pane when it is a shell idle at its prompt, and splits otherwise."],
+                        tokens,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(section_block(
+                        "Chat",
+                        None,
+                        tokens,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(setting_row(
+                                "Chat style",
+                                Some("How omp's conversation reads: Reader in a centered column, Spine as a timeline of steps, Console in omp's own terminal look."),
+                                tokens,
+                                segmented_control(
+                                    "agent-chat-style",
+                                    [
+                                        ("Reader", settings.agent_chat_style == AgentChatStyle::Reader),
+                                        ("Spine", settings.agent_chat_style == AgentChatStyle::Spine),
+                                        ("Console", settings.agent_chat_style == AgentChatStyle::Console),
+                                    ],
+                                    |this, idx, cx| {
+                                        let st = match idx {
+                                            0 => AgentChatStyle::Reader,
+                                            1 => AgentChatStyle::Spine,
+                                            _ => AgentChatStyle::Console,
+                                        };
+                                        this.mutate_settings(|s| s.agent_chat_style = st, cx);
+                                    },
+                                    tokens,
+                                    cx,
+                                ),
+                            ))
+                            .child(card_divider(tokens))
+                            .child(setting_row(
+                                "Fold work",
+                                Some("Groups omp's tool calls and thoughts under a \"Worked for 1m 20s\" row, one line per step."),
+                                tokens,
+                                Switch::new("agent-fold-work")
+                                    .checked(settings.agent_fold_work)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        let val = *v;
+                                        this.mutate_settings(|s| s.agent_fold_work = val, cx);
+                                    }))
+                                    .into_any_element(),
+                            ))
+                            .child(card_divider(tokens))
+                            .child(setting_row(
+                                "Fold finished work",
+                                Some("Finished work shows only its heading and tool icons; click it to list the steps."),
+                                tokens,
+                                Switch::new("agent-fold-finished-work")
+                                    .checked(settings.agent_fold_finished_work)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        let val = *v;
+                                        this.mutate_settings(
+                                            |s| s.agent_fold_finished_work = val,
+                                            cx,
+                                        );
+                                    }))
+                                    .into_any_element(),
+                            ))
+                            .child(card_divider(tokens))
+                            .child(setting_row(
+                                "Fold thinking",
+                                Some("Reads a thought as a \"Thought\" row that opens into its full reasoning."),
+                                tokens,
+                                Switch::new("agent-fold-thinking")
+                                    .checked(settings.agent_fold_thinking)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        let val = *v;
+                                        this.mutate_settings(|s| s.agent_fold_thinking = val, cx);
+                                    }))
+                                    .into_any_element(),
+                            ))
+                            .child(card_divider(tokens))
+                            .child(setting_row(
+                                "Thought lines",
+                                Some("How many lines a folded thinking step shows before it's cut off."),
+                                tokens,
+                                stepper_control(
+                                    "agent-thought-lines",
+                                    format!("{}", settings.agent_thought_lines),
+                                    settings.agent_thought_lines > 1,
+                                    settings.agent_thought_lines < 12,
+                                    |this, cx| {
+                                        this.mutate_settings(
+                                            |s| {
+                                                s.agent_thought_lines =
+                                                    s.agent_thought_lines.saturating_sub(1).max(1)
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                    |this, cx| {
+                                        this.mutate_settings(
+                                            |s| {
+                                                s.agent_thought_lines =
+                                                    (s.agent_thought_lines + 1).min(12)
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                    tokens,
+                                    cx,
+                                ),
+                            ))
+                            .child(card_divider(tokens))
+                            .child(setting_row(
+                                "Visible chats",
+                                Some("How many recent user chats stay rendered in long conversations; earlier chats collapse above to keep scrolling smooth."),
+                                tokens,
+                                stepper_control(
+                                    "agent-visible-turns",
+                                    format!("{}", settings.agent_visible_turns),
+                                    settings.agent_visible_turns > 2,
+                                    settings.agent_visible_turns < 100,
+                                    |this, cx| {
+                                        this.mutate_settings(
+                                            |s| {
+                                                let step = if s.agent_visible_turns > 20 { 5 } else { 2 };
+                                                s.agent_visible_turns =
+                                                    s.agent_visible_turns.saturating_sub(step).max(2)
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                    |this, cx| {
+                                        this.mutate_settings(
+                                            |s| {
+                                                let step = if s.agent_visible_turns >= 20 { 5 } else { 2 };
+                                                s.agent_visible_turns =
+                                                    (s.agent_visible_turns + step).min(100)
+                                            },
+                                            cx,
+                                        );
+                                    },
+                                    tokens,
+                                    cx,
+                                ),
+                            ))
+                            .child(card_divider(tokens))
+                            .child(setting_row(
+                                "Context line",
+                                Some("The line along the top of omp's composer that fills as the conversation uses its context window; a click on it shows what fills it. Off, the composer draws none."),
+                                tokens,
+                                Switch::new("agent-context-line")
+                                    .checked(settings.agent_show_context_line)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        let val = *v;
+                                        this.mutate_settings(
+                                            |s| s.agent_show_context_line = val,
+                                            cx,
+                                        );
+                                    }))
+                                    .into_any_element(),
+                            ))
+                            .child(card_divider(tokens))
+                            .child(setting_row(
+                                "Keep composer open",
+                                Some("omp's composer stays open in full when you move to another pane."),
+                                tokens,
+                                Switch::new("agent-keep-composer-open")
+                                    .checked(settings.agent_keep_composer_open)
+                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                        let val = *v;
+                                        this.mutate_settings(
+                                            |s| s.agent_keep_composer_open = val,
+                                            cx,
+                                        );
+                                    }))
+                                    .into_any_element(),
+                            ))
+                            .into_any_element(),
+                    ))
+                    .child(footnote_lines(
+                        &[
+                            "Fold work: Off, each call shows on its own.",
+                            "Fold thinking: Off, its steps show in full.",
+                            "Keep composer open: Off, it folds to one row — the session's name, active model and usage — giving its room to the conversation.",
+                        ],
+                        tokens,
+                    )),
+            )
+            .into_any_element(),
+
+        // ── TAB 2: Dedicated Agent Appearance Settings + Live Preview ────
+        AgentSettingsTab::Appearance => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .child(render_agent_appearance_preview(settings, tokens))
+            .child(section_block(
+                "Canvas & Hero",
+                Some("Tune the translucent atmospheric canvas, welcome hero, and peripheral chrome inside Agent panes."),
+                tokens,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(setting_row(
+                        "Atmospheric backdrop",
+                        Some("Translucent animated sky & horizon canvas painted over macOS Liquid Glass."),
+                        tokens,
+                        segmented_control(
+                            "agent-backdrop-style",
+                            [
+                                (
+                                    "Teal Sky Glow",
+                                    settings.agent_backdrop_style == AgentBackdropStyle::TealSkyGlow,
+                                ),
+                                (
+                                    "Soft Horizon",
+                                    settings.agent_backdrop_style == AgentBackdropStyle::SoftHorizon,
+                                ),
+                                (
+                                    "Minimal Glass",
+                                    settings.agent_backdrop_style
+                                        == AgentBackdropStyle::MinimalGlass,
+                                ),
+                            ],
+                            |this, idx, cx| {
+                                let st = match idx {
+                                    0 => AgentBackdropStyle::TealSkyGlow,
+                                    1 => AgentBackdropStyle::SoftHorizon,
+                                    _ => AgentBackdropStyle::MinimalGlass,
+                                };
+                                this.mutate_settings(|s| s.agent_backdrop_style = st, cx);
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Welcome hero",
+                        Some("Empty-state presentation before the first prompt turn."),
+                        tokens,
+                        segmented_control(
+                            "agent-hero-style",
+                            [
+                                (
+                                    "Wordmark & Cards",
+                                    settings.agent_hero_style == AgentHeroStyle::DotMatrixCards,
+                                ),
+                                (
+                                    "Minimal",
+                                    settings.agent_hero_style == AgentHeroStyle::EditorialMinimal,
+                                ),
+                                ("Blank", settings.agent_hero_style == AgentHeroStyle::Blank),
+                            ],
+                            |this, idx, cx| {
+                                let st = match idx {
+                                    0 => AgentHeroStyle::DotMatrixCards,
+                                    1 => AgentHeroStyle::EditorialMinimal,
+                                    _ => AgentHeroStyle::Blank,
+                                };
+                                this.mutate_settings(|s| s.agent_hero_style = st, cx);
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Provider badge in composer",
+                        Some("Lead the active model pill with a colored provider monogram badge."),
+                        tokens,
+                        Switch::new("agent-provider-icon")
+                            .checked(settings.agent_show_provider_icon)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_show_provider_icon = val, cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Live Subagent dock",
+                        Some("Dock clickable subagent & background job cards above the composer."),
+                        tokens,
+                        Switch::new("agent-show-workers")
+                            .checked(settings.agent_show_live_workers)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_show_live_workers = val, cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Right-edge prompt rail",
+                        Some("Subtle turn minimap ticks along the right margin for fast navigation."),
+                        tokens,
+                        Switch::new("agent-prompt-rail")
+                            .checked(settings.agent_show_prompt_rail)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_show_prompt_rail = val, cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Context usage ring",
+                        Some("Show a 16×16 circular context meter beside the Send button."),
+                        tokens,
+                        Switch::new("agent-context-ring")
+                            .checked(settings.agent_show_context_ring)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_show_context_ring = val, cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .into_any_element(),
+            ))
+            .child(section_block(
+                "Typography, Layout & Cards",
+                Some("Customize transcript width, reading rhythm, user prompt framing, and tool/diff cards."),
+                tokens,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(setting_row(
+                        "Transcript width",
+                        Some("Maximum reading measure for messages and the composer dock."),
+                        tokens,
+                        segmented_control(
+                            "agent-transcript-width",
+                            [
+                                (
+                                    "Focused",
+                                    settings.agent_transcript_width == AgentTranscriptWidth::Focused,
+                                ),
+                                (
+                                    "Balanced",
+                                    settings.agent_transcript_width == AgentTranscriptWidth::Balanced,
+                                ),
+                                (
+                                    "Wide",
+                                    settings.agent_transcript_width == AgentTranscriptWidth::Wide,
+                                ),
+                                (
+                                    "Full",
+                                    settings.agent_transcript_width == AgentTranscriptWidth::Full,
+                                ),
+                            ],
+                            |this, idx, cx| {
+                                let w = match idx {
+                                    0 => AgentTranscriptWidth::Focused,
+                                    1 => AgentTranscriptWidth::Balanced,
+                                    2 => AgentTranscriptWidth::Wide,
+                                    _ => AgentTranscriptWidth::Full,
+                                };
+                                this.mutate_settings(|s| s.agent_transcript_width = w, cx);
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Message density",
+                        Some("Vertical breathing room between transcript items."),
+                        tokens,
+                        segmented_control(
+                            "agent-density",
+                            [
+                                ("Compact", settings.agent_density == AgentDensity::Compact),
+                                (
+                                    "Comfortable",
+                                    settings.agent_density == AgentDensity::Comfortable,
+                                ),
+                                ("Spacious", settings.agent_density == AgentDensity::Spacious),
+                            ],
+                            |this, idx, cx| {
+                                let d = match idx {
+                                    0 => AgentDensity::Compact,
+                                    1 => AgentDensity::Comfortable,
+                                    _ => AgentDensity::Spacious,
+                                };
+                                this.mutate_settings(|s| s.agent_density = d, cx);
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Transcript font size",
+                        Some("Base reading size for Agent messages and prompts (11.5–16.5px)."),
+                        tokens,
+                        stepper_control(
+                            "agent-font-size",
+                            format!("{:.1}px", settings.agent_font_size),
+                            settings.agent_font_size > 11.6,
+                            settings.agent_font_size < 16.4,
+                            |this, cx| {
+                                this.mutate_settings(
+                                    |s| s.agent_font_size = (s.agent_font_size - 0.5).clamp(11.5, 16.5),
+                                    cx,
+                                );
+                            },
+                            |this, cx| {
+                                this.mutate_settings(
+                                    |s| s.agent_font_size = (s.agent_font_size + 0.5).clamp(11.5, 16.5),
+                                    cx,
+                                );
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "User prompt style",
+                        Some("Visual framing for your messages in the conversation stream."),
+                        tokens,
+                        segmented_control(
+                            "agent-user-bubble",
+                            [
+                                (
+                                    "Right Pill",
+                                    settings.agent_user_bubble_style
+                                        == AgentUserBubbleStyle::RightPill,
+                                ),
+                                (
+                                    "Editorial Bar",
+                                    settings.agent_user_bubble_style
+                                        == AgentUserBubbleStyle::EditorialLeft,
+                                ),
+                                (
+                                    "Minimal",
+                                    settings.agent_user_bubble_style
+                                        == AgentUserBubbleStyle::MinimalText,
+                                ),
+                            ],
+                            |this, idx, cx| {
+                                let st = match idx {
+                                    0 => AgentUserBubbleStyle::RightPill,
+                                    1 => AgentUserBubbleStyle::EditorialLeft,
+                                    _ => AgentUserBubbleStyle::MinimalText,
+                                };
+                                this.mutate_settings(|s| s.agent_user_bubble_style = st, cx);
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Composer shape",
+                        Some("Floating elevated glass capsule vs flat architectural docked bar."),
+                        tokens,
+                        segmented_control(
+                            "agent-composer-shape",
+                            [
+                                (
+                                    "Floating Card",
+                                    settings.agent_composer_shape == AgentComposerShape::FloatingCard,
+                                ),
+                                (
+                                    "Docked Bar",
+                                    settings.agent_composer_shape == AgentComposerShape::DockedFlat,
+                                ),
+                            ],
+                            |this, idx, cx| {
+                                let sh = if idx == 0 {
+                                    AgentComposerShape::FloatingCard
+                                } else {
+                                    AgentComposerShape::DockedFlat
+                                };
+                                this.mutate_settings(|s| s.agent_composer_shape = sh, cx);
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Completed tool calls",
+                        Some("Render completed tools as quiet borderless rows or subtle framed cards."),
+                        tokens,
+                        segmented_control(
+                            "agent-tool-display",
+                            [
+                                (
+                                    "Compact Rows",
+                                    settings.agent_tool_display == AgentToolDisplay::CompactRows,
+                                ),
+                                (
+                                    "Framed Cards",
+                                    settings.agent_tool_display == AgentToolDisplay::DetailedCards,
+                                ),
+                            ],
+                            |this, idx, cx| {
+                                let td = if idx == 0 {
+                                    AgentToolDisplay::CompactRows
+                                } else {
+                                    AgentToolDisplay::DetailedCards
+                                };
+                                this.mutate_settings(|s| s.agent_tool_display = td, cx);
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Inline diff layout",
+                        Some("Default layout for Edit / Write tool diffs inside the transcript."),
+                        tokens,
+                        segmented_control(
+                            "agent-diff-style",
+                            [
+                                ("Unified", settings.agent_diff_style == AgentDiffViewStyle::Unified),
+                                ("Split", settings.agent_diff_style == AgentDiffViewStyle::Split),
+                                ("Compact", settings.agent_diff_style == AgentDiffViewStyle::Compact),
+                            ],
+                            |this, idx, cx| {
+                                let st = match idx {
+                                    0 => AgentDiffViewStyle::Unified,
+                                    1 => AgentDiffViewStyle::Split,
+                                    _ => AgentDiffViewStyle::Compact,
+                                };
+                                this.mutate_settings(|s| s.agent_diff_style = st, cx);
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Group consecutive file reads",
+                        Some("Collapse adjacent `read` calls into a compact clickable file tree."),
+                        tokens,
+                        Switch::new("agent-group-reads")
+                            .checked(settings.agent_group_file_reads)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_group_file_reads = val, cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .into_any_element(),
+            ))
+            .into_any_element(),
+
+        // ── TAB 3: Models, Providers & Reasoning ─────────────────────────
+        AgentSettingsTab::Providers => {
+            let provider_tier_card = |id: &'static str,
+                                      mono: &'static str,
+                                      name: &'static str,
+                                      subtitle: &'static str,
+                                      accent: Hsla,
+                                      omp_key: &'static str,
+                                      cur_val: &str,
+                                      opts: &[(&'static str, &'static str)],
+                                      cx: &mut Context<ShellView>| {
+                div()
+                    .flex_1()
+                    .min_w(px(230.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(tokens.pane_bg.opacity(0.55))
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(7.0))
+                                    .bg(accent.opacity(0.18))
+                                    .border_1()
+                                    .border_color(accent.opacity(0.42))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(accent)
+                                    .child(mono),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text)
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.2))
+                                            .text_color(tokens.text_muted)
+                                            .child(subtitle),
+                                    ),
+                            ),
+                    )
+                    .child(omp_pill_group(
+                        id, omp_key, name, cur_val, opts, omp_ok, tokens, cx,
+                    ))
+            };
+
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(20.0))
+                .child(section_block(
+                    "Providers & Service Tiers",
+                    Some("Manage provider service tiers, prompt cache policies, and streaming transports synced with ~/.omp/agent/config.yml."),
+                    tokens,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .gap(px(10.0))
+                                        .child(provider_tier_card(
+                                            "tier-google",
+                                            "G",
+                                            "Google",
+                                            "Gemini / Vertex / AI Ultra",
+                                            rgb_hex(0x38BDF8),
+                                            "tier.google",
+                                            &omp.tier_google,
+                                            &[
+                                                ("none", "Default"),
+                                                ("priority", "Priority"),
+                                                ("flex", "Flex"),
+                                            ],
+                                            cx,
+                                        ))
+                                        .child(provider_tier_card(
+                                            "tier-anthropic",
+                                            "A",
+                                            "Anthropic",
+                                            "Claude API & Subscriptions",
+                                            rgb_hex(0xE89B6C),
+                                            "tier.anthropic",
+                                            &omp.tier_anthropic,
+                                            &[
+                                                ("none", "Default"),
+                                                ("priority", "Priority"),
+                                                ("auto", "Auto"),
+                                            ],
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .gap(px(10.0))
+                                        .child(provider_tier_card(
+                                            "tier-openai",
+                                            "O",
+                                            "OpenAI",
+                                            "GPT & Codex Responses",
+                                            rgb_hex(0x34D399),
+                                            "tier.openai",
+                                            &omp.tier_openai,
+                                            &[
+                                                ("auto", "Auto"),
+                                                ("priority", "Priority"),
+                                                ("flex", "Flex"),
+                                            ],
+                                            cx,
+                                        ))
+                                        .child(provider_tier_card(
+                                            "tier-fireworks",
+                                            "F",
+                                            "Fireworks",
+                                            "Fireworks & Nexus serving lane",
+                                            rgb_hex(0xFB923C),
+                                            "providers.fireworksTier",
+                                            &omp.providers_fireworks_tier,
+                                            &[("standard", "Standard"), ("priority", "Priority")],
+                                            cx,
+                                        )),
+                                ),
+                        )
+                        .child(card_divider(tokens))
+                        .child(setting_row(
+                            "Prompt cache retention",
+                            Some("Retention policy forwarded to providers supporting prompt caching (`providers.cacheRetention`)."),
+                            tokens,
+                            omp_pill_group(
+                                "omp-cache-ret",
+                                "providers.cacheRetention",
+                                "Cache retention",
+                                &omp.providers_cache_retention,
+                                &[("auto", "Auto"), ("short", "Short"), ("long", "Long"), ("none", "Off")],
+                                omp_ok,
+                                tokens,
+                                cx,
+                            ),
+                        ))
+                        .child(card_divider(tokens))
+                        .child(omp_switch_row(
+                            "omp-anth-keepalive",
+                            "Anthropic cache keepalive",
+                            "Keep Claude's 1-hour prompt cache warm while active (`providers.anthropic.cacheKeepalive`).",
+                            omp.providers_anthropic_cache_keepalive,
+                            "providers.anthropic.cacheKeepalive",
+                            omp_ok,
+                            tokens,
+                            cx,
+                        ))
+                        .child(card_divider(tokens))
+                        .child(setting_row(
+                            "OpenAI Codex WebSockets",
+                            Some("WebSocket transport policy for OpenAI Codex models (`providers.openaiWebsockets`)."),
+                            tokens,
+                            omp_pill_group(
+                                "omp-oai-ws",
+                                "providers.openaiWebsockets",
+                                "OpenAI WebSockets",
+                                &omp.providers_openai_websockets,
+                                &[("auto", "Auto"), ("on", "On"), ("off", "Off")],
+                                omp_ok,
+                                tokens,
+                                cx,
+                            ),
+                        ))
+                        .child(card_divider(tokens))
+                        .child(omp_switch_row(
+                            "omp-delta-tunnel",
+                            "Delta tunnel uploads",
+                            "Upload only conversation deltas over one WebSocket per session (`providers.deltaTunnel`).",
+                            omp.providers_delta_tunnel,
+                            "providers.deltaTunnel",
+                            omp_ok,
+                            tokens,
+                            cx,
+                        ))
+                        .into_any_element(),
+                ))
+                .child(section_block(
+                    "Reasoning, Approvals & Model Roles",
+                    Some("Default thinking intensity, approval gates, edit strategy, and role-to-model routing."),
+                    tokens,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(setting_row(
+                            "Default thinking effort",
+                            Some("Initial reasoning depth for new OMP sessions (`defaultThinkingLevel`)."),
+                            tokens,
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(4.0))
+                                .children(
+                                    ["off", "minimal", "low", "medium", "high", "xhigh"]
+                                        .into_iter()
+                                        .map(|lvl| {
+                                            let active = omp
+                                                .default_thinking_level
+                                                .eq_ignore_ascii_case(lvl);
+                                            let (fg, bg) = thinking_effort_colors(lvl);
+                                            div()
+                                                .id(SharedString::from(format!("omp-think-{lvl}")))
+                                                .cursor_pointer()
+                                                .h(px(25.0))
+                                                .px(px(9.0))
+                                                .rounded(px(6.5))
+                                                .border_1()
+                                                .border_color(if active {
+                                                    fg.opacity(0.68)
+                                                } else {
+                                                    tokens.border_subtle
+                                                })
+                                                .bg(if active { bg } else { Hsla::transparent_black() })
+                                                .hover(|s| s.bg(bg.opacity(0.55)))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.0))
+                                                .font_weight(if active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if active { fg } else { tokens.text_muted })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if omp_ok {
+                                                        this.set_omp_setting(
+                                                            "defaultThinkingLevel",
+                                                            lvl.to_string(),
+                                                            "Default thinking",
+                                                            cx,
+                                                        );
+                                                    }
+                                                }))
+                                                .child(lvl)
+                                        }),
+                                )
+                                .into_any_element(),
+                        ))
+                        .child(card_divider(tokens))
+                        .child(setting_row(
+                            "Auto-thinking max effort",
+                            Some("Highest effort OMP's `auto` classifier can resolve (`providers.autoThinkingMaxEffort`)."),
+                            tokens,
+                            omp_pill_group(
+                                "omp-auto-max",
+                                "providers.autoThinkingMaxEffort",
+                                "Auto max effort",
+                                &omp.providers_auto_thinking_max_effort,
+                                &[("high", "High"), ("xhigh", "XHigh"), ("max", "Max")],
+                                omp_ok,
+                                tokens,
+                                cx,
+                            ),
+                        ))
+                        .child(card_divider(tokens))
+                        .child(setting_row(
+                            "Tool approval mode",
+                            Some("Yolo runs automatically, Write prompts on mutations, Ask confirms every tool."),
+                            tokens,
+                            omp_pill_group(
+                                "omp-approval",
+                                "tools.approvalMode",
+                                "Approval mode",
+                                &omp.approval_mode,
+                                &[("yolo", "Yolo"), ("write", "Write"), ("ask", "Ask")],
+                                omp_ok,
+                                tokens,
+                                cx,
+                            ),
+                        ))
+                        .child(card_divider(tokens))
+                        .child(setting_row(
+                            "Mid-turn steering",
+                            Some("How messages sent with Enter during streaming are delivered to OMP."),
+                            tokens,
+                            omp_pill_group(
+                                "omp-steer",
+                                "steeringMode",
+                                "Steering mode",
+                                &omp.steering_mode,
+                                &[("all", "All"), ("one-at-a-time", "One at a time")],
+                                omp_ok,
+                                tokens,
+                                cx,
+                            ),
+                        ))
+                        .child(card_divider(tokens))
+                        .child(setting_row(
+                            "Follow-up queue",
+                            Some("How queued ⌥Enter follow-up prompts run after the active turn completes."),
+                            tokens,
+                            omp_pill_group(
+                                "omp-followup",
+                                "followUpMode",
+                                "Follow-up mode",
+                                &omp.follow_up_mode,
+                                &[("one-at-a-time", "One at a time"), ("all", "All")],
+                                omp_ok,
+                                tokens,
+                                cx,
+                            ),
+                        ))
+                        .child(card_divider(tokens))
+                        .child(setting_row(
+                            "File edit strategy",
+                            Some("Algorithm OMP uses to apply code edits safely."),
+                            tokens,
+                            omp_pill_group(
+                                "omp-edit-mode",
+                                "edit.mode",
+                                "Edit mode",
+                                &omp.edit_mode,
+                                &[
+                                    ("sloppy", "Sloppy"),
+                                    ("hashline", "Hashline"),
+                                    ("replace", "Replace"),
+                                    ("patch", "Patch"),
+                                ],
+                                omp_ok,
+                                tokens,
+                                cx,
+                            ),
+                        ))
+                        .child(card_divider(tokens))
+                        .child(omp_switch_row(
+                            "omp-prewalk",
+                            "Repository prewalk",
+                            "Warm repository structure index before the first prompt turn.",
+                            omp.prewalk_enabled,
+                            "prewalk.enabled",
+                            omp_ok,
+                            tokens,
+                            cx,
+                        ))
+                        .when(!omp.model_roles.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .mt(px(8.0))
+                                    .p(px(11.0))
+                                    .rounded(px(9.0))
+                                    .bg(tokens.pane_bg.opacity(0.50))
+                                    .border_1()
+                                    .border_color(tokens.border_subtle)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.8))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(tokens.text)
+                                                    .child("Configured OMP Model Roles"),
+                                            )
+                                            .when_some(config_path_for_open.clone(), |r, path| {
+                                                r.child(
+                                                    Button::new("omp-edit-config-yml")
+                                                        .icon(IconName::FilePen)
+                                                        .label("Edit config.yml")
+                                                        .xsmall()
+                                                        .outline()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                if path.is_file() {
+                                                                    this.open_file_in_viewer(
+                                                                        path.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        )),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .children(omp.model_roles.iter().map(|(role, model)| {
+                                                let (_, _, mono, col) = infer_provider_meta(model);
+                                                let short = model.rsplit('/').next().unwrap_or(model);
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(4.5))
+                                                    .rounded(px(7.0))
+                                                    .bg(tokens.active_bg.opacity(0.55))
+                                                    .border_1()
+                                                    .border_color(tokens.border_subtle)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .w(px(16.0))
+                                                            .h(px(16.0))
+                                                            .rounded(px(4.5))
+                                                            .bg(col.opacity(0.20))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(px(9.0))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(col)
+                                                            .child(mono),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(tokens.text)
+                                                            .child(role.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(tokens.ui_mono.clone())
+                                                            .text_size(px(10.2))
+                                                            .text_color(tokens.text_muted)
+                                                            .child(short.to_string()),
+                                                    )
+                                            })),
+                                    ),
+                            )
+                        })
+                        .into_any_element(),
+                ))
+                .into_any_element()
+        }
+
+        // ── TAB 4: OMP Compaction & Context Window ───────────────────────
+        AgentSettingsTab::Compaction => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .child(section_block(
+                "OMP Compaction & Context Window",
+                Some("Managed directly in ~/.omp/agent/config.yml — controls when OMP summarizes older turns, reserves output tokens, and retries transient failures."),
+                tokens,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(omp_switch_row(
+                        "omp-compact-en",
+                        "Auto-compaction",
+                        "Automatically summarize older conversation history before hitting the context limit.",
+                        omp.compaction_enabled,
+                        "compaction.enabled",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Compaction trigger threshold",
+                        Some("Context window percentage at which OMP starts auto-compacting (`compaction.thresholdPercent`)."),
+                        tokens,
+                        omp_pill_group(
+                            "omp-compact-pct",
+                            "compaction.thresholdPercent",
+                            "Compaction threshold",
+                            &omp.compaction_threshold_percent.to_string(),
+                            &[
+                                ("30", "30%"),
+                                ("40", "40%"),
+                                ("55", "55%"),
+                                ("70", "70%"),
+                                ("85", "85%"),
+                            ],
+                            omp_ok,
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Reserve output tokens",
+                        Some("Headroom reserved for the model's response & tool calls (`compaction.reserveTokens`)."),
+                        tokens,
+                        omp_pill_group(
+                            "omp-compact-reserve",
+                            "compaction.reserveTokens",
+                            "Reserve tokens",
+                            &omp.compaction_reserve_tokens.to_string(),
+                            &[
+                                ("8192", "8k"),
+                                ("16384", "16k"),
+                                ("24576", "24k"),
+                                ("32768", "32k"),
+                                ("65536", "64k"),
+                            ],
+                            omp_ok,
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Keep recent history tokens",
+                        Some("Recent turns kept verbatim during compaction (`compaction.keepRecentTokens`)."),
+                        tokens,
+                        omp_pill_group(
+                            "omp-compact-keep",
+                            "compaction.keepRecentTokens",
+                            "Keep recent tokens",
+                            &omp.compaction_keep_recent_tokens.to_string(),
+                            &[
+                                ("10000", "10k"),
+                                ("20000", "20k"),
+                                ("32768", "32k"),
+                                ("49152", "48k"),
+                            ],
+                            omp_ok,
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-compact-midturn",
+                        "Mid-turn compaction",
+                        "Allow OMP to compact inside long multi-tool agent loops without stopping.",
+                        omp.compaction_mid_turn_enabled,
+                        "compaction.midTurnEnabled",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-compact-autocont",
+                        "Auto-continue after compaction",
+                        "Resume execution automatically once compaction finishes.",
+                        omp.compaction_auto_continue,
+                        "compaction.autoContinue",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-compact-reads",
+                        "Supersede duplicate file reads",
+                        "Drop stale copies of files already re-read later in the session.",
+                        omp.compaction_supersede_reads,
+                        "compaction.supersedeReads",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-compact-useless",
+                        "Drop low-signal tool noise",
+                        "Prune noisy intermediate tool outputs before summarizing.",
+                        omp.compaction_drop_useless,
+                        "compaction.dropUseless",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-extended-ctx",
+                        "Extended context window",
+                        "Enable extended 1M-token context tiers when supported by the provider.",
+                        omp.extended_context,
+                        "extendedContext",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-retry-en",
+                        "Auto-retry transient API errors",
+                        "Retry rate limits & temporary network errors with exponential backoff.",
+                        omp.retry_enabled,
+                        "retry.enabled",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Max retries",
+                        Some("Maximum automatic retry attempts before surfacing an error."),
+                        tokens,
+                        omp_pill_group(
+                            "omp-retry-max",
+                            "retry.maxRetries",
+                            "Max retries",
+                            &omp.retry_max_retries.to_string(),
+                            &[("0", "0"), ("2", "2"), ("3", "3"), ("5", "5"), ("8", "8")],
+                            omp_ok,
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .into_any_element(),
+            ))
+            .into_any_element(),
+
+        // ── TAB 5: OMP Tools, Subagents + LayerFS & Ephemeral Sandbox ────
+        AgentSettingsTab::Isolation => div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .child(section_block(
+                "Workspace Isolation — LayerFS & Ephemeral Sandbox",
+                Some("Run OMP sessions on copy-on-write branched host mounts with Ephemeral-AI-Lab/layerfs and isolated sandboxes via Ephemeral-AI-Lab/ephemeral-sandbox."),
+                tokens,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(setting_row(
+                        "Default workspace isolation",
+                        Some(settings.agent_isolation_mode.description()),
+                        tokens,
+                        segmented_control(
+                            "agent-iso-mode",
+                            [
+                                (
+                                    "Automatic",
+                                    settings.agent_isolation_mode == AgentIsolationMode::Auto,
+                                ),
+                                (
+                                    "Direct",
+                                    settings.agent_isolation_mode
+                                        == AgentIsolationMode::DirectCheckout,
+                                ),
+                                (
+                                    "LayerFS",
+                                    settings.agent_isolation_mode
+                                        == AgentIsolationMode::LayerFsHost,
+                                ),
+                                (
+                                    "Sandbox",
+                                    settings.agent_isolation_mode
+                                        == AgentIsolationMode::EphemeralSandbox,
+                                ),
+                            ],
+                            |this, idx, cx| {
+                                let mode = match idx {
+                                    0 => AgentIsolationMode::Auto,
+                                    1 => AgentIsolationMode::DirectCheckout,
+                                    2 => AgentIsolationMode::LayerFsHost,
+                                    _ => AgentIsolationMode::EphemeralSandbox,
+                                };
+                                this.mutate_settings(|s| s.agent_isolation_mode = mode, cx);
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "LayerFS store namespace",
+                        Some("Store prefix used when forking & mounting isolated LayerFS agent branches."),
+                        tokens,
+                        div()
+                            .flex()
+                            .gap(px(4.0))
+                            .children(["termemu", "agents", "dev"].into_iter().map(|store| {
+                                let active =
+                                    settings.agent_layerfs_store.eq_ignore_ascii_case(store);
+                                pill_button(
+                                    SharedString::from(format!("lfs-store-{store}")),
+                                    store,
+                                    active,
+                                    tokens,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.mutate_settings(
+                                            |s| s.agent_layerfs_store = store.to_string(),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Auto-attach @layerfs/mcp",
+                        Some("Expose LayerFS branch, snapshot, mount, diff & publish tools to OMP via MCP."),
+                        tokens,
+                        Switch::new("iso-layerfs-mcp")
+                            .checked(settings.agent_attach_layerfs_mcp)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_attach_layerfs_mcp = val, cx);
+                                this.sync_all_agent_mcp_servers(cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "LayerFS Admin MCP profile",
+                        Some("Include store management, garbage collection & branch publish tools in @layerfs/mcp."),
+                        tokens,
+                        Switch::new("iso-layerfs-admin")
+                            .checked(settings.agent_layerfs_mcp_admin)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_layerfs_mcp_admin = val, cx);
+                                this.sync_all_agent_mcp_servers(cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Ephemeral Sandbox · Management MCP",
+                        Some("Attach `sandbox-mcp --set management` (create, clone, destroy sandboxes)."),
+                        tokens,
+                        Switch::new("iso-sbx-mgmt")
+                            .checked(settings.agent_attach_sandbox_mgmt_mcp)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(
+                                    |s| s.agent_attach_sandbox_mgmt_mcp = val,
+                                    cx,
+                                );
+                                this.sync_all_agent_mcp_servers(cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Ephemeral Sandbox · Runtime MCP",
+                        Some("Attach `sandbox-mcp --set runtime` (exec commands & file ops inside sandbox)."),
+                        tokens,
+                        Switch::new("iso-sbx-runtime")
+                            .checked(settings.agent_attach_sandbox_runtime_mcp)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(
+                                    |s| s.agent_attach_sandbox_runtime_mcp = val,
+                                    cx,
+                                );
+                                this.sync_all_agent_mcp_servers(cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Ephemeral Sandbox · Observability MCP",
+                        Some("Attach `sandbox-mcp --set observability` (logs, health & metrics)."),
+                        tokens,
+                        Switch::new("iso-sbx-obs")
+                            .checked(settings.agent_attach_sandbox_obs_mcp)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_attach_sandbox_obs_mcp = val, cx);
+                                this.sync_all_agent_mcp_servers(cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    // Local installation status cards + 1-click Terminal install buttons
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .p(px(11.0))
+                            .rounded(px(9.0))
+                            .bg(tokens.pane_bg.opacity(0.50))
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(tokens.text)
+                                                    .child("Ephemeral-AI-Lab/layerfs"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(tokens.text_muted)
+                                                    .child(if infra.layerfs_fully_ready() {
+                                                        "CLI + daemon installed · LayerFS home ready (runs automatically)"
+                                                    } else if infra.layerfs_binary.is_some()
+                                                        && infra.layerfs_daemon_binary.is_none()
+                                                    {
+                                                        "layerfs-daemon missing — click Install to build both binaries"
+                                                    } else if infra.layerfs_binary.is_some() {
+                                                        "CLI + daemon installed · home initializes automatically on Agent open"
+                                                    } else {
+                                                        "Not installed locally — click Install to build layerfs + layerfs-daemon"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(if infra.layerfs_fully_ready() {
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .bg(kt.success.opacity(0.14))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(kt.success)
+                                            .child("Ready")
+                                            .into_any_element()
+                                    } else {
+                                        Button::new("settings-install-layerfs")
+                                            .label(if infra.layerfs_binary.is_some() {
+                                                "Complete Setup"
+                                            } else {
+                                                "Install LayerFS"
+                                            })
+                                            .xsmall()
+                                            .outline()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.run_command_in_terminal(
+                                                    LAYERFS_INSTALL_CMD.to_string(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .into_any_element()
+                                    }),
+                            )
+                            .child(card_divider(tokens))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(tokens.text)
+                                                    .child("Ephemeral-AI-Lab/ephemeral-sandbox"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(tokens.text_muted)
+                                                    .child(if infra.sandbox_gateway_running {
+                                                        "Gateway running on 127.0.0.1:7878 · sandbox CLIs ready"
+                                                    } else if infra.sandbox_installed() {
+                                                        if infra.docker_running {
+                                                            "Installed · gateway starts automatically on Agent open"
+                                                        } else {
+                                                            "Installed · start Docker Desktop so gateway can auto-start"
+                                                        }
+                                                    } else {
+                                                        "Not installed locally — click Install to download macOS arm64 binaries"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(if infra.sandbox_gateway_running {
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .bg(kt.success.opacity(0.14))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(kt.success)
+                                            .child("Running")
+                                            .into_any_element()
+                                    } else if infra.sandbox_installed() {
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .bg(kt.warning.opacity(0.16))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(kt.warning)
+                                            .child(if infra.docker_running {
+                                                "Ready"
+                                            } else {
+                                                "Needs Docker"
+                                            })
+                                            .into_any_element()
+                                    } else {
+                                        Button::new("settings-install-sandbox")
+                                            .label("Install Sandbox")
+                                            .xsmall()
+                                            .outline()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.run_command_in_terminal(
+                                                    EPHEMERAL_SANDBOX_INSTALL_CMD.to_string(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .into_any_element()
+                                    }),
+                            ),
+                    )
+                    .into_any_element(),
+            ))
+            .child(section_block(
+                "OMP Tools, LSP, Memory & Subagents",
+                Some("Enable or disable OMP's native tool suite, language server diagnostics, persistent memory, and parallel subagents."),
+                tokens,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(omp_switch_row(
+                        "omp-lsp",
+                        "Language Server Protocol (LSP)",
+                        "Expose diagnostics, hover, go-to-definition, and symbol search to OMP.",
+                        omp.lsp_enabled,
+                        "lsp.enabled",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-lsp-diag",
+                        "LSP diagnostics on write",
+                        "Automatically return compiler/type errors right after file edits.",
+                        omp.lsp_diagnostics_on_write,
+                        "lsp.diagnosticsOnWrite",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-plan",
+                        "Plan Mode",
+                        "Allow OMP to draft and request interactive approval on implementation plans.",
+                        omp.plan_enabled,
+                        "plan.enabled",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-todo",
+                        "Todo Progress Tracker",
+                        "Sync live task checklists to the Agent composer ring.",
+                        omp.todo_enabled,
+                        "todo.enabled",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-web",
+                        "Web Search & Fetch",
+                        "Allow OMP to search the web and cite live documentation.",
+                        omp.web_search_enabled,
+                        "web_search.enabled",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-ast-edit",
+                        "Structural AST Edit",
+                        "Enable syntax-tree aware code transformations.",
+                        omp.ast_edit_enabled,
+                        "astEdit.enabled",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-browser",
+                        "Browser automation",
+                        "Allow OMP to inspect pages and drive headless browser checks.",
+                        omp.browser_enabled,
+                        "browser.enabled",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-checkpoint",
+                        "Checkpoints & Rewind",
+                        "Allow saving and rewinding filesystem checkpoints mid-session.",
+                        omp.checkpoint_enabled,
+                        "checkpoint.enabled",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Memory backend",
+                        Some("Persistent cross-session memory storage for retain & recall."),
+                        tokens,
+                        omp_pill_group(
+                            "omp-mem",
+                            "memory.backend",
+                            "Memory backend",
+                            &omp.memory_backend,
+                            &[("off", "Off"), ("local", "Local"), ("cloud", "Cloud")],
+                            omp_ok,
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Subagent concurrency",
+                        Some("Maximum parallel OMP subagent workers (scout, reviewer, task)."),
+                        tokens,
+                        omp_pill_group(
+                            "omp-task-conc",
+                            "task.maxConcurrency",
+                            "Subagent concurrency",
+                            &omp.task_max_concurrency.to_string(),
+                            &[("4", "4"), ("8", "8"), ("16", "16"), ("32", "32")],
+                            omp_ok,
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(omp_switch_row(
+                        "omp-task-iso",
+                        "Isolate subagent worktrees",
+                        "Run parallel editing subagents in isolated worktrees to avoid merge clashes.",
+                        omp.task_isolation_enabled,
+                        "task.isolation.enabled",
+                        omp_ok,
+                        tokens,
+                        cx,
+                    ))
+                    .into_any_element(),
+            ))
+            .into_any_element(),
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(18.0))
+        .child(tab_bar)
+        // Live save status banner when syncing OMP config.yml
+        .when_some(shell.omp_config_status.clone(), |el, (msg, is_err)| {
+            el.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .bg(if is_err {
+                        kt.danger.opacity(0.14)
+                    } else {
+                        kt.success.opacity(0.12)
+                    })
+                    .border_1()
+                    .border_color(if is_err {
+                        kt.danger.opacity(0.35)
+                    } else {
+                        kt.success.opacity(0.30)
+                    })
+                    .text_size(px(11.5))
+                    .text_color(if is_err { kt.danger } else { tokens.text })
+                    .child(msg),
+            )
+        })
+        .child(tab_body)
         .into_any_element()
 }
 
@@ -5388,6 +7728,12 @@ fn render_search_results_page(
         ("Multiline paste guard, copy on select, trim whitespace & word boundaries", "Terminal", SettingsCategory::Terminal),
         ("Scrollbar visibility & scroll speed multiplier", "Terminal", SettingsCategory::Terminal),
         ("Default shell, startup directory & confirm close running pane", "Terminal", SettingsCategory::Terminal),
+        ("Agent opens (Split, Replace, New tab) & Visual Agent (ACP) vs CLI Terminal", "Agent", SettingsCategory::Agent),
+        ("Chat style (Reader, Spine, Console), Fold work, Fold thinking, Thought lines, Visible chats & Context line", "Agent", SettingsCategory::Agent),
+        ("Agent Appearance (Backdrop, Welcome hero, Transcript width, Density, Font size, User bubble, Composer shape)", "Agent", SettingsCategory::Agent),
+        ("Models & Providers (Google, Anthropic, OpenAI, Fireworks tiers, Prompt cache, WebSockets, Model roles)", "Agent", SettingsCategory::Agent),
+        ("OMP compaction windows (threshold %, reserve tokens, keep recent, mid-turn, extended context)", "Agent", SettingsCategory::Agent),
+        ("OMP tools, LSP diagnostics, memory backend, subagents, LayerFS & Ephemeral Sandbox isolation", "Agent", SettingsCategory::Agent),
         ("Show hidden files & auto-hide Files sidebar on open", "Files & viewer", SettingsCategory::FilesAndViewer),
         ("Code editor line numbers, font size, tab size, spaces, word wrap & save options", "Files & viewer", SettingsCategory::FilesAndViewer),
         ("Agent notification hooks (Antigravity, Claude, Codex, Gemini)", "Notifications", SettingsCategory::Notifications),

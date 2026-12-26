@@ -1,4 +1,5 @@
 mod actions;
+mod agent_canvas;
 mod agent_pane;
 mod command_palette;
 mod file_preview_pane;

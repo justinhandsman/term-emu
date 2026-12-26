@@ -26,7 +26,7 @@ use crate::pane_context_menu::{
     render_rename_tab_modal, render_tab_context_menu, tab_color_hsla,
 };
 use crate::settings_view::{
-    SettingsCategory, SettingsControls, ThemeFilter, render_settings_pane,
+    AgentSettingsTab, SettingsCategory, SettingsControls, ThemeFilter, render_settings_pane,
 };
 use crate::terminal_element::set_defer_pty_resize;
 use crate::terminal_pane::{TerminalPaneEvent, TerminalPaneView};
@@ -47,17 +47,19 @@ use gpui_kit::{
     canvas, div, relative,
 };
 use term_core::{
-    AgentHookKind, AgentHookStatus, AgentInterfaceMode, AppSettings, AppearanceMode, BellBehavior,
+    AgentHookKind, AgentHookStatus, AgentInterfaceMode, AgentOpenPlacement, AppSettings,
+    AppearanceMode, BellBehavior,
     CURRENT_VERSION, CloseOnExit, DEFAULT_TOAST_DURATION_MS, Direction, IncomingHookPayload,
-    LayoutMode, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, NotificationCenter, NotificationFilter,
-    NotificationId, NotificationKind, NotificationOrigin, NotifySocketGuard, OscUrgency,
-    PaneDropZone, PaneId, PaneKind, ReleaseInfo, SplitAxis, SplitId, SplitNode, TabId, TerminalTab,
-    WorkspaceState, build_omp_cli_command, check_for_update, classify_notification_kind,
-    default_notify_socket_path, default_session_path, default_settings_path,
-    deliver_os_notification, detect_agent_name, detect_all_agent_hooks, resolve_omp_binary,
-    download_and_install_update, format_relative_time, install_agent_hook, load_session,
-    now_unix_ms, play_notification_sound, resolve_notify_binary_path, save_session, save_settings,
-    schedule_relaunch, start_notify_listener, truncate_chars, uninstall_agent_hook,
+    IsolationInfraStatus, LayoutMode, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, NotificationCenter,
+    NotificationFilter, NotificationId, NotificationKind, NotificationOrigin, NotifySocketGuard,
+    OmpLiveConfig, OscUrgency, PaneDropZone, PaneId, PaneKind, ReleaseInfo, SplitAxis, SplitId,
+    SplitNode, TabId, TerminalTab, WorkspaceState, build_omp_cli_command, check_for_update,
+    classify_notification_kind, default_notify_socket_path, default_session_path,
+    default_settings_path, deliver_os_notification, detect_agent_name, detect_all_agent_hooks,
+    detect_isolation_infra, download_and_install_update, format_relative_time, install_agent_hook,
+    load_omp_live_config, load_session, now_unix_ms, play_notification_sound,
+    resolve_notify_binary_path, resolve_omp_binary, save_session, save_settings, schedule_relaunch,
+    set_omp_config_value, start_notify_listener, truncate_chars, uninstall_agent_hook,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -249,9 +251,14 @@ pub struct ShellView {
     pub rename_tab: RenameTabState,
     pub recently_closed: Vec<RecentlyClosedItem>,
     pub settings_category: SettingsCategory,
+    pub agent_settings_tab: AgentSettingsTab,
     pub settings_theme_filter: ThemeFilter,
     pub settings_search_query: String,
     pub settings_controls: SettingsControls,
+    pub omp_live_config: OmpLiveConfig,
+    pub omp_config_loading: bool,
+    pub omp_config_status: Option<(String, bool)>,
+    pub isolation_infra: IsolationInfraStatus,
     pub recording_shortcut_id: Option<&'static str>,
     pub shortcut_search_query: String,
     close_confirm_pane: Option<(PaneId, Instant)>,
@@ -361,9 +368,14 @@ impl ShellView {
             rename_tab,
             recently_closed: Vec::new(),
             settings_category: SettingsCategory::Appearance,
+            agent_settings_tab: AgentSettingsTab::Chat,
             settings_theme_filter: ThemeFilter::All,
             settings_search_query: String::new(),
             settings_controls,
+            omp_live_config: OmpLiveConfig::default(),
+            omp_config_loading: false,
+            omp_config_status: None,
+            isolation_infra: IsolationInfraStatus::default(),
             recording_shortcut_id: None,
             shortcut_search_query: String::new(),
             close_confirm_pane: None,
@@ -393,7 +405,7 @@ impl ShellView {
                     }
                     PaneKind::Agent { session_id } => {
                         let cwd = view.pane_cwd(pid);
-                        view.ensure_agent_spawned(pid, cwd, session_id, window, cx);
+                        view.ensure_agent_spawned(pid, cwd, session_id, None, window, cx);
                     }
                     PaneKind::Settings => {}
                 }
@@ -597,13 +609,15 @@ impl ShellView {
         pane_id: PaneId,
         cwd: PathBuf,
         session_id: Option<String>,
+        initial_prompt: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<AgentPaneView> {
         if let Some(existing) = self.agent_panes.get(&pane_id) {
             return existing.clone();
         }
-        let entity = cx.new(|cx| AgentPaneView::new(pane_id, cwd, session_id, window, cx));
+        let entity =
+            cx.new(|cx| AgentPaneView::new(pane_id, cwd, session_id, initial_prompt, window, cx));
         let sub = cx.subscribe_in(&entity, window, |this, _, ev: &AgentPaneEvent, window, cx| {
             match ev {
                 AgentPaneEvent::Focused(pid) => {
@@ -630,6 +644,12 @@ impl ShellView {
                     if path.is_file() {
                         this.open_file_in_viewer(path.clone(), window, cx);
                     }
+                }
+                AgentPaneEvent::OpenAgentSettings => {
+                    this.open_agent_settings(window, cx);
+                }
+                AgentPaneEvent::RunInTerminal { command } => {
+                    this.run_command_in_terminal(command.clone(), window, cx);
                 }
                 AgentPaneEvent::Alert { pane_id, alert } => {
                     let kind = if alert.needs_input {
@@ -735,23 +755,41 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let single_empty_terminal = self.workspace.active_tab().is_some_and(|tab| {
-            if tab.root.pane_count() != 1 {
-                return false;
+        let placement = cx.global::<AppThemeState>().settings.agent_open_placement;
+
+        if placement == AgentOpenPlacement::NewTab {
+            let cwd = self.workspace.focused_cwd();
+            let (_tid, old_id) = self.workspace.create_tab(cwd);
+            if let Some((new_id, agent_cwd)) = self
+                .workspace
+                .convert_pane_to_agent(old_id, session_id.clone())
+            {
+                self.ensure_agent_spawned(new_id, agent_cwd, session_id, None, window, cx);
+                self.focus_active_pane(window, cx);
+                self.schedule_session_save(cx);
+                cx.notify();
+                return;
             }
-            let Some(pid) = tab.root.pane_ids().into_iter().next() else {
-                return false;
-            };
-            let is_term = tab
-                .panes
-                .get(&pid)
-                .is_some_and(|info| matches!(info.kind, PaneKind::Terminal));
-            is_term
-                && self
+        }
+
+        let single_empty_terminal = placement == AgentOpenPlacement::Replace
+            && self.workspace.active_tab().is_some_and(|tab| {
+                if tab.root.pane_count() != 1 {
+                    return false;
+                }
+                let Some(pid) = tab.root.pane_ids().into_iter().next() else {
+                    return false;
+                };
+                let is_term = tab
                     .panes
                     .get(&pid)
-                    .is_none_or(|p| !p.read(cx).engine.has_user_input())
-        });
+                    .is_some_and(|info| matches!(info.kind, PaneKind::Terminal));
+                is_term
+                    && self
+                        .panes
+                        .get(&pid)
+                        .is_none_or(|p| !p.read(cx).engine.has_user_input())
+            });
 
         if single_empty_terminal
             && let Some(old_id) = self.workspace.focused_pane_id()
@@ -761,7 +799,7 @@ impl ShellView {
         {
             self.panes.remove(&old_id);
             self.pane_subs.remove(&old_id);
-            self.ensure_agent_spawned(new_id, cwd, session_id, window, cx);
+            self.ensure_agent_spawned(new_id, cwd, session_id, None, window, cx);
             self.focus_active_pane(window, cx);
             self.schedule_session_save(cx);
             cx.notify();
@@ -772,7 +810,7 @@ impl ShellView {
             .workspace
             .open_agent_pane(SplitAxis::Horizontal, session_id.clone())
         {
-            self.ensure_agent_spawned(pid, cwd, session_id, window, cx);
+            self.ensure_agent_spawned(pid, cwd, session_id, None, window, cx);
             self.focus_active_pane(window, cx);
             self.schedule_session_save(cx);
             cx.notify();
@@ -785,41 +823,48 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let omp_override = cx
-            .global::<AppThemeState>()
-            .settings
-            .agent_omp_binary
-            .clone();
-        let omp_bin = resolve_omp_binary(omp_override.as_deref());
+        let settings = cx.global::<AppThemeState>().settings.clone();
+        let omp_bin = resolve_omp_binary(settings.agent_omp_binary.as_deref());
         let cmd = build_omp_cli_command(omp_bin.as_deref(), session_id.as_deref());
+        let placement = settings.agent_open_placement;
 
-        let single_empty_terminal = self.workspace.active_tab().and_then(|tab| {
-            if tab.root.pane_count() != 1 {
-                return None;
-            }
-            let pid = tab.root.pane_ids().into_iter().next()?;
-            let is_term = tab
-                .panes
-                .get(&pid)
-                .is_some_and(|info| matches!(info.kind, PaneKind::Terminal));
-            if is_term
-                && self
-                    .panes
-                    .get(&pid)
-                    .is_none_or(|p| !p.read(cx).engine.has_user_input())
-            {
-                Some(pid)
-            } else {
-                None
-            }
-        });
-
-        let target_pid = if let Some(pid) = single_empty_terminal {
-            pid
-        } else if let Some((pid, _)) = self.workspace.split_focused(SplitAxis::Horizontal) {
+        let target_pid = if placement == AgentOpenPlacement::NewTab {
+            let cwd = self.workspace.focused_cwd();
+            let (_tid, pid) = self.workspace.create_tab(cwd);
             pid
         } else {
-            return;
+            let single_empty_terminal = if placement == AgentOpenPlacement::Replace {
+                self.workspace.active_tab().and_then(|tab| {
+                    if tab.root.pane_count() != 1 {
+                        return None;
+                    }
+                    let pid = tab.root.pane_ids().into_iter().next()?;
+                    let is_term = tab
+                        .panes
+                        .get(&pid)
+                        .is_some_and(|info| matches!(info.kind, PaneKind::Terminal));
+                    if is_term
+                        && self
+                            .panes
+                            .get(&pid)
+                            .is_none_or(|p| !p.read(cx).engine.has_user_input())
+                    {
+                        Some(pid)
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
+
+            if let Some(pid) = single_empty_terminal {
+                pid
+            } else if let Some((pid, _)) = self.workspace.split_focused(SplitAxis::Horizontal) {
+                pid
+            } else {
+                return;
+            }
         };
 
         let pane = self.ensure_pane_spawned(target_pid, window, cx);
@@ -848,13 +893,33 @@ impl ShellView {
         if let Some((new_pid, _cwd)) = self.workspace.convert_pane_to_terminal(pane_id) {
             self.agent_panes.remove(&pane_id);
             self.agent_subs.remove(&pane_id);
-            self.mutate_settings(|s| s.agent_interface_mode = AgentInterfaceMode::CliTerminal, cx);
             let pane = self.ensure_pane_spawned(new_pid, window, cx);
             let line = format!("{cmd}\r");
             pane.read(cx).engine.write_bytes(line.as_bytes());
             self.focus_active_pane(window, cx);
             self.schedule_session_save(cx);
-            self.show_toast("Switched to OMP CLI Terminal".into(), cx);
+            self.show_toast("Switched pane to OMP CLI".into(), cx);
+            cx.notify();
+        }
+    }
+
+    pub fn launch_omp_visual_from_terminal(
+        &mut self,
+        pane_id: PaneId,
+        initial_prompt: Option<String>,
+        resume_session_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((new_pid, cwd)) = self
+            .workspace
+            .convert_pane_to_agent(pane_id, resume_session_id.clone())
+        {
+            self.panes.remove(&pane_id);
+            self.pane_subs.remove(&pane_id);
+            self.ensure_agent_spawned(new_pid, cwd, resume_session_id, initial_prompt, window, cx);
+            self.focus_active_pane(window, cx);
+            self.schedule_session_save(cx);
             cx.notify();
         }
     }
@@ -878,7 +943,7 @@ impl ShellView {
                             |s| s.agent_interface_mode = AgentInterfaceMode::AcpFrontend,
                             cx,
                         );
-                        self.ensure_agent_spawned(new_pid, cwd, None, window, cx);
+                        self.ensure_agent_spawned(new_pid, cwd, None, None, window, cx);
                         self.focus_active_pane(window, cx);
                         self.schedule_session_save(cx);
                         self.show_toast("Switched to OMP ACP + MCP Frontend".into(), cx);
@@ -1000,6 +1065,19 @@ impl ShellView {
             }
             TerminalPaneEvent::OpenFileAtLine { path, line } => {
                 self.open_file_at_line_in_viewer(path, line, window, cx);
+            }
+            TerminalPaneEvent::LaunchOmpVisual {
+                pane_id,
+                initial_prompt,
+                resume_session_id,
+            } => {
+                self.launch_omp_visual_from_terminal(
+                    pane_id,
+                    initial_prompt,
+                    resume_session_id,
+                    window,
+                    cx,
+                );
             }
             TerminalPaneEvent::Exited { pane_id, exit_code } => {
                 self.handle_pane_exit_notification(pane_id, exit_code, window, cx);
@@ -1384,6 +1462,120 @@ impl ShellView {
     pub fn open_notification_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_category = SettingsCategory::Notifications;
         self.open_settings_pane(window, cx);
+    }
+
+    pub fn open_agent_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_category = SettingsCategory::Agent;
+        self.refresh_agent_config_async(cx);
+        self.open_settings_pane(window, cx);
+    }
+
+    pub fn refresh_agent_config_async(&mut self, cx: &mut Context<Self>) {
+        if self.omp_config_loading {
+            return;
+        }
+        let omp_override = cx
+            .global::<AppThemeState>()
+            .settings
+            .agent_omp_binary
+            .clone();
+        self.omp_config_loading = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (cfg, infra) = cx
+                .background_executor()
+                .spawn(async move {
+                    (
+                        load_omp_live_config(omp_override.as_deref()),
+                        detect_isolation_infra(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.omp_live_config = cfg;
+                view.isolation_infra = infra;
+                view.omp_config_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_omp_setting(
+        &mut self,
+        key: &'static str,
+        value: String,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let omp_override = cx
+            .global::<AppThemeState>()
+            .settings
+            .agent_omp_binary
+            .clone();
+        self.omp_config_loading = true;
+        self.omp_config_status = Some((format!("Saving {label}…"), false));
+        cx.notify();
+
+        let val_bg = value.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = set_omp_config_value(omp_override.as_deref(), key, &val_bg);
+                    let fresh = load_omp_live_config(omp_override.as_deref());
+                    (res, fresh)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let (res, fresh) = result;
+                view.omp_live_config = fresh;
+                view.omp_config_loading = false;
+                match res {
+                    Ok(()) => {
+                        view.omp_config_status = Some((format!("Saved {label} = {value}"), false));
+                    }
+                    Err(err) => {
+                        view.omp_config_status = Some((err.to_string(), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn sync_all_agent_mcp_servers(&mut self, cx: &mut Context<Self>) {
+        let live: Vec<Entity<AgentPaneView>> = self.agent_panes.values().cloned().collect();
+        for ap in live {
+            ap.update(cx, |v, cx| v.sync_mcp_servers_from_settings(false, cx));
+        }
+    }
+
+    pub fn run_command_in_terminal(
+        &mut self,
+        command: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focused_is_settings()
+            && let Some(pid) = self.workspace.focused_pane_id()
+        {
+            self.close_pane_by_id(pid, window, cx);
+        }
+        let target_pid = if let Some((pid, _)) = self.workspace.split_focused(SplitAxis::Horizontal)
+        {
+            pid
+        } else if let Some(pid) = self.workspace.focused_pane_id() {
+            pid
+        } else {
+            return;
+        };
+        let pane = self.ensure_pane_spawned(target_pid, window, cx);
+        let line = format!("{command}\r");
+        pane.read(cx).engine.write_bytes(line.as_bytes());
+        self.focus_active_pane(window, cx);
+        cx.notify();
     }
 
     pub fn activate_notification(
@@ -2217,6 +2409,9 @@ impl ShellView {
         self.tab_menu = None;
         self.overlay = ActiveOverlay::None;
         self.agent_hook_statuses = detect_all_agent_hooks();
+        if !self.omp_live_config.loaded || self.settings_category == SettingsCategory::Agent {
+            self.refresh_agent_config_async(cx);
+        }
 
         if let Some((tab_id, existing_id)) = self.workspace.find_settings_pane() {
             self.workspace.select_tab(tab_id);
@@ -2260,15 +2455,6 @@ impl ShellView {
             self.schedule_session_save(cx);
         }
         cx.notify();
-    }
-
-    pub fn split_terminal_beside_settings(
-        &mut self,
-        settings_pane_id: PaneId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.split_pane_by_id(settings_pane_id, SplitAxis::Horizontal, window, cx);
     }
 
     pub fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2526,6 +2712,9 @@ impl ShellView {
         self.settings_controls
             .content_scroll
             .set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)));
+        if cat == SettingsCategory::Agent {
+            self.refresh_agent_config_async(cx);
+        }
         cx.notify();
     }
 
@@ -2929,10 +3118,11 @@ impl ShellView {
                 let target_cat = match ks.key.as_str() {
                     "1" => Some(SettingsCategory::Appearance),
                     "2" => Some(SettingsCategory::Terminal),
-                    "3" => Some(SettingsCategory::FilesAndViewer),
-                    "4" => Some(SettingsCategory::Notifications),
-                    "5" => Some(SettingsCategory::Keyboard),
-                    "6" => Some(SettingsCategory::Sessions),
+                    "3" => Some(SettingsCategory::Agent),
+                    "4" => Some(SettingsCategory::FilesAndViewer),
+                    "5" => Some(SettingsCategory::Notifications),
+                    "6" => Some(SettingsCategory::Keyboard),
+                    "7" => Some(SettingsCategory::Sessions),
                     _ => None,
                 };
                 if let Some(cat) = target_cat {
@@ -3284,15 +3474,17 @@ impl ShellView {
                         .into_any_element(),
                     PaneKind::Agent { session_id } => {
                         let cwd = self.pane_cwd(pane_id);
-                        self.ensure_agent_spawned(pane_id, cwd, session_id, window, cx)
+                        self.ensure_agent_spawned(pane_id, cwd, session_id, None, window, cx)
                             .into_any_element()
                     }
                     PaneKind::Settings => {
-                        render_settings_pane(self, pane_id, pane_count, window, cx)
+                        let full_page = pane_count == 1 || is_maximized;
+                        render_settings_pane(self, pane_id, full_page, window, cx)
                     }
                 };
                 let is_focused = focused_pane == Some(pane_id);
-                let show_hdr = pane_count > 1 || is_maximized || is_file_preview;
+                let show_hdr =
+                    !is_settings_pane && (pane_count > 1 || is_maximized || is_file_preview);
                 let drop_zone = self
                     .pane_drop_target
                     .filter(|(tid, _)| *tid == pane_id)
@@ -3586,7 +3778,10 @@ impl ShellView {
         let Some(tab) = self.workspace.active_tab() else {
             return false;
         };
-        if tab.root.pane_count() > 1 || tab.maximized_pane.is_some() {
+        if let Some(max_id) = tab.maximized_pane {
+            return !matches!(tab.panes.get(&max_id).map(|p| &p.kind), Some(PaneKind::Settings));
+        }
+        if tab.root.pane_count() > 1 {
             return true;
         }
         tab.panes
@@ -4446,15 +4641,6 @@ impl ShellView {
                         .items_center()
                         .gap(px(2.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(rail_header_btn(
-                            "rail-top-agent-btn",
-                            IconName::Sparkles,
-                            "OMP Agent (⇧⌘A · ACP/CLI)",
-                            self.workspace
-                                .focused_pane_id()
-                                .is_some_and(|p| matches!(self.pane_kind(p), PaneKind::Agent { .. })),
-                            Box::new(|this, window, cx| this.open_omp_agent(window, cx)),
-                        ))
                         .child(rail_header_btn(
                             "rail-top-files-btn",
                             IconName::PanelLeft,
@@ -6890,16 +7076,6 @@ impl ShellView {
                                 false,
                                 &tokens,
                                 cx.listener(|this, _, window, cx| this.new_tab(window, cx)),
-                            ))
-                            .child(self.icon_pill_btn(
-                                "edge-agent-btn",
-                                IconName::Sparkles,
-                                "Open OMP Agent (⇧⌘A)",
-                                self.workspace
-                                    .focused_pane_id()
-                                    .is_some_and(|p| matches!(self.pane_kind(p), PaneKind::Agent { .. })),
-                                &tokens,
-                                cx.listener(|this, _, window, cx| this.open_omp_agent(window, cx)),
                             ))
                             .child(self.icon_pill_btn(
                                 "edge-files-btn",
