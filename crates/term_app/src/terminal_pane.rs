@@ -1,34 +1,89 @@
 use crate::actions::{CopySelection, PasteClipboard};
 use crate::terminal_element::{PaneMetrics, TerminalElement, TerminalOverlayProps};
-use crate::theme::{AppThemeState, px};
+use crate::theme::{AppThemeState, popover_shadows, px};
 use alacritty_terminal::selection::SelectionType;
+use alacritty_terminal::term::TermMode;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Icon};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, ElementId, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, UTF16Selection, Window,
-    div,
-};
-use term_core::{
-    BellBehavior, KeyInput, KeyModifiers, MouseAction, MouseButton as CoreMouseButton, PaneId,
-    SearchMatch, TerminalEngine, TerminalNotification, TerminalSpawnConfig, encode_key,
-    encode_mouse, encode_paste, pixel_to_grid_point, should_report_mouse,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    UTF16Selection, Window, div,
 };
 use parking_lot::Mutex;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use term_core::{
+    BellBehavior, KeyInput, KeyModifiers, MouseAction, MouseButton as CoreMouseButton, OscUrgency,
+    PaneId, SearchMatch, SearchOptions, TabId, TerminalEngine, TerminalLinkTarget,
+    TerminalNotification, TerminalSpawnConfig, encode_key, encode_mouse, encode_paste,
+    extract_terminal_link_span_at_col, pixel_to_grid_point, should_report_mouse,
+};
 
 #[derive(Debug, Clone)]
 pub enum TerminalPaneEvent {
     Focused(PaneId),
     CwdChanged { pane_id: PaneId, cwd: PathBuf },
     TitleChanged { pane_id: PaneId, title: Option<String> },
+    Bell { pane_id: PaneId },
+    Notification {
+        pane_id: PaneId,
+        title: Option<String>,
+        body: String,
+        urgency: OscUrgency,
+    },
+    Progress {
+        pane_id: PaneId,
+        state: u8,
+        percent: Option<u8>,
+    },
+    OpenUrl(String),
+    OpenFileAtLine {
+        path: PathBuf,
+        line: usize,
+    },
     Exited { pane_id: PaneId, exit_code: Option<i32> },
+    ContextMenu { pane_id: PaneId, position: Point<Pixels> },
+}
+
+#[derive(Debug, Clone)]
+struct HoveredLink {
+    row: usize,
+    cols: Range<usize>,
+    target: TerminalLinkTarget,
+}
+
+fn paste_preview(text: &str) -> String {
+    let mut remaining = 150usize;
+    let mut preview = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let start = preview.len();
+        match ch {
+            '\r' | '\n' => {
+                if ch == '\r' {
+                    chars.next_if_eq(&'\n');
+                }
+                preview.push_str(" ↵ ");
+            }
+            '\'' | '"' | '\\' => preview.push(ch),
+            _ => preview.extend(ch.escape_debug()),
+        }
+        let added = preview[start..].chars().count();
+        if added > remaining {
+            preview.truncate(start);
+            preview.push_str("…");
+            break;
+        }
+        remaining -= added;
+    }
+    preview
 }
 
 pub struct TerminalPaneView {
@@ -38,12 +93,21 @@ pub struct TerminalPaneView {
     pub focus_handle: FocusHandle,
     marked_text: Option<String>,
     selecting: bool,
+    dragging_scrollbar: bool,
+    scrollbar_hovered: bool,
+    hovered_link: Option<HoveredLink>,
+    pending_paste: Option<String>,
+    cursor_blink_on: bool,
     bell_flash: bool,
     find_open: bool,
     find_query: String,
+    find_case_sensitive: bool,
+    find_regex: bool,
+    find_error: Option<String>,
     search_matches: Vec<SearchMatch>,
     active_match_idx: usize,
     _wakeup_task: Task<()>,
+    _blink_task: Option<Task<()>>,
     _bell_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -59,13 +123,18 @@ impl Focusable for TerminalPaneView {
 impl TerminalPaneView {
     pub fn new(
         pane_id: PaneId,
+        tab_id: TabId,
+        notify_sock: Option<PathBuf>,
         cwd: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         let settings = cx.global::<AppThemeState>().settings.clone();
-        let spawn_cfg = TerminalSpawnConfig::from_settings(cwd, &settings);
+        let mut spawn_cfg = TerminalSpawnConfig::from_settings(cwd, &settings);
+        spawn_cfg.pane_id = Some(pane_id);
+        spawn_cfg.tab_id = Some(tab_id);
+        spawn_cfg.notify_sock = notify_sock;
 
         let (tx, rx) = smol::channel::bounded::<()>(1);
         let wakeup_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -113,16 +182,35 @@ impl TerminalPaneView {
                                 {
                                     view.trigger_bell_flash(cx);
                                 }
+                                cx.emit(TerminalPaneEvent::Bell { pane_id });
+                            }
+                            TerminalNotification::Notification {
+                                title,
+                                body,
+                                urgency,
+                            } => {
+                                cx.emit(TerminalPaneEvent::Notification {
+                                    pane_id,
+                                    title,
+                                    body,
+                                    urgency,
+                                });
+                            }
+                            TerminalNotification::Progress { state, percent } => {
+                                cx.emit(TerminalPaneEvent::Progress {
+                                    pane_id,
+                                    state,
+                                    percent,
+                                });
                             }
                             TerminalNotification::Exited(exit_code) => {
                                 cx.emit(TerminalPaneEvent::Exited { pane_id, exit_code });
                             }
-                            TerminalNotification::OutputActivity
-                            | TerminalNotification::Notification { .. } => {}
+                            TerminalNotification::OutputActivity => {}
                         }
                     }
                     if view.find_open && !view.find_query.is_empty() {
-                        view.search_matches = view.engine.search(&view.find_query);
+                        view.run_search();
                     }
                     cx.notify();
                 });
@@ -136,31 +224,81 @@ impl TerminalPaneView {
         });
 
         let focus_sub = cx.on_focus_in(&focus_handle, window, |this, _, cx| {
+            this.cursor_blink_on = true;
             cx.emit(TerminalPaneEvent::Focused(this.pane_id));
             cx.notify();
         });
         let theme_sub = cx.observe_global::<AppThemeState>(|this, cx| {
-            let s = &cx.global::<AppThemeState>().settings;
-            this.engine
-                .update_cursor_style(s.cursor_shape, s.cursor_blink, s.scrollback_lines);
+            let s = cx.global::<AppThemeState>().settings.clone();
+            this.engine.update_runtime_options(
+                s.cursor_shape,
+                s.cursor_blink,
+                s.scrollback_lines,
+                &s.semantic_escape_chars,
+            );
+            this.sync_cursor_blink_task(s.cursor_blink, cx);
             cx.notify();
         });
 
-        Self {
+        let mut view = Self {
             pane_id,
             engine,
             metrics: Arc::new(Mutex::new(PaneMetrics::default())),
             focus_handle,
             marked_text: None,
             selecting: false,
+            dragging_scrollbar: false,
+            scrollbar_hovered: false,
+            hovered_link: None,
+            pending_paste: None,
+            cursor_blink_on: true,
             bell_flash: false,
             find_open: false,
             find_query: String::new(),
+            find_case_sensitive: false,
+            find_regex: false,
+            find_error: None,
             search_matches: Vec::new(),
             active_match_idx: 0,
             _wakeup_task: wakeup_task,
+            _blink_task: None,
             _bell_task: None,
             _subscriptions: vec![focus_sub, theme_sub],
+        };
+        view.sync_cursor_blink_task(settings.cursor_blink, cx);
+        view
+    }
+
+    fn sync_cursor_blink_task(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if !enabled {
+            self._blink_task = None;
+            self.cursor_blink_on = true;
+            return;
+        }
+        if self._blink_task.is_some() {
+            return;
+        }
+        self._blink_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(530))
+                    .await;
+                let ok = this.update(cx, |v, cx| {
+                    v.cursor_blink_on = !v.cursor_blink_on;
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn reset_blink_solid(&mut self, cx: &mut Context<Self>) {
+        self.cursor_blink_on = true;
+        if cx.global::<AppThemeState>().settings.cursor_blink {
+            self._blink_task = None;
+            self.sync_cursor_blink_task(true, cx);
         }
     }
 
@@ -178,10 +316,32 @@ impl TerminalPaneView {
         }));
     }
 
+    fn run_search(&mut self) {
+        let opts = SearchOptions {
+            case_sensitive: self.find_case_sensitive,
+            regex: self.find_regex,
+        };
+        match self.engine.search_with_options(&self.find_query, opts) {
+            Ok(hits) => {
+                self.search_matches = hits;
+                self.find_error = None;
+                if self.active_match_idx >= self.search_matches.len() {
+                    self.active_match_idx = 0;
+                }
+            }
+            Err(err) => {
+                self.search_matches.clear();
+                self.active_match_idx = 0;
+                self.find_error = Some(err);
+            }
+        }
+    }
+
     pub fn toggle_find(&mut self, cx: &mut Context<Self>) {
         self.find_open = !self.find_open;
         if !self.find_open {
             self.find_query.clear();
+            self.find_error = None;
             self.search_matches.clear();
             self.active_match_idx = 0;
         }
@@ -200,10 +360,20 @@ impl TerminalPaneView {
     }
 
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = self.engine.selected_text()
+        let trim = cx.global::<AppThemeState>().settings.trim_trailing_whitespace;
+        if let Some(text) = self.engine.extract_selection_trimmed(trim)
             && !text.is_empty()
         {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn execute_paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        let bytes = encode_paste(text, self.engine.mode());
+        self.engine.write_bytes(&bytes);
+        self.reset_blink_solid(cx);
+        if cx.global::<AppThemeState>().settings.scroll_to_bottom_on_input {
+            self.engine.scroll_to_bottom();
         }
     }
 
@@ -211,11 +381,27 @@ impl TerminalPaneView {
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
-            let bytes = encode_paste(&text, self.engine.mode());
-            self.engine.write_bytes(&bytes);
-            if cx.global::<AppThemeState>().settings.scroll_to_bottom_on_input {
-                self.engine.scroll_to_bottom();
+            let confirm = cx.global::<AppThemeState>().settings.confirm_multiline_paste;
+            let bracketed = self.engine.mode().contains(TermMode::BRACKETED_PASTE);
+            if confirm && !bracketed && text.contains(['\r', '\n']) {
+                self.pending_paste = Some(text);
+                cx.notify();
+                return;
             }
+            self.execute_paste(&text, cx);
+        }
+    }
+
+    fn confirm_pending_paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.pending_paste.take() {
+            self.execute_paste(&text, cx);
+            cx.notify();
+        }
+    }
+
+    fn cancel_pending_paste(&mut self, cx: &mut Context<Self>) {
+        if self.pending_paste.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -235,6 +421,49 @@ impl TerminalPaneView {
         )
     }
 
+    fn viewport_row_col_from_window(&self, pos: Point<Pixels>) -> Option<(usize, usize)> {
+        let m = *self.metrics.lock();
+        let x = f32::from(pos.x - m.content_origin.x);
+        let y = f32::from(pos.y - m.content_origin.y);
+        let cw = f32::from(m.cell_width);
+        let lh = f32::from(m.line_height);
+        if x < 0.0 || y < 0.0 || cw <= 0.0 || lh <= 0.0 {
+            return None;
+        }
+        let col = (x / cw).floor() as usize;
+        let row = (y / lh).floor() as usize;
+        (row < m.rows && col < m.cols).then_some((row, col))
+    }
+
+    fn is_in_scrollbar_zone(&self, pos: Point<Pixels>) -> bool {
+        let m = *self.metrics.lock();
+        if m.history_size == 0 || f32::from(m.pane_size.width) <= 24.0 {
+            return false;
+        }
+        let right = f32::from(m.pane_origin.x + m.pane_size.width);
+        let x = f32::from(pos.x);
+        x >= right - 14.0 && x <= right
+    }
+
+    fn scroll_from_scrollbar_y(&self, y: Pixels) {
+        let m = *self.metrics.lock();
+        if m.history_size == 0 {
+            return;
+        }
+        let top = f32::from(m.pane_origin.y) + 6.0;
+        let track_h = (f32::from(m.pane_size.height) - 12.0).max(24.0);
+        let frac = ((f32::from(y) - top) / track_h).clamp(0.0, 1.0);
+        let target_offset = ((1.0 - frac) * m.history_size as f32).round() as usize;
+        self.engine.scroll_to_offset(target_offset);
+    }
+
+    fn resolve_link_at(&self, pos: Point<Pixels>) -> Option<HoveredLink> {
+        let (row, col) = self.viewport_row_col_from_window(pos)?;
+        let line = self.engine.line_text_at_viewport_row(row)?;
+        let (cols, target) = extract_terminal_link_span_at_col(&line, col)?;
+        Some(HoveredLink { row, cols, target })
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -242,6 +471,19 @@ impl TerminalPaneView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+
+        if self.pending_paste.is_some() {
+            if ks.key == "escape" {
+                self.cancel_pending_paste(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if ks.key == "enter" {
+                self.confirm_pending_paste(cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
 
         if self.find_open {
             if ks.key == "escape" {
@@ -256,24 +498,22 @@ impl TerminalPaneView {
             }
             if ks.key == "backspace" {
                 self.find_query.pop();
-                self.search_matches = self.engine.search(&self.find_query);
-                self.active_match_idx = 0;
+                self.run_search();
                 cx.notify();
                 cx.stop_propagation();
                 return;
             }
-            if !ks.modifiers.platform && !ks.modifiers.control {
-                if let Some(ch) = ks.key_char.as_deref() {
-                    self.find_query.push_str(ch);
-                    self.search_matches = self.engine.search(&self.find_query);
-                    self.active_match_idx = 0;
-                    if let Some(first) = self.search_matches.first() {
-                        self.engine.scroll_to_line(first.line);
-                    }
-                    cx.notify();
-                    cx.stop_propagation();
-                    return;
+            if !ks.modifiers.platform && !ks.modifiers.control
+                && let Some(ch) = ks.key_char.as_deref()
+            {
+                self.find_query.push_str(ch);
+                self.run_search();
+                if let Some(first) = self.search_matches.first() {
+                    self.engine.scroll_to_line(first.line);
                 }
+                cx.notify();
+                cx.stop_propagation();
+                return;
             }
         }
 
@@ -330,6 +570,7 @@ impl TerminalPaneView {
         {
             self.engine.clear_selection();
             self.engine.write_bytes(&bytes);
+            self.reset_blink_solid(cx);
             if cx.global::<AppThemeState>().settings.scroll_to_bottom_on_input {
                 self.engine.scroll_to_bottom();
             }
@@ -346,6 +587,45 @@ impl TerminalPaneView {
     ) {
         window.focus(&self.focus_handle, cx);
         cx.emit(TerminalPaneEvent::Focused(self.pane_id));
+
+        if event.button == MouseButton::Left
+            && cx.global::<AppThemeState>().settings.scrollbar_visibility
+                != term_core::ScrollbarVisibility::Never
+            && self.is_in_scrollbar_zone(event.position)
+        {
+            self.dragging_scrollbar = true;
+            self.scroll_from_scrollbar_y(event.position.y);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        // Cmd+Click opens hovered URL or file:line target directly
+        if event.button == MouseButton::Left
+            && event.modifiers.platform
+            && let Some(link) = self.resolve_link_at(event.position)
+        {
+            match link.target {
+                TerminalLinkTarget::Url(url) => {
+                    cx.emit(TerminalPaneEvent::OpenUrl(url));
+                }
+                TerminalLinkTarget::FileLine { path, line } => {
+                    let raw = PathBuf::from(&path);
+                    let resolved = if raw.is_absolute() {
+                        raw
+                    } else {
+                        self.engine.cwd().join(raw)
+                    };
+                    cx.emit(TerminalPaneEvent::OpenFileAtLine {
+                        path: resolved,
+                        line,
+                    });
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         let (pt, side) = self.grid_point_from_window(event.position);
         let mode = self.engine.mode();
         let mods = KeyModifiers {
@@ -373,6 +653,14 @@ impl TerminalPaneView {
             }
             return;
         }
+        if event.button == MouseButton::Right {
+            cx.emit(TerminalPaneEvent::ContextMenu {
+                pane_id: self.pane_id,
+                position: event.position,
+            });
+            cx.stop_propagation();
+            return;
+        }
         if event.button == MouseButton::Left {
             let kind = match event.click_count {
                 2 => SelectionType::Semantic,
@@ -391,12 +679,35 @@ impl TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.selecting {
+        if self.dragging_scrollbar {
+            self.scroll_from_scrollbar_y(event.position.y);
+            cx.notify();
             return;
         }
-        let (pt, side) = self.grid_point_from_window(event.position);
-        self.engine.update_selection(pt, side);
-        cx.notify();
+        if self.selecting {
+            let (pt, side) = self.grid_point_from_window(event.position);
+            self.engine.update_selection(pt, side);
+            cx.notify();
+            return;
+        }
+
+        let next_sb_hover = self.is_in_scrollbar_zone(event.position);
+        let next_link = if event.modifiers.platform && !next_sb_hover {
+            self.resolve_link_at(event.position)
+        } else {
+            None
+        };
+
+        let link_changed = match (&self.hovered_link, &next_link) {
+            (None, None) => false,
+            (Some(a), Some(b)) => a.row != b.row || a.cols != b.cols || a.target != b.target,
+            _ => true,
+        };
+        if next_sb_hover != self.scrollbar_hovered || link_changed {
+            self.scrollbar_hovered = next_sb_hover;
+            self.hovered_link = next_link;
+            cx.notify();
+        }
     }
 
     fn handle_mouse_up(
@@ -405,6 +716,11 @@ impl TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dragging_scrollbar {
+            self.dragging_scrollbar = false;
+            cx.notify();
+            return;
+        }
         if self.selecting {
             self.selecting = false;
             if cx.global::<AppThemeState>().settings.copy_on_select {
@@ -447,9 +763,11 @@ impl TerminalPaneView {
         cx: &mut Context<Self>,
     ) {
         let m = *self.metrics.lock();
+        let speed = (cx.global::<AppThemeState>().settings.scroll_speed_percent as f32 / 100.0)
+            .clamp(0.5, 2.5);
         let dy = match event.delta {
-            ScrollDelta::Lines(p) => p.y * 3.0,
-            ScrollDelta::Pixels(p) => f32::from(p.y) / f32::from(m.line_height).max(12.0),
+            ScrollDelta::Lines(p) => p.y * 3.0 * speed,
+            ScrollDelta::Pixels(p) => (f32::from(p.y) / f32::from(m.line_height).max(12.0)) * speed,
         };
         let lines = dy.round() as i32;
         if lines == 0 {
@@ -527,14 +845,14 @@ impl EntityInputHandler for TerminalPaneView {
         self.marked_text = None;
         if self.find_open {
             self.find_query.push_str(text);
-            self.search_matches = self.engine.search(&self.find_query);
-            self.active_match_idx = 0;
+            self.run_search();
             cx.notify();
             return;
         }
         if !text.is_empty() {
             self.engine.clear_selection();
             self.engine.write_bytes(text.as_bytes());
+            self.reset_blink_solid(cx);
             if cx.global::<AppThemeState>().settings.scroll_to_bottom_on_input {
                 self.engine.scroll_to_bottom();
             }
@@ -580,15 +898,22 @@ impl EntityInputHandler for TerminalPaneView {
 
 impl Render for TerminalPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = cx.global::<AppThemeState>().settings.clone();
         let tokens = cx.global::<AppThemeState>().tokens.clone();
         let kt = cx.theme().clone();
         let is_focused = self.focus_handle.is_focused(window);
+        let is_dark = matches!(settings.appearance_mode, term_core::AppearanceMode::Dark);
 
         let overlay = TerminalOverlayProps {
             is_focused,
+            cursor_blink_on: self.cursor_blink_on || !settings.cursor_blink,
             search_matches: self.search_matches.clone(),
             active_match_idx: self.active_match_idx,
             marked_text: self.marked_text.clone().map(SharedString::from),
+            hovered_link: self.hovered_link.as_ref().map(|h| (h.row, h.cols.clone())),
+            scrollbar_visibility: settings.scrollbar_visibility,
+            scrollbar_hovered: self.scrollbar_hovered,
+            dragging_scrollbar: self.dragging_scrollbar,
         };
 
         let term_el = TerminalElement::new(
@@ -601,13 +926,29 @@ impl Render for TerminalPaneView {
             overlay,
         );
 
-        let count_text = if self.find_query.is_empty() {
+        let count_text = if self.find_error.is_some() {
+            "invalid regex".to_string()
+        } else if self.find_query.is_empty() {
             String::new()
         } else if self.search_matches.is_empty() {
             "0/0".to_string()
         } else {
             format!("{}/{}", self.active_match_idx + 1, self.search_matches.len())
         };
+
+        let link_pill_label = self.hovered_link.as_ref().map(|h| match &h.target {
+            TerminalLinkTarget::Url(u) => format!("⌘ Click · {u}"),
+            TerminalLinkTarget::FileLine { path, line } => format!("⌘ Open · {path}:{line}"),
+        });
+
+        let pending_paste_preview = self
+            .pending_paste
+            .as_ref()
+            .map(|text| (text.lines().count(), paste_preview(text)));
+
+        let hover_bg = tokens.hover_bg;
+        let active_bg = tokens.active_bg;
+        let accent = tokens.accent;
 
         div()
             .id(SharedString::from(format!("term-pane-{}", self.pane_id.0)))
@@ -639,22 +980,149 @@ impl Render for TerminalPaneView {
                         .border_color(kt.primary.opacity(0.35)),
                 )
             })
+            // Cmd+Hover link preview pill
+            .when_some(link_pill_label, |el, label| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(10.0))
+                        .left(px(12.0))
+                        .max_w(px(420.0))
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .rounded(px(6.5))
+                        .bg(tokens.surface_dialog)
+                        .border_1()
+                        .border_color(accent.opacity(0.45))
+                        .shadow(popover_shadows(is_dark))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            Icon::new(IconName::ExternalLink)
+                                .size(px(11.0))
+                                .flex_none()
+                                .text_color(accent),
+                        )
+                        .child(
+                            div()
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.5))
+                                .text_color(tokens.text)
+                                .truncate()
+                                .child(label),
+                        ),
+                )
+            })
+            // Multiline paste confirmation guard bar
+            .when_some(pending_paste_preview, |el, (line_count, preview)| {
+                el.child(
+                    div()
+                        .id("terminal-paste-guard")
+                        .absolute()
+                        .top(px(10.0))
+                        .left(px(14.0))
+                        .right(px(14.0))
+                        .p(px(11.0))
+                        .rounded(px(10.0))
+                        .bg(tokens.surface_dialog)
+                        .border_1()
+                        .border_color(kt.warning.opacity(0.55))
+                        .shadow(popover_shadows(is_dark))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            Icon::new(IconName::TriangleAlert)
+                                                .size(px(13.5))
+                                                .text_color(kt.warning),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(tokens.text)
+                                                .child(format!(
+                                                    "Paste {line_count} lines into terminal?"
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            Button::new("paste-guard-cancel")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_pending_paste(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("paste-guard-confirm")
+                                                .primary()
+                                                .xsmall()
+                                                .label("Paste")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_pending_paste(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(6.0))
+                                .bg(hover_bg)
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(11.0))
+                                .text_color(tokens.text_muted)
+                                .truncate()
+                                .child(preview),
+                        ),
+                )
+            })
+            // Enhanced Find bar (Case-Sensitive + Regex + Prev/Next + match counter)
             .when(self.find_open, |el| {
+                let find_err = self.find_error.is_some();
+                let cs = self.find_case_sensitive;
+                let rx = self.find_regex;
                 el.child(
                     div()
                         .id("terminal-find-bar")
                         .absolute()
                         .top(px(8.0))
                         .right(px(10.0))
-                        .h(px(30.0))
-                        .px(px(10.0))
-                        .rounded(px(8.0))
+                        .h(px(32.0))
+                        .px(px(9.0))
+                        .rounded(px(8.5))
                         .bg(tokens.surface_dialog)
                         .border_1()
-                        .border_color(tokens.border_strong)
+                        .border_color(if find_err {
+                            kt.danger.opacity(0.65)
+                        } else {
+                            tokens.border_strong
+                        })
+                        .shadow(popover_shadows(is_dark))
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(6.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             Icon::new(IconName::Search)
@@ -663,8 +1131,8 @@ impl Render for TerminalPaneView {
                         )
                         .child(
                             div()
-                                .min_w(px(140.0))
-                                .max_w(px(210.0))
+                                .min_w(px(130.0))
+                                .max_w(px(200.0))
                                 .font_family(tokens.ui_mono.clone())
                                 .text_size(px(12.0))
                                 .text_color(if self.find_query.is_empty() {
@@ -683,11 +1151,101 @@ impl Render for TerminalPaneView {
                             d.child(
                                 div()
                                     .font_family(tokens.ui_mono.clone())
-                                    .text_size(px(11.0))
-                                    .text_color(tokens.text_muted)
+                                    .text_size(px(10.5))
+                                    .text_color(if find_err {
+                                        kt.danger
+                                    } else {
+                                        tokens.text_muted
+                                    })
                                     .child(count_text),
                             )
                         })
+                        .child(
+                            div()
+                                .id("term-find-case")
+                                .h(px(20.0))
+                                .px(px(5.0))
+                                .rounded(px(4.5))
+                                .when(cs, |d| {
+                                    d.bg(active_bg).border_1().border_color(accent.opacity(0.55))
+                                })
+                                .when(!cs, |d| d.hover(move |s| s.bg(hover_bg)))
+                                .flex()
+                                .items_center()
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.5))
+                                .text_color(if cs { accent } else { tokens.text_muted })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.find_case_sensitive = !this.find_case_sensitive;
+                                    this.run_search();
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }))
+                                .child("Aa"),
+                        )
+                        .child(
+                            div()
+                                .id("term-find-regex")
+                                .h(px(20.0))
+                                .px(px(5.0))
+                                .rounded(px(4.5))
+                                .when(rx, |d| {
+                                    d.bg(active_bg).border_1().border_color(accent.opacity(0.55))
+                                })
+                                .when(!rx, |d| d.hover(move |s| s.bg(hover_bg)))
+                                .flex()
+                                .items_center()
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.5))
+                                .text_color(if rx { accent } else { tokens.text_muted })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.find_regex = !this.find_regex;
+                                    this.run_search();
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }))
+                                .child(".*"),
+                        )
+                        .child(
+                            div()
+                                .id("term-find-prev")
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(4.5))
+                                .hover(move |s| s.bg(hover_bg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step_find(-1, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(
+                                    Icon::new(IconName::ChevronUp)
+                                        .size(px(11.0))
+                                        .text_color(tokens.text_muted),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("term-find-next")
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(4.5))
+                                .hover(move |s| s.bg(hover_bg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.step_find(1, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(px(11.0))
+                                        .text_color(tokens.text_muted),
+                                ),
+                        )
                         .child(
                             div()
                                 .id("term-find-close")
@@ -697,7 +1255,7 @@ impl Render for TerminalPaneView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .hover(move |s| s.bg(tokens.hover_bg))
+                                .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.toggle_find(cx);
                                     cx.stop_propagation();

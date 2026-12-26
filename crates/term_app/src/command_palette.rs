@@ -1,4 +1,4 @@
-use crate::actions::{PaletteNextFilter, PalettePrevFilter};
+use crate::actions::{PaletteNextFilter, PalettePrevFilter, shortcut_display_for};
 use crate::file_preview_pane::language_icon_and_color;
 use crate::motion::{modal_spring, spring_f32};
 use crate::shell::{RecentlyClosedItem, ShellView};
@@ -18,7 +18,9 @@ use gpui_kit::{
 };
 use std::fs;
 use std::path::{Path, PathBuf};
-use term_core::{AppearanceMode, Direction, LayoutMode, TabId, WindowMaterial};
+use term_core::{
+    AgentInterfaceMode, AppearanceMode, Direction, EditorKeymap, LayoutMode, TabId, WindowMaterial,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PaletteFilter {
@@ -82,7 +84,7 @@ impl PaletteSection {
             Self::Actions => "Commands",
             Self::Files => "Files",
             Self::Layouts => "Layouts",
-            Self::Schemas => "Design schemas",
+            Self::Schemas => "Design presets",
             Self::Themes => "Color schemes",
         }
     }
@@ -103,7 +105,12 @@ pub enum PaletteAction {
     ApplyTheme(&'static str),
     OpenFile(PathBuf),
     SaveFile,
+    OpenAgent,
+    ToggleAgentInterface,
+    SetEditorKeymap(EditorKeymap),
     NewTab,
+    RenameTab,
+    ChangeFolder,
     SplitRight,
     SplitDown,
     MovePane(Direction),
@@ -111,6 +118,11 @@ pub enum PaletteAction {
     ToggleMaximize,
     ToggleFiles,
     ToggleFind,
+    ToggleNotifications,
+    JumpToLatestNotification,
+    ToggleDoNotDisturb,
+    ConfigureAgentHooks,
+    SendTestNotification,
     OpenSettings,
     CheckForUpdates,
     SelectTab(TabId),
@@ -334,6 +346,8 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                             .to_string(),
                     },
                     term_core::PaneKind::Terminal => PaletteIcon::Glyph(IconName::Terminal),
+                    term_core::PaneKind::Settings => PaletteIcon::Glyph(IconName::Settings),
+                    term_core::PaneKind::Agent { .. } => PaletteIcon::Glyph(IconName::Sparkles),
                 })
                 .unwrap_or(PaletteIcon::Glyph(IconName::Terminal));
             push(PaletteItem {
@@ -365,6 +379,7 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
     }
 
     // 3. Commands / Actions
+    let sc = |id: &str| shortcut_display_for(id, &settings.keybinding_overrides);
     if matches!(filter, PaletteFilter::All | PaletteFilter::Commands) {
         let mut actions = Vec::new();
         if has_active_editor {
@@ -373,7 +388,7 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 label: "Save active file".into(),
                 detail: "Write changes to disk".into(),
                 icon: PaletteIcon::Glyph(IconName::Save),
-                shortcut: Some("⌘S".into()),
+                shortcut: sc("save_file"),
                 is_active: false,
                 action: PaletteAction::SaveFile,
             });
@@ -381,19 +396,61 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
         actions.extend([
             PaletteItem {
                 section: PaletteSection::Actions,
+                label: match settings.agent_interface_mode {
+                    AgentInterfaceMode::AcpFrontend => "Open OMP Agent (ACP + MCP Frontend)".into(),
+                    AgentInterfaceMode::CliTerminal => "Open OMP Agent (CLI Terminal)".into(),
+                },
+                detail: "coding agent".into(),
+                icon: PaletteIcon::Glyph(IconName::Sparkles),
+                shortcut: sc("open_agent"),
+                is_active: false,
+                action: PaletteAction::OpenAgent,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: format!(
+                    "Toggle Agent Interface → {}",
+                    settings.agent_interface_mode.toggle().label()
+                ),
+                detail: format!("currently {}", settings.agent_interface_mode.label()),
+                icon: PaletteIcon::Glyph(IconName::Plug),
+                shortcut: sc("toggle_agent_interface"),
+                is_active: false,
+                action: PaletteAction::ToggleAgentInterface,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
                 label: "New terminal tab".into(),
                 detail: "current directory".into(),
                 icon: PaletteIcon::Glyph(IconName::Plus),
-                shortcut: Some("⌘T".into()),
+                shortcut: sc("new_tab"),
                 is_active: false,
                 action: PaletteAction::NewTab,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Rename active tab".into(),
+                detail: "custom label".into(),
+                icon: PaletteIcon::Glyph(IconName::Pencil),
+                shortcut: sc("rename_tab"),
+                is_active: false,
+                action: PaletteAction::RenameTab,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Change workspace base folder…".into(),
+                detail: "move tab & shell cwd".into(),
+                icon: PaletteIcon::Glyph(IconName::FolderOpen),
+                shortcut: sc("change_folder"),
+                is_active: false,
+                action: PaletteAction::ChangeFolder,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Toggle File Explorer".into(),
                 detail: if shell.files_open { "open".into() } else { "sidebar".into() },
                 icon: PaletteIcon::Glyph(IconName::PanelLeft),
-                shortcut: Some("⌃⌘E".into()),
+                shortcut: sc("toggle_files"),
                 is_active: shell.files_open,
                 action: PaletteAction::ToggleFiles,
             },
@@ -402,7 +459,7 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 label: "Split pane right".into(),
                 detail: "horizontal".into(),
                 icon: PaletteIcon::Glyph(IconName::Columns2),
-                shortcut: Some("⌘D".into()),
+                shortcut: sc("split_right"),
                 is_active: false,
                 action: PaletteAction::SplitRight,
             },
@@ -411,7 +468,7 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 label: "Split pane down".into(),
                 detail: "vertical".into(),
                 icon: PaletteIcon::Glyph(IconName::Rows2),
-                shortcut: Some("⌘⇧D".into()),
+                shortcut: sc("split_down"),
                 is_active: false,
                 action: PaletteAction::SplitDown,
             },
@@ -420,7 +477,7 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 label: "Maximize or restore pane".into(),
                 detail: "zoom".into(),
                 icon: PaletteIcon::Glyph(IconName::Maximize2),
-                shortcut: Some("⌘⇧↵".into()),
+                shortcut: sc("toggle_maximize"),
                 is_active: false,
                 action: PaletteAction::ToggleMaximize,
             },
@@ -429,25 +486,106 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 label: "Rebalance split panes".into(),
                 detail: "equalize".into(),
                 icon: PaletteIcon::Glyph(IconName::LayoutGrid),
-                shortcut: Some("⌃⌥⌘=".into()),
+                shortcut: sc("rebalance_panes"),
                 is_active: false,
                 action: PaletteAction::RebalancePanes,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
-                label: "Find in terminal".into(),
-                detail: "scrollback".into(),
+                label: "Find in terminal or editor".into(),
+                detail: "scrollback / code".into(),
                 icon: PaletteIcon::Glyph(IconName::Search),
-                shortcut: Some("⌘F".into()),
+                shortcut: sc("toggle_find"),
                 is_active: false,
                 action: PaletteAction::ToggleFind,
+            },
+        ]);
+        for &km in EditorKeymap::ALL {
+            actions.push(PaletteItem {
+                section: PaletteSection::Actions,
+                label: format!("Editor bindings: {}", km.label()),
+                detail: if settings.editor_keymap == km {
+                    "active".into()
+                } else {
+                    "code editor keymap".into()
+                },
+                icon: PaletteIcon::Glyph(IconName::Keyboard),
+                shortcut: None,
+                is_active: settings.editor_keymap == km,
+                action: PaletteAction::SetEditorKeymap(km),
+            });
+        }
+        actions.extend([
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Notification Center".into(),
+                detail: {
+                    let unread = shell.notifications.unread_count();
+                    if unread > 0 {
+                        format!("{unread} unread")
+                    } else {
+                        "agent alerts".into()
+                    }
+                },
+                icon: PaletteIcon::Glyph(if shell.notifications.unread_count() > 0 {
+                    IconName::BellDot
+                } else {
+                    IconName::Bell
+                }),
+                shortcut: sc("notifications"),
+                is_active: false,
+                action: PaletteAction::ToggleNotifications,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Jump to latest unread alert".into(),
+                detail: "focus pane".into(),
+                icon: PaletteIcon::Glyph(IconName::BellRing),
+                shortcut: sc("jump_latest_alert"),
+                is_active: false,
+                action: PaletteAction::JumpToLatestNotification,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: if settings.notifications.do_not_disturb {
+                    "Disable Do Not Disturb".into()
+                } else {
+                    "Enable Do Not Disturb".into()
+                },
+                detail: "mute notifications".into(),
+                icon: PaletteIcon::Glyph(if settings.notifications.do_not_disturb {
+                    IconName::Bell
+                } else {
+                    IconName::BellOff
+                }),
+                shortcut: None,
+                is_active: settings.notifications.do_not_disturb,
+                action: PaletteAction::ToggleDoNotDisturb,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Configure agent notification hooks".into(),
+                detail: "Antigravity, Claude, Codex, Gemini".into(),
+                icon: PaletteIcon::Glyph(IconName::Plug),
+                shortcut: None,
+                is_active: false,
+                action: PaletteAction::ConfigureAgentHooks,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Send test agent notification".into(),
+                detail: "preview toast & sound".into(),
+                icon: PaletteIcon::Glyph(IconName::Bot),
+                shortcut: None,
+                is_active: false,
+                action: PaletteAction::SendTestNotification,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Settings".into(),
                 detail: "appearance & tuning".into(),
                 icon: PaletteIcon::Glyph(IconName::Settings),
-                shortcut: Some("⌘,".into()),
+                shortcut: sc("toggle_settings"),
                 is_active: false,
                 action: PaletteAction::OpenSettings,
             },
@@ -465,7 +603,7 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 label: "Move pane left".into(),
                 detail: "swap".into(),
                 icon: PaletteIcon::Glyph(IconName::ArrowLeft),
-                shortcut: Some("⌃⌥⌘←".into()),
+                shortcut: sc("move_left"),
                 is_active: false,
                 action: PaletteAction::MovePane(Direction::Left),
             },
@@ -474,7 +612,7 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 label: "Move pane right".into(),
                 detail: "swap".into(),
                 icon: PaletteIcon::Glyph(IconName::ArrowRight),
-                shortcut: Some("⌃⌥⌘→".into()),
+                shortcut: sc("move_right"),
                 is_active: false,
                 action: PaletteAction::MovePane(Direction::Right),
             },
@@ -483,7 +621,7 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 label: "Move pane up".into(),
                 detail: "swap".into(),
                 icon: PaletteIcon::Glyph(IconName::ArrowUp),
-                shortcut: Some("⌃⌥⌘↑".into()),
+                shortcut: sc("move_up"),
                 is_active: false,
                 action: PaletteAction::MovePane(Direction::Up),
             },
@@ -492,7 +630,7 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 label: "Move pane down".into(),
                 detail: "swap".into(),
                 icon: PaletteIcon::Glyph(IconName::ArrowDown),
-                shortcut: Some("⌃⌥⌘↓".into()),
+                shortcut: sc("move_down"),
                 is_active: false,
                 action: PaletteAction::MovePane(Direction::Down),
             },
@@ -563,6 +701,10 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
             (LayoutMode::Float, "Float", "top glass pill", IconName::PanelTop),
             (LayoutMode::Studio, "Studio", "top tab bar", IconName::AppWindow),
             (LayoutMode::Dock, "Dock", "bottom taskbar", IconName::PanelBottom),
+            (LayoutMode::Zen, "Zen", "zero-chrome canvas", IconName::Square),
+            (LayoutMode::Deck, "Deck", "live multi-agent grid", IconName::LayoutGrid),
+            (LayoutMode::Focus, "Focus", "26px tmux statusline", IconName::Minus),
+            (LayoutMode::Edge, "Edge", "right rail & alerts", IconName::PanelRight),
         ];
         for (mode, name, detail, icon) in layouts {
             let is_cur = mode == active_layout;
@@ -575,7 +717,7 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                     detail.into()
                 },
                 icon: PaletteIcon::Glyph(icon),
-                shortcut: Some("⌃⌘L".into()),
+                shortcut: sc("cycle_layout"),
                 is_active: is_cur,
                 action: PaletteAction::SetLayout(mode),
             });

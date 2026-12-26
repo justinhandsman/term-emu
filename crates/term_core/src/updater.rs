@@ -224,15 +224,9 @@ pub fn download_and_install_update(release: &ReleaseInfo) -> Result<PathBuf> {
 
     let apps_dir = Path::new("/Applications");
     let target_app = apps_dir.join("TermEmu.app");
-    let staged_app = apps_dir.join(".TermEmu-update.app");
-    let backup_app = apps_dir.join(".TermEmu-prev.app");
-
-    if staged_app.exists() {
-        let _ = std::fs::remove_dir_all(&staged_app);
-    }
-    if backup_app.exists() {
-        let _ = std::fs::remove_dir_all(&backup_app);
-    }
+    let nonce = uuid::Uuid::new_v4().simple();
+    let staged_app = apps_dir.join(format!(".TermEmu-update-{nonce}.app"));
+    let backup_app = apps_dir.join(format!(".TermEmu-prev-{nonce}.app"));
 
     let copy = Command::new("/usr/bin/ditto")
         .arg(&src_app)

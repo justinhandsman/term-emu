@@ -1,17 +1,66 @@
+use crate::prompt_render::write_native_prompt_config;
+use crate::terminal::write_native_prompt_env;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_APP_ZOOM: f32 = 1.0;
 pub const MIN_APP_ZOOM: f32 = 0.75;
 pub const MAX_APP_ZOOM: f32 = 1.60;
+pub const DEFAULT_CHROME_CONTRAST: f32 = 1.0;
+pub const MIN_CHROME_CONTRAST: f32 = 0.70;
+pub const MAX_CHROME_CONTRAST: f32 = 1.40;
+pub const DEFAULT_SEMANTIC_ESCAPE_CHARS: &str = ",│`|:\"' ()[]{}<>\t";
 
 fn default_true() -> bool {
     true
 }
 
-/// The 4 first-class window chrome layouts in `term-emu` (`⌃⌘L` cycles them smoothly).
+fn default_chrome_contrast() -> f32 {
+    DEFAULT_CHROME_CONTRAST
+}
+
+fn default_pane_padding_y() -> f32 {
+    12.0
+}
+
+fn default_pane_margin() -> f32 {
+    6.0
+}
+
+fn default_scroll_speed_percent() -> u16 {
+    100
+}
+
+fn default_semantic_escape_chars() -> String {
+    DEFAULT_SEMANTIC_ESCAPE_CHARS.to_string()
+}
+
+fn default_editor_tab_size() -> u8 {
+    4
+}
+
+fn default_prompt_left_segments() -> Vec<PromptSegment> {
+    vec![
+        PromptSegment::OsIcon,
+        PromptSegment::Directory,
+        PromptSegment::Git,
+        PromptSegment::CommandDuration,
+    ]
+}
+
+fn default_prompt_right_segments() -> Vec<PromptSegment> {
+    vec![
+        PromptSegment::ExitStatus,
+        PromptSegment::NodeVersion,
+        PromptSegment::Context,
+        PromptSegment::Clock,
+    ]
+}
+
+/// The 8 first-class window chrome layouts in `term-emu` (`⌃⌘L` cycles them smoothly).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutMode {
@@ -22,12 +71,29 @@ pub enum LayoutMode {
     Float,
     /// Compact unified top tab bar + inset rounded terminal canvas + side Files panel.
     Studio,
-    /// Full-bleed terminal canvas with a floating bottom glass dock pill + quick command bar.
+    /// Full-bleed terminal canvas with a fixed Windows 11-style bottom taskbar.
     Dock,
+    /// Zero-chrome pure edge-to-edge canvas with a spring-animated top-edge hover ribbon.
+    Zen,
+    /// Live multi-workspace bento grid showing all tabs side-by-side for multi-agent monitoring.
+    Deck,
+    /// Razor-thin 26px tmux-style monochrome bottom statusbar with numbered tabs.
+    Focus,
+    /// Right-anchored translucent workspace & live-alerts sidebar keeping prompts flush left.
+    Edge,
 }
 
 impl LayoutMode {
-    pub const ALL: &[Self] = &[Self::Rail, Self::Float, Self::Studio, Self::Dock];
+    pub const ALL: &[Self] = &[
+        Self::Rail,
+        Self::Float,
+        Self::Studio,
+        Self::Dock,
+        Self::Zen,
+        Self::Deck,
+        Self::Focus,
+        Self::Edge,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -35,6 +101,10 @@ impl LayoutMode {
             Self::Float => "Float",
             Self::Studio => "Studio",
             Self::Dock => "Dock",
+            Self::Zen => "Zen",
+            Self::Deck => "Deck",
+            Self::Focus => "Focus",
+            Self::Edge => "Edge",
         }
     }
 
@@ -43,7 +113,11 @@ impl LayoutMode {
             Self::Rail => "Translucent left rail for tabs & quick actions with full-height terminal.",
             Self::Float => "Floating top glass island pill over a pure edge-to-edge terminal.",
             Self::Studio => "Classic unified top tab bar with an inset rounded terminal canvas.",
-            Self::Dock => "Floating bottom glass dock with active tab pill and command bar.",
+            Self::Dock => "Fixed bottom glass taskbar with centered tabs and quick system tray.",
+            Self::Zen => "Zero-chrome edge-to-edge canvas with a top-edge hover ribbon.",
+            Self::Deck => "Live multi-workspace bento grid for monitoring agents side-by-side.",
+            Self::Focus => "Minimal 26px tmux-style bottom statusbar with numbered tabs.",
+            Self::Edge => "Right-anchored workspace & live-alerts strip keeping prompts flush left.",
         }
     }
 
@@ -52,7 +126,11 @@ impl LayoutMode {
             Self::Rail => Self::Float,
             Self::Float => Self::Studio,
             Self::Studio => Self::Dock,
-            Self::Dock => Self::Rail,
+            Self::Dock => Self::Zen,
+            Self::Zen => Self::Deck,
+            Self::Deck => Self::Focus,
+            Self::Focus => Self::Edge,
+            Self::Edge => Self::Rail,
         }
     }
 }
@@ -123,6 +201,881 @@ pub enum CloseOnExit {
     AlwaysClose,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentPreset {
+    #[default]
+    ThemeDefault,
+    Lavender,
+    Sky,
+    Emerald,
+    Amber,
+    Rose,
+    Coral,
+    Cyan,
+    Mono,
+}
+
+impl AccentPreset {
+    pub const ALL: &[Self] = &[
+        Self::ThemeDefault,
+        Self::Lavender,
+        Self::Sky,
+        Self::Emerald,
+        Self::Amber,
+        Self::Rose,
+        Self::Coral,
+        Self::Cyan,
+        Self::Mono,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ThemeDefault => "Theme",
+            Self::Lavender => "Lavender",
+            Self::Sky => "Sky",
+            Self::Emerald => "Emerald",
+            Self::Amber => "Amber",
+            Self::Rose => "Rose",
+            Self::Coral => "Coral",
+            Self::Cyan => "Cyan",
+            Self::Mono => "Mono",
+        }
+    }
+
+    pub fn swatch_rgb(self) -> Option<u32> {
+        match self {
+            Self::ThemeDefault => None,
+            Self::Lavender => Some(0xA78BFA),
+            Self::Sky => Some(0x38BDF8),
+            Self::Emerald => Some(0x34D399),
+            Self::Amber => Some(0xFBBF24),
+            Self::Rose => Some(0xFB7185),
+            Self::Coral => Some(0xF97316),
+            Self::Cyan => Some(0x22D3EE),
+            Self::Mono => Some(0xCBD5E1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollbarVisibility {
+    #[default]
+    Automatic,
+    Always,
+    Never,
+}
+
+impl ScrollbarVisibility {
+    pub const ALL: &[Self] = &[Self::Automatic, Self::Always, Self::Never];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Auto",
+            Self::Always => "Always",
+            Self::Never => "Never",
+        }
+    }
+}
+
+/// Keybinding personality for the built-in Code Editor panes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorKeymap {
+    /// Native macOS / IDE direct editing — type and delete immediately.
+    #[default]
+    Direct,
+    /// Modal Vim editing (Normal, Insert, Visual, Visual-Line, and `:w` / `:q` commands).
+    Vim,
+    /// GNU Emacs navigation, mark selection, kill-ring, and `C-x` chords.
+    Emacs,
+    /// Selection-first modal Helix editing (`x` line, `w`/`b` word, `d`/`c`/`y`/`p`, `g` goto).
+    Helix,
+    /// Always-insert Nano bindings (`^O` save, `^K` cut line, `^U` uncut, `^W` find, `^X` close).
+    Nano,
+}
+
+impl EditorKeymap {
+    pub const ALL: &[Self] = &[
+        Self::Direct,
+        Self::Vim,
+        Self::Emacs,
+        Self::Helix,
+        Self::Nano,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "Direct Edit",
+            Self::Vim => "Vim",
+            Self::Emacs => "Emacs",
+            Self::Helix => "Helix",
+            Self::Nano => "Nano",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Direct => "DIRECT",
+            Self::Vim => "VIM",
+            Self::Emacs => "EMACS",
+            Self::Helix => "HELIX",
+            Self::Nano => "NANO",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Direct => "Standard macOS & IDE editing — immediate typing, Backspace/Delete, ⌥⌫ word delete, ⌘Z/⇧⌘Z undo.",
+            Self::Vim => "Modal Vim editing — hjkl/wbe/0$/gg/G, i/a/o insert, dd/dw/yy/p/x/u, v/V visual, / find, :w :q.",
+            Self::Emacs => "GNU Emacs chords — C-f/b/n/p/a/e, M-f/b, C-Space mark, C-d/h/k/w/y kill-ring, C-x C-s save, C-x C-c close.",
+            Self::Helix => "Selection-first Helix — hjkl, x line select, w/b/e word select, d/c/y/p, v select, u/U undo/redo, g goto.",
+            Self::Nano => "Direct typing with Nano shortcuts — ^O save, ^K cut line, ^U paste, ^W find, ^A/^E line ends, ^X close.",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Direct => Self::Vim,
+            Self::Vim => Self::Emacs,
+            Self::Emacs => Self::Helix,
+            Self::Helix => Self::Nano,
+            Self::Nano => Self::Direct,
+        }
+    }
+}
+
+/// Preferred interface when opening or toggling the OMP coding agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentInterfaceMode {
+    /// Native TermEmu ACP + MCP graphical frontend backed by `omp --mode acp`.
+    #[default]
+    AcpFrontend,
+    /// Interactive `omp` terminal CLI TUI inside a standard terminal pane.
+    CliTerminal,
+}
+
+impl AgentInterfaceMode {
+    pub const ALL: &[Self] = &[Self::AcpFrontend, Self::CliTerminal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AcpFrontend => "ACP Frontend",
+            Self::CliTerminal => "CLI Terminal",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::AcpFrontend => "ACP",
+            Self::CliTerminal => "CLI",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::AcpFrontend => "Native editorial chat UI powered by omp --mode acp with MCP servers, live diffs, and model/mode controls.",
+            Self::CliTerminal => "Launch the interactive omp command-line interface directly inside a terminal pane.",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::AcpFrontend => Self::CliTerminal,
+            Self::CliTerminal => Self::AcpFrontend,
+        }
+    }
+}
+
+/// User-defined MCP server entry persisted in `settings.json` and passed to ACP `session/new`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomMcpServer {
+    pub name: String,
+    /// `"stdio"`, `"http"`, or `"sse"`.
+    #[serde(default = "default_mcp_transport")]
+    pub transport: String,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_mcp_transport() -> String {
+    "stdio".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptPreset {
+    P10kConfig,
+    Tern,
+    Lean,
+    #[default]
+    Classic,
+    Rainbow,
+    Pure,
+    Starship,
+    Spaceship,
+    RobbyRussell,
+    Agnoster,
+    CatppuccinPowerline,
+    GruvboxRainbow,
+    PastelPowerline,
+    TokyoNight,
+}
+
+impl PromptPreset {
+    pub const ALL: &[Self] = &[
+        Self::P10kConfig,
+        Self::Tern,
+        Self::Lean,
+        Self::Classic,
+        Self::Rainbow,
+        Self::Pure,
+        Self::Starship,
+        Self::Spaceship,
+        Self::RobbyRussell,
+        Self::Agnoster,
+        Self::CatppuccinPowerline,
+        Self::GruvboxRainbow,
+        Self::PastelPowerline,
+        Self::TokyoNight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P10kConfig => "p10k",
+            Self::Tern => "Tern",
+            Self::Lean => "Lean",
+            Self::Classic => "Classic",
+            Self::Rainbow => "Rainbow",
+            Self::Pure => "Pure",
+            Self::Starship => "Starship",
+            Self::Spaceship => "Spaceship",
+            Self::RobbyRussell => "Robby Russell",
+            Self::Agnoster => "Agnoster",
+            Self::CatppuccinPowerline => "Catppuccin",
+            Self::GruvboxRainbow => "Gruvbox",
+            Self::PastelPowerline => "Pastel",
+            Self::TokyoNight => "Tokyo Night",
+        }
+    }
+
+    pub fn defaults(self) -> PromptStyleSpec {
+        match self {
+            Self::P10kConfig => PromptStyleSpec {
+                colors: PromptColorScheme::Classic,
+                fill: PromptFill::Blocks,
+                shape: PromptShape::Arrow,
+                frame: PromptFrame::Rounded,
+                separators: PromptSeparator::Dot,
+                git_style: PromptGitStyle::Counts,
+                directory_style: PromptDirectoryStyle::FullPath,
+                icons: true,
+                clock_style: PromptClockStyle::Hour24WithSeconds,
+            },
+            Self::Tern => PromptStyleSpec {
+                colors: PromptColorScheme::Tern,
+                fill: PromptFill::Blocks,
+                shape: PromptShape::Pill,
+                frame: PromptFrame::None,
+                separators: PromptSeparator::Space,
+                git_style: PromptGitStyle::Counts,
+                directory_style: PromptDirectoryStyle::FromRepo,
+                icons: true,
+                clock_style: PromptClockStyle::Hour24,
+            },
+            Self::Lean => PromptStyleSpec {
+                colors: PromptColorScheme::Lean,
+                fill: PromptFill::Text,
+                shape: PromptShape::Square,
+                frame: PromptFrame::None,
+                separators: PromptSeparator::Space,
+                git_style: PromptGitStyle::Compact,
+                directory_style: PromptDirectoryStyle::FromRepo,
+                icons: false,
+                clock_style: PromptClockStyle::Hour24,
+            },
+            Self::Classic => PromptStyleSpec {
+                colors: PromptColorScheme::Classic,
+                fill: PromptFill::Text,
+                shape: PromptShape::Arrow,
+                frame: PromptFrame::None,
+                separators: PromptSeparator::Dot,
+                git_style: PromptGitStyle::Counts,
+                directory_style: PromptDirectoryStyle::FullPath,
+                icons: true,
+                clock_style: PromptClockStyle::Hour24WithSeconds,
+            },
+            Self::Rainbow => PromptStyleSpec {
+                colors: PromptColorScheme::Rainbow,
+                fill: PromptFill::Blocks,
+                shape: PromptShape::Arrow,
+                frame: PromptFrame::None,
+                separators: PromptSeparator::Space,
+                git_style: PromptGitStyle::Counts,
+                directory_style: PromptDirectoryStyle::FullPath,
+                icons: true,
+                clock_style: PromptClockStyle::Hour24WithSeconds,
+            },
+            Self::Pure => PromptStyleSpec {
+                colors: PromptColorScheme::Pure,
+                fill: PromptFill::Text,
+                shape: PromptShape::Square,
+                frame: PromptFrame::None,
+                separators: PromptSeparator::Space,
+                git_style: PromptGitStyle::BranchOnly,
+                directory_style: PromptDirectoryStyle::FromRepo,
+                icons: false,
+                clock_style: PromptClockStyle::Hour24,
+            },
+            Self::Starship => PromptStyleSpec {
+                colors: PromptColorScheme::Starship,
+                fill: PromptFill::Text,
+                shape: PromptShape::Rounded,
+                frame: PromptFrame::None,
+                separators: PromptSeparator::Words,
+                git_style: PromptGitStyle::Symbols,
+                directory_style: PromptDirectoryStyle::LastThree,
+                icons: true,
+                clock_style: PromptClockStyle::Hour24,
+            },
+            Self::Spaceship => PromptStyleSpec {
+                colors: PromptColorScheme::Starship,
+                fill: PromptFill::Text,
+                shape: PromptShape::Rounded,
+                frame: PromptFrame::None,
+                separators: PromptSeparator::Words,
+                git_style: PromptGitStyle::Symbols,
+                directory_style: PromptDirectoryStyle::LastThree,
+                icons: true,
+                clock_style: PromptClockStyle::Hour24WithSeconds,
+            },
+            Self::RobbyRussell => PromptStyleSpec {
+                colors: PromptColorScheme::Classic,
+                fill: PromptFill::Text,
+                shape: PromptShape::Square,
+                frame: PromptFrame::None,
+                separators: PromptSeparator::Space,
+                git_style: PromptGitStyle::GitParen,
+                directory_style: PromptDirectoryStyle::LastOnly,
+                icons: false,
+                clock_style: PromptClockStyle::Hour24,
+            },
+            Self::Agnoster => PromptStyleSpec {
+                colors: PromptColorScheme::Agnoster,
+                fill: PromptFill::Blocks,
+                shape: PromptShape::Arrow,
+                frame: PromptFrame::None,
+                separators: PromptSeparator::Space,
+                git_style: PromptGitStyle::Symbols,
+                directory_style: PromptDirectoryStyle::FullPath,
+                icons: true,
+                clock_style: PromptClockStyle::Hour24,
+            },
+            Self::CatppuccinPowerline => PromptStyleSpec {
+                colors: PromptColorScheme::Catppuccin,
+                fill: PromptFill::Blocks,
+                shape: PromptShape::Rounded,
+                frame: PromptFrame::None,
+                separators: PromptSeparator::Space,
+                git_style: PromptGitStyle::Counts,
+                directory_style: PromptDirectoryStyle::LastThree,
+                icons: true,
+                clock_style: PromptClockStyle::Hour24,
+            },
+            Self::GruvboxRainbow => PromptStyleSpec {
+                colors: PromptColorScheme::Gruvbox,
+                fill: PromptFill::Blocks,
+                shape: PromptShape::Slanted,
+                frame: PromptFrame::None,
+                separators: PromptSeparator::Space,
+                git_style: PromptGitStyle::Counts,
+                directory_style: PromptDirectoryStyle::LastThree,
+                icons: true,
+                clock_style: PromptClockStyle::Hour24,
+            },
+            Self::PastelPowerline => PromptStyleSpec {
+                colors: PromptColorScheme::Pastel,
+                fill: PromptFill::Blocks,
+                shape: PromptShape::Pill,
+                frame: PromptFrame::None,
+                separators: PromptSeparator::Space,
+                git_style: PromptGitStyle::Compact,
+                directory_style: PromptDirectoryStyle::FromRepo,
+                icons: true,
+                clock_style: PromptClockStyle::Hour12,
+            },
+            Self::TokyoNight => PromptStyleSpec {
+                colors: PromptColorScheme::TokyoNight,
+                fill: PromptFill::Blocks,
+                shape: PromptShape::Chips,
+                frame: PromptFrame::Rounded,
+                separators: PromptSeparator::Bar,
+                git_style: PromptGitStyle::Counts,
+                directory_style: PromptDirectoryStyle::FromRepo,
+                icons: true,
+                clock_style: PromptClockStyle::Hour24,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptColorScheme {
+    Tern,
+    #[default]
+    Classic,
+    Rainbow,
+    Lean,
+    Pure,
+    Starship,
+    Agnoster,
+    Catppuccin,
+    Gruvbox,
+    Pastel,
+    TokyoNight,
+    Nord,
+    Dracula,
+    Monochrome,
+}
+
+impl PromptColorScheme {
+    pub const ALL: &[Self] = &[
+        Self::Tern,
+        Self::Classic,
+        Self::Rainbow,
+        Self::Lean,
+        Self::Pure,
+        Self::Starship,
+        Self::Agnoster,
+        Self::Catppuccin,
+        Self::Gruvbox,
+        Self::Pastel,
+        Self::TokyoNight,
+        Self::Nord,
+        Self::Dracula,
+        Self::Monochrome,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tern => "Tern",
+            Self::Classic => "Classic",
+            Self::Rainbow => "Rainbow",
+            Self::Lean => "Lean",
+            Self::Pure => "Pure",
+            Self::Starship => "Starship",
+            Self::Agnoster => "Agnoster",
+            Self::Catppuccin => "Catppuccin",
+            Self::Gruvbox => "Gruvbox",
+            Self::Pastel => "Pastel",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Nord => "Nord",
+            Self::Dracula => "Dracula",
+            Self::Monochrome => "Mono",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptFill {
+    Blocks,
+    #[default]
+    Text,
+}
+
+impl PromptFill {
+    pub const ALL: &[Self] = &[Self::Blocks, Self::Text];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Blocks => "Blocks",
+            Self::Text => "Text",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptShape {
+    Rounded,
+    Pill,
+    #[default]
+    Arrow,
+    Slanted,
+    Square,
+    Chips,
+    Fade,
+}
+
+impl PromptShape {
+    pub const ALL: &[Self] = &[
+        Self::Rounded,
+        Self::Pill,
+        Self::Arrow,
+        Self::Slanted,
+        Self::Square,
+        Self::Chips,
+        Self::Fade,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rounded => "Rounded",
+            Self::Pill => "Pill",
+            Self::Arrow => "Arrow",
+            Self::Slanted => "Slanted",
+            Self::Square => "Square",
+            Self::Chips => "Chips",
+            Self::Fade => "Fade",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptFrame {
+    #[default]
+    None,
+    Rounded,
+    Square,
+}
+
+impl PromptFrame {
+    pub const ALL: &[Self] = &[Self::None, Self::Rounded, Self::Square];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Rounded => "Rounded",
+            Self::Square => "Square",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptSeparator {
+    Space,
+    Words,
+    #[default]
+    Dot,
+    Bar,
+}
+
+impl PromptSeparator {
+    pub const ALL: &[Self] = &[Self::Space, Self::Words, Self::Dot, Self::Bar];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Space => "Space",
+            Self::Words => "Words",
+            Self::Dot => "Dot",
+            Self::Bar => "Bar",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptGitStyle {
+    #[default]
+    Counts,
+    Symbols,
+    Compact,
+    BranchOnly,
+    GitParen,
+}
+
+impl PromptGitStyle {
+    pub const ALL: &[Self] = &[
+        Self::Counts,
+        Self::Symbols,
+        Self::Compact,
+        Self::BranchOnly,
+        Self::GitParen,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Counts => "Counts",
+            Self::Symbols => "Symbols",
+            Self::Compact => "Compact",
+            Self::BranchOnly => "Branch",
+            Self::GitParen => "git:(main)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptDirectoryStyle {
+    #[default]
+    FullPath,
+    FromRepo,
+    LastThree,
+    LastOnly,
+}
+
+impl PromptDirectoryStyle {
+    pub const ALL: &[Self] = &[
+        Self::FullPath,
+        Self::FromRepo,
+        Self::LastThree,
+        Self::LastOnly,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FullPath => "Full path",
+            Self::FromRepo => "From repo",
+            Self::LastThree => "Last 3",
+            Self::LastOnly => "Folder",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptClockStyle {
+    Hour24,
+    #[default]
+    Hour24WithSeconds,
+    Hour12,
+}
+
+impl PromptClockStyle {
+    pub const ALL: &[Self] = &[Self::Hour24, Self::Hour24WithSeconds, Self::Hour12];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hour24 => "24h",
+            Self::Hour24WithSeconds => "24h:ss",
+            Self::Hour12 => "12h",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptSegment {
+    OsIcon,
+    Directory,
+    Git,
+    CommandDuration,
+    NodeVersion,
+    RustVersion,
+    PythonVenv,
+    Context,
+    ExitStatus,
+    Clock,
+    Host,
+    Shell,
+}
+
+impl PromptSegment {
+    pub const ALL: &[Self] = &[
+        Self::OsIcon,
+        Self::Directory,
+        Self::Git,
+        Self::CommandDuration,
+        Self::NodeVersion,
+        Self::RustVersion,
+        Self::PythonVenv,
+        Self::Context,
+        Self::ExitStatus,
+        Self::Clock,
+        Self::Host,
+        Self::Shell,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OsIcon => "OS icon",
+            Self::Directory => "Directory",
+            Self::Git => "Git",
+            Self::CommandDuration => "Duration",
+            Self::NodeVersion => "Node",
+            Self::RustVersion => "Rust",
+            Self::PythonVenv => "Python",
+            Self::Context => "Context",
+            Self::ExitStatus => "Exit",
+            Self::Clock => "Clock",
+            Self::Host => "Host",
+            Self::Shell => "Shell",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptStyleSpec {
+    pub colors: PromptColorScheme,
+    pub fill: PromptFill,
+    pub shape: PromptShape,
+    pub frame: PromptFrame,
+    pub separators: PromptSeparator,
+    pub git_style: PromptGitStyle,
+    pub directory_style: PromptDirectoryStyle,
+    pub icons: bool,
+    pub clock_style: PromptClockStyle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalPromptSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub preset: PromptPreset,
+    #[serde(default)]
+    pub colors: PromptColorScheme,
+    #[serde(default)]
+    pub fill: PromptFill,
+    #[serde(default)]
+    pub shape: PromptShape,
+    #[serde(default)]
+    pub frame: PromptFrame,
+    #[serde(default)]
+    pub separators: PromptSeparator,
+    #[serde(default)]
+    pub git_style: PromptGitStyle,
+    #[serde(default)]
+    pub directory_style: PromptDirectoryStyle,
+    #[serde(default = "default_true")]
+    pub icons: bool,
+    #[serde(default)]
+    pub clock_style: PromptClockStyle,
+    #[serde(default = "default_true")]
+    pub blank_line: bool,
+    #[serde(default)]
+    pub custom_prompt_glyph: String,
+    #[serde(default = "default_prompt_left_segments")]
+    pub left_segments: Vec<PromptSegment>,
+    #[serde(default = "default_prompt_right_segments")]
+    pub right_segments: Vec<PromptSegment>,
+}
+
+impl Default for TerminalPromptSettings {
+    fn default() -> Self {
+        let preset = PromptPreset::Classic;
+        let spec = preset.defaults();
+        Self {
+            enabled: true,
+            preset,
+            colors: spec.colors,
+            fill: spec.fill,
+            shape: spec.shape,
+            frame: spec.frame,
+            separators: spec.separators,
+            git_style: spec.git_style,
+            directory_style: spec.directory_style,
+            icons: spec.icons,
+            clock_style: spec.clock_style,
+            blank_line: true,
+            custom_prompt_glyph: String::new(),
+            left_segments: default_prompt_left_segments(),
+            right_segments: default_prompt_right_segments(),
+        }
+    }
+}
+
+impl TerminalPromptSettings {
+    pub fn apply_preset(&mut self, preset: PromptPreset) {
+        let spec = preset.defaults();
+        self.preset = preset;
+        self.colors = spec.colors;
+        self.fill = spec.fill;
+        self.shape = spec.shape;
+        self.frame = spec.frame;
+        self.separators = spec.separators;
+        self.git_style = spec.git_style;
+        self.directory_style = spec.directory_style;
+        self.icons = spec.icons;
+        self.clock_style = spec.clock_style;
+    }
+
+    pub fn toggle_segment(&mut self, segment: PromptSegment, on_right: bool) {
+        let in_left = self.left_segments.contains(&segment);
+        let in_right = self.right_segments.contains(&segment);
+        if in_left || in_right {
+            self.left_segments.retain(|&s| s != segment);
+            self.right_segments.retain(|&s| s != segment);
+        } else if on_right {
+            self.right_segments.push(segment);
+        } else {
+            self.left_segments.push(segment);
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        self.custom_prompt_glyph = self
+            .custom_prompt_glyph
+            .trim()
+            .chars()
+            .take(8)
+            .collect();
+        let mut seen = HashSet::new();
+        self.left_segments.retain(|seg| seen.insert(*seg));
+        self.right_segments.retain(|seg| seen.insert(*seg));
+    }
+}
+
+/// Configuration for the Agent & Terminal notification center, toasts, sounds, and macOS banners.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub do_not_disturb: bool,
+    #[serde(default = "default_true")]
+    pub in_app_toasts: bool,
+    #[serde(default = "default_true")]
+    pub sticky_needs_input: bool,
+    #[serde(default = "default_true")]
+    pub desktop_notifications: bool,
+    #[serde(default)]
+    pub desktop_when_focused: bool,
+    #[serde(default = "default_sound")]
+    pub sound: String,
+    #[serde(default = "default_true")]
+    pub suppress_focused_pane: bool,
+    #[serde(default = "default_true")]
+    pub promote_agent_bell: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_background_exit: bool,
+}
+
+fn default_sound() -> String {
+    "Glass".to_string()
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            do_not_disturb: false,
+            in_app_toasts: true,
+            sticky_needs_input: true,
+            desktop_notifications: true,
+            desktop_when_focused: false,
+            sound: default_sound(),
+            suppress_focused_pane: true,
+            promote_agent_bell: true,
+            notify_on_background_exit: true,
+        }
+    }
+}
+
 /// Real-time display color adjustments applied across chrome, glass tint, and ANSI colors.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -180,13 +1133,21 @@ pub struct AppSettings {
     pub window_material: WindowMaterial,
     pub appearance_mode: AppearanceMode,
     pub theme_id: String,
+    #[serde(default)]
+    pub accent_preset: AccentPreset,
     pub design_schema_id: String,
     pub color_adjustments: ColorAdjustments,
+    #[serde(default = "default_chrome_contrast")]
+    pub chrome_contrast: f32,
     pub window_opacity: f32,
     pub pane_opacity: f32,
     pub unfocused_pane_opacity: f32,
     pub pane_radius: f32,
     pub pane_padding: f32,
+    #[serde(default = "default_pane_padding_y")]
+    pub pane_padding_y: f32,
+    #[serde(default = "default_pane_margin")]
+    pub pane_margin: f32,
     #[serde(default)]
     pub rounded_panes: bool,
     pub ui_density: UiDensity,
@@ -194,7 +1155,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub reduce_motion: bool,
 
-    // Terminal Typography & Behavior
+    // Terminal Typography, Scrolling, Prompt & Behavior
     pub font_family: String,
     pub font_size: f32,
     pub line_height_multiplier: f32,
@@ -203,28 +1164,74 @@ pub struct AppSettings {
     pub cursor_shape: CursorStyleSetting,
     pub cursor_blink: bool,
     pub scrollback_lines: usize,
+    #[serde(default)]
+    pub scrollbar_visibility: ScrollbarVisibility,
+    #[serde(default = "default_scroll_speed_percent")]
+    pub scroll_speed_percent: u16,
     #[serde(default = "default_true")]
     pub option_as_meta: bool,
     pub copy_on_select: bool,
+    #[serde(default = "default_true")]
+    pub trim_trailing_whitespace: bool,
+    #[serde(default = "default_semantic_escape_chars")]
+    pub semantic_escape_chars: String,
     #[serde(default = "default_true")]
     pub confirm_multiline_paste: bool,
     #[serde(default = "default_true")]
     pub scroll_to_bottom_on_input: bool,
     pub bell_behavior: BellBehavior,
     pub close_on_exit: CloseOnExit,
+    #[serde(default)]
+    pub confirm_close_running: bool,
     pub default_shell: Option<String>,
+    #[serde(default)]
+    pub startup_directory: String,
+    #[serde(default)]
+    pub prompt: TerminalPromptSettings,
 
-    // Files & Viewer Side Panel
+    // Files & Editor Side Panel
     pub show_hidden_files: bool,
     pub files_panel_width: f32,
     pub viewer_panel_width: f32,
     #[serde(default = "default_true")]
     pub viewer_line_numbers: bool,
     pub viewer_font_size: f32,
+    #[serde(default = "default_editor_tab_size")]
+    pub editor_tab_size: u8,
+    #[serde(default = "default_true")]
+    pub editor_insert_spaces: bool,
+    #[serde(default)]
+    pub editor_word_wrap: bool,
+    #[serde(default)]
+    pub editor_trim_trailing_whitespace: bool,
+    #[serde(default = "default_true")]
+    pub editor_insert_final_newline: bool,
+    #[serde(default)]
+    pub editor_keymap: EditorKeymap,
+    #[serde(default)]
+    pub files_auto_hide_on_open: bool,
 
-    // Updates
+    // OMP Agent (CLI vs ACP + MCP Frontend)
+    #[serde(default)]
+    pub agent_interface_mode: AgentInterfaceMode,
+    #[serde(default)]
+    pub agent_omp_binary: Option<String>,
+    #[serde(default)]
+    pub agent_custom_mcp_servers: Vec<CustomMcpServer>,
+    #[serde(default)]
+    pub agent_disabled_mcp_servers: Vec<String>,
+
+    // Sessions, Updates & Custom Keyboard Shortcuts
+    #[serde(default = "default_true")]
+    pub restore_session_on_launch: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub keybinding_overrides: HashMap<String, String>,
+
+    // Agent & Terminal Notifications
+    #[serde(default)]
+    pub notifications: NotificationSettings,
 }
 
 impl Default for AppSettings {
@@ -234,13 +1241,17 @@ impl Default for AppSettings {
             window_material: WindowMaterial::LiquidGlass,
             appearance_mode: AppearanceMode::Dark,
             theme_id: "obsidian-liquid".to_string(),
+            accent_preset: AccentPreset::ThemeDefault,
             design_schema_id: "arc-studio".to_string(),
             color_adjustments: ColorAdjustments::default(),
+            chrome_contrast: DEFAULT_CHROME_CONTRAST,
             window_opacity: 0.80,
             pane_opacity: 0.88,
             unfocused_pane_opacity: 0.92,
             pane_radius: 9.0,
             pane_padding: 12.0,
+            pane_padding_y: 12.0,
+            pane_margin: 6.0,
             rounded_panes: false,
             ui_density: UiDensity::Comfortable,
             app_zoom: DEFAULT_APP_ZOOM,
@@ -252,19 +1263,40 @@ impl Default for AppSettings {
             cursor_shape: CursorStyleSetting::Block,
             cursor_blink: false,
             scrollback_lines: 10_000,
+            scrollbar_visibility: ScrollbarVisibility::Automatic,
+            scroll_speed_percent: 100,
             option_as_meta: true,
             copy_on_select: false,
+            trim_trailing_whitespace: true,
+            semantic_escape_chars: DEFAULT_SEMANTIC_ESCAPE_CHARS.to_string(),
             confirm_multiline_paste: true,
             scroll_to_bottom_on_input: true,
             bell_behavior: BellBehavior::VisualFlash,
             close_on_exit: CloseOnExit::CloseIfClean,
+            confirm_close_running: false,
             default_shell: None,
+            startup_directory: String::new(),
+            prompt: TerminalPromptSettings::default(),
             show_hidden_files: false,
             files_panel_width: 224.0,
             viewer_panel_width: 460.0,
             viewer_line_numbers: true,
             viewer_font_size: 12.0,
+            editor_tab_size: 4,
+            editor_insert_spaces: true,
+            editor_word_wrap: false,
+            editor_trim_trailing_whitespace: false,
+            editor_insert_final_newline: true,
+            editor_keymap: EditorKeymap::Direct,
+            files_auto_hide_on_open: false,
+            agent_interface_mode: AgentInterfaceMode::AcpFrontend,
+            agent_omp_binary: None,
+            agent_custom_mcp_servers: Vec::new(),
+            agent_disabled_mcp_servers: Vec::new(),
+            restore_session_on_launch: true,
             auto_check_updates: true,
+            keybinding_overrides: HashMap::new(),
+            notifications: NotificationSettings::default(),
         }
     }
 }
@@ -275,11 +1307,19 @@ impl AppSettings {
         if self.theme_id.trim().is_empty() {
             self.theme_id = "obsidian-liquid".to_string();
         }
+        if !self.chrome_contrast.is_finite() {
+            self.chrome_contrast = DEFAULT_CHROME_CONTRAST;
+        }
+        self.chrome_contrast =
+            (self.chrome_contrast.clamp(MIN_CHROME_CONTRAST, MAX_CHROME_CONTRAST) * 100.0).round()
+                / 100.0;
         self.window_opacity = self.window_opacity.clamp(0.20, 1.0);
         self.pane_opacity = self.pane_opacity.clamp(0.10, 1.0);
         self.unfocused_pane_opacity = self.unfocused_pane_opacity.clamp(0.50, 1.0);
         self.pane_radius = self.pane_radius.clamp(0.0, 20.0);
         self.pane_padding = self.pane_padding.clamp(4.0, 32.0);
+        self.pane_padding_y = self.pane_padding_y.clamp(4.0, 32.0);
+        self.pane_margin = self.pane_margin.clamp(0.0, 20.0);
         if !self.app_zoom.is_finite() {
             self.app_zoom = DEFAULT_APP_ZOOM;
         }
@@ -287,9 +1327,19 @@ impl AppSettings {
         self.font_size = self.font_size.clamp(9.0, 26.0);
         self.line_height_multiplier = self.line_height_multiplier.clamp(1.0, 1.8);
         self.scrollback_lines = self.scrollback_lines.clamp(500, 200_000);
+        self.scroll_speed_percent = self.scroll_speed_percent.clamp(50, 250);
+        if self.semantic_escape_chars.is_empty() {
+            self.semantic_escape_chars = DEFAULT_SEMANTIC_ESCAPE_CHARS.to_string();
+        }
+        self.prompt.sanitize();
         self.files_panel_width = self.files_panel_width.clamp(170.0, 420.0);
         self.viewer_panel_width = self.viewer_panel_width.clamp(280.0, 900.0);
         self.viewer_font_size = self.viewer_font_size.clamp(10.0, 22.0);
+        self.editor_tab_size = match self.editor_tab_size {
+            2 | 4 | 8 => self.editor_tab_size,
+            _ => 4,
+        };
+        self.startup_directory = self.startup_directory.trim().to_string();
         if let Some(shell) = &self.default_shell {
             let trimmed = shell.trim();
             if trimmed.is_empty() {
@@ -326,6 +1376,8 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> Result<()> {
     let json = serde_json::to_string_pretty(settings).context("failed to serialize settings")?;
     fs::write(&tmp, json).with_context(|| format!("failed to write {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("failed to move settings into {}", path.display()))?;
+    let _ = write_native_prompt_config(&settings.prompt);
+    let _ = write_native_prompt_env(&settings.prompt);
     Ok(())
 }
 
@@ -334,12 +1386,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layout_mode_cycles_all_four_cleanly() {
-        assert_eq!(LayoutMode::ALL.len(), 4);
+    fn layout_mode_cycles_all_eight_cleanly() {
+        assert_eq!(LayoutMode::ALL.len(), 8);
         assert_eq!(LayoutMode::Rail.next(), LayoutMode::Float);
         assert_eq!(LayoutMode::Float.next(), LayoutMode::Studio);
         assert_eq!(LayoutMode::Studio.next(), LayoutMode::Dock);
-        assert_eq!(LayoutMode::Dock.next(), LayoutMode::Rail);
+        assert_eq!(LayoutMode::Dock.next(), LayoutMode::Zen);
+        assert_eq!(LayoutMode::Zen.next(), LayoutMode::Deck);
+        assert_eq!(LayoutMode::Deck.next(), LayoutMode::Focus);
+        assert_eq!(LayoutMode::Focus.next(), LayoutMode::Edge);
+        assert_eq!(LayoutMode::Edge.next(), LayoutMode::Rail);
+
+        for &mode in LayoutMode::ALL {
+            let encoded = serde_json::to_string(&mode).unwrap();
+            let decoded: LayoutMode = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, mode);
+        }
+        for &km in EditorKeymap::ALL {
+            let encoded = serde_json::to_string(&km).unwrap();
+            let decoded: EditorKeymap = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, km);
+        }
+        for &am in AgentInterfaceMode::ALL {
+            let encoded = serde_json::to_string(&am).unwrap();
+            let decoded: AgentInterfaceMode = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, am);
+        }
     }
 
     #[test]

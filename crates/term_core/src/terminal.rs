@@ -1,6 +1,11 @@
-use crate::osc::{OscEvent, OscScanner};
+use crate::osc::{OscEvent, OscScanner, OscUrgency};
+use crate::prompt_render::{native_prompt_config_path, should_use_native_prompt};
 use crate::selection;
-use crate::settings::{AppSettings, CursorStyleSetting};
+use crate::settings::{
+    AppSettings, CursorStyleSetting, DEFAULT_SEMANTIC_ESCAPE_CHARS, TerminalPromptSettings,
+};
+use crate::split_tree::PaneId;
+use crate::workspace::TabId;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -12,7 +17,9 @@ use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, Processor};
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use regex::RegexBuilder;
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -35,6 +42,11 @@ pub struct TerminalSpawnConfig {
     pub scrollback_lines: usize,
     pub cursor_shape: CursorStyleSetting,
     pub cursor_blink: bool,
+    pub semantic_escape_chars: String,
+    pub prompt: TerminalPromptSettings,
+    pub pane_id: Option<PaneId>,
+    pub tab_id: Option<TabId>,
+    pub notify_sock: Option<PathBuf>,
 }
 
 impl TerminalSpawnConfig {
@@ -47,8 +59,25 @@ impl TerminalSpawnConfig {
             scrollback_lines: settings.scrollback_lines,
             cursor_shape: settings.cursor_shape,
             cursor_blink: settings.cursor_blink,
+            semantic_escape_chars: settings.semantic_escape_chars.clone(),
+            prompt: settings.prompt.clone(),
+            pane_id: None,
+            tab_id: None,
+            notify_sock: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchOptions {
+    pub case_sensitive: bool,
+    pub regex: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalLinkTarget {
+    Url(String),
+    FileLine { path: String, line: usize },
 }
 
 #[derive(Debug, Clone)]
@@ -57,7 +86,15 @@ pub enum TerminalNotification {
     ResetTitle,
     CwdChanged(PathBuf),
     Bell,
-    Notification { title: Option<String>, body: String },
+    Notification {
+        title: Option<String>,
+        body: String,
+        urgency: OscUrgency,
+    },
+    Progress {
+        state: u8,
+        percent: Option<u8>,
+    },
     ClipboardStore(String),
     Exited(Option<i32>),
     OutputActivity,
@@ -346,6 +383,41 @@ impl TerminalEngine {
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "term-emu");
         cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
+        if let Some(pid) = cfg.pane_id {
+            cmd.env("TERMEMU_PANE_ID", pid.0.to_string());
+        }
+        if let Some(tid) = cfg.tab_id {
+            cmd.env("TERMEMU_TAB_ID", tid.0.to_string());
+        }
+        if let Some(sock) = &cfg.notify_sock {
+            cmd.env("TERMEMU_NOTIFY_SOCK", sock.to_string_lossy().as_ref());
+        }
+        // Sync Native Prompt Studio files and inject non-invasive zsh ZDOTDIR shim
+        let _ = crate::prompt_render::write_native_prompt_config(&cfg.prompt);
+        let _ = write_native_prompt_env(&cfg.prompt);
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("TERM_EMU_BIN", exe);
+        }
+        if let Some(cfg_path) = native_prompt_config_path() {
+            cmd.env("TERM_EMU_PROMPT_CONFIG", cfg_path);
+        }
+        if let Some(env_path) = native_prompt_env_path() {
+            cmd.env("TERM_EMU_PROMPT_ENV_FILE", env_path);
+        }
+        if shell_path.ends_with("zsh")
+            && let Ok(shim_dir) = ensure_zsh_integration_dir()
+        {
+            if let Ok(orig_zdotdir) = std::env::var("ZDOTDIR")
+                && !orig_zdotdir.is_empty()
+                && Path::new(&orig_zdotdir) != shim_dir.as_path()
+            {
+                cmd.env("TERM_EMU_ORIG_ZDOTDIR", orig_zdotdir);
+            }
+            cmd.env("ZDOTDIR", shim_dir);
+        }
+        if std::env::var("LANG").is_err() {
+            cmd.env("LANG", "en_US.UTF-8");
+        }
 
         let child = pair
             .slave
@@ -383,6 +455,11 @@ impl TerminalEngine {
             default_cursor_style: CursorStyle {
                 shape: to_cursor_shape(cfg.cursor_shape),
                 blinking: cfg.cursor_blink,
+            },
+            semantic_escape_chars: if cfg.semantic_escape_chars.is_empty() {
+                DEFAULT_SEMANTIC_ESCAPE_CHARS.to_string()
+            } else {
+                cfg.semantic_escape_chars.clone()
             },
             osc52: Osc52::OnlyCopy,
             ..TermConfig::default()
@@ -444,10 +521,21 @@ impl TerminalEngine {
                                                 *live_cwd.lock() = path.clone();
                                                 ev.push(TerminalNotification::CwdChanged(path));
                                             }
-                                            OscEvent::Notification { title, body } => {
+                                            OscEvent::Notification {
+                                                title,
+                                                body,
+                                                urgency,
+                                            } => {
                                                 ev.push(TerminalNotification::Notification {
                                                     title,
                                                     body,
+                                                    urgency,
+                                                });
+                                            }
+                                            OscEvent::Progress { state, percent } => {
+                                                ev.push(TerminalNotification::Progress {
+                                                    state,
+                                                    percent,
                                                 });
                                             }
                                             OscEvent::Bell => {}
@@ -502,9 +590,26 @@ impl TerminalEngine {
         }
         let mut ev = self.events.lock();
         for oe in osc_events {
-            if let OscEvent::CwdChanged(path) = oe {
-                *self.live_cwd.lock() = path.clone();
-                ev.push(TerminalNotification::CwdChanged(path));
+            match oe {
+                OscEvent::CwdChanged(path) => {
+                    *self.live_cwd.lock() = path.clone();
+                    ev.push(TerminalNotification::CwdChanged(path));
+                }
+                OscEvent::Notification {
+                    title,
+                    body,
+                    urgency,
+                } => {
+                    ev.push(TerminalNotification::Notification {
+                        title,
+                        body,
+                        urgency,
+                    });
+                }
+                OscEvent::Progress { state, percent } => {
+                    ev.push(TerminalNotification::Progress { state, percent });
+                }
+                OscEvent::Bell => {}
             }
         }
     }
@@ -590,6 +695,19 @@ impl TerminalEngine {
         (self.wakeup_cb)();
     }
 
+    pub fn scroll_to_offset(&self, target_offset: usize) {
+        let mut term = self.term.lock();
+        let history = term.grid().history_size();
+        let clamped = target_offset.min(history) as i32;
+        let cur = term.grid().display_offset() as i32;
+        let delta = clamped - cur;
+        if delta != 0 {
+            term.scroll_display(Scroll::Delta(delta));
+        }
+        drop(term);
+        (self.wakeup_cb)();
+    }
+
     pub fn scroll_to_line(&self, line: i32) {
         let mut term = self.term.lock();
         let rows = term.screen_lines() as i32;
@@ -625,15 +743,42 @@ impl TerminalEngine {
         if needle.is_empty() {
             return Vec::new();
         }
-        let needle_lower = needle.to_lowercase();
+        self.search_with_options(needle, SearchOptions::default())
+            .unwrap_or_default()
+    }
+
+    pub fn search_with_options(
+        &self,
+        query: &str,
+        options: SearchOptions,
+    ) -> Result<Vec<SearchMatch>, String> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let compiled_regex = if options.regex {
+            Some(
+                RegexBuilder::new(query)
+                    .case_insensitive(!options.case_sensitive)
+                    .build()
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            None
+        };
+        let needle_lower = if !options.case_sensitive {
+            query.to_lowercase()
+        } else {
+            query.to_string()
+        };
+
         let term = self.term.lock();
         let grid = term.grid();
         let history = grid.history_size() as i32;
-        let screen_lines = term.screen_lines() as i32;
-        let cols = term.columns();
+        let screen_lines = grid.screen_lines() as i32;
+        let cols = grid.columns();
         let mut matches = Vec::new();
 
-        for line_idx in -history..screen_lines {
+        for line_idx in (-history)..screen_lines {
             let row = &grid[Line(line_idx)];
             let mut text = String::with_capacity(cols);
             let mut col_offsets = Vec::with_capacity(cols + 1);
@@ -646,31 +791,127 @@ impl TerminalEngine {
                 text.push(cell.c);
             }
             col_offsets.push((text.len(), cols));
-            let lower = text.to_lowercase();
-            let mut start = 0;
-            while let Some(pos) = lower[start..].find(&needle_lower) {
-                let byte_start = start + pos;
-                let byte_end = byte_start + needle_lower.len();
-                let start_col = col_offsets
-                    .iter()
-                    .find(|(off, _)| *off >= byte_start)
-                    .map_or(0, |(_, c)| *c);
-                let end_col = col_offsets
-                    .iter()
-                    .find(|(off, _)| *off >= byte_end)
-                    .map_or(cols, |(_, c)| *c);
-                matches.push(SearchMatch {
-                    line: line_idx,
-                    start_col,
-                    end_col: end_col.max(start_col + 1),
-                });
-                start = byte_end;
-                if matches.len() >= 2000 {
-                    return matches;
+
+            if let Some(re) = &compiled_regex {
+                for m in re.find_iter(&text) {
+                    if m.start() == m.end() {
+                        continue;
+                    }
+                    let start_col = col_offsets
+                        .iter()
+                        .find(|(off, _)| *off >= m.start())
+                        .map_or(0, |(_, c)| *c);
+                    let end_col = col_offsets
+                        .iter()
+                        .find(|(off, _)| *off >= m.end())
+                        .map_or(cols, |(_, c)| *c);
+                    matches.push(SearchMatch {
+                        line: line_idx,
+                        start_col,
+                        end_col: end_col.max(start_col + 1),
+                    });
+                    if matches.len() >= 2000 {
+                        return Ok(matches);
+                    }
+                }
+            } else {
+                let haystack = if options.case_sensitive {
+                    text.clone()
+                } else {
+                    text.to_lowercase()
+                };
+                let mut start = 0;
+                while let Some(pos) = haystack[start..].find(&needle_lower) {
+                    let byte_start = start + pos;
+                    let byte_end = byte_start + needle_lower.len();
+                    let start_col = col_offsets
+                        .iter()
+                        .find(|(off, _)| *off >= byte_start)
+                        .map_or(0, |(_, c)| *c);
+                    let end_col = col_offsets
+                        .iter()
+                        .find(|(off, _)| *off >= byte_end)
+                        .map_or(cols, |(_, c)| *c);
+                    matches.push(SearchMatch {
+                        line: line_idx,
+                        start_col,
+                        end_col: end_col.max(start_col + 1),
+                    });
+                    start = byte_end;
+                    if matches.len() >= 2000 {
+                        return Ok(matches);
+                    }
                 }
             }
         }
-        matches
+        Ok(matches)
+    }
+
+    pub fn line_text_at_viewport_row(&self, viewport_row: usize) -> Option<String> {
+        let term = self.term.lock();
+        let rows = term.screen_lines();
+        if viewport_row >= rows {
+            return None;
+        }
+        let cols = term.columns();
+        let display_offset = term.grid().display_offset() as i32;
+        let grid_line = Line(viewport_row as i32 - display_offset);
+        let row = &term.grid()[grid_line];
+        let mut out = String::with_capacity(cols);
+        for col in 0..cols {
+            let cell = &row[Column(col)];
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            out.push(cell.c);
+        }
+        Some(out)
+    }
+
+    pub fn extract_selection_trimmed(&self, trim_trailing: bool) -> Option<String> {
+        let raw = self.selected_text()?;
+        if !trim_trailing {
+            return Some(raw);
+        }
+        let trimmed = raw
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.exited.load(Ordering::Acquire) && self.has_user_input()
+    }
+
+    pub fn update_runtime_options(
+        &self,
+        shape: CursorStyleSetting,
+        blinking: bool,
+        scrollback_lines: usize,
+        semantic_escape_chars: &str,
+    ) {
+        let mut term = self.term.lock();
+        let config = TermConfig {
+            scrolling_history: scrollback_lines,
+            default_cursor_style: CursorStyle {
+                shape: to_cursor_shape(shape),
+                blinking,
+            },
+            semantic_escape_chars: if semantic_escape_chars.is_empty() {
+                DEFAULT_SEMANTIC_ESCAPE_CHARS.to_string()
+            } else {
+                semantic_escape_chars.to_string()
+            },
+            osc52: Osc52::OnlyCopy,
+            ..TermConfig::default()
+        };
+        term.set_options(config);
     }
 
     pub fn snapshot(
@@ -802,6 +1043,284 @@ impl Drop for TerminalEngine {
     fn drop(&mut self) {
         self.kill();
     }
+}
+
+/// Extracts a clickable URL or `file:line` target AND its character column span at `col`.
+pub fn extract_terminal_link_span_at_col(
+    line: &str,
+    col: usize,
+) -> Option<(Range<usize>, TerminalLinkTarget)> {
+    let chars: Vec<char> = line.chars().collect();
+    let clicked = *chars.get(col)?;
+    if clicked.is_whitespace() {
+        return None;
+    }
+
+    let mut start = col;
+    while start > 0 && chars.get(start - 1).is_some_and(|c| !c.is_whitespace()) {
+        start -= 1;
+    }
+    let mut end = col + 1;
+    while chars.get(end).is_some_and(|c| !c.is_whitespace()) {
+        end += 1;
+    }
+
+    let leading = ['"', '\'', '`', '(', '[', '{', '<'];
+    let trailing = [',', ';', '.', ':', ')', ']', '}', '>', '\'', '"', '`'];
+    while start < end && leading.contains(&chars[start]) {
+        start += 1;
+    }
+    while end > start && trailing.contains(&chars[end - 1]) {
+        end -= 1;
+    }
+    if start >= end {
+        return None;
+    }
+
+    let token: String = chars[start..end].iter().collect();
+    if let Some(rest) = token
+        .strip_prefix("https://")
+        .or_else(|| token.strip_prefix("http://"))
+    {
+        if !rest.is_empty() {
+            return Some((start..end, TerminalLinkTarget::Url(token)));
+        }
+        return None;
+    }
+
+    parse_file_line_target(&token).map(|target| (start..end, target))
+}
+
+pub fn extract_terminal_link_at_col(line: &str, col: usize) -> Option<TerminalLinkTarget> {
+    extract_terminal_link_span_at_col(line, col).map(|(_, t)| t)
+}
+
+fn parse_file_line_target(token: &str) -> Option<TerminalLinkTarget> {
+    let (left, last) = token.rsplit_once(':')?;
+    let last_num = last.parse::<usize>().ok()?;
+    let (path, line) = if let Some((path_candidate, line_str)) = left.rsplit_once(':')
+        && let Ok(line_num) = line_str.parse::<usize>()
+        && is_valid_file_path_candidate(path_candidate)
+    {
+        (path_candidate, line_num)
+    } else {
+        (left, last_num)
+    };
+    if line >= 1 && is_valid_file_path_candidate(path) {
+        Some(TerminalLinkTarget::FileLine {
+            path: path.to_string(),
+            line,
+        })
+    } else {
+        None
+    }
+}
+
+fn is_valid_file_path_candidate(path: &str) -> bool {
+    !path.is_empty()
+        && !path.starts_with('-')
+        && !path.contains("://")
+        && (path.contains('/') || path.contains('.'))
+}
+
+/// Path to the live shell-readable native prompt environment file synced from `AppSettings::prompt`.
+pub fn native_prompt_env_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("term-emu").join("native-prompt.env"))
+}
+
+fn sanitize_prompt_glyph(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '\'' | '"' | '`' | '$' | '\\'))
+        .take(8)
+        .collect();
+    if cleaned.is_empty() {
+        "❯".to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn format_native_prompt_env(prompt: &TerminalPromptSettings) -> String {
+    let active = should_use_native_prompt(prompt, dirs::home_dir().as_deref());
+    let glyph = sanitize_prompt_glyph(&prompt.custom_prompt_glyph);
+    format!(
+        "TERM_EMU_NATIVE_PROMPT={}\nTERM_EMU_PROMPT_GLYPH='{}'\nTERM_EMU_PROMPT_BLANK_LINE={}\n",
+        if active { 1 } else { 0 },
+        glyph,
+        if prompt.blank_line { 1 } else { 0 },
+    )
+}
+
+pub fn write_native_prompt_env(prompt: &TerminalPromptSettings) -> Result<()> {
+    let Some(path) = native_prompt_env_path() else {
+        return Ok(());
+    };
+    write_file_if_changed_atomic(&path, &format_native_prompt_env(prompt))
+}
+
+/// Ensures `~/.config/term-emu/shell-integration/zsh` exists with non-invasive zsh startup shims
+/// that preserve the user's real `~/.zshenv`, `~/.zprofile`, `~/.zshrc`, and `~/.zlogin`.
+pub fn ensure_zsh_integration_dir() -> Result<PathBuf> {
+    let base = dirs::config_dir()
+        .context("could not resolve user config directory")?
+        .join("term-emu")
+        .join("shell-integration")
+        .join("zsh");
+    std::fs::create_dir_all(&base)
+        .with_context(|| format!("failed to create zsh integration dir {}", base.display()))?;
+
+    let zshenv = r#"# term-emu zsh integration (.zshenv)
+_term_emu_user_zdotdir="${TERM_EMU_ORIG_ZDOTDIR:-$HOME}"
+export HISTFILE="${HISTFILE:-${_term_emu_user_zdotdir}/.zsh_history}"
+if [[ -f "${_term_emu_user_zdotdir}/.zshenv" ]]; then
+  builtin source "${_term_emu_user_zdotdir}/.zshenv"
+fi
+"#;
+
+    let zprofile = r#"# term-emu zsh integration (.zprofile)
+_term_emu_user_zdotdir="${TERM_EMU_ORIG_ZDOTDIR:-$HOME}"
+if [[ -f "${_term_emu_user_zdotdir}/.zprofile" ]]; then
+  builtin source "${_term_emu_user_zdotdir}/.zprofile"
+fi
+"#;
+
+    let zshrc = r#"# term-emu zsh integration (.zshrc)
+_term_emu_orig_zdotdir="${TERM_EMU_ORIG_ZDOTDIR:-}"
+_term_emu_user_zdotdir="${_term_emu_orig_zdotdir:-$HOME}"
+if [[ -n "$_term_emu_orig_zdotdir" ]]; then
+  export ZDOTDIR="$_term_emu_orig_zdotdir"
+else
+  unset ZDOTDIR
+fi
+if [[ -f "${_term_emu_user_zdotdir}/.zshrc" ]]; then
+  builtin source "${_term_emu_user_zdotdir}/.zshrc"
+fi
+zmodload zsh/datetime 2>/dev/null
+typeset -g _TERM_EMU_ORIG_PROMPT="${PROMPT:-%n@%m %1~ %# }"
+typeset -g _TERM_EMU_ORIG_RPROMPT="${RPROMPT:-}"
+typeset -g _TERM_EMU_HAD_CMD=0
+typeset -g _TERM_EMU_LAST_EC=0
+typeset -g _TERM_EMU_CMD_START_MS=0
+_term_emu_now_ms() {
+  if [[ -n "${EPOCHREALTIME:-}" ]]; then
+    local _s="${EPOCHREALTIME%.*}"
+    local _f="${EPOCHREALTIME#*.}"
+    _f="${_f:0:3}"
+    while (( ${#_f} < 3 )); do _f="${_f}0"; done
+    REPLY=$(( _s * 1000 + 10#${_f} ))
+  else
+    REPLY=0
+  fi
+}
+_term_emu_preexec() {
+  _TERM_EMU_HAD_CMD=1
+  _term_emu_now_ms
+  _TERM_EMU_CMD_START_MS=$REPLY
+  builtin printf '\033]133;C\007'
+}
+_term_emu_precmd() {
+  local _ec=$?
+  _TERM_EMU_LAST_EC=$_ec
+  local _dur_ms=0
+  if (( _TERM_EMU_HAD_CMD )); then
+    builtin printf '\033]133;D;%d\007' "$_ec"
+    if (( _TERM_EMU_CMD_START_MS > 0 )); then
+      _term_emu_now_ms
+      if (( REPLY > _TERM_EMU_CMD_START_MS )); then
+        local _elapsed=$(( REPLY - _TERM_EMU_CMD_START_MS ))
+        if (( _elapsed >= 100 )); then
+          _dur_ms=$_elapsed
+        fi
+      fi
+    fi
+  fi
+  builtin printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "$PWD"
+  local _env_file="${TERM_EMU_PROMPT_ENV_FILE:-}"
+  if [[ -n "$_env_file" && -r "$_env_file" ]]; then
+    builtin source "$_env_file" 2>/dev/null
+  fi
+  if [[ "${TERM_EMU_NATIVE_PROMPT:-1}" == "1" ]]; then
+    if (( _TERM_EMU_HAD_CMD )) && [[ "${TERM_EMU_PROMPT_BLANK_LINE:-1}" == "1" ]]; then
+      builtin printf '\n'
+    fi
+    local _rendered=""
+    if [[ -n "${TERM_EMU_BIN:-}" && -x "$TERM_EMU_BIN" ]]; then
+      _rendered="$("$TERM_EMU_BIN" --render-prompt --cols "${COLUMNS:-80}" --exit "$_ec" --duration-ms "$_dur_ms" --shell zsh 2>/dev/null)"
+    fi
+    if [[ -n "$_rendered" ]]; then
+      PROMPT="$_rendered"
+    else
+      local _g="${TERM_EMU_PROMPT_GLYPH:-❯}"
+      if (( _ec == 0 )); then
+        PROMPT=$'%{\033]133;A\007%}%F{141}'"${_g}"$'%f %{\033]133;B\007%}'
+      else
+        PROMPT=$'%{\033]133;A\007%}%F{203}'"${_g}"$'%f %{\033]133;B\007%}'
+      fi
+    fi
+    RPROMPT=""
+  else
+    PROMPT="$_TERM_EMU_ORIG_PROMPT"
+    RPROMPT="$_TERM_EMU_ORIG_RPROMPT"
+  fi
+  _TERM_EMU_HAD_CMD=0
+  _TERM_EMU_CMD_START_MS=0
+}
+autoload -Uz add-zsh-hook 2>/dev/null
+if typeset -f add-zsh-hook >/dev/null 2>&1; then
+  add-zsh-hook precmd _term_emu_precmd
+  add-zsh-hook preexec _term_emu_preexec
+fi
+TRAPWINCH() {
+  if [[ "${TERM_EMU_NATIVE_PROMPT:-1}" == "1" && -n "${TERM_EMU_BIN:-}" && -x "$TERM_EMU_BIN" ]]; then
+    local _r=""
+    _r="$("$TERM_EMU_BIN" --render-prompt --cols "${COLUMNS:-80}" --exit "${_TERM_EMU_LAST_EC:-0}" --duration-ms 0 --shell zsh 2>/dev/null)"
+    if [[ -n "$_r" ]]; then
+      PROMPT="$_r"
+      zle && zle reset-prompt 2>/dev/null
+    fi
+  fi
+}
+"#;
+
+    let zlogin = r#"# term-emu zsh integration (.zlogin)
+_term_emu_user_zdotdir="${TERM_EMU_ORIG_ZDOTDIR:-$HOME}"
+if [[ -f "${_term_emu_user_zdotdir}/.zlogin" ]]; then
+  builtin source "${_term_emu_user_zdotdir}/.zlogin"
+fi
+"#;
+
+    write_file_if_changed_atomic(&base.join(".zshenv"), zshenv)?;
+    write_file_if_changed_atomic(&base.join(".zprofile"), zprofile)?;
+    write_file_if_changed_atomic(&base.join(".zshrc"), zshrc)?;
+    write_file_if_changed_atomic(&base.join(".zlogin"), zlogin)?;
+    Ok(base)
+}
+
+fn write_file_if_changed_atomic(path: &Path, content: &str) -> Result<()> {
+    if let Ok(existing) = std::fs::read_to_string(path)
+        && existing == content
+    {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("term-emu"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, content)
+        .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, path)
+        .with_context(|| format!("failed to rename {} -> {}", tmp_path.display(), path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]

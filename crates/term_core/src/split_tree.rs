@@ -137,6 +137,20 @@ impl SplitNode {
         Self::Leaf { pane_id }
     }
 
+    /// Replaces `old_id` with `new_id` in-place while preserving exact tree geometry.
+    pub fn replace_pane_id(&mut self, old_id: PaneId, new_id: PaneId) -> bool {
+        match self {
+            SplitNode::Leaf { pane_id } if *pane_id == old_id => {
+                *pane_id = new_id;
+                true
+            }
+            SplitNode::Leaf { .. } => false,
+            SplitNode::Split { first, second, .. } => {
+                first.replace_pane_id(old_id, new_id) || second.replace_pane_id(old_id, new_id)
+            }
+        }
+    }
+
     /// Splits the leaf matching `target` along `axis`, placing `target` in `first`
     /// and `new_pane` in `second` with a 0.5 split ratio.
     pub fn split_pane(&mut self, target: PaneId, axis: SplitAxis, new_pane: PaneId) -> bool {

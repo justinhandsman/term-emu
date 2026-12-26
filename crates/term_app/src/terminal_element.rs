@@ -9,7 +9,7 @@ use gpui_kit::{
     SharedString, Size, StrikethroughStyle, Style, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, fill, point, px, quad, relative, size,
 };
-use term_core::{SearchMatch, TerminalEngine, TerminalSnapshot};
+use term_core::{ScrollbarVisibility, SearchMatch, TerminalEngine, TerminalSnapshot};
 use parking_lot::Mutex;
 use std::ops::Range;
 use std::panic::Location;
@@ -26,10 +26,14 @@ pub fn set_defer_pty_resize(defer: bool) {
 pub struct PaneMetrics {
     pub content_origin: Point<Pixels>,
     pub content_size: Size<Pixels>,
+    pub pane_origin: Point<Pixels>,
+    pub pane_size: Size<Pixels>,
     pub cell_width: Pixels,
     pub line_height: Pixels,
     pub cols: usize,
     pub rows: usize,
+    pub history_size: usize,
+    pub display_offset: usize,
 }
 
 impl Default for PaneMetrics {
@@ -37,10 +41,14 @@ impl Default for PaneMetrics {
         Self {
             content_origin: point(px(0.0), px(0.0)),
             content_size: size(px(0.0), px(0.0)),
+            pane_origin: point(px(0.0), px(0.0)),
+            pane_size: size(px(0.0), px(0.0)),
             cell_width: px(8.0),
             line_height: px(17.0),
             cols: 80,
             rows: 24,
+            history_size: 0,
+            display_offset: 0,
         }
     }
 }
@@ -48,9 +56,14 @@ impl Default for PaneMetrics {
 #[derive(Debug, Clone)]
 pub struct TerminalOverlayProps {
     pub is_focused: bool,
+    pub cursor_blink_on: bool,
     pub search_matches: Vec<SearchMatch>,
     pub active_match_idx: usize,
     pub marked_text: Option<SharedString>,
+    pub hovered_link: Option<(usize, Range<usize>)>,
+    pub scrollbar_visibility: ScrollbarVisibility,
+    pub scrollbar_hovered: bool,
+    pub dragging_scrollbar: bool,
 }
 
 struct TerminalInputHandler {
@@ -184,6 +197,8 @@ pub struct TerminalPrepaint {
     bg_quads: Vec<(Bounds<Pixels>, Hsla)>,
     text_segments: Vec<PositionedText>,
     cursor_quad: Option<(Bounds<Pixels>, Hsla, bool)>,
+    link_underline_quad: Option<(Bounds<Pixels>, Hsla)>,
+    scrollbar_thumb: Option<(Bounds<Pixels>, Hsla, Pixels)>,
     marked_text_line: Option<(Point<Pixels>, ShapedLine, Bounds<Pixels>)>,
     line_height: Pixels,
 }
@@ -260,22 +275,13 @@ impl Element for TerminalElement {
             .shape_line("M".into(), font_size, &[measure_run], None);
         let cell_width = shaped_m.width.max(px(6.0));
 
-        let pad = self.theme.pane_padding;
-        let content_origin = point(bounds.origin.x + pad, bounds.origin.y + pad);
-        let content_w = (bounds.size.width - pad * 2.0).max(cell_width * 2.0);
-        let content_h = (bounds.size.height - pad * 2.0).max(line_height);
+        let pad_x = self.theme.pane_padding;
+        let pad_y = self.theme.pane_padding_y;
+        let content_origin = point(bounds.origin.x + pad_x, bounds.origin.y + pad_y);
+        let content_w = (bounds.size.width - pad_x * 2.0).max(cell_width * 2.0);
+        let content_h = (bounds.size.height - pad_y * 2.0).max(line_height);
         let cols = ((f32::from(content_w) / f32::from(cell_width)).floor() as usize).max(2);
         let rows = ((f32::from(content_h) / f32::from(line_height)).floor() as usize).max(1);
-
-        {
-            let mut m = self.metrics.lock();
-            m.content_origin = content_origin;
-            m.content_size = size(content_w, content_h);
-            m.cell_width = cell_width;
-            m.line_height = line_height;
-            m.cols = cols;
-            m.rows = rows;
-        }
 
         if !DEFER_PTY_RESIZE.load(Ordering::Relaxed) {
             self.engine.resize(
@@ -299,15 +305,32 @@ impl Element for TerminalElement {
             .engine
             .snapshot(&self.overlay.search_matches, active_match);
 
+        {
+            let mut m = self.metrics.lock();
+            m.content_origin = content_origin;
+            m.content_size = size(content_w, content_h);
+            m.pane_origin = bounds.origin;
+            m.pane_size = bounds.size;
+            m.cell_width = cell_width;
+            m.line_height = line_height;
+            m.cols = cols;
+            m.rows = rows;
+            m.history_size = snap.history_size;
+            m.display_offset = snap.display_offset;
+        }
+
         let has_marked = self
             .overlay
             .marked_text
             .as_ref()
             .is_some_and(|t| !t.is_empty());
-        let solid_block_cursor_pos = if snap.cursor.visible
+        let cursor_drawn = snap.cursor.visible
+            && snap.cursor.shape != CursorShape::Hidden
+            && !has_marked
+            && (self.overlay.cursor_blink_on || !self.overlay.is_focused);
+        let solid_block_cursor_pos = if cursor_drawn
             && self.overlay.is_focused
             && matches!(snap.cursor.shape, CursorShape::Block)
-            && !has_marked
         {
             Some((snap.cursor.row, snap.cursor.col))
         } else {
@@ -521,10 +544,7 @@ impl Element for TerminalElement {
             flush(&mut seg_start, &mut seg_text, &mut seg_runs, &mut text_segments);
         }
 
-        let cursor_quad = if snap.cursor.visible
-            && snap.cursor.shape != CursorShape::Hidden
-            && !has_marked
-        {
+        let cursor_quad = if cursor_drawn {
             let cx_pos = content_origin.x + cell_width * (snap.cursor.col as f32);
             let cy_pos = content_origin.y + line_height * (snap.cursor.row as f32);
             let hollow = !self.overlay.is_focused || snap.cursor.shape == CursorShape::HollowBlock;
@@ -580,11 +600,63 @@ impl Element for TerminalElement {
                 (origin, shaped, bg_bounds)
             });
 
+        let link_underline_quad = self.overlay.hovered_link.as_ref().and_then(|(row, span)| {
+            if *row >= snap.rows || span.start >= span.end {
+                return None;
+            }
+            let x = content_origin.x + cell_width * (span.start as f32);
+            let w = cell_width * ((span.end - span.start) as f32);
+            let y = content_origin.y + line_height * (*row as f32 + 1.0) - px(2.0);
+            Some((Bounds::new(point(x, y), size(w, px(1.5))), self.theme.accent))
+        });
+
+        let show_scrollbar = snap.history_size > 0
+            && match self.overlay.scrollbar_visibility {
+                ScrollbarVisibility::Never => false,
+                ScrollbarVisibility::Always => true,
+                ScrollbarVisibility::Automatic => {
+                    snap.display_offset > 0
+                        || self.overlay.scrollbar_hovered
+                        || self.overlay.dragging_scrollbar
+                }
+            };
+        let scrollbar_thumb = if show_scrollbar {
+            let total_lines = (snap.history_size + snap.rows).max(1) as f32;
+            let track_h = (f32::from(bounds.size.height) - 12.0).max(24.0);
+            let thumb_h = ((snap.rows as f32 / total_lines) * track_h).clamp(24.0, track_h);
+            let max_travel = (track_h - thumb_h).max(0.0);
+            // display_offset == 0 is at the bottom of the track; display_offset == history_size is top
+            let ratio_from_top = 1.0 - (snap.display_offset as f32 / snap.history_size.max(1) as f32);
+            let thumb_y = f32::from(bounds.origin.y) + 6.0 + max_travel * ratio_from_top.clamp(0.0, 1.0);
+            let active = self.overlay.scrollbar_hovered || self.overlay.dragging_scrollbar;
+            let thumb_w = if active { 7.0 } else { 4.5 };
+            let thumb_x = f32::from(bounds.origin.x + bounds.size.width) - thumb_w - 3.5;
+            let color = self
+                .theme
+                .text_muted
+                .opacity(if self.overlay.dragging_scrollbar {
+                    0.65
+                } else if self.overlay.scrollbar_hovered {
+                    0.48
+                } else {
+                    0.28
+                });
+            Some((
+                Bounds::new(point(px(thumb_x), px(thumb_y)), size(px(thumb_w), px(thumb_h))),
+                color,
+                px(thumb_w * 0.5),
+            ))
+        } else {
+            None
+        };
+
         TerminalPrepaint {
             hitbox,
             bg_quads,
             text_segments,
             cursor_quad,
+            link_underline_quad,
+            scrollbar_thumb,
             marked_text_line,
             line_height,
         }
@@ -607,7 +679,16 @@ impl Element for TerminalElement {
             },
             cx,
         );
-        window.set_cursor_style(CursorStyle::IBeam, &prepaint.hitbox);
+        window.set_cursor_style(
+            if prepaint.link_underline_quad.is_some() {
+                CursorStyle::PointingHand
+            } else if self.overlay.scrollbar_hovered || self.overlay.dragging_scrollbar {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::IBeam
+            },
+            &prepaint.hitbox,
+        );
         window.with_content_mask(
             Some(ContentMask { bounds }),
             |window| {
@@ -646,6 +727,21 @@ impl Element for TerminalElement {
                         window,
                         cx,
                     );
+                }
+
+                if let Some((lbounds, lcolor)) = prepaint.link_underline_quad {
+                    window.paint_quad(fill(lbounds, lcolor));
+                }
+
+                if let Some((sbounds, scolor, srad)) = prepaint.scrollbar_thumb {
+                    window.paint_quad(quad(
+                        sbounds,
+                        Corners::all(srad),
+                        scolor,
+                        Edges::default(),
+                        Hsla::transparent_black(),
+                        BorderStyle::Solid,
+                    ));
                 }
 
                 if let Some((origin, line, bg_bounds)) = &prepaint.marked_text_line {

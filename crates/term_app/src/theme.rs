@@ -6,8 +6,9 @@ use gpui_kit::{
     App, BoxShadow, Global, Hsla, Pixels, Rgba, SharedString, WindowBackgroundAppearance, point,
 };
 use term_core::{
-    AppSettings, AppearanceMode, ColorAdjustments, DEFAULT_APP_ZOOM, LayoutMode, MAX_APP_ZOOM,
-    MIN_APP_ZOOM, UiDensity, WindowMaterial,
+    AccentPreset, AppSettings, AppearanceMode, ColorAdjustments, DEFAULT_APP_ZOOM,
+    DEFAULT_CHROME_CONTRAST, LayoutMode, MAX_APP_ZOOM, MAX_CHROME_CONTRAST, MIN_APP_ZOOM,
+    MIN_CHROME_CONTRAST, UiDensity, WindowMaterial,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -109,6 +110,31 @@ pub fn modal_shadows() -> Vec<BoxShadow> {
     ]
 }
 
+/// Crisp, restrained elevation for context menus, submenus, and compact popovers.
+pub fn popover_shadows(is_dark: bool) -> Vec<BoxShadow> {
+    let (ambient_a, contact_a, ambient_y, ambient_blur) = if is_dark {
+        (0.46, 0.26, 10.0, 28.0)
+    } else {
+        (0.15, 0.08, 8.0, 22.0)
+    };
+    vec![
+        BoxShadow {
+            color: Hsla::black().opacity(ambient_a),
+            offset: point(gpui_kit::px(0.0), gpui_kit::px(ambient_y)),
+            blur_radius: gpui_kit::px(ambient_blur),
+            spread_radius: gpui_kit::px(-5.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: Hsla::black().opacity(contact_a),
+            offset: point(gpui_kit::px(0.0), gpui_kit::px(2.0)),
+            blur_radius: gpui_kit::px(6.0),
+            spread_radius: gpui_kit::px(0.0),
+            inset: false,
+        },
+    ]
+}
+
 /// Returns a crisp high-contrast ink color legible on top of `bg`.
 pub fn legible_on(bg: Hsla, dark_ink: Hsla, light_ink: Hsla) -> Hsla {
     let rgba: Rgba = bg.into();
@@ -160,12 +186,49 @@ pub struct ThemePack {
     pub appearance: AppearanceMode,
     #[allow(dead_code)]
     pub accent_hue: f32,
+    #[allow(dead_code)]
     pub accent_chroma: f32,
     pub cursor_rgb: u32,
     pub selection_rgb: u32,
     pub term_fg: u32,
     pub term_bg: u32,
     pub ansi: [u32; 16],
+}
+
+impl ThemePack {
+    /// Returns a calibrated, high-contrast signature UI accent for this palette
+    /// (separate from `selection_rgb`, which is often a muted background tint).
+    pub fn accent_rgb(&self) -> u32 {
+        match self.id {
+            "obsidian-liquid" => 0x6B93D6,
+            "slate-glass" => 0x60A5FA,
+            "vesper" => 0xFFC799,
+            "mono-ink" => 0xD8DCE4,
+            "graphite-velvet" => 0x34D399,
+            "tokyo-night" | "tokyo-storm" => 0x7AA2F7,
+            "catppuccin" => 0xCBA6F7,
+            "catppuccin-macchiato" => 0xC6A0F6,
+            "nord" => 0x88C0D0,
+            "kanagawa-wave" => 0x7E9CD8,
+            "one-dark-pro" => 0x61AFEF,
+            "solarized-dark" => 0x2AA198,
+            "amber-obsidian" => 0xF2B857,
+            "gruvbox-dark" => 0xFABD2F,
+            "rose-pine" => 0xEBBCBA,
+            "rose-pine-moon" => 0xEA9A97,
+            "everforest-dark" => 0xA7C080,
+            "kanagawa-dragon" => 0x8BA4B0,
+            "dracula-glass" => 0xBD93F9,
+            "synthwave-midnight" => 0xFF5FA2,
+            "cyber-emerald" => 0x34F5B8,
+            "alabaster-paper" => 0x2563EB,
+            "catppuccin-latte" => 0x7287FD,
+            "rose-pine-dawn" => 0xB4637A,
+            "gruvbox-light" => 0xAF3A03,
+            "solarized-light" => 0x268BD2,
+            _ => self.cursor_rgb,
+        }
+    }
 }
 
 /// 26 curated Color Schemes covering translucent dark glass, midnight indigo,
@@ -898,6 +961,94 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
             warmth: 0.0,
         },
     },
+    DesignSchema {
+        id: "zen-obsidian",
+        name: "Zen Obsidian",
+        tagline: "Chromeless edge-to-edge canvas with hover ribbon",
+        layout: LayoutMode::Zen,
+        material: WindowMaterial::LiquidGlass,
+        appearance: AppearanceMode::Dark,
+        theme_id: "obsidian-liquid",
+        window_opacity: 0.84,
+        pane_opacity: 0.90,
+        pane_radius: 0.0,
+        pane_padding: 14.0,
+        density: UiDensity::Comfortable,
+        adjustments: ColorAdjustments {
+            brightness: 0.0,
+            contrast: 0.0,
+            gamma: 1.0,
+            saturation: 0.0,
+            vibrance: 0.0,
+            warmth: 0.0,
+        },
+    },
+    DesignSchema {
+        id: "agent-deck",
+        name: "Agent Deck",
+        tagline: "Live multi-workspace bento wall on frosted slate",
+        layout: LayoutMode::Deck,
+        material: WindowMaterial::Clear,
+        appearance: AppearanceMode::Dark,
+        theme_id: "slate-glass",
+        window_opacity: 0.86,
+        pane_opacity: 0.92,
+        pane_radius: 10.0,
+        pane_padding: 11.0,
+        density: UiDensity::Compact,
+        adjustments: ColorAdjustments {
+            brightness: 0.0,
+            contrast: 0.03,
+            gamma: 1.0,
+            saturation: 0.0,
+            vibrance: 0.0,
+            warmth: 0.0,
+        },
+    },
+    DesignSchema {
+        id: "tmux-focus",
+        name: "Tmux Focus",
+        tagline: "26px monochrome statusline & razor-sharp ink",
+        layout: LayoutMode::Focus,
+        material: WindowMaterial::Solid,
+        appearance: AppearanceMode::Dark,
+        theme_id: "mono-ink",
+        window_opacity: 1.0,
+        pane_opacity: 1.0,
+        pane_radius: 0.0,
+        pane_padding: 12.0,
+        density: UiDensity::Compact,
+        adjustments: ColorAdjustments {
+            brightness: 0.0,
+            contrast: 0.05,
+            gamma: 1.0,
+            saturation: -0.05,
+            vibrance: 0.0,
+            warmth: 0.0,
+        },
+    },
+    DesignSchema {
+        id: "right-edge",
+        name: "Right Edge",
+        tagline: "Flush-left terminal with right workspace & alert rail",
+        layout: LayoutMode::Edge,
+        material: WindowMaterial::LiquidGlass,
+        appearance: AppearanceMode::Dark,
+        theme_id: "graphite-velvet",
+        window_opacity: 0.82,
+        pane_opacity: 0.90,
+        pane_radius: 9.0,
+        pane_padding: 12.0,
+        density: UiDensity::Comfortable,
+        adjustments: ColorAdjustments {
+            brightness: 0.0,
+            contrast: 0.0,
+            gamma: 1.0,
+            saturation: 0.0,
+            vibrance: 0.0,
+            warmth: 0.0,
+        },
+    },
 ];
 
 pub fn theme_pack_by_id(id: &str) -> &'static ThemePack {
@@ -985,6 +1136,13 @@ pub fn sync_kit_theme(settings: &AppSettings, cx: &mut App) {
     let adj = &settings.color_adjustments;
     let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
     let zoom = settings.app_zoom.clamp(MIN_APP_ZOOM, MAX_APP_ZOOM);
+    let contrast = if settings.chrome_contrast.is_finite() {
+        settings
+            .chrome_contrast
+            .clamp(MIN_CHROME_CONTRAST, MAX_CHROME_CONTRAST)
+    } else {
+        DEFAULT_CHROME_CONTRAST
+    };
 
     let pack_matches_mode = pack.appearance == settings.appearance_mode;
     let base_bg = if pack_matches_mode {
@@ -1002,12 +1160,23 @@ pub fn sync_kit_theme(settings: &AppSettings, cx: &mut App) {
         rgb_hex(0x181B20)
     };
 
-    let primary_raw = if pack.accent_chroma > 0.0 {
-        rgb_hex(pack.selection_rgb)
-    } else if is_dark {
-        rgb_hex(0xD8DCE4)
-    } else {
-        rgb_hex(0x23272F)
+    let primary_raw = match settings.accent_preset.swatch_rgb() {
+        Some(custom) => {
+            if settings.accent_preset == AccentPreset::Mono && !is_dark {
+                rgb_hex(0x272B33)
+            } else {
+                rgb_hex(custom)
+            }
+        }
+        None => {
+            if pack_matches_mode {
+                rgb_hex(pack.accent_rgb())
+            } else if is_dark {
+                rgb_hex(0x6B93D6)
+            } else {
+                rgb_hex(0x2563EB)
+            }
+        }
     };
 
     let bg = adjust_hsla(base_bg, adj);
@@ -1015,31 +1184,33 @@ pub fn sync_kit_theme(settings: &AppSettings, cx: &mut App) {
     let primary = adjust_hsla(primary_raw, adj);
     let primary_fg = legible_on(primary, rgb_hex(0x0B0D10), rgb_hex(0xF8FAFC));
 
+    // Derive sidebar & dialog surfaces directly from the active palette's true `base_bg`
+    // so warm/plum/indigo/emerald/cream themes keep their distinct character everywhere.
     let sidebar_bg = adjust_hsla(
         if is_dark {
-            mix_hsla(base_bg, rgb_hex(0x1B1F27), 0.58)
+            mix_hsla(base_bg, Hsla::white(), (0.048 * contrast).clamp(0.025, 0.11))
         } else {
-            mix_hsla(base_bg, rgb_hex(0xEAECEF), 0.72)
+            mix_hsla(base_bg, Hsla::black(), (0.042 * contrast).clamp(0.02, 0.09))
         },
         adj,
     );
     let popover_bg = adjust_hsla(
         if is_dark {
-            mix_hsla(base_bg, rgb_hex(0x202530), 0.72)
+            mix_hsla(base_bg, Hsla::white(), (0.072 * contrast).clamp(0.04, 0.14))
         } else {
-            rgb_hex(0xFFFFFF)
+            mix_hsla(base_bg, Hsla::white(), 0.68)
         },
         adj,
     );
     let muted_bg = if is_dark {
-        Hsla::white().opacity(0.06)
+        Hsla::white().opacity((0.06 * contrast).clamp(0.035, 0.11))
     } else {
-        Hsla::black().opacity(0.05)
+        Hsla::black().opacity((0.048 * contrast).clamp(0.03, 0.095))
     };
     let border = if is_dark {
-        Hsla::white().opacity(0.09)
+        Hsla::white().opacity((0.095 * contrast).clamp(0.055, 0.18))
     } else {
-        Hsla::black().opacity(0.09)
+        Hsla::black().opacity((0.095 * contrast).clamp(0.055, 0.18))
     };
     let muted_fg = mix_hsla(fg, bg, 0.42);
     let success = adjust_hsla(rgb_hex(if is_dark { 0x67C893 } else { 0x1E824C }), adj);
@@ -1256,6 +1427,8 @@ pub struct ThemeTokens {
     pub font_size: Pixels,
     pub line_height_multiplier: f32,
     pub pane_padding: Pixels,
+    pub pane_padding_y: Pixels,
+    pub pane_margin: Pixels,
     pub pane_radius: Pixels,
     pub row_height: Pixels,
     pub ui_sans: SharedString,
@@ -1331,15 +1504,22 @@ impl ThemeTokens {
             }
         };
 
-        let border_subtle = if is_dark {
-            Hsla::white().opacity(0.075)
+        let contrast = if settings.chrome_contrast.is_finite() {
+            settings
+                .chrome_contrast
+                .clamp(MIN_CHROME_CONTRAST, MAX_CHROME_CONTRAST)
         } else {
-            Hsla::black().opacity(0.075)
+            DEFAULT_CHROME_CONTRAST
+        };
+        let border_subtle = if is_dark {
+            Hsla::white().opacity((0.08 * contrast).clamp(0.045, 0.16))
+        } else {
+            Hsla::black().opacity((0.08 * contrast).clamp(0.045, 0.16))
         };
         let border_strong = if is_dark {
-            Hsla::white().opacity(0.15)
+            Hsla::white().opacity((0.155 * contrast).clamp(0.09, 0.28))
         } else {
-            Hsla::black().opacity(0.16)
+            Hsla::black().opacity((0.16 * contrast).clamp(0.09, 0.28))
         };
         let hover_bg = if is_dark {
             Hsla::white().opacity(0.065)
@@ -1388,7 +1568,7 @@ impl ThemeTokens {
             taskbar_bg: {
                 let w = settings.window_opacity.clamp(0.20, 1.0);
                 let base = if is_dark {
-                    mix_hsla(term_bg_base, rgb_hex(0x0B0D12), 0.42)
+                    mix_hsla(term_bg_base, Hsla::black(), 0.28)
                 } else {
                     mix_hsla(term_bg_base, Hsla::white(), 0.56)
                 };
@@ -1441,6 +1621,8 @@ impl ThemeTokens {
             font_size: gpui_kit::px(settings.font_size * zoom),
             line_height_multiplier: settings.line_height_multiplier,
             pane_padding: gpui_kit::px(settings.pane_padding * zoom),
+            pane_padding_y: gpui_kit::px(settings.pane_padding_y * zoom),
+            pane_margin: gpui_kit::px(settings.pane_margin * zoom),
             pane_radius: gpui_kit::px(settings.pane_radius * zoom),
             row_height,
             ui_sans: SharedString::from(UI_FONT_SANS),

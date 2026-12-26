@@ -1,8 +1,11 @@
 mod actions;
+mod agent_pane;
 mod command_palette;
 mod file_preview_pane;
 mod files_panel;
 mod motion;
+mod notifications_view;
+mod pane_context_menu;
 mod settings_view;
 mod shell;
 mod terminal_element;
@@ -14,12 +17,27 @@ use gpui_kit::{
     App, AppContext, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, point, px,
     size,
 };
-use term_core::{AppSettings, default_settings_path, load_settings};
 use shell::ShellView;
+use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
+use term_core::{
+    AppSettings, IncomingHookPayload, NotificationKind, OscUrgency, classify_notification_kind,
+    default_notify_socket_path, default_settings_path, load_settings, normalize_agent_label,
+    parse_agent_hook_payload, run_render_prompt_cli, send_hook_notification, truncate_chars,
+};
 use theme::AppThemeState;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("notify") {
+        run_notify_cli(&args[2..]);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--render-prompt") {
+        print!("{}", run_render_prompt_cli(&args[2..]));
+        return;
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -39,15 +57,187 @@ fn main() {
 
     app.run(|cx: &mut App| {
         gpui_kit::init(cx);
+        actions::snapshot_base_keybindings(cx);
         let settings = load_initial_settings();
         theme::sync_kit_theme(&settings, cx);
+        let overrides = settings.keybinding_overrides.clone();
         cx.set_global(AppThemeState::new(settings, cx));
-        actions::register_keybindings(cx);
+        actions::register_keybindings_with_overrides(&overrides, cx);
         actions::register_menus(cx);
         cx.on_action::<Quit>(|_, cx| cx.quit());
         open_main_window(cx);
         cx.activate(true);
     });
+}
+
+/// Fast-path CLI (`term-emu notify ...`) invoked by coding agent lifecycle hooks
+/// (Antigravity, Claude Code, Codex, Gemini CLI) or user scripts. Always exits 0
+/// so a closed TermEmu window never blocks or errors an agent turn.
+fn run_notify_cli(args: &[String]) {
+    let mut title_arg: Option<String> = None;
+    let mut body_arg: Option<String> = None;
+    let mut kind_arg: Option<NotificationKind> = None;
+    let mut agent_arg: Option<String> = None;
+    let mut pane_arg: Option<String> = std::env::var("TERMEMU_PANE_ID").ok();
+    let mut tab_arg: Option<String> = std::env::var("TERMEMU_TAB_ID").ok();
+    let mut cwd_arg: Option<String> = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let mut socket_arg: Option<PathBuf> = std::env::var("TERMEMU_NOTIFY_SOCK")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut reply_empty_json = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-t" | "--title" => {
+                if let Some(v) = args.get(i + 1) {
+                    title_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "-b" | "--body" | "-m" | "--message" => {
+                if let Some(v) = args.get(i + 1) {
+                    body_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "-k" | "--kind" => {
+                if let Some(v) = args.get(i + 1) {
+                    kind_arg = NotificationKind::parse_loose(v);
+                    i += 1;
+                }
+            }
+            "-a" | "--agent" => {
+                if let Some(v) = args.get(i + 1) {
+                    agent_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--pane" => {
+                if let Some(v) = args.get(i + 1) {
+                    pane_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--tab" => {
+                if let Some(v) = args.get(i + 1) {
+                    tab_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--cwd" => {
+                if let Some(v) = args.get(i + 1) {
+                    cwd_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--socket" => {
+                if let Some(v) = args.get(i + 1) {
+                    socket_arg = Some(PathBuf::from(v));
+                    i += 1;
+                }
+            }
+            "--reply-empty-json" => {
+                reply_empty_json = true;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: term-emu notify [--title TEXT] [--body TEXT] [--kind needs-input|completed|error|info] [--agent NAME] [--pane UUID] [--tab UUID] [--reply-empty-json] [JSON_OR_MESSAGE]"
+                );
+                return;
+            }
+            other if !other.starts_with('-') => positional.push(other.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    // Read stdin payload when piped (Antigravity, Claude Code, Gemini CLI hooks pass JSON via stdin).
+    let stdin_raw = if !std::io::stdin().is_terminal() {
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_to_string(&mut buf);
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    } else {
+        None
+    };
+
+    // Codex passes its JSON notification as the final positional argument.
+    let raw_input = stdin_raw.or_else(|| {
+        if title_arg.is_none() && body_arg.is_none() && !positional.is_empty() {
+            Some(positional.join(" "))
+        } else {
+            None
+        }
+    });
+
+    let payload: Option<IncomingHookPayload> = if let Some(raw) = raw_input {
+        let mut parsed = parse_agent_hook_payload(
+            &raw,
+            agent_arg.as_deref(),
+            pane_arg.clone(),
+            tab_arg.clone(),
+            cwd_arg.clone(),
+        );
+        if let Some(p) = &mut parsed {
+            if let Some(t) = title_arg {
+                p.title = truncate_chars(&t, 120);
+            }
+            if let Some(b) = body_arg {
+                p.body = truncate_chars(&b, 240);
+            }
+            if let Some(k) = kind_arg {
+                p.kind = Some(k);
+            }
+        }
+        parsed
+    } else {
+        let agent = normalize_agent_label(agent_arg.as_deref());
+        let title = title_arg.unwrap_or_else(|| {
+            agent
+                .as_deref()
+                .map(|a| format!("{a} notification"))
+                .unwrap_or_else(|| "Agent notification".to_string())
+        });
+        let body = body_arg.unwrap_or_else(|| positional.join(" "));
+        let kind = kind_arg
+            .unwrap_or_else(|| classify_notification_kind(&title, &body, None, OscUrgency::Normal));
+        Some(IncomingHookPayload {
+            pane_id: pane_arg,
+            tab_id: tab_arg,
+            agent,
+            kind: Some(kind),
+            title: truncate_chars(&title, 120),
+            body: truncate_chars(&body, 240),
+            cwd: cwd_arg,
+            event: None,
+        })
+    };
+
+    if let Some(payload) = payload {
+        let target_sock = socket_arg.or_else(default_notify_socket_path);
+        if let Some(sock) = target_sock {
+            if send_hook_notification(&sock, &payload).is_err()
+                && let Some(fallback) = default_notify_socket_path()
+                && fallback != sock
+            {
+                let _ = send_hook_notification(&fallback, &payload);
+            }
+        }
+    }
+
+    // Antigravity hooks expect strict valid JSON (`{}`) on stdout so Stop/PreToolUse succeed cleanly.
+    if reply_empty_json {
+        println!("{{}}");
+    }
 }
 
 fn load_initial_settings() -> AppSettings {
@@ -61,9 +251,30 @@ fn load_initial_settings() -> AppSettings {
 }
 
 fn open_main_window(cx: &mut App) {
-    let cwd = std::env::current_dir()
-        .ok()
-        .filter(|p| p.is_dir() && p.as_path() != std::path::Path::new("/"))
+    let startup_pref = cx
+        .global::<AppThemeState>()
+        .settings
+        .startup_directory
+        .trim()
+        .to_string();
+    let custom_dir = if startup_pref.is_empty() {
+        None
+    } else {
+        let expanded = if let Some(rest) = startup_pref.strip_prefix("~/") {
+            dirs::home_dir().map(|h| h.join(rest))
+        } else if startup_pref == "~" {
+            dirs::home_dir()
+        } else {
+            Some(PathBuf::from(&startup_pref))
+        };
+        expanded.filter(|p| p.is_dir())
+    };
+    let cwd = custom_dir
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .filter(|p| p.is_dir() && p.as_path() != std::path::Path::new("/"))
+        })
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("/"));
 

@@ -1,28 +1,43 @@
-use crate::actions::KEYBINDING_DOCS;
-use crate::motion::{fade_transition, modal_spring, nav_spring, spring_f32, transition_f32};
+use crate::actions::{SHORTCUT_DEFS, effective_binding, format_keystroke_display};
+use crate::motion::{fade_transition, nav_spring, spring_f32, transition_f32};
 use crate::shell::{ShellView, UpdateState};
 use crate::theme::{
-    AppThemeState, DESIGN_SCHEMAS, DesignSchema, THEME_PACKS, ThemeCategory, ThemePack,
-    modal_shadows, px, rgb_hex, theme_pack_by_id,
+    AppThemeState, DESIGN_SCHEMAS, DesignSchema, THEME_PACKS, ThemeCategory, ThemePack, mix_hsla,
+    px, rgb_hex, theme_pack_by_id,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Window, div,
+    AnyElement, AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, div,
 };
+use std::collections::HashMap;
 use term_core::{
-    AppSettings, AppearanceMode, BellBehavior, CloseOnExit, ColorAdjustments, CursorStyleSetting,
-    LayoutMode, UiDensity, WindowMaterial, default_settings_path,
+    AccentPreset, AgentInterfaceMode, AppSettings, AppearanceMode, BellBehavior, CloseOnExit,
+    ColorAdjustments, CursorStyleSetting, DEFAULT_SEMANTIC_ESCAPE_CHARS, EditorKeymap, LayoutMode,
+    NOTIFICATION_SOUNDS, PaneId, PromptClockStyle, PromptColorScheme, PromptDirectoryStyle,
+    PromptFill, PromptFrame, PromptGitStyle, PromptPreset, PromptSegment, PromptSeparator,
+    PromptShape, ScrollbarVisibility, UiDensity, WindowMaterial, default_settings_path,
+    discover_mcp_servers, play_notification_sound, resolve_notify_binary_path, resolve_omp_binary,
 };
+
+const CURATED_MONO_FONTS: &[&str] = &[
+    "Geist Mono",
+    "JetBrains Mono",
+    "SF Mono",
+    "Menlo",
+    "Fira Code",
+    "Cascadia Code",
+    "MesloLGS NF",
+    "Iosevka",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsCategory {
@@ -30,6 +45,7 @@ pub enum SettingsCategory {
     Appearance,
     Terminal,
     FilesAndViewer,
+    Notifications,
     Keyboard,
     Sessions,
 }
@@ -39,6 +55,7 @@ impl SettingsCategory {
         Self::Appearance,
         Self::Terminal,
         Self::FilesAndViewer,
+        Self::Notifications,
         Self::Keyboard,
         Self::Sessions,
     ];
@@ -48,8 +65,9 @@ impl SettingsCategory {
             Self::Appearance => 0,
             Self::Terminal => 1,
             Self::FilesAndViewer => 2,
-            Self::Keyboard => 3,
-            Self::Sessions => 4,
+            Self::Notifications => 3,
+            Self::Keyboard => 4,
+            Self::Sessions => 5,
         }
     }
 
@@ -57,7 +75,8 @@ impl SettingsCategory {
         match self {
             Self::Appearance => "Appearance",
             Self::Terminal => "Terminal",
-            Self::FilesAndViewer => "Files & viewer",
+            Self::FilesAndViewer => "Files & Editor",
+            Self::Notifications => "Notifications",
             Self::Keyboard => "Keyboard",
             Self::Sessions => "Sessions",
         }
@@ -65,11 +84,12 @@ impl SettingsCategory {
 
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::Appearance => "Layout, material, color schemes, and live color calibration.",
-            Self::Terminal => "Font metrics, cursor style, bell behavior, and scrollback.",
-            Self::FilesAndViewer => "Explorer visibility and source viewer presentation.",
-            Self::Keyboard => "Global and terminal shortcuts across all four layouts.",
-            Self::Sessions => "Configuration storage, persistence, and defaults.",
+            Self::Appearance => "Layouts, visual presets, color schemes, accent, and calibration.",
+            Self::Terminal => "Typography, Native Prompt Studio, cursor, links, and shell defaults.",
+            Self::FilesAndViewer => "Explorer sidebar and built-in code editor behavior.",
+            Self::Notifications => "Agent lifecycle hooks, floating toasts, macOS banners, and sounds.",
+            Self::Keyboard => "Click any shortcut to customize keybindings live across all 8 layouts.",
+            Self::Sessions => "Session restore, updates, and settings.json configuration.",
         }
     }
 
@@ -78,6 +98,7 @@ impl SettingsCategory {
             Self::Appearance => IconName::Palette,
             Self::Terminal => IconName::Terminal,
             Self::FilesAndViewer => IconName::FileCode,
+            Self::Notifications => IconName::Bell,
             Self::Keyboard => IconName::Keyboard,
             Self::Sessions => IconName::Layers,
         }
@@ -88,8 +109,9 @@ impl SettingsCategory {
             Self::Appearance => "⌘1",
             Self::Terminal => "⌘2",
             Self::FilesAndViewer => "⌘3",
-            Self::Keyboard => "⌘4",
-            Self::Sessions => "⌘5",
+            Self::Notifications => "⌘4",
+            Self::Keyboard => "⌘5",
+            Self::Sessions => "⌘6",
         }
     }
 }
@@ -134,12 +156,22 @@ impl ThemeFilter {
 
 /// Retained `gpui_kit::component` form state owned by `ShellView` (never recreated in `render`).
 pub struct SettingsControls {
+    pub content_scroll: ScrollHandle,
     pub search_input: Entity<InputState>,
+    pub font_family_input: Entity<InputState>,
+    pub default_shell_input: Entity<InputState>,
+    pub startup_dir_input: Entity<InputState>,
+    pub semantic_chars_input: Entity<InputState>,
+    pub prompt_glyph_input: Entity<InputState>,
+    pub shortcut_search_input: Entity<InputState>,
     pub window_opacity: Entity<SliderState>,
     pub pane_opacity: Entity<SliderState>,
     pub unfocused_opacity: Entity<SliderState>,
+    pub chrome_contrast: Entity<SliderState>,
     pub pane_radius: Entity<SliderState>,
     pub pane_padding: Entity<SliderState>,
+    pub pane_padding_y: Entity<SliderState>,
+    pub pane_margin: Entity<SliderState>,
     pub brightness: Entity<SliderState>,
     pub contrast: Entity<SliderState>,
     pub gamma: Entity<SliderState>,
@@ -148,6 +180,7 @@ pub struct SettingsControls {
     pub warmth: Entity<SliderState>,
     pub font_size: Entity<SliderState>,
     pub line_height: Entity<SliderState>,
+    pub scroll_speed: Entity<SliderState>,
     pub viewer_font_size: Entity<SliderState>,
     pub app_zoom: Entity<SliderState>,
     syncing: bool,
@@ -170,16 +203,58 @@ fn make_slider(
     })
 }
 
+fn make_input(
+    placeholder: &'static str,
+    initial_value: &str,
+    window: &mut Window,
+    cx: &mut Context<ShellView>,
+) -> Entity<InputState> {
+    let entity = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+    if !initial_value.is_empty() {
+        let v = initial_value.to_string();
+        entity.update(cx, |inp, cx| inp.set_value(v, window, cx));
+    }
+    entity
+}
+
 impl SettingsControls {
     pub fn new(initial: &AppSettings, window: &mut Window, cx: &mut Context<ShellView>) -> Self {
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search settings…"));
+        let search_input = make_input("Search settings…", "", window, cx);
+        let font_family_input = make_input("Font family (e.g. JetBrains Mono)", &initial.font_family, window, cx);
+        let default_shell_input = make_input(
+            "Auto ($SHELL / /bin/zsh)",
+            initial.default_shell.as_deref().unwrap_or(""),
+            window,
+            cx,
+        );
+        let startup_dir_input = make_input(
+            "Current folder (or e.g. ~/Projects)",
+            &initial.startup_directory,
+            window,
+            cx,
+        );
+        let semantic_chars_input = make_input(
+            DEFAULT_SEMANTIC_ESCAPE_CHARS,
+            &initial.semantic_escape_chars,
+            window,
+            cx,
+        );
+        let prompt_glyph_input = make_input(
+            "Default (❯)",
+            &initial.prompt.custom_prompt_glyph,
+            window,
+            cx,
+        );
+        let shortcut_search_input = make_input("Filter shortcuts by command or key…", "", window, cx);
 
         let window_opacity = make_slider(0.25, 1.0, 0.01, initial.window_opacity, cx);
         let pane_opacity = make_slider(0.25, 1.0, 0.01, initial.pane_opacity, cx);
         let unfocused_opacity = make_slider(0.55, 1.0, 0.01, initial.unfocused_pane_opacity, cx);
+        let chrome_contrast = make_slider(0.70, 1.40, 0.05, initial.chrome_contrast, cx);
         let pane_radius = make_slider(0.0, 20.0, 1.0, initial.pane_radius, cx);
         let pane_padding = make_slider(4.0, 24.0, 1.0, initial.pane_padding, cx);
+        let pane_padding_y = make_slider(4.0, 24.0, 1.0, initial.pane_padding_y, cx);
+        let pane_margin = make_slider(0.0, 18.0, 1.0, initial.pane_margin, cx);
         let brightness = make_slider(-0.20, 0.20, 0.01, initial.color_adjustments.brightness, cx);
         let contrast = make_slider(-0.20, 0.30, 0.01, initial.color_adjustments.contrast, cx);
         let gamma = make_slider(0.80, 1.25, 0.01, initial.color_adjustments.gamma, cx);
@@ -188,6 +263,7 @@ impl SettingsControls {
         let warmth = make_slider(-0.30, 0.30, 0.01, initial.color_adjustments.warmth, cx);
         let font_size = make_slider(10.0, 22.0, 0.5, initial.font_size, cx);
         let line_height = make_slider(1.05, 1.70, 0.02, initial.line_height_multiplier, cx);
+        let scroll_speed = make_slider(50.0, 250.0, 10.0, initial.scroll_speed_percent as f32, cx);
         let viewer_font_size = make_slider(10.0, 18.0, 0.5, initial.viewer_font_size, cx);
         let app_zoom = make_slider(0.80, 1.30, 0.02, initial.app_zoom, cx);
 
@@ -199,6 +275,71 @@ impl SettingsControls {
                 if this.settings_search_query != q {
                     this.settings_search_query = q;
                     cx.notify();
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&shortcut_search_input, |this, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let q = state.read(cx).value().to_string();
+                if this.shortcut_search_query != q {
+                    this.shortcut_search_query = q;
+                    cx.notify();
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&font_family_input, |this, state, ev: &InputEvent, cx| {
+            if this.settings_controls.syncing {
+                return;
+            }
+            if matches!(ev, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let val = state.read(cx).value().trim().to_string();
+                if !val.is_empty() && cx.global::<AppThemeState>().settings.font_family != val {
+                    this.mutate_settings(|s| s.font_family = val, cx);
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&default_shell_input, |this, state, ev: &InputEvent, cx| {
+            if this.settings_controls.syncing {
+                return;
+            }
+            if matches!(ev, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let raw = state.read(cx).value().trim().to_string();
+                let next = (!raw.is_empty()).then_some(raw);
+                if cx.global::<AppThemeState>().settings.default_shell != next {
+                    this.mutate_settings(|s| s.default_shell = next, cx);
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&startup_dir_input, |this, state, ev: &InputEvent, cx| {
+            if this.settings_controls.syncing {
+                return;
+            }
+            if matches!(ev, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let val = state.read(cx).value().trim().to_string();
+                if cx.global::<AppThemeState>().settings.startup_directory != val {
+                    this.mutate_settings(|s| s.startup_directory = val, cx);
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&semantic_chars_input, |this, state, ev: &InputEvent, cx| {
+            if this.settings_controls.syncing {
+                return;
+            }
+            if matches!(ev, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let val = state.read(cx).value().to_string();
+                if cx.global::<AppThemeState>().settings.semantic_escape_chars != val {
+                    this.mutate_settings(|s| s.semantic_escape_chars = val, cx);
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&prompt_glyph_input, |this, state, ev: &InputEvent, cx| {
+            if this.settings_controls.syncing {
+                return;
+            }
+            if matches!(ev, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let val = state.read(cx).value().trim().chars().take(8).collect::<String>();
+                if cx.global::<AppThemeState>().settings.prompt.custom_prompt_glyph != val {
+                    this.mutate_settings(|s| s.prompt.custom_prompt_glyph = val, cx);
                 }
             }
         }));
@@ -220,8 +361,11 @@ impl SettingsControls {
         bind_slider!(window_opacity, |s: &mut AppSettings, v| s.window_opacity = v);
         bind_slider!(pane_opacity, |s: &mut AppSettings, v| s.pane_opacity = v);
         bind_slider!(unfocused_opacity, |s: &mut AppSettings, v| s.unfocused_pane_opacity = v);
+        bind_slider!(chrome_contrast, |s: &mut AppSettings, v| s.chrome_contrast = v);
         bind_slider!(pane_radius, |s: &mut AppSettings, v| s.pane_radius = v);
         bind_slider!(pane_padding, |s: &mut AppSettings, v| s.pane_padding = v);
+        bind_slider!(pane_padding_y, |s: &mut AppSettings, v| s.pane_padding_y = v);
+        bind_slider!(pane_margin, |s: &mut AppSettings, v| s.pane_margin = v);
         bind_slider!(brightness, |s: &mut AppSettings, v| s.color_adjustments.brightness = v);
         bind_slider!(contrast, |s: &mut AppSettings, v| s.color_adjustments.contrast = v);
         bind_slider!(gamma, |s: &mut AppSettings, v| s.color_adjustments.gamma = v);
@@ -230,16 +374,29 @@ impl SettingsControls {
         bind_slider!(warmth, |s: &mut AppSettings, v| s.color_adjustments.warmth = v);
         bind_slider!(font_size, |s: &mut AppSettings, v| s.font_size = v);
         bind_slider!(line_height, |s: &mut AppSettings, v| s.line_height_multiplier = v);
+        bind_slider!(scroll_speed, |s: &mut AppSettings, v: f32| {
+            s.scroll_speed_percent = v.round().clamp(50.0, 250.0) as u16;
+        });
         bind_slider!(viewer_font_size, |s: &mut AppSettings, v| s.viewer_font_size = v);
         bind_slider!(app_zoom, |s: &mut AppSettings, v| s.app_zoom = v);
 
         Self {
+            content_scroll: ScrollHandle::new(),
             search_input,
+            font_family_input,
+            default_shell_input,
+            startup_dir_input,
+            semantic_chars_input,
+            prompt_glyph_input,
+            shortcut_search_input,
             window_opacity,
             pane_opacity,
             unfocused_opacity,
+            chrome_contrast,
             pane_radius,
             pane_padding,
+            pane_padding_y,
+            pane_margin,
             brightness,
             contrast,
             gamma,
@@ -248,6 +405,7 @@ impl SettingsControls {
             warmth,
             font_size,
             line_height,
+            scroll_speed,
             viewer_font_size,
             app_zoom,
             syncing: false,
@@ -269,11 +427,24 @@ impl SettingsControls {
                 });
             };
         }
+        macro_rules! set_text {
+            ($entity:expr, $v:expr) => {
+                let target = $v.to_string();
+                $entity.update(cx, |inp, cx| {
+                    if inp.value().as_ref() != target.as_str() {
+                        inp.set_value(target, window, cx);
+                    }
+                });
+            };
+        }
         set_val!(self.window_opacity, settings.window_opacity);
         set_val!(self.pane_opacity, settings.pane_opacity);
         set_val!(self.unfocused_opacity, settings.unfocused_pane_opacity);
+        set_val!(self.chrome_contrast, settings.chrome_contrast);
         set_val!(self.pane_radius, settings.pane_radius);
         set_val!(self.pane_padding, settings.pane_padding);
+        set_val!(self.pane_padding_y, settings.pane_padding_y);
+        set_val!(self.pane_margin, settings.pane_margin);
         set_val!(self.brightness, settings.color_adjustments.brightness);
         set_val!(self.contrast, settings.color_adjustments.contrast);
         set_val!(self.gamma, settings.color_adjustments.gamma);
@@ -282,82 +453,65 @@ impl SettingsControls {
         set_val!(self.warmth, settings.color_adjustments.warmth);
         set_val!(self.font_size, settings.font_size);
         set_val!(self.line_height, settings.line_height_multiplier);
+        set_val!(self.scroll_speed, settings.scroll_speed_percent as f32);
         set_val!(self.viewer_font_size, settings.viewer_font_size);
         set_val!(self.app_zoom, settings.app_zoom);
+        set_text!(self.font_family_input, &settings.font_family);
+        set_text!(
+            self.default_shell_input,
+            settings.default_shell.as_deref().unwrap_or("")
+        );
+        set_text!(self.startup_dir_input, &settings.startup_directory);
+        set_text!(self.semantic_chars_input, &settings.semantic_escape_chars);
+        set_text!(self.prompt_glyph_input, &settings.prompt.custom_prompt_glyph);
         self.syncing = false;
     }
 }
 
-/// Renders the redesigned, animated Settings overlay with:
-/// - Critically-damped open/close glide + backdrop dim via `gpui_kit::base::spring`
-/// - Smooth Preview Peek fade so live edits are visible on the terminal underneath
-/// - Sliding sidebar active pill indicator via `nav_spring()`
-/// - Flat, calm hairline-grouped sections using real `gpui_kit::component` controls
-pub fn render_settings_modal(
+/// Renders Settings as a first-class native workspace pane with:
+/// - Slim left navigation rail with spring-animated active pill (`nav_spring()`)
+/// - Integrated sticky top header with active theme pill, one-click Split Terminal, and Close
+/// - Airy centered content canvas organized into elevated macOS-style grouped cards & 2-column grids
+pub fn render_settings_pane(
     shell: &ShellView,
-    is_open: bool,
+    pane_id: PaneId,
+    pane_count: usize,
     window: &mut Window,
     cx: &mut Context<ShellView>,
-) -> Option<AnyElement> {
+) -> AnyElement {
     let settings = cx.global::<AppThemeState>().settings.clone();
     let tokens = cx.global::<AppThemeState>().tokens.clone();
-    let kt = cx.theme().clone();
     let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
+    let pack = theme_pack_by_id(&settings.theme_id);
 
-    // 1. Open/close spring (keeps overlay mounted during exit glide until settled near 0).
-    let open_t = spring_f32(
-        "settings-modal-open",
-        if is_open { 1.0 } else { 0.0 },
-        modal_spring(),
-        window,
-        cx,
-    );
-    if !is_open && open_t <= 0.015 {
-        return None;
-    }
-
-    // 2. Preview Peek spring (fades modal back so live terminal shows through cleanly).
-    let peek_t = spring_f32(
-        "settings-modal-peek",
-        if shell.settings_preview_peek { 1.0 } else { 0.0 },
-        modal_spring(),
-        window,
-        cx,
-    );
-
-    // 3. Sliding sidebar active indicator offset (matches 30px row + 2px gap = 32px pitch).
+    // Sliding sidebar active indicator offset (matches 32px row + 3px gap = 35px pitch).
     let active_idx = shell.settings_category.index() as f32;
     let nav_y = spring_f32(
         "settings-nav-pill-y",
-        active_idx * 32.0,
+        active_idx * 35.0,
         nav_spring(),
         window,
         cx,
     );
 
-    // 4. Subtle crossfade on category switches (keyed by category + switch).
+    // Subtle crossfade on category switches.
     let page_key = SharedString::from(format!("settings-page-{}", shell.settings_category.index()));
-    let page_fade = transition_f32(page_key, 1.0, fade_transition(170), window, cx);
-
-    let is_dock = settings.layout == LayoutMode::Dock;
-    let backdrop_alpha = ((if is_dark { 0.46 } else { 0.22 }) * open_t * (1.0 - peek_t)).clamp(0.0, 0.55);
-    let card_opacity = (open_t * (1.0 - 0.88 * peek_t)).clamp(0.0, 1.0);
-    let card_offset_y = (1.0 - open_t) * (if is_dock { 54.0 } else { 16.0 }) + peek_t * 6.0;
+    let page_fade = transition_f32(page_key, 1.0, fade_transition(150), window, cx);
 
     let query = shell.settings_search_query.trim().to_lowercase();
     let is_searching = !query.is_empty();
     let active_cat = shell.settings_category;
-    let peeking = shell.settings_preview_peek;
 
     let hover_bg = tokens.hover_bg;
     let active_bg = tokens.active_bg;
     let border_subtle = tokens.border_subtle;
+    let accent = tokens.accent;
 
     let nav_group = div()
         .relative()
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(3.0))
         .when(!is_searching, |el| {
             el.child(
                 div()
@@ -365,9 +519,21 @@ pub fn render_settings_modal(
                     .top(px(nav_y))
                     .left_0()
                     .right_0()
-                    .h(px(30.0))
-                    .rounded(px(7.0))
-                    .bg(active_bg),
+                    .h(px(32.0))
+                    .rounded(px(8.0))
+                    .bg(active_bg)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(2.5))
+                            .h(px(14.0))
+                            .ml(px(2.0))
+                            .rounded_full()
+                            .bg(accent),
+                    ),
             )
         })
         .children(SettingsCategory::ALL.iter().copied().map(|cat| {
@@ -375,35 +541,27 @@ pub fn render_settings_modal(
             div()
                 .id(SharedString::from(format!("settings-nav-{}", cat.index())))
                 .relative()
-                .h(px(30.0))
-                .px(px(9.0))
-                .rounded(px(7.0))
+                .h(px(32.0))
+                .pl(px(12.0))
+                .pr(px(10.0))
+                .rounded(px(8.0))
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
                 .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.settings_category = cat;
-                    this.settings_search_query.clear();
-                    this.settings_controls.search_input.update(cx, |inp, cx| {
-                        inp.set_value("", window, cx);
-                    });
-                    cx.notify();
+                    this.select_settings_category(cat, window, cx);
                 }))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(8.5))
                         .child(
                             Icon::new(cat.icon())
-                                .size(px(13.5))
-                                .text_color(if selected {
-                                    tokens.text
-                                } else {
-                                    tokens.text_muted
-                                }),
+                                .size(px(14.0))
+                                .text_color(if selected { accent } else { tokens.text_muted }),
                         )
                         .child(
                             div()
@@ -423,25 +581,28 @@ pub fn render_settings_modal(
                 )
                 .child(
                     div()
-                        .font_family(tokens.ui_mono.clone())
-                        .text_size(px(10.0))
-                        .text_color(tokens.text_faint.opacity(if selected { 0.8 } else { 0.45 }))
+                        .font_family(tokens.ui_sans.clone())
+                        .text_size(px(10.5))
+                        .text_color(tokens.text_faint.opacity(if selected { 0.80 } else { 0.48 }))
                         .child(cat.shortcut_hint()),
                 )
         }));
 
+    let nav_rail_bg = if is_dark {
+        Hsla::white().opacity(0.024)
+    } else {
+        Hsla::black().opacity(0.025)
+    };
+
     let sidebar = div()
-        .w(px(210.0))
+        .w(px(208.0))
         .h_full()
         .flex_none()
-        .bg(if is_dark {
-            kt.sidebar.opacity(0.76)
-        } else {
-            kt.sidebar.opacity(0.92)
-        })
+        .bg(nav_rail_bg)
         .border_r_1()
         .border_color(border_subtle)
-        .p(px(12.0))
+        .px(px(12.0))
+        .py(px(14.0))
         .flex()
         .flex_col()
         .gap(px(12.0))
@@ -453,15 +614,32 @@ pub fn render_settings_modal(
                 .px(px(4.0))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text)
-                        .child("Settings"),
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            Icon::new(IconName::Settings)
+                                .size(px(13.5))
+                                .text_color(accent),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text)
+                                .child("Settings"),
+                        ),
                 )
                 .child(
                     div()
-                        .font_family(tokens.ui_mono.clone())
-                        .text_size(px(10.5))
+                        .px(px(5.5))
+                        .h(px(18.0))
+                        .rounded(px(4.5))
+                        .bg(tokens.hover_bg.opacity(0.75))
+                        .flex()
+                        .items_center()
+                        .font_family(tokens.ui_sans.clone())
+                        .text_size(px(10.0))
                         .text_color(tokens.text_faint)
                         .child("⌘,"),
                 ),
@@ -490,9 +668,9 @@ pub fn render_settings_modal(
                     div()
                         .id("settings-open-json-btn")
                         .w_full()
-                        .h(px(28.0))
+                        .h(px(29.0))
                         .px(px(9.0))
-                        .rounded(px(6.0))
+                        .rounded(px(7.0))
                         .hover(move |s| s.bg(hover_bg))
                         .flex()
                         .items_center()
@@ -516,9 +694,9 @@ pub fn render_settings_modal(
                     div()
                         .id("settings-reset-btn")
                         .w_full()
-                        .h(px(28.0))
+                        .h(px(29.0))
                         .px(px(9.0))
-                        .rounded(px(6.0))
+                        .rounded(px(7.0))
                         .hover(move |s| s.bg(hover_bg))
                         .flex()
                         .items_center()
@@ -541,8 +719,8 @@ pub fn render_settings_modal(
         );
 
     let header = div()
-        .h(px(58.0))
-        .px(px(26.0))
+        .h(px(56.0))
+        .px(px(28.0))
         .flex_none()
         .border_b_1()
         .border_color(border_subtle)
@@ -553,62 +731,190 @@ pub fn render_settings_modal(
         .child(
             div()
                 .flex()
-                .flex_col()
-                .gap(px(2.0))
+                .items_center()
+                .gap(px(11.0))
                 .min_w_0()
                 .child(
                     div()
-                        .text_size(px(15.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text)
-                        .child(if is_searching {
-                            format!("Search: {}", shell.settings_search_query.trim())
-                        } else {
-                            active_cat.label().to_string()
-                        }),
+                        .w(px(30.0))
+                        .h(px(30.0))
+                        .flex_none()
+                        .rounded(px(8.0))
+                        .bg(accent.opacity(0.14))
+                        .border_1()
+                        .border_color(accent.opacity(0.28))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Icon::new(if is_searching {
+                                IconName::Search
+                            } else {
+                                active_cat.icon()
+                            })
+                            .size(px(14.5))
+                            .text_color(accent),
+                        ),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .text_color(tokens.text_muted)
-                        .truncate()
-                        .child(if is_searching {
-                            "Filtered settings matching your query.".to_string()
-                        } else {
-                            active_cat.subtitle().to_string()
-                        }),
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text)
+                                .child(if is_searching {
+                                    format!("Search: {}", shell.settings_search_query.trim())
+                                } else {
+                                    active_cat.label().to_string()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(tokens.text_muted)
+                                .truncate()
+                                .child(if is_searching {
+                                    "Filtered settings matching your query.".to_string()
+                                } else {
+                                    active_cat.subtitle().to_string()
+                                }),
+                        ),
                 ),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .flex_none()
                 .child(
-                    Button::new("settings-peek-btn")
-                        .when(peeking, |b| b.primary())
-                        .when(!peeking, |b| b.ghost())
-                        .xsmall()
-                        .icon(if peeking { IconName::EyeOff } else { IconName::Eye })
-                        .label(if peeking { "Done" } else { "Preview" })
-                        .tooltip("Fade Settings to inspect live terminal behind")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_preview_peek = !this.settings_preview_peek;
-                            cx.notify();
-                        })),
+                    div()
+                        .h(px(24.0))
+                        .px(px(9.0))
+                        .rounded_full()
+                        .bg(tokens.hover_bg.opacity(0.65))
+                        .border_1()
+                        .border_color(border_subtle)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(accent))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child(format!("{} · {}", pack.name, settings.layout.label())),
+                        ),
                 )
+                .when(pane_count == 1, |d| {
+                    d.child(
+                        Button::new("settings-split-term-btn")
+                            .outline()
+                            .xsmall()
+                            .icon(IconName::Columns2)
+                            .label("Split terminal")
+                            .tooltip("Open a live terminal beside Settings (⌘D)")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.split_terminal_beside_settings(pane_id, window, cx);
+                            })),
+                    )
+                })
                 .child(
                     Button::new("settings-close-btn")
-                        .ghost()
+                        .outline()
                         .xsmall()
                         .icon(IconName::X)
-                        .tooltip("Close Settings (Esc)")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_overlays(window, cx);
+                        .label("Close")
+                        .tooltip("Close Settings pane (Esc or ⌘,)")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.recording_shortcut_id = None;
+                            this.close_pane_by_id(pane_id, window, cx);
                         })),
                 ),
         );
+
+    let compact_split = pane_count > 1;
+    let compact_nav_bar = compact_split.then(|| {
+        div()
+            .w_full()
+            .px(px(18.0))
+            .py(px(8.0))
+            .flex_none()
+            .bg(nav_rail_bg)
+            .border_b_1()
+            .border_color(border_subtle)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(3.0))
+                    .children(SettingsCategory::ALL.iter().copied().map(|cat| {
+                        let selected = !is_searching && active_cat == cat;
+                        div()
+                            .id(SharedString::from(format!("settings-top-nav-{}", cat.index())))
+                            .h(px(26.0))
+                            .px(px(8.5))
+                            .rounded(px(6.5))
+                            .when(selected, |d| {
+                                d.bg(active_bg)
+                                    .border_1()
+                                    .border_color(accent.opacity(0.45))
+                            })
+                            .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_settings_category(cat, window, cx);
+                            }))
+                            .child(
+                                Icon::new(cat.icon())
+                                    .size(px(12.0))
+                                    .text_color(if selected { accent } else { tokens.text_muted }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(if selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if selected {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_muted
+                                    })
+                                    .child(cat.label()),
+                            )
+                    })),
+            )
+            .child(
+                div().w(px(160.0)).child(
+                    Input::new(&shell.settings_controls.search_input)
+                        .small()
+                        .cleanable(true)
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .size(px(12.0))
+                                .text_color(tokens.text_faint),
+                        ),
+                ),
+            )
+            .into_any_element()
+    });
 
     let page_body: AnyElement = if is_searching {
         render_search_results_page(&query, shell, &settings, &tokens, cx)
@@ -619,28 +925,45 @@ pub fn render_settings_modal(
             }
             SettingsCategory::Terminal => render_terminal_page(shell, &settings, &tokens, cx),
             SettingsCategory::FilesAndViewer => render_files_page(shell, &settings, &tokens, cx),
-            SettingsCategory::Keyboard => render_keyboard_page(&tokens),
+            SettingsCategory::Notifications => {
+                render_notifications_page(shell, &settings, &tokens, cx)
+            }
+            SettingsCategory::Keyboard => render_keyboard_page(shell, &settings, &tokens, cx),
             SettingsCategory::Sessions => render_sessions_page(shell, &settings, &tokens, cx),
         }
     };
 
     let content_scroll = div()
-        .id("settings-content-scroll")
+        .relative()
         .w_full()
         .flex_1()
         .min_h_0()
-        .overflow_y_scrollbar()
-        .px(px(26.0))
-        .py(px(20.0))
         .child(
             div()
-                .relative()
-                .top(px((1.0 - page_fade) * 6.0))
-                .opacity(page_fade.clamp(0.0, 1.0))
-                .w_full()
-                .pb(px(16.0))
-                .child(page_body),
-        );
+                .id("settings-content-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&shell.settings_controls.content_scroll)
+                .px(px(if compact_split { 18.0 } else { 28.0 }))
+                .py(px(if compact_split { 16.0 } else { 22.0 }))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .relative()
+                                .top(px((1.0 - page_fade) * 5.0))
+                                .opacity(page_fade.clamp(0.0, 1.0))
+                                .w_full()
+                                .max_w(px(820.0))
+                                .pb(px(36.0))
+                                .child(page_body),
+                        ),
+                ),
+        )
+        .vertical_scrollbar(&shell.settings_controls.content_scroll);
 
     let main_col = div()
         .flex_1()
@@ -649,90 +972,19 @@ pub fn render_settings_modal(
         .flex()
         .flex_col()
         .child(header)
+        .when_some(compact_nav_bar, |d, bar| d.child(bar))
         .child(content_scroll);
 
-    let modal_surface = div()
-        .id("settings-modal-surface")
-        .relative()
-        .top(px(card_offset_y))
-        .w(px(900.0))
-        .max_w(gpui_kit::relative(0.92))
-        .h(px(640.0))
-        .max_h(gpui_kit::relative(0.86))
-        .opacity(card_opacity)
-        .rounded(px(12.0))
-        .bg(tokens.surface_dialog)
-        .border_1()
-        .border_color(tokens.border_strong)
-        .shadow(modal_shadows())
+    div()
+        .id("settings-pane-root")
+        .size_full()
+        .bg(tokens.pane_bg)
         .overflow_hidden()
         .flex()
         .flex_row()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(sidebar)
-        .child(main_col);
-
-    // Floating exit-peek chip when previewing the live terminal behind Settings.
-    let peek_chip = peek_t > 0.25;
-
-    Some(
-        div()
-            .id("settings-backdrop")
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .bottom(px(if is_dock { 46.0 } else { 0.0 }))
-            .overflow_hidden()
-            .bg(gpui_kit::Hsla::black().opacity(backdrop_alpha))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    if this.settings_preview_peek {
-                        this.settings_preview_peek = false;
-                        cx.notify();
-                    } else {
-                        this.close_overlays(window, cx);
-                    }
-                }),
-            )
-            .child(modal_surface)
-            .when(peek_chip, |el| {
-                el.child(
-                    div()
-                        .id("settings-peek-banner")
-                        .absolute()
-                        .bottom(px(22.0))
-                        .px(px(14.0))
-                        .h(px(34.0))
-                        .rounded_full()
-                        .bg(tokens.pill_bg)
-                        .border_1()
-                        .border_color(tokens.pill_border)
-                        .shadow(modal_shadows())
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            Icon::new(IconName::Eye)
-                                .size(px(13.0))
-                                .text_color(tokens.text_muted),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.text)
-                                .child("Previewing live terminal — click anywhere to return"),
-                        ),
-                )
-            })
-            .into_any_element(),
-    )
+        .when(!compact_split, |d| d.child(sidebar))
+        .child(main_col)
+        .into_any_element()
 }
 
 fn section_block(
@@ -745,15 +997,16 @@ fn section_block(
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(8.0))
         .child(
             div()
+                .px(px(3.0))
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(tokens.text)
                         .child(title),
@@ -761,7 +1014,7 @@ fn section_block(
                 .when_some(subtitle, |el, sub| {
                     el.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(11.0))
                             .text_color(tokens.text_muted)
                             .child(sub),
                     )
@@ -770,11 +1023,92 @@ fn section_block(
         .child(
             div()
                 .w_full()
-                .border_t_1()
+                .rounded(px(11.0))
+                .bg(tokens.hover_bg.opacity(0.24))
+                .border_1()
                 .border_color(tokens.border_subtle)
-                .pt(px(10.0))
+                .p(px(16.0))
                 .child(body),
         )
+        .into_any_element()
+}
+
+fn slider_tile(
+    label: &'static str,
+    value_label: String,
+    slider: &Entity<SliderState>,
+    tokens: &crate::theme::ThemeTokens,
+) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .px(px(12.0))
+        .py(px(10.0))
+        .rounded(px(8.5))
+        .bg(tokens.pane_bg.opacity(0.50))
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .flex()
+        .flex_col()
+        .gap(px(7.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .h(px(18.0))
+                        .rounded(px(4.5))
+                        .bg(tokens.hover_bg.opacity(0.75))
+                        .flex()
+                        .items_center()
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(10.5))
+                        .text_color(tokens.text_muted)
+                        .child(value_label),
+                ),
+        )
+        .child(div().w_full().child(Slider::new(slider)))
+        .into_any_element()
+}
+
+fn slider_grid(
+    items: Vec<(&'static str, String, &Entity<SliderState>)>,
+    tokens: &crate::theme::ThemeTokens,
+) -> AnyElement {
+    let rows: Vec<AnyElement> = items
+        .chunks(2)
+        .map(|pair| {
+            div()
+                .w_full()
+                .flex()
+                .gap(px(10.0))
+                .children(
+                    pair.iter()
+                        .map(|(lbl, val, s)| slider_tile(lbl, val.clone(), s, tokens)),
+                )
+                .when(pair.len() == 1, |d| d.child(div().flex_1().min_w_0()))
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .children(rows)
         .into_any_element()
 }
 
@@ -1006,33 +1340,26 @@ fn render_live_preview_card(
         .into_any_element()
 }
 
-fn render_schema_card(
-    schema: &'static DesignSchema,
-    active: bool,
-    tokens: &crate::theme::ThemeTokens,
-    cx: &mut Context<ShellView>,
+fn render_layout_mini_preview(
+    layout: LayoutMode,
+    preview_bg: gpui_kit::Hsla,
+    chrome: gpui_kit::Hsla,
+    accent: gpui_kit::Hsla,
+    border_color: gpui_kit::Hsla,
+    w: f32,
+    h: f32,
 ) -> AnyElement {
-    let pack = theme_pack_by_id(schema.theme_id);
-    let preview_bg = rgb_hex(pack.term_bg);
-    let accent = rgb_hex(pack.selection_rgb);
-    let chrome = if matches!(schema.appearance, AppearanceMode::Dark) {
-        gpui_kit::Hsla::white().opacity(0.14)
-    } else {
-        gpui_kit::Hsla::black().opacity(0.14)
-    };
-    let hover_bg = tokens.hover_bg;
-
-    let mini = div()
-        .w(px(64.0))
-        .h(px(40.0))
+    div()
+        .w(px(w))
+        .h(px(h))
         .flex_none()
         .rounded(px(6.0))
         .bg(preview_bg)
         .border_1()
-        .border_color(tokens.border_strong)
+        .border_color(border_color)
         .overflow_hidden()
         .p(px(4.0))
-        .child(match schema.layout {
+        .child(match layout {
             LayoutMode::Rail => div()
                 .size_full()
                 .flex()
@@ -1045,7 +1372,7 @@ fn render_schema_card(
                 .flex_col()
                 .items_center()
                 .gap(px(3.0))
-                .child(div().w(px(32.0)).h(px(6.0)).rounded_full().bg(accent.opacity(0.75)))
+                .child(div().w(px(32.0)).h(px(5.5)).rounded_full().bg(accent.opacity(0.75)))
                 .child(div().w_full().flex_1().rounded(px(2.0)).bg(chrome.opacity(0.45))),
             LayoutMode::Studio => div()
                 .size_full()
@@ -1070,41 +1397,812 @@ fn render_schema_card(
                 .justify_end()
                 .gap(px(3.0))
                 .child(div().w_full().flex_1().rounded(px(2.0)).bg(chrome.opacity(0.45)))
-                .child(div().w(px(34.0)).h(px(7.0)).rounded_full().bg(accent.opacity(0.75))),
-        });
+                .child(div().w_full().h(px(7.0)).rounded(px(2.0)).bg(accent.opacity(0.65))),
+            LayoutMode::Zen => div()
+                .size_full()
+                .relative()
+                .rounded(px(2.5))
+                .bg(chrome.opacity(0.42))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(3.0))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(div().w(px(18.0)).h(px(2.5)).rounded_full().bg(accent.opacity(0.55))),
+                ),
+            LayoutMode::Deck => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.5))
+                .child(div().w_full().h(px(4.5)).rounded(px(1.5)).bg(chrome))
+                .child(
+                    div()
+                        .w_full()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.5))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_1()
+                                .flex()
+                                .gap(px(2.5))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h_full()
+                                        .rounded(px(2.0))
+                                        .bg(accent.opacity(0.50)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h_full()
+                                        .rounded(px(2.0))
+                                        .bg(chrome.opacity(0.55)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_1()
+                                .flex()
+                                .gap(px(2.5))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h_full()
+                                        .rounded(px(2.0))
+                                        .bg(chrome.opacity(0.40)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h_full()
+                                        .rounded(px(2.0))
+                                        .bg(chrome.opacity(0.55)),
+                                ),
+                        ),
+                ),
+            LayoutMode::Focus => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.5))
+                .child(div().w_full().flex_1().rounded(px(2.0)).bg(chrome.opacity(0.42)))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.5))
+                        .rounded(px(1.0))
+                        .bg(chrome)
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .px(px(2.0))
+                        .child(div().w(px(10.0)).h(px(2.0)).rounded_full().bg(accent.opacity(0.85)))
+                        .child(div().w(px(8.0)).h(px(2.0)).rounded_full().bg(chrome)),
+                ),
+            LayoutMode::Edge => div()
+                .size_full()
+                .flex()
+                .gap(px(3.0))
+                .child(div().flex_1().h_full().rounded(px(2.0)).bg(chrome.opacity(0.5)))
+                .child(
+                    div()
+                        .w(px(15.0))
+                        .h_full()
+                        .rounded(px(2.0))
+                        .bg(chrome)
+                        .p(px(2.0))
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .child(div().w_full().h(px(6.0)).rounded(px(1.0)).bg(chrome))
+                        .child(div().w_full().h(px(5.0)).rounded(px(1.0)).bg(accent.opacity(0.65))),
+                ),
+        })
+        .into_any_element()
+}
+
+fn render_traffic_dots(size: f32) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(size * 0.55))
+        .child(div().w(px(size)).h(px(size)).rounded_full().bg(rgb_hex(0xFF5F56)))
+        .child(div().w(px(size)).h(px(size)).rounded_full().bg(rgb_hex(0xFFBD2E)))
+        .child(div().w(px(size)).h(px(size)).rounded_full().bg(rgb_hex(0x27C93F)))
+        .into_any_element()
+}
+
+fn render_mini_term_lines(
+    pack: &'static ThemePack,
+    mono: &SharedString,
+    compact: bool,
+) -> AnyElement {
+    let fg = rgb_hex(pack.term_fg);
+    let muted = mix_hsla(fg, rgb_hex(pack.term_bg), 0.45);
+    let green = rgb_hex(pack.ansi[2]);
+    let blue = rgb_hex(pack.ansi[4]);
+    let mag = rgb_hex(pack.ansi[5]);
+    let yellow = rgb_hex(pack.ansi[3]);
+    let cursor = rgb_hex(pack.cursor_rgb);
+    let sz = if compact { 7.5 } else { 8.5 };
 
     div()
-        .id(SharedString::from(format!("schema-card-{}", schema.id)))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(if compact { 1.5 } else { 2.5 }))
+        .font_family(mono.clone())
+        .text_size(px(sz))
+        .line_height(px(sz + 3.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.5))
+                .overflow_hidden()
+                .child(div().text_color(green).child("➜"))
+                .child(div().text_color(blue).child("~/app"))
+                .child(div().text_color(mag).child("main"))
+                .child(div().text_color(fg).truncate().child("cargo check")),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.5))
+                .overflow_hidden()
+                .child(div().text_color(green).child("✓"))
+                .child(div().text_color(yellow).child("Finished"))
+                .child(div().text_color(muted).truncate().child("0.4s · 0 warnings")),
+        )
+        .when(!compact, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.5))
+                    .child(div().text_color(green).child("➜"))
+                    .child(div().text_color(blue).child("~/app"))
+                    .child(
+                        div()
+                            .w(px(4.5))
+                            .h(px(8.5))
+                            .rounded(px(1.0))
+                            .bg(cursor),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_design_preset_mockup(
+    schema: &'static DesignSchema,
+    tokens: &crate::theme::ThemeTokens,
+) -> AnyElement {
+    let pack = theme_pack_by_id(schema.theme_id);
+    let is_dark = matches!(schema.appearance, AppearanceMode::Dark);
+    let term_bg = rgb_hex(pack.term_bg);
+    let fg = rgb_hex(pack.term_fg);
+    let accent = rgb_hex(pack.accent_rgb());
+    let green = rgb_hex(pack.ansi[2]);
+    let yellow = rgb_hex(pack.ansi[3]);
+    let blue = rgb_hex(pack.ansi[4]);
+    let chrome_bg = if is_dark {
+        mix_hsla(term_bg, Hsla::white(), 0.065)
+    } else {
+        mix_hsla(term_bg, Hsla::black(), 0.055)
+    };
+    let surface_rim = if is_dark {
+        Hsla::white().opacity(0.12)
+    } else {
+        Hsla::black().opacity(0.11)
+    };
+    let subtle_line = if is_dark {
+        Hsla::white().opacity(0.08)
+    } else {
+        Hsla::black().opacity(0.08)
+    };
+    let muted_fg = mix_hsla(fg, term_bg, 0.45);
+    let pill_bg = if is_dark {
+        mix_hsla(term_bg, Hsla::white(), 0.11)
+    } else {
+        mix_hsla(term_bg, Hsla::white(), 0.65)
+    };
+    let win_radius = (schema.pane_radius * 0.55).clamp(2.0, 8.0);
+    let win_alpha = match schema.material {
+        WindowMaterial::Solid => 1.0,
+        WindowMaterial::Clear => 0.92,
+        WindowMaterial::LiquidGlass => 0.84,
+    };
+
+    // Subtle wallpaper backdrop behind the miniature window so Liquid Glass / Clear
+    // visually contrast against Solid presets.
+    let wall_base = if is_dark {
+        mix_hsla(term_bg, accent, 0.18)
+    } else {
+        mix_hsla(term_bg, accent, 0.14)
+    };
+
+    let window_body: AnyElement = match schema.layout {
+        LayoutMode::Rail => div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .child(
+                div()
+                    .w(px(64.0))
+                    .h_full()
+                    .flex_none()
+                    .bg(chrome_bg.opacity(win_alpha))
+                    .border_r_1()
+                    .border_color(subtle_line)
+                    .p(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(render_traffic_dots(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.5))
+                                    .child(div().w(px(4.0)).h(px(4.0)).rounded(px(1.0)).bg(muted_fg.opacity(0.55)))
+                                    .child(div().w(px(4.0)).h(px(4.0)).rounded(px(1.0)).bg(muted_fg.opacity(0.55)))
+                                    .child(div().w(px(4.0)).h(px(4.0)).rounded(px(1.0)).bg(muted_fg.opacity(0.55))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(14.0))
+                            .px(px(4.5))
+                            .rounded(px(3.5))
+                            .bg(accent.opacity(0.22))
+                            .border_1()
+                            .border_color(accent.opacity(0.45))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(div().w(px(3.5)).h(px(3.5)).rounded_full().bg(accent))
+                            .child(
+                                div()
+                                    .text_size(px(7.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child("term-emu"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(12.0))
+                            .px(px(4.5))
+                            .flex()
+                            .items_center()
+                            .text_size(px(7.0))
+                            .text_color(muted_fg)
+                            .child("api-server"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(12.0))
+                            .px(px(4.5))
+                            .flex()
+                            .items_center()
+                            .text_size(px(7.0))
+                            .text_color(muted_fg.opacity(0.75))
+                            .child("claude"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(term_bg.opacity(win_alpha))
+                    .p(px(8.0))
+                    .child(render_mini_term_lines(pack, &tokens.ui_mono, false)),
+            )
+            .into_any_element(),
+
+        LayoutMode::Float => div()
+            .relative()
+            .size_full()
+            .bg(term_bg.opacity(win_alpha))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(render_traffic_dots(4.5))
+                    .child(
+                        div()
+                            .h(px(15.0))
+                            .px(px(7.0))
+                            .rounded_full()
+                            .bg(pill_bg)
+                            .border_1()
+                            .border_color(accent.opacity(0.45))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(div().w(px(4.0)).h(px(4.0)).rounded_full().bg(accent))
+                            .child(
+                                div()
+                                    .text_size(px(7.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child("term-emu"),
+                            )
+                            .child(div().text_size(px(7.0)).text_color(muted_fg).child("api")),
+                    )
+                    .child(div().w(px(18.0))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .px(px(9.0))
+                    .py(px(5.0))
+                    .child(render_mini_term_lines(pack, &tokens.ui_mono, false)),
+            )
+            .into_any_element(),
+
+        LayoutMode::Studio => div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(18.0))
+                    .w_full()
+                    .px(px(6.0))
+                    .bg(chrome_bg.opacity(win_alpha))
+                    .border_b_1()
+                    .border_color(subtle_line)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(render_traffic_dots(4.5))
+                    .child(
+                        div()
+                            .h(px(12.0))
+                            .px(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(term_bg)
+                            .border_1()
+                            .border_color(subtle_line)
+                            .flex()
+                            .items_center()
+                            .text_size(px(7.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .child("term-emu"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(7.0))
+                            .text_color(muted_fg)
+                            .child("server"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .bg(term_bg.opacity(win_alpha))
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(7.0))
+                            .border_r_1()
+                            .border_color(subtle_line)
+                            .child(render_mini_term_lines(pack, &tokens.ui_mono, true)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .p(px(7.0))
+                            .font_family(tokens.ui_mono.clone())
+                            .text_size(px(7.5))
+                            .line_height(px(10.5))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .child(div().text_color(blue).child("fn main() {"))
+                            .child(div().text_color(muted_fg).child("  run_app();"))
+                            .child(div().text_color(blue).child("}")),
+                    ),
+            )
+            .into_any_element(),
+
+        LayoutMode::Dock => div()
+            .size_full()
+            .bg(term_bg.opacity(win_alpha))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(14.0))
+                    .px(px(7.0))
+                    .flex()
+                    .items_center()
+                    .child(render_traffic_dots(4.5)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .px(px(9.0))
+                    .py(px(2.0))
+                    .child(render_mini_term_lines(pack, &tokens.ui_mono, true)),
+            )
+            .child(
+                div()
+                    .h(px(20.0))
+                    .w_full()
+                    .px(px(7.0))
+                    .bg(chrome_bg.opacity(0.95))
+                    .border_t_1()
+                    .border_color(subtle_line)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(div().w(px(12.0)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .h(px(13.0))
+                                    .px(px(6.0))
+                                    .rounded(px(3.5))
+                                    .bg(accent.opacity(0.24))
+                                    .border_b_1()
+                                    .border_color(accent)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(7.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child("term-emu"),
+                            )
+                            .child(
+                                div()
+                                    .h(px(13.0))
+                                    .px(px(5.0))
+                                    .rounded(px(3.5))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(7.0))
+                                    .text_color(muted_fg)
+                                    .child("logs"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(muted_fg.opacity(0.5)))
+                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(accent)),
+                    ),
+            )
+            .into_any_element(),
+
+        LayoutMode::Zen => div()
+            .relative()
+            .size_full()
+            .bg(term_bg.opacity(win_alpha))
+            .p(px(10.0))
+            .pt(px(18.0))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(5.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .h(px(3.0))
+                            .rounded_full()
+                            .bg(accent.opacity(0.55)),
+                    ),
+            )
+            .child(render_mini_term_lines(pack, &tokens.ui_mono, false))
+            .into_any_element(),
+
+        LayoutMode::Deck => {
+            let make_tile = |name: &'static str, focused: bool, dot: Hsla| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .rounded(px(3.5))
+                    .bg(term_bg.opacity(win_alpha))
+                    .border_1()
+                    .border_color(if focused {
+                        accent.opacity(0.75)
+                    } else {
+                        subtle_line
+                    })
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(11.0))
+                            .px(px(4.0))
+                            .bg(chrome_bg)
+                            .border_b_1()
+                            .border_color(subtle_line)
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(div().w(px(3.5)).h(px(3.5)).rounded_full().bg(dot))
+                            .child(
+                                div()
+                                    .text_size(px(6.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(name),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .px(px(4.0))
+                            .py(px(2.5))
+                            .font_family(tokens.ui_mono.clone())
+                            .text_size(px(6.5))
+                            .text_color(muted_fg)
+                            .child("➜ running…"),
+                    )
+            };
+            div()
+                .size_full()
+                .bg(chrome_bg.opacity(win_alpha))
+                .p(px(4.5))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .h(px(10.0))
+                        .px(px(2.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(render_traffic_dots(4.0))
+                        .child(
+                            div()
+                                .text_size(px(6.5))
+                                .text_color(muted_fg)
+                                .child("4 Live Agents"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .flex()
+                        .gap(px(4.0))
+                        .child(make_tile("claude", true, accent))
+                        .child(make_tile("codex", false, green)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .flex()
+                        .gap(px(4.0))
+                        .child(make_tile("server", false, blue))
+                        .child(make_tile("tests", false, yellow)),
+                )
+                .into_any_element()
+        }
+
+        LayoutMode::Focus => div()
+            .size_full()
+            .bg(term_bg.opacity(win_alpha))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .p(px(9.0))
+                    .child(render_mini_term_lines(pack, &tokens.ui_mono, false)),
+            )
+            .child(
+                div()
+                    .h(px(15.0))
+                    .w_full()
+                    .px(px(6.0))
+                    .bg(chrome_bg)
+                    .border_t_1()
+                    .border_color(subtle_line)
+                    .font_family(tokens.ui_mono.clone())
+                    .text_size(px(7.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(div().text_color(accent).font_weight(FontWeight::SEMIBOLD).child("[0:app]"))
+                            .child(div().text_color(muted_fg).child("1:api"))
+                            .child(div().text_color(muted_fg).child("2:web")),
+                    )
+                    .child(div().text_color(muted_fg).child("12:42")),
+            )
+            .into_any_element(),
+
+        LayoutMode::Edge => div()
+            .size_full()
+            .flex()
+            .flex_row()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(term_bg.opacity(win_alpha))
+                    .p(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(render_traffic_dots(4.5))
+                    .child(render_mini_term_lines(pack, &tokens.ui_mono, true)),
+            )
+            .child(
+                div()
+                    .w(px(68.0))
+                    .h_full()
+                    .flex_none()
+                    .bg(chrome_bg.opacity(win_alpha))
+                    .border_l_1()
+                    .border_color(subtle_line)
+                    .p(px(5.5))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.5))
+                            .child(
+                                div()
+                                    .h(px(13.0))
+                                    .px(px(4.0))
+                                    .rounded(px(3.0))
+                                    .bg(accent.opacity(0.22))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(7.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child("term-emu"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(4.0))
+                                    .text_size(px(7.0))
+                                    .text_color(muted_fg)
+                                    .child("build"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(3.5))
+                            .border_t_1()
+                            .border_color(subtle_line)
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(div().w(px(4.0)).h(px(4.0)).rounded_full().bg(yellow))
+                            .child(
+                                div()
+                                    .text_size(px(6.5))
+                                    .text_color(muted_fg)
+                                    .child("1 alert"),
+                            ),
+                    ),
+            )
+            .into_any_element(),
+    };
+
+    div()
+        .w_full()
+        .h(px(116.0))
+        .rounded(px(8.0))
+        .bg(wall_base)
+        .p(px(6.0))
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .overflow_hidden()
+        .child(
+            div()
+                .size_full()
+                .rounded(px(win_radius))
+                .border_1()
+                .border_color(surface_rim)
+                .overflow_hidden()
+                .child(window_body),
+        )
+        .into_any_element()
+}
+
+fn render_design_preset_card(
+    schema: &'static DesignSchema,
+    active: bool,
+    tokens: &crate::theme::ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let pack = theme_pack_by_id(schema.theme_id);
+    let hover_bg = tokens.hover_bg;
+
+    div()
+        .id(SharedString::from(format!("preset-card-{}", schema.id)))
         .flex_1()
-        .min_w(px(240.0))
-        .p(px(10.0))
-        .rounded(px(9.0))
+        .min_w_0()
+        .p(px(9.0))
+        .rounded(px(10.0))
         .border_1()
         .border_color(if active {
-            tokens.accent.opacity(0.70)
+            tokens.accent.opacity(0.80)
         } else {
             tokens.border_subtle
         })
         .bg(if active {
             tokens.active_bg
         } else {
-            gpui_kit::transparent_black()
+            tokens.hover_bg.opacity(0.28)
         })
         .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
         .flex()
-        .items_center()
-        .gap(px(10.0))
+        .flex_col()
+        .gap(px(8.0))
         .on_click(cx.listener(move |this, _, window, cx| {
             this.apply_design_schema(schema.id, window, cx);
         }))
-        .child(mini)
+        .child(render_design_preset_mockup(schema, tokens))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .px(px(2.0))
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(2.5))
                 .child(
                     div()
                         .flex()
@@ -1114,18 +2212,39 @@ fn render_schema_card(
                         .child(
                             div()
                                 .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(tokens.text)
                                 .truncate()
                                 .child(schema.name),
                         )
                         .when(active, |el| {
                             el.child(
-                                Icon::new(IconName::Check)
-                                    .size(px(12.0))
-                                    .text_color(tokens.accent),
+                                div()
+                                    .px(px(6.0))
+                                    .h(px(17.0))
+                                    .rounded_full()
+                                    .bg(tokens.accent.opacity(0.18))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.accent)
+                                    .child("Active"),
                             )
                         }),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(tokens.text_faint)
+                        .truncate()
+                        .child(format!(
+                            "{} · {} · {}",
+                            schema.layout.label(),
+                            schema.material.label(),
+                            pack.name
+                        )),
                 )
                 .child(
                     div()
@@ -1145,86 +2264,172 @@ fn render_theme_swatch_card(
     cx: &mut Context<ShellView>,
 ) -> AnyElement {
     let hover_bg = tokens.hover_bg;
+    let is_dark = matches!(pack.appearance, AppearanceMode::Dark);
     let bg = rgb_hex(pack.term_bg);
     let fg = rgb_hex(pack.term_fg);
-    let sw1 = rgb_hex(pack.ansi[1]);
-    let sw2 = rgb_hex(pack.ansi[2]);
-    let sw4 = rgb_hex(pack.ansi[4]);
-    let sw5 = rgb_hex(pack.ansi[5]);
+    let accent = rgb_hex(pack.accent_rgb());
+    let header_bg = if is_dark {
+        mix_hsla(bg, Hsla::white(), 0.06)
+    } else {
+        mix_hsla(bg, Hsla::black(), 0.05)
+    };
+    let line_col = if is_dark {
+        Hsla::white().opacity(0.08)
+    } else {
+        Hsla::black().opacity(0.08)
+    };
 
     div()
         .id(SharedString::from(format!("theme-card-{}", pack.id)))
-        .w(px(194.0))
+        .flex_1()
+        .min_w_0()
         .p(px(9.0))
-        .rounded(px(8.0))
+        .rounded(px(10.0))
         .border_1()
         .border_color(if active {
-            tokens.accent.opacity(0.75)
+            tokens.accent.opacity(0.80)
         } else {
             tokens.border_subtle
         })
         .bg(if active {
             tokens.active_bg
         } else {
-            gpui_kit::transparent_black()
+            tokens.hover_bg.opacity(0.24)
         })
         .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
         .flex()
         .flex_col()
-        .gap(px(7.0))
+        .gap(px(8.0))
         .on_click(cx.listener(move |this, _, _, cx| {
             this.apply_theme_pack(pack.id, cx);
         }))
         .child(
             div()
                 .w_full()
-                .h(px(28.0))
-                .px(px(8.0))
-                .rounded(px(5.0))
+                .rounded(px(7.0))
                 .bg(bg)
                 .border_1()
-                .border_color(tokens.border_subtle)
+                .border_color(line_col)
+                .overflow_hidden()
                 .flex()
-                .items_center()
-                .justify_between()
+                .flex_col()
                 .child(
                     div()
-                        .font_family(tokens.ui_mono.clone())
-                        .text_size(px(10.5))
-                        .text_color(fg)
-                        .child("Aa"),
+                        .h(px(20.0))
+                        .px(px(8.0))
+                        .bg(header_bg)
+                        .border_b_1()
+                        .border_color(line_col)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(render_traffic_dots(5.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.5))
+                                .children([1, 2, 3, 4, 5, 6].into_iter().map(|idx| {
+                                    div()
+                                        .w(px(6.5))
+                                        .h(px(6.5))
+                                        .rounded_full()
+                                        .bg(rgb_hex(pack.ansi[idx]))
+                                })),
+                        ),
                 )
                 .child(
                     div()
+                        .px(px(9.0))
+                        .py(px(7.0))
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(9.5))
+                        .line_height(px(13.5))
                         .flex()
-                        .items_center()
-                        .gap(px(3.5))
-                        .children([sw1, sw2, sw4, sw5].into_iter().map(|c| {
-                            div().w(px(7.0)).h(px(7.0)).rounded_full().bg(c)
-                        })),
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.5))
+                                .overflow_hidden()
+                                .child(div().text_color(rgb_hex(pack.ansi[2])).child("➜"))
+                                .child(div().text_color(rgb_hex(pack.ansi[4])).child("~/app"))
+                                .child(div().text_color(rgb_hex(pack.ansi[5])).child("git:(main)"))
+                                .child(div().text_color(fg).truncate().child("status")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.5))
+                                .overflow_hidden()
+                                .child(div().text_color(rgb_hex(pack.ansi[3])).child("M"))
+                                .child(div().text_color(fg).child("theme.rs"))
+                                .child(div().text_color(rgb_hex(pack.ansi[2])).child("+42"))
+                                .child(div().text_color(rgb_hex(pack.ansi[1])).child("-8"))
+                                .child(
+                                    div()
+                                        .w(px(5.0))
+                                        .h(px(10.0))
+                                        .rounded(px(1.0))
+                                        .bg(rgb_hex(pack.cursor_rgb)),
+                                ),
+                        ),
                 ),
         )
         .child(
             div()
+                .px(px(2.0))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(4.0))
+                .flex_col()
+                .gap(px(2.0))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.text)
-                        .truncate()
-                        .child(pack.name),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().flex_none().bg(accent))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(tokens.text)
+                                        .truncate()
+                                        .child(pack.name),
+                                ),
+                        )
+                        .when(active, |el| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .h(px(16.0))
+                                    .rounded_full()
+                                    .bg(tokens.accent.opacity(0.18))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.accent)
+                                    .child("Active"),
+                            )
+                        }),
                 )
-                .when(active, |el| {
-                    el.child(
-                        Icon::new(IconName::Check)
-                            .size(px(11.0))
-                            .text_color(tokens.accent),
-                    )
-                }),
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(tokens.text_muted)
+                        .truncate()
+                        .child(pack.subtitle),
+                ),
         )
         .into_any_element()
 }
@@ -1241,16 +2446,32 @@ fn render_appearance_page(
         .filter(|p| filter.matches(p.category))
         .collect();
 
-    let schema_rows: Vec<AnyElement> = DESIGN_SCHEMAS
+    let preset_rows: Vec<AnyElement> = DESIGN_SCHEMAS
         .chunks(2)
         .map(|pair| {
             div()
                 .w_full()
                 .flex()
-                .gap(px(8.0))
+                .gap(px(10.0))
                 .children(pair.iter().map(|s| {
-                    render_schema_card(s, settings.design_schema_id == s.id, tokens, cx)
+                    render_design_preset_card(s, settings.design_schema_id == s.id, tokens, cx)
                 }))
+                .when(pair.len() == 1, |d| d.child(div().flex_1().min_w_0()))
+                .into_any_element()
+        })
+        .collect();
+
+    let theme_rows: Vec<AnyElement> = filtered_packs
+        .chunks(2)
+        .map(|pair| {
+            div()
+                .w_full()
+                .flex()
+                .gap(px(10.0))
+                .children(pair.iter().map(|p| {
+                    render_theme_swatch_card(p, settings.theme_id == p.id, tokens, cx)
+                }))
+                .when(pair.len() == 1, |d| d.child(div().flex_1().min_w_0()))
                 .into_any_element()
         })
         .collect();
@@ -1289,6 +2510,53 @@ fn render_appearance_page(
                 .child(f.label())
         }));
 
+    let active_pack = theme_pack_by_id(&settings.theme_id);
+    let accent_strip = div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0))
+        .children(AccentPreset::ALL.iter().copied().map(|preset| {
+            let selected = settings.accent_preset == preset;
+            let dot = rgb_hex(preset.swatch_rgb().unwrap_or_else(|| active_pack.accent_rgb()));
+            let hover_bg = tokens.hover_bg;
+            div()
+                .id(SharedString::from(format!("accent-pill-{}", preset.label())))
+                .h(px(25.0))
+                .px(px(8.0))
+                .rounded_full()
+                .border_1()
+                .border_color(if selected {
+                    tokens.accent.opacity(0.80)
+                } else {
+                    tokens.border_subtle
+                })
+                .when(selected, |d| d.bg(tokens.active_bg))
+                .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mutate_settings(|s| s.accent_preset = preset, cx);
+                }))
+                .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(dot))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(if selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if selected {
+                            tokens.text
+                        } else {
+                            tokens.text_muted
+                        })
+                        .child(preset.label()),
+                )
+        }));
+
     let c = &shell.settings_controls;
     let adj = settings.color_adjustments;
 
@@ -1300,37 +2568,116 @@ fn render_appearance_page(
         .child(render_live_preview_card(settings, tokens))
         .child(section_block(
             "Workspace layout",
-            Some("Switch instantly between all four window chrome styles (⌃⌘L)."),
+            Some("Switch instantly between all eight window chrome styles (⌃⌘L)."),
             tokens,
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .child(setting_row(
-                    "Layout",
-                    Some("Rail sidebar, floating island, studio frame, or fixed bottom dock."),
-                    tokens,
-                    segmented_control(
-                        "set-layout",
-                        [
-                            ("Rail", settings.layout == LayoutMode::Rail),
-                            ("Float", settings.layout == LayoutMode::Float),
-                            ("Studio", settings.layout == LayoutMode::Studio),
-                            ("Dock", settings.layout == LayoutMode::Dock),
-                        ],
-                        |this, idx, cx| {
-                            let mode = match idx {
-                                0 => LayoutMode::Rail,
-                                1 => LayoutMode::Float,
-                                2 => LayoutMode::Studio,
-                                _ => LayoutMode::Dock,
-                            };
-                            this.set_layout_mode(mode, cx);
-                        },
-                        tokens,
-                        cx,
-                    ),
-                ))
+                .gap(px(10.0))
+                .child({
+                    let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
+                    let chrome = if is_dark {
+                        gpui_kit::Hsla::white().opacity(0.16)
+                    } else {
+                        gpui_kit::Hsla::black().opacity(0.14)
+                    };
+                    let preview_bg = tokens.term_bg;
+                    let hover_bg = tokens.hover_bg;
+                    let active_bg = tokens.active_bg;
+                    let accent = tokens.accent;
+                    let make_row = |modes: [LayoutMode; 4], cx: &mut Context<ShellView>| {
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_stretch()
+                            .gap(px(8.0))
+                            .children(modes.into_iter().map(|mode| {
+                                let selected = settings.layout == mode;
+                                div()
+                                    .id(SharedString::from(format!("layout-card-{}", mode.label())))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p(px(8.0))
+                                    .rounded(px(9.0))
+                                    .border_1()
+                                    .border_color(if selected {
+                                        accent.opacity(0.75)
+                                    } else {
+                                        tokens.border_subtle
+                                    })
+                                    .bg(if selected {
+                                        active_bg
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    })
+                                    .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_layout_mode(mode, cx);
+                                    }))
+                                    .child(render_layout_mini_preview(
+                                        mode,
+                                        preview_bg,
+                                        chrome,
+                                        accent,
+                                        if selected {
+                                            accent.opacity(0.55)
+                                        } else {
+                                            tokens.border_strong
+                                        },
+                                        76.0,
+                                        46.0,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if selected {
+                                                tokens.text
+                                            } else {
+                                                tokens.text_muted
+                                            })
+                                            .child(mode.label()),
+                                    )
+                            }))
+                    };
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(make_row(
+                            [
+                                LayoutMode::Rail,
+                                LayoutMode::Float,
+                                LayoutMode::Studio,
+                                LayoutMode::Dock,
+                            ],
+                            cx,
+                        ))
+                        .child(make_row(
+                            [
+                                LayoutMode::Zen,
+                                LayoutMode::Deck,
+                                LayoutMode::Focus,
+                                LayoutMode::Edge,
+                            ],
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(tokens.text_muted)
+                                .child(settings.layout.description()),
+                        )
+                })
                 .child(setting_row(
                     "Material",
                     Some("Native macOS translucent glass blur, clear alpha, or solid surface."),
@@ -1356,7 +2703,7 @@ fn render_appearance_page(
                 ))
                 .child(setting_row(
                     "Mode",
-                    None,
+                    Some("Auto-pairs a matching Dark or Light color scheme when switching."),
                     tokens,
                     segmented_control(
                         "set-mode",
@@ -1370,7 +2717,7 @@ fn render_appearance_page(
                             } else {
                                 AppearanceMode::Light
                             };
-                            this.mutate_settings(|s| s.appearance_mode = m, cx);
+                            this.set_appearance_mode(m, cx);
                         },
                         tokens,
                         cx,
@@ -1402,155 +2749,164 @@ fn render_appearance_page(
                 .into_any_element(),
         ))
         .child(section_block(
-            "Design schemas",
-            Some("One-click presets pairing layout, material, palette, and geometry."),
+            "Design presets",
+            Some("Complete visual workspaces previewing exact layout, chrome, material, and palette."),
             tokens,
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
-                .children(schema_rows)
+                .gap(px(10.0))
+                .children(preset_rows)
                 .into_any_element(),
         ))
         .child(section_block(
             "Color schemes",
-            Some("26 calibrated palettes across glass, midnight, warm, vivid, and light."),
+            Some("26 true-to-palette themes with distinct surface chrome and signature accents."),
             tokens,
             div()
                 .flex()
                 .flex_col()
                 .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child("Accent override"),
+                        )
+                        .child(accent_strip),
+                )
                 .child(filter_bar)
                 .child(
                     div()
                         .w_full()
                         .flex()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .children(filtered_packs.into_iter().map(|p| {
-                            render_theme_swatch_card(p, settings.theme_id == p.id, tokens, cx)
-                        })),
+                        .flex_col()
+                        .gap(px(10.0))
+                        .children(theme_rows),
                 )
                 .into_any_element(),
         ))
         .child(section_block(
             "Surface & geometry",
-            None,
+            Some("Fine-tune glass translucency, surface contrast, corners, and pane spacing."),
             tokens,
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .child(slider_row(
-                    "Window opacity",
-                    format!("{:.0}%", settings.window_opacity * 100.0),
-                    &c.window_opacity,
+                .gap(px(12.0))
+                .child(slider_grid(
+                    vec![
+                        (
+                            "Window opacity",
+                            format!("{:.0}%", settings.window_opacity * 100.0),
+                            &c.window_opacity,
+                        ),
+                        (
+                            "Pane opacity",
+                            format!("{:.0}%", settings.pane_opacity * 100.0),
+                            &c.pane_opacity,
+                        ),
+                        (
+                            "Unfocused opacity",
+                            format!("{:.0}%", settings.unfocused_pane_opacity * 100.0),
+                            &c.unfocused_opacity,
+                        ),
+                        (
+                            "Chrome contrast",
+                            format!("{:.0}%", settings.chrome_contrast * 100.0),
+                            &c.chrome_contrast,
+                        ),
+                        (
+                            "Corner radius",
+                            format!("{:.0} px", settings.pane_radius),
+                            &c.pane_radius,
+                        ),
+                        (
+                            "Horizontal padding",
+                            format!("{:.0} px", settings.pane_padding),
+                            &c.pane_padding,
+                        ),
+                        (
+                            "Vertical padding",
+                            format!("{:.0} px", settings.pane_padding_y),
+                            &c.pane_padding_y,
+                        ),
+                        (
+                            "Pane gap",
+                            format!("{:.0} px", settings.pane_margin),
+                            &c.pane_margin,
+                        ),
+                        (
+                            "Interface zoom",
+                            format!("{:.0}%", settings.app_zoom * 100.0),
+                            &c.app_zoom,
+                        ),
+                    ],
                     tokens,
                 ))
-                .child(slider_row(
-                    "Pane opacity",
-                    format!("{:.0}%", settings.pane_opacity * 100.0),
-                    &c.pane_opacity,
-                    tokens,
-                ))
-                .child(slider_row(
-                    "Unfocused opacity",
-                    format!("{:.0}%", settings.unfocused_pane_opacity * 100.0),
-                    &c.unfocused_opacity,
-                    tokens,
-                ))
-                .child(setting_row(
-                    "Rounded panes",
-                    Some("Inset rounded borders around panes instead of seamless hairlines."),
-                    tokens,
-                    Switch::new("toggle-rounded-panes")
-                        .checked(settings.rounded_panes)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            let v = *checked;
-                            this.mutate_settings(|s| s.rounded_panes = v, cx);
-                        }))
-                        .into_any_element(),
-                ))
-                .child(slider_row(
-                    "Corner radius",
-                    format!("{:.0} px", settings.pane_radius),
-                    &c.pane_radius,
-                    tokens,
-                ))
-                .child(slider_row(
-                    "Pane padding",
-                    format!("{:.0} px", settings.pane_padding),
-                    &c.pane_padding,
-                    tokens,
-                ))
-                .child(slider_row(
-                    "Interface zoom",
-                    format!("{:.0}%", settings.app_zoom * 100.0),
-                    &c.app_zoom,
-                    tokens,
-                ))
-                .child(setting_row(
-                    "Reduce motion",
-                    Some("Disable spring and slide transitions across panels and overlays."),
-                    tokens,
-                    Switch::new("toggle-reduce-motion")
-                        .checked(settings.reduce_motion)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            let v = *checked;
-                            this.mutate_settings(|s| s.reduce_motion = v, cx);
-                        }))
-                        .into_any_element(),
-                ))
+                .child(
+                    div()
+                        .border_t_1()
+                        .border_color(tokens.border_subtle)
+                        .pt(px(6.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(setting_row(
+                            "Rounded panes",
+                            Some("Inset rounded borders around panes instead of seamless hairlines."),
+                            tokens,
+                            Switch::new("toggle-rounded-panes")
+                                .checked(settings.rounded_panes)
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    let v = *checked;
+                                    this.mutate_settings(|s| s.rounded_panes = v, cx);
+                                }))
+                                .into_any_element(),
+                        ))
+                        .child(setting_row(
+                            "Reduce motion",
+                            Some("Disable spring and slide transitions across panels and overlays."),
+                            tokens,
+                            Switch::new("toggle-reduce-motion")
+                                .checked(settings.reduce_motion)
+                                .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                    let v = *checked;
+                                    this.mutate_settings(|s| s.reduce_motion = v, cx);
+                                }))
+                                .into_any_element(),
+                        )),
+                )
                 .into_any_element(),
         ))
         .child(section_block(
-            "Color adjustments",
-            Some("Live post-processing applied across the terminal and chrome."),
+            "Color calibration",
+            Some("Real-time color post-processing applied across terminal output and UI chrome."),
             tokens,
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .child(slider_row(
-                    "Brightness",
-                    format!("{:+.2}", adj.brightness),
-                    &c.brightness,
-                    tokens,
-                ))
-                .child(slider_row(
-                    "Contrast",
-                    format!("{:+.2}", adj.contrast),
-                    &c.contrast,
-                    tokens,
-                ))
-                .child(slider_row(
-                    "Gamma",
-                    format!("{:.2}", adj.gamma),
-                    &c.gamma,
-                    tokens,
-                ))
-                .child(slider_row(
-                    "Saturation",
-                    format!("{:+.2}", adj.saturation),
-                    &c.saturation,
-                    tokens,
-                ))
-                .child(slider_row(
-                    "Vibrance",
-                    format!("{:+.2}", adj.vibrance),
-                    &c.vibrance,
-                    tokens,
-                ))
-                .child(slider_row(
-                    "Warmth",
-                    format!("{:+.2}", adj.warmth),
-                    &c.warmth,
+                .gap(px(10.0))
+                .child(slider_grid(
+                    vec![
+                        ("Brightness", format!("{:+.2}", adj.brightness), &c.brightness),
+                        ("Contrast", format!("{:+.2}", adj.contrast), &c.contrast),
+                        ("Gamma", format!("{:.2}", adj.gamma), &c.gamma),
+                        ("Saturation", format!("{:+.2}", adj.saturation), &c.saturation),
+                        ("Vibrance", format!("{:+.2}", adj.vibrance), &c.vibrance),
+                        ("Warmth", format!("{:+.2}", adj.warmth), &c.warmth),
+                    ],
                     tokens,
                 ))
                 .when(!adj.is_default(), |el| {
                     el.child(
                         div()
-                            .pt(px(8.0))
                             .flex()
                             .justify_end()
                             .child(
@@ -1558,7 +2914,7 @@ fn render_appearance_page(
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::RotateCcw)
-                                    .label("Reset adjustments")
+                                    .label("Reset calibration")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.mutate_settings(
                                             |s| s.color_adjustments = ColorAdjustments::default(),
@@ -1575,6 +2931,361 @@ fn render_appearance_page(
         .into_any_element()
 }
 
+fn prompt_preview_colors(scheme: PromptColorScheme) -> (Hsla, Hsla, Hsla, Hsla, Hsla, Hsla, Hsla) {
+    // Returns (dir_bg, dir_fg, git_bg, git_fg, dur_bg, meta_fg, accent)
+    match scheme {
+        PromptColorScheme::Tern => (
+            rgb_hex(0x2563EB),
+            rgb_hex(0xF8FAFC),
+            rgb_hex(0x16A34A),
+            rgb_hex(0x052E16),
+            rgb_hex(0xD97706),
+            rgb_hex(0xCBD5E1),
+            rgb_hex(0x38BDF8),
+        ),
+        PromptColorScheme::Classic => (
+            rgb_hex(0x1E293B),
+            rgb_hex(0x60A5FA),
+            rgb_hex(0x1F2937),
+            rgb_hex(0x4ADE80),
+            rgb_hex(0x1F2937),
+            rgb_hex(0x94A3B8),
+            rgb_hex(0x4ADE80),
+        ),
+        PromptColorScheme::Rainbow => (
+            rgb_hex(0x0284C7),
+            rgb_hex(0xFFFFFF),
+            rgb_hex(0x65A30D),
+            rgb_hex(0x0F172A),
+            rgb_hex(0xEA580C),
+            rgb_hex(0xC4B5FD),
+            rgb_hex(0x22C55E),
+        ),
+        PromptColorScheme::Lean => (
+            rgb_hex(0x1E293B),
+            rgb_hex(0x38BDF8),
+            rgb_hex(0x1E293B),
+            rgb_hex(0x94A3B8),
+            rgb_hex(0x1E293B),
+            rgb_hex(0x94A3B8),
+            rgb_hex(0xA855F7),
+        ),
+        PromptColorScheme::Pure => (
+            rgb_hex(0x1E293B),
+            rgb_hex(0x60A5FA),
+            rgb_hex(0x1E293B),
+            rgb_hex(0x9CA3AF),
+            rgb_hex(0x1E293B),
+            rgb_hex(0x9CA3AF),
+            rgb_hex(0xEC4899),
+        ),
+        PromptColorScheme::Starship => (
+            rgb_hex(0x164E63),
+            rgb_hex(0x22D3EE),
+            rgb_hex(0x3B0764),
+            rgb_hex(0xC084FC),
+            rgb_hex(0x422006),
+            rgb_hex(0xA7F3D0),
+            rgb_hex(0x4ADE80),
+        ),
+        PromptColorScheme::Agnoster => (
+            rgb_hex(0x2563EB),
+            rgb_hex(0xFFFFFF),
+            rgb_hex(0x84CC16),
+            rgb_hex(0x0F172A),
+            rgb_hex(0xEAB308),
+            rgb_hex(0xE2E8F0),
+            rgb_hex(0x38BDF8),
+        ),
+        PromptColorScheme::Catppuccin => (
+            rgb_hex(0x89B4FA),
+            rgb_hex(0x1E1E2E),
+            rgb_hex(0xA6E3A1),
+            rgb_hex(0x1E1E2E),
+            rgb_hex(0xFAB387),
+            rgb_hex(0xCBA6F7),
+            rgb_hex(0xF5C2E7),
+        ),
+        PromptColorScheme::Gruvbox => (
+            rgb_hex(0x458588),
+            rgb_hex(0xFBF1C7),
+            rgb_hex(0x98971A),
+            rgb_hex(0x282828),
+            rgb_hex(0xD79921),
+            rgb_hex(0xEBDBB2),
+            rgb_hex(0xB8BB26),
+        ),
+        PromptColorScheme::Pastel => (
+            rgb_hex(0x93C5FD),
+            rgb_hex(0x0F172A),
+            rgb_hex(0x86EFAC),
+            rgb_hex(0x0F172A),
+            rgb_hex(0xFDE68A),
+            rgb_hex(0xE9D5FF),
+            rgb_hex(0xF9A8D4),
+        ),
+        PromptColorScheme::TokyoNight => (
+            rgb_hex(0x7AA2F7),
+            rgb_hex(0x1A1B26),
+            rgb_hex(0x9ECE6A),
+            rgb_hex(0x1A1B26),
+            rgb_hex(0xE0AF68),
+            rgb_hex(0xBB9AF7),
+            rgb_hex(0x7DCFFF),
+        ),
+        PromptColorScheme::Nord => (
+            rgb_hex(0x5E81AC),
+            rgb_hex(0xECEFF4),
+            rgb_hex(0xA3BE8C),
+            rgb_hex(0x2E3440),
+            rgb_hex(0xEBCB8B),
+            rgb_hex(0xD8DEE9),
+            rgb_hex(0x88C0D0),
+        ),
+        PromptColorScheme::Dracula => (
+            rgb_hex(0xBD93F9),
+            rgb_hex(0x282A36),
+            rgb_hex(0x50FA7B),
+            rgb_hex(0x282A36),
+            rgb_hex(0xFFB86C),
+            rgb_hex(0x8BE9FD),
+            rgb_hex(0xFF79C6),
+        ),
+        PromptColorScheme::Monochrome => (
+            rgb_hex(0x3F3F46),
+            rgb_hex(0xF4F4F5),
+            rgb_hex(0x27272A),
+            rgb_hex(0xD4D4D8),
+            rgb_hex(0x27272A),
+            rgb_hex(0xA1A1AA),
+            rgb_hex(0xE4E4E7),
+        ),
+    }
+}
+
+fn render_prompt_live_preview(
+    settings: &AppSettings,
+    tokens: &crate::theme::ThemeTokens,
+) -> AnyElement {
+    let p = &settings.prompt;
+    let (dir_bg, dir_fg, git_bg, git_fg, dur_bg, meta_fg, accent) = prompt_preview_colors(p.colors);
+    let is_blocks = p.fill == PromptFill::Blocks;
+    let chip_radius = match p.shape {
+        PromptShape::Pill => 99.0,
+        PromptShape::Rounded | PromptShape::Chips => 5.0,
+        PromptShape::Square | PromptShape::Arrow | PromptShape::Slanted | PromptShape::Fade => 2.0,
+    };
+    let dir_label = match p.directory_style {
+        PromptDirectoryStyle::FullPath => "~/Projects/term-emu",
+        PromptDirectoryStyle::FromRepo => "term-emu/crates/term_app",
+        PromptDirectoryStyle::LastThree => "Projects/term-emu",
+        PromptDirectoryStyle::LastOnly => "term-emu",
+    };
+    let git_label = match p.git_style {
+        PromptGitStyle::Counts => {
+            if p.icons {
+                " main *2 +1"
+            } else {
+                "main *2 +1"
+            }
+        }
+        PromptGitStyle::Symbols => "main ✚●",
+        PromptGitStyle::Compact => "main*",
+        PromptGitStyle::BranchOnly => "main",
+        PromptGitStyle::GitParen => "git:(main)",
+    };
+    let clock_label = match p.clock_style {
+        PromptClockStyle::Hour24 => "18:42",
+        PromptClockStyle::Hour24WithSeconds => "18:42:09",
+        PromptClockStyle::Hour12 => "06:42 PM",
+    };
+    let sep_str = match p.separators {
+        PromptSeparator::Space => " ",
+        PromptSeparator::Words => " on ",
+        PromptSeparator::Dot => " · ",
+        PromptSeparator::Bar => " │ ",
+    };
+    let glyph = if !p.custom_prompt_glyph.trim().is_empty() {
+        p.custom_prompt_glyph.clone()
+    } else if p.preset == PromptPreset::RobbyRussell {
+        "➜".to_string()
+    } else {
+        "❯".to_string()
+    };
+
+    let render_seg = |seg: PromptSegment| -> (String, Hsla, Hsla) {
+        match seg {
+            PromptSegment::OsIcon => (
+                if p.icons { "" } else { "mac" }.to_string(),
+                rgb_hex(0x272B36),
+                rgb_hex(0xE2E8F0),
+            ),
+            PromptSegment::Directory => (
+                if p.icons {
+                    format!(" {dir_label}")
+                } else {
+                    dir_label.to_string()
+                },
+                dir_bg,
+                if is_blocks { dir_fg } else { dir_fg },
+            ),
+            PromptSegment::Git => (git_label.to_string(), git_bg, git_fg),
+            PromptSegment::CommandDuration => ("1.4s".to_string(), dur_bg, rgb_hex(0xFBBF24)),
+            PromptSegment::NodeVersion => ("v22".to_string(), rgb_hex(0x1E293B), rgb_hex(0x4ADE80)),
+            PromptSegment::RustVersion => ("1.86".to_string(), rgb_hex(0x1E293B), rgb_hex(0xFB923C)),
+            PromptSegment::PythonVenv => ("venv".to_string(), rgb_hex(0x1E293B), rgb_hex(0xFACC15)),
+            PromptSegment::Context => ("justin".to_string(), rgb_hex(0x1E293B), meta_fg),
+            PromptSegment::ExitStatus => ("✓".to_string(), rgb_hex(0x1E293B), accent),
+            PromptSegment::Clock => (clock_label.to_string(), rgb_hex(0x1E293B), meta_fg),
+            PromptSegment::Host => ("macbook".to_string(), rgb_hex(0x1E293B), meta_fg),
+            PromptSegment::Shell => ("zsh".to_string(), rgb_hex(0x1E293B), meta_fg),
+        }
+    };
+
+    let build_row_segs = |segs: &[PromptSegment]| -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        for (idx, &seg) in segs.iter().enumerate() {
+            let (text, bg, fg) = render_seg(seg);
+            if idx > 0 && !is_blocks {
+                out.push(
+                    div()
+                        .text_color(tokens.text_faint)
+                        .child(sep_str)
+                        .into_any_element(),
+                );
+            }
+            if is_blocks {
+                out.push(
+                    div()
+                        .px(px(6.5))
+                        .py(px(1.5))
+                        .rounded(px(chip_radius))
+                        .bg(bg)
+                        .text_color(fg)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(text)
+                        .into_any_element(),
+                );
+            } else {
+                out.push(
+                    div()
+                        .text_color(fg)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(text)
+                        .into_any_element(),
+                );
+            }
+        }
+        out
+    };
+
+    let (top_frame, bot_frame) = match p.frame {
+        PromptFrame::None => ("", ""),
+        PromptFrame::Rounded => ("╭─ ", "╰─ "),
+        PromptFrame::Square => ("┌─ ", "└─ "),
+    };
+
+    div()
+        .w_full()
+        .rounded(px(9.0))
+        .bg(tokens.term_bg)
+        .border_1()
+        .border_color(tokens.border_strong)
+        .p(px(12.0))
+        .font_family(tokens.font_family.clone())
+        .text_size(px(11.5))
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        .when(!p.enabled, |d| d.opacity(0.45))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(if is_blocks { 4.0 } else { 0.0 }))
+                        .when(!top_frame.is_empty(), |d| {
+                            d.child(div().text_color(tokens.text_faint).child(top_frame))
+                        })
+                        .children(build_row_segs(&p.left_segments)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(if is_blocks { 4.0 } else { 0.0 }))
+                        .children(build_row_segs(&p.right_segments)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .when(!bot_frame.is_empty(), |d| {
+                    d.child(div().text_color(tokens.text_faint).child(bot_frame))
+                })
+                .child(div().text_color(accent).font_weight(FontWeight::BOLD).child(glyph))
+                .child(div().text_color(tokens.term_fg).child("cargo test --workspace"))
+                .child(
+                    div()
+                        .w(px(6.5))
+                        .h(px(13.0))
+                        .rounded(px(1.5))
+                        .bg(tokens.cursor_color),
+                ),
+        )
+        .into_any_element()
+}
+
+fn pill_button(
+    id: SharedString,
+    label: &'static str,
+    selected: bool,
+    tokens: &crate::theme::ThemeTokens,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    let hover_bg = tokens.hover_bg;
+    let active_bg = tokens.active_bg;
+    let accent = tokens.accent;
+    div()
+        .id(id)
+        .h(px(25.0))
+        .px(px(9.0))
+        .rounded(px(6.5))
+        .border_1()
+        .border_color(if selected {
+            accent.opacity(0.65)
+        } else {
+            tokens.border_subtle
+        })
+        .when(selected, |d| d.bg(active_bg))
+        .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+        .flex()
+        .items_center()
+        .text_size(px(11.0))
+        .font_weight(if selected {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if selected {
+            tokens.text
+        } else {
+            tokens.text_muted
+        })
+        .on_click(on_click)
+        .child(label)
+        .into_any_element()
+}
+
 fn render_terminal_page(
     shell: &ShellView,
     settings: &AppSettings,
@@ -1582,29 +3293,160 @@ fn render_terminal_page(
     cx: &mut Context<ShellView>,
 ) -> AnyElement {
     let c = &shell.settings_controls;
+    let p = &settings.prompt;
+    let active_font = settings.font_family.as_str();
+    let omp_bin = resolve_omp_binary(settings.agent_omp_binary.as_deref());
+    let cwd = shell.workspace.focused_cwd();
+    let mcp_servers = discover_mcp_servers(
+        Some(&cwd),
+        &settings.agent_custom_mcp_servers,
+        &settings.agent_disabled_mcp_servers,
+    );
+    let enabled_mcp = mcp_servers.iter().filter(|s| s.enabled).count();
+    let kt = cx.theme().clone();
+
     div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(24.0))
         .child(section_block(
-            "Typography",
-            None,
+            "OMP Agent & MCP Interface",
+            Some("Choose between launching the interactive omp CLI in a terminal or opening TermEmu's native ACP + MCP graphical frontend."),
             tokens,
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .child(slider_row(
-                    "Font size",
-                    format!("{:.1} px", settings.font_size),
-                    &c.font_size,
+                .gap(px(8.0))
+                .child(setting_row(
+                    "Default agent interface",
+                    Some(settings.agent_interface_mode.description()),
                     tokens,
+                    segmented_control(
+                        "set-agent-interface-mode",
+                        [
+                            (
+                                "ACP Frontend",
+                                settings.agent_interface_mode == AgentInterfaceMode::AcpFrontend,
+                            ),
+                            (
+                                "CLI Terminal",
+                                settings.agent_interface_mode == AgentInterfaceMode::CliTerminal,
+                            ),
+                        ],
+                        |this, idx, cx| {
+                            let mode = if idx == 0 {
+                                AgentInterfaceMode::AcpFrontend
+                            } else {
+                                AgentInterfaceMode::CliTerminal
+                            };
+                            this.mutate_settings(|s| s.agent_interface_mode = mode, cx);
+                        },
+                        tokens,
+                        cx,
+                    ),
                 ))
-                .child(slider_row(
-                    "Line height",
-                    format!("{:.2}×", settings.line_height_multiplier),
-                    &c.line_height,
+                .child(setting_row(
+                    "OMP runtime & MCP status",
+                    Some(if omp_bin.is_some() {
+                        "Detected local omp binary · ACP 1.0 + MCP ready."
+                    } else {
+                        "Install omp to enable native ACP + MCP sessions."
+                    }),
+                    tokens,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .px(px(7.0))
+                                .h(px(20.0))
+                                .rounded_full()
+                                .bg(if omp_bin.is_some() {
+                                    kt.success.opacity(0.14)
+                                } else {
+                                    kt.warning.opacity(0.16)
+                                })
+                                .flex()
+                                .items_center()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if omp_bin.is_some() {
+                                    kt.success
+                                } else {
+                                    kt.warning
+                                })
+                                .child(if omp_bin.is_some() {
+                                    format!("OMP ready · {enabled_mcp} MCP")
+                                } else {
+                                    "OMP not found".to_string()
+                                }),
+                        )
+                        .child(
+                            Button::new("settings-open-agent-btn")
+                                .primary()
+                                .xsmall()
+                                .icon(IconName::Sparkles)
+                                .label("Open Agent")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_omp_agent(window, cx);
+                                })),
+                        )
+                        .into_any_element(),
+                ))
+                .into_any_element(),
+        ))
+        .child(section_block(
+            "Typography",
+            Some("Pick a curated coding font or enter any macOS monospace font family."),
+            tokens,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(5.0))
+                        .children(CURATED_MONO_FONTS.iter().map(|&fam| {
+                            let selected = active_font.eq_ignore_ascii_case(fam);
+                            pill_button(
+                                SharedString::from(format!("font-pill-{fam}")),
+                                fam,
+                                selected,
+                                tokens,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.mutate_settings(|s| s.font_family = fam.to_string(), cx);
+                                    let next = cx.global::<AppThemeState>().settings.clone();
+                                    this.settings_controls.sync_from_settings(&next, window, cx);
+                                }),
+                            )
+                        })),
+                )
+                .child(setting_row(
+                    "Custom font family",
+                    Some("Falls back gracefully to Menlo if a family is not installed."),
+                    tokens,
+                    div()
+                        .w(px(220.0))
+                        .child(Input::new(&c.font_family_input).small())
+                        .into_any_element(),
+                ))
+                .child(slider_grid(
+                    vec![
+                        (
+                            "Font size",
+                            format!("{:.1} px", settings.font_size),
+                            &c.font_size,
+                        ),
+                        (
+                            "Line height",
+                            format!("{:.2}×", settings.line_height_multiplier),
+                            &c.line_height,
+                        ),
+                    ],
                     tokens,
                 ))
                 .child(setting_row(
@@ -1622,8 +3464,348 @@ fn render_terminal_page(
                 .into_any_element(),
         ))
         .child(section_block(
-            "Cursor & input",
-            None,
+            "Native Prompt Studio",
+            Some("14 built-in zsh prompt presets rendered natively by TermEmu with zero external plugins."),
+            tokens,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(render_prompt_live_preview(settings, tokens))
+                .child(setting_row(
+                    "Enable native zsh prompt",
+                    Some("Applies automatically to new zsh panes and reloads immediately on every prompt."),
+                    tokens,
+                    Switch::new("toggle-native-prompt")
+                        .checked(p.enabled)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.prompt.enabled = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child("Prompt preset"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .children(PromptPreset::ALL.iter().copied().map(|preset| {
+                                    pill_button(
+                                        SharedString::from(format!("prompt-preset-{}", preset.label())),
+                                        preset.label(),
+                                        p.preset == preset,
+                                        tokens,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.mutate_settings(|s| s.prompt.apply_preset(preset), cx);
+                                        }),
+                                    )
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child("Prompt palette"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .children(PromptColorScheme::ALL.iter().copied().map(|scheme| {
+                                    pill_button(
+                                        SharedString::from(format!("prompt-col-{}", scheme.label())),
+                                        scheme.label(),
+                                        p.colors == scheme,
+                                        tokens,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.mutate_settings(|s| s.prompt.colors = scheme, cx);
+                                        }),
+                                    )
+                                })),
+                        ),
+                )
+                .child(setting_row(
+                    "Segment fill",
+                    None,
+                    tokens,
+                    segmented_control(
+                        "prompt-fill",
+                        [
+                            ("Blocks", p.fill == PromptFill::Blocks),
+                            ("Text", p.fill == PromptFill::Text),
+                        ],
+                        |this, idx, cx| {
+                            let fill = if idx == 0 {
+                                PromptFill::Blocks
+                            } else {
+                                PromptFill::Text
+                            };
+                            this.mutate_settings(|s| s.prompt.fill = fill, cx);
+                        },
+                        tokens,
+                        cx,
+                    ),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child("Segment shape"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .children(PromptShape::ALL.iter().copied().map(|shape| {
+                                    pill_button(
+                                        SharedString::from(format!("prompt-shape-{}", shape.label())),
+                                        shape.label(),
+                                        p.shape == shape,
+                                        tokens,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.mutate_settings(|s| s.prompt.shape = shape, cx);
+                                        }),
+                                    )
+                                })),
+                        ),
+                )
+                .child(setting_row(
+                    "Frame connectors",
+                    None,
+                    tokens,
+                    segmented_control(
+                        "prompt-frame",
+                        [
+                            ("None", p.frame == PromptFrame::None),
+                            ("Rounded", p.frame == PromptFrame::Rounded),
+                            ("Square", p.frame == PromptFrame::Square),
+                        ],
+                        |this, idx, cx| {
+                            let frame = match idx {
+                                0 => PromptFrame::None,
+                                1 => PromptFrame::Rounded,
+                                _ => PromptFrame::Square,
+                            };
+                            this.mutate_settings(|s| s.prompt.frame = frame, cx);
+                        },
+                        tokens,
+                        cx,
+                    ),
+                ))
+                .child(setting_row(
+                    "Separators",
+                    None,
+                    tokens,
+                    segmented_control(
+                        "prompt-sep",
+                        [
+                            ("Space", p.separators == PromptSeparator::Space),
+                            ("Words", p.separators == PromptSeparator::Words),
+                            ("Dot", p.separators == PromptSeparator::Dot),
+                            ("Bar", p.separators == PromptSeparator::Bar),
+                        ],
+                        |this, idx, cx| {
+                            let sep = match idx {
+                                0 => PromptSeparator::Space,
+                                1 => PromptSeparator::Words,
+                                2 => PromptSeparator::Dot,
+                                _ => PromptSeparator::Bar,
+                            };
+                            this.mutate_settings(|s| s.prompt.separators = sep, cx);
+                        },
+                        tokens,
+                        cx,
+                    ),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child("Git status format"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .children(PromptGitStyle::ALL.iter().copied().map(|git_style| {
+                                    pill_button(
+                                        SharedString::from(format!("prompt-git-{}", git_style.label())),
+                                        git_style.label(),
+                                        p.git_style == git_style,
+                                        tokens,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.mutate_settings(|s| s.prompt.git_style = git_style, cx);
+                                        }),
+                                    )
+                                })),
+                        ),
+                )
+                .child(setting_row(
+                    "Directory format",
+                    None,
+                    tokens,
+                    segmented_control(
+                        "prompt-dir",
+                        [
+                            ("Full", p.directory_style == PromptDirectoryStyle::FullPath),
+                            ("Repo", p.directory_style == PromptDirectoryStyle::FromRepo),
+                            ("Last 3", p.directory_style == PromptDirectoryStyle::LastThree),
+                            ("Folder", p.directory_style == PromptDirectoryStyle::LastOnly),
+                        ],
+                        |this, idx, cx| {
+                            let ds = match idx {
+                                0 => PromptDirectoryStyle::FullPath,
+                                1 => PromptDirectoryStyle::FromRepo,
+                                2 => PromptDirectoryStyle::LastThree,
+                                _ => PromptDirectoryStyle::LastOnly,
+                            };
+                            this.mutate_settings(|s| s.prompt.directory_style = ds, cx);
+                        },
+                        tokens,
+                        cx,
+                    ),
+                ))
+                .child(setting_row(
+                    "Clock format",
+                    None,
+                    tokens,
+                    segmented_control(
+                        "prompt-clock",
+                        [
+                            ("24h", p.clock_style == PromptClockStyle::Hour24),
+                            ("24h:ss", p.clock_style == PromptClockStyle::Hour24WithSeconds),
+                            ("12h", p.clock_style == PromptClockStyle::Hour12),
+                        ],
+                        |this, idx, cx| {
+                            let cs = match idx {
+                                0 => PromptClockStyle::Hour24,
+                                1 => PromptClockStyle::Hour24WithSeconds,
+                                _ => PromptClockStyle::Hour12,
+                            };
+                            this.mutate_settings(|s| s.prompt.clock_style = cs, cx);
+                        },
+                        tokens,
+                        cx,
+                    ),
+                ))
+                .child(setting_row(
+                    "Prompt icons",
+                    Some("Show Nerd Font / OS glyphs beside segments."),
+                    tokens,
+                    Switch::new("toggle-prompt-icons")
+                        .checked(p.icons)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.prompt.icons = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Blank line before prompt",
+                    None,
+                    tokens,
+                    Switch::new("toggle-prompt-blank")
+                        .checked(p.blank_line)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.prompt.blank_line = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Custom prompt glyph",
+                    Some("Override the default prompt character (e.g. ❯, ➜, λ, $)."),
+                    tokens,
+                    div()
+                        .w(px(140.0))
+                        .child(Input::new(&c.prompt_glyph_input).small())
+                        .into_any_element(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child("Active segments (click to toggle)"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .children(PromptSegment::ALL.iter().copied().map(|seg| {
+                                    let on_right_default = matches!(
+                                        seg,
+                                        PromptSegment::ExitStatus
+                                            | PromptSegment::NodeVersion
+                                            | PromptSegment::RustVersion
+                                            | PromptSegment::PythonVenv
+                                            | PromptSegment::Context
+                                            | PromptSegment::Clock
+                                            | PromptSegment::Host
+                                            | PromptSegment::Shell
+                                    );
+                                    let active = p.left_segments.contains(&seg)
+                                        || p.right_segments.contains(&seg);
+                                    pill_button(
+                                        SharedString::from(format!("prompt-seg-{}", seg.label())),
+                                        seg.label(),
+                                        active,
+                                        tokens,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.mutate_settings(
+                                                |s| s.prompt.toggle_segment(seg, on_right_default),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        ))
+        .child(section_block(
+            "Cursor, input & links",
+            Some("Hold ⌘ over any URL or file:line path in terminal output to preview and click to open."),
             tokens,
             div()
                 .flex()
@@ -1656,6 +3838,18 @@ fn render_terminal_page(
                     ),
                 ))
                 .child(setting_row(
+                    "Cursor blink",
+                    Some("Gentle 530ms blink when focused; stays steady while typing."),
+                    tokens,
+                    Switch::new("toggle-cursor-blink")
+                        .checked(settings.cursor_blink)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.cursor_blink = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
                     "Bell behavior",
                     None,
                     tokens,
@@ -1676,6 +3870,154 @@ fn render_terminal_page(
                         tokens,
                         cx,
                     ),
+                ))
+                .child(setting_row(
+                    "Confirm multiline paste",
+                    Some("Show a quick preview bar before pasting multi-line commands into a shell."),
+                    tokens,
+                    Switch::new("toggle-confirm-paste")
+                        .checked(settings.confirm_multiline_paste)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.confirm_multiline_paste = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Copy on select",
+                    Some("Automatically copy highlighted text to the clipboard."),
+                    tokens,
+                    Switch::new("toggle-copy-on-select")
+                        .checked(settings.copy_on_select)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.copy_on_select = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Trim trailing whitespace on copy",
+                    Some("Strip trailing spaces at the end of each copied terminal line."),
+                    tokens,
+                    Switch::new("toggle-trim-copy")
+                        .checked(settings.trim_trailing_whitespace)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.trim_trailing_whitespace = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Option as Meta",
+                    Some("Send Escape prefix sequences when holding Option."),
+                    tokens,
+                    Switch::new("toggle-option-meta")
+                        .checked(settings.option_as_meta)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.option_as_meta = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Word selection boundaries",
+                    Some("Characters that stop double-click word selection."),
+                    tokens,
+                    div()
+                        .w(px(220.0))
+                        .child(Input::new(&c.semantic_chars_input).small())
+                        .into_any_element(),
+                ))
+                .into_any_element(),
+        ))
+        .child(section_block(
+            "Scrolling",
+            None,
+            tokens,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(setting_row(
+                    "Scrollbar visibility",
+                    Some("Interactive draggable overlay scrollbar along the right edge."),
+                    tokens,
+                    segmented_control(
+                        "set-scrollbar",
+                        [
+                            ("Auto", settings.scrollbar_visibility == ScrollbarVisibility::Automatic),
+                            ("Always", settings.scrollbar_visibility == ScrollbarVisibility::Always),
+                            ("Never", settings.scrollbar_visibility == ScrollbarVisibility::Never),
+                        ],
+                        |this, idx, cx| {
+                            let vis = match idx {
+                                0 => ScrollbarVisibility::Automatic,
+                                1 => ScrollbarVisibility::Always,
+                                _ => ScrollbarVisibility::Never,
+                            };
+                            this.mutate_settings(|s| s.scrollbar_visibility = vis, cx);
+                        },
+                        tokens,
+                        cx,
+                    ),
+                ))
+                .child(slider_row(
+                    "Scroll speed",
+                    format!("{}%", settings.scroll_speed_percent),
+                    &c.scroll_speed,
+                    tokens,
+                ))
+                .child(setting_row(
+                    "Scroll to bottom on input",
+                    None,
+                    tokens,
+                    Switch::new("toggle-scroll-input")
+                        .checked(settings.scroll_to_bottom_on_input)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.scroll_to_bottom_on_input = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .into_any_element(),
+        ))
+        .child(section_block(
+            "Shell & lifecycle",
+            None,
+            tokens,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(setting_row(
+                    "Default shell",
+                    Some("Leave blank to use $SHELL (e.g. /bin/zsh or /opt/homebrew/bin/fish)."),
+                    tokens,
+                    div()
+                        .w(px(220.0))
+                        .child(Input::new(&c.default_shell_input).small())
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Startup directory",
+                    Some("Default working directory for new launches (supports ~)."),
+                    tokens,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(180.0)).child(Input::new(&c.startup_dir_input).small()))
+                        .child(
+                            Button::new("term-browse-startup-dir")
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::FolderOpen)
+                                .label("Browse…")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.prompt_browse_startup_directory(window, cx);
+                                })),
+                        )
+                        .into_any_element(),
                 ))
                 .child(setting_row(
                     "When shell exits",
@@ -1701,38 +4043,14 @@ fn render_terminal_page(
                     ),
                 ))
                 .child(setting_row(
-                    "Copy on select",
-                    Some("Automatically copy highlighted text to the clipboard."),
+                    "Confirm before closing active pane",
+                    Some("Require a second ⌘W press within 3 seconds when a pane has active input."),
                     tokens,
-                    Switch::new("toggle-copy-on-select")
-                        .checked(settings.copy_on_select)
+                    Switch::new("toggle-confirm-close")
+                        .checked(settings.confirm_close_running)
                         .on_change(cx.listener(|this, checked: &bool, _, cx| {
                             let v = *checked;
-                            this.mutate_settings(|s| s.copy_on_select = v, cx);
-                        }))
-                        .into_any_element(),
-                ))
-                .child(setting_row(
-                    "Option as Meta",
-                    Some("Send Escape prefix sequences when holding Option."),
-                    tokens,
-                    Switch::new("toggle-option-meta")
-                        .checked(settings.option_as_meta)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            let v = *checked;
-                            this.mutate_settings(|s| s.option_as_meta = v, cx);
-                        }))
-                        .into_any_element(),
-                ))
-                .child(setting_row(
-                    "Scroll to bottom on input",
-                    None,
-                    tokens,
-                    Switch::new("toggle-scroll-input")
-                        .checked(settings.scroll_to_bottom_on_input)
-                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                            let v = *checked;
-                            this.mutate_settings(|s| s.scroll_to_bottom_on_input = v, cx);
+                            this.mutate_settings(|s| s.confirm_close_running = v, cx);
                         }))
                         .into_any_element(),
                 ))
@@ -1754,7 +4072,7 @@ fn render_files_page(
         .flex_col()
         .gap(px(24.0))
         .child(section_block(
-            "Explorer & viewer",
+            "File Explorer",
             Some("Toggle the Files side panel in any layout with ⌃⌘E."),
             tokens,
             div()
@@ -1775,8 +4093,31 @@ fn render_files_page(
                         .into_any_element(),
                 ))
                 .child(setting_row(
+                    "Auto-hide Files on open",
+                    Some("Collapse the file tree automatically after opening a file into a pane."),
+                    tokens,
+                    Switch::new("toggle-autohide-files")
+                        .checked(settings.files_auto_hide_on_open)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.files_auto_hide_on_open = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .into_any_element(),
+        ))
+        .child(section_block(
+            "Code Editor",
+            Some("Preferences for editable source panes opened from Files or ⌘-clicked paths."),
+            tokens,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(render_editor_keymap_selector("files-editor-km", settings, tokens, cx))
+                .child(setting_row(
                     "Line numbers",
-                    Some("Display line gutters inside the file viewer sheet."),
+                    Some("Display line gutters inside the code editor."),
                     tokens,
                     Switch::new("toggle-line-nums")
                         .checked(settings.viewer_line_numbers)
@@ -1787,50 +4128,884 @@ fn render_files_page(
                         .into_any_element(),
                 ))
                 .child(slider_row(
-                    "Viewer font size",
+                    "Editor font size",
                     format!("{:.1} px", settings.viewer_font_size),
                     &c.viewer_font_size,
                     tokens,
+                ))
+                .child(setting_row(
+                    "Tab size",
+                    None,
+                    tokens,
+                    segmented_control(
+                        "set-tab-size",
+                        [
+                            ("2", settings.editor_tab_size == 2),
+                            ("4", settings.editor_tab_size == 4),
+                            ("8", settings.editor_tab_size == 8),
+                        ],
+                        |this, idx, cx| {
+                            let sz = match idx {
+                                0 => 2,
+                                1 => 4,
+                                _ => 8,
+                            };
+                            this.mutate_settings(|s| s.editor_tab_size = sz, cx);
+                        },
+                        tokens,
+                        cx,
+                    ),
+                ))
+                .child(setting_row(
+                    "Insert spaces",
+                    Some("Use spaces instead of tab characters when indenting."),
+                    tokens,
+                    Switch::new("toggle-insert-spaces")
+                        .checked(settings.editor_insert_spaces)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.editor_insert_spaces = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Word wrap",
+                    Some("Soft-wrap long lines inside new code editor panes."),
+                    tokens,
+                    Switch::new("toggle-word-wrap")
+                        .checked(settings.editor_word_wrap)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.editor_word_wrap = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Trim trailing whitespace on save",
+                    Some("Remove trailing spaces from every line when saving with ⌘S."),
+                    tokens,
+                    Switch::new("toggle-editor-trim")
+                        .checked(settings.editor_trim_trailing_whitespace)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.editor_trim_trailing_whitespace = v, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Insert final newline on save",
+                    Some("Ensure saved files end with a trailing newline character."),
+                    tokens,
+                    Switch::new("toggle-editor-eof")
+                        .checked(settings.editor_insert_final_newline)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.editor_insert_final_newline = v, cx);
+                        }))
+                        .into_any_element(),
                 ))
                 .into_any_element(),
         ))
         .into_any_element()
 }
 
-fn render_keyboard_page(tokens: &crate::theme::ThemeTokens) -> AnyElement {
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .children(KEYBINDING_DOCS.iter().enumerate().map(|(i, doc)| {
+fn render_notifications_page(
+    shell: &ShellView,
+    settings: &AppSettings,
+    tokens: &crate::theme::ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let ncfg = &settings.notifications;
+    let kt = cx.theme().clone();
+    let active_bg = tokens.active_bg;
+    let hover_bg = tokens.hover_bg;
+    let accent = tokens.accent;
+    let home = dirs::home_dir();
+    let shorten_path = |p: &std::path::Path| -> String {
+        if let Some(h) = &home
+            && let Ok(rel) = p.strip_prefix(h)
+        {
+            return format!("~/{}", rel.display());
+        }
+        p.display().to_string()
+    };
+
+    let cli_example = format!(
+        "{} notify --agent custom --kind needs-input --title \"Agent ready\" --body \"Waiting for review\"",
+        resolve_notify_binary_path().display()
+    );
+    let cli_for_copy = cli_example.clone();
+    let current_sound = ncfg.sound.clone();
+    let preview_sound = current_sound.clone();
+
+    let hook_rows: Vec<AnyElement> = shell
+        .agent_hook_statuses
+        .iter()
+        .map(|status| {
+            let kind = status.kind;
+            let installed = status.installed;
+            let detected = status.detected;
+            let cfg_path = shorten_path(&status.config_path);
+            let (badge_lbl, badge_color) = if installed {
+                ("Connected", kt.success)
+            } else if detected {
+                ("Detected", tokens.accent)
+            } else {
+                ("Not detected", tokens.text_faint)
+            };
+
             div()
+                .id(SharedString::from(format!("hook-row-{}", kind.name())))
                 .w_full()
-                .h(px(36.0))
-                .when(i > 0, |d| d.border_t_1().border_color(tokens.border_subtle))
+                .py(px(9.0))
+                .border_t_1()
+                .border_color(tokens.border_subtle)
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .items_center()
-                        .gap(px(10.0))
+                        .flex_col()
+                        .gap(px(2.0))
                         .child(
                             div()
-                                .text_size(px(12.5))
-                                .text_color(tokens.text)
-                                .child(doc.label),
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.text)
+                                        .child(kind.name()),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .h(px(18.0))
+                                        .rounded_full()
+                                        .bg(badge_color.opacity(0.14))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(badge_color)
+                                        .child(badge_lbl),
+                                ),
                         )
                         .child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(tokens.text_faint)
-                                .child(doc.group),
+                                .text_color(tokens.text_muted)
+                                .truncate()
+                                .child(format!("{} · {}", kind.events_summary(), cfg_path)),
                         ),
                 )
-                .child(Kbd::label(doc.shortcut))
-        }))
+                .child(
+                    if installed {
+                        Button::new(SharedString::from(format!("hook-btn-{}", kind.name())))
+                            .ghost()
+                            .xsmall()
+                            .label("Disconnect")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_agent_hook(kind, cx);
+                            }))
+                    } else if detected {
+                        Button::new(SharedString::from(format!("hook-btn-{}", kind.name())))
+                            .primary()
+                            .xsmall()
+                            .icon(IconName::Plug)
+                            .label("Connect")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_agent_hook(kind, cx);
+                            }))
+                    } else {
+                        Button::new(SharedString::from(format!("hook-btn-{}", kind.name())))
+                            .outline()
+                            .xsmall()
+                            .label("Install hook")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_agent_hook(kind, cx);
+                            }))
+                    }
+                    .into_any_element(),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(22.0))
+        .child(section_block(
+            "Agent notification hooks",
+            Some(
+                "Receive structured alerts when coding agents need permission, ask a question, finish a turn, or hit an error.",
+            ),
+            tokens,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                // Always-on built-in terminal OSC/BEL protocol row
+                .child(
+                    div()
+                        .w_full()
+                        .pb(px(9.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(tokens.text)
+                                                .child("Built-in Terminal Protocols"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .h(px(18.0))
+                                                .rounded_full()
+                                                .bg(kt.success.opacity(0.14))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(kt.success)
+                                                .child("Always active"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(tokens.text_muted)
+                                        .child(
+                                            "OSC 9, OSC 777, Kitty OSC 99, OSC 9;4 progress, and BEL · works out of the box for OMP, Pi, OpenCode, Claude, Codex, and Gemini.",
+                                        ),
+                                ),
+                        )
+                        .child(
+                            Button::new("notif-send-test-btn")
+                                .outline()
+                                .xsmall()
+                                .icon(IconName::BellRing)
+                                .label("Send test")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_test_agent_notification(window, cx);
+                                })),
+                        ),
+                )
+                .children(hook_rows)
+                // Custom script / CLI bridge snippet
+                .child(
+                    div()
+                        .mt(px(8.0))
+                        .pt(px(10.0))
+                        .border_t_1()
+                        .border_color(tokens.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.text_muted)
+                                        .child("Custom agent or script CLI bridge"),
+                                )
+                                .child(
+                                    Button::new("notif-copy-cli-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Copy)
+                                        .label("Copy command")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(
+                                                gpui_kit::ClipboardItem::new_string(
+                                                    cli_for_copy.clone(),
+                                                ),
+                                            );
+                                            this.show_toast("Copied notify CLI command".into(), cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .p(px(9.0))
+                                .rounded(px(7.0))
+                                .bg(tokens.hover_bg.opacity(0.65))
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.5))
+                                .text_color(tokens.text_muted)
+                                .child(cli_example),
+                        ),
+                )
+                .into_any_element(),
+        ))
+        .child(section_block(
+            "Delivery & sounds",
+            Some("Control floating in-app cards, native macOS notifications, and audio cues."),
+            tokens,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(setting_row(
+                    "Enable agent notifications",
+                    Some("Receive alerts from hooks, OSC sequences, and background panes."),
+                    tokens,
+                    Switch::new("sw-notif-enabled")
+                        .checked(ncfg.enabled)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let val = *checked;
+                            this.mutate_settings(|s| s.notifications.enabled = val, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Do Not Disturb",
+                    Some("Silence sounds, toasts, and macOS banners while keeping unread counts."),
+                    tokens,
+                    Switch::new("sw-notif-dnd")
+                        .checked(ncfg.do_not_disturb)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let val = *checked;
+                            this.mutate_settings(|s| s.notifications.do_not_disturb = val, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Floating in-app toasts",
+                    Some("Show clickable glass alert cards in the top-right corner."),
+                    tokens,
+                    Switch::new("sw-notif-toasts")
+                        .checked(ncfg.in_app_toasts)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let val = *checked;
+                            this.mutate_settings(|s| s.notifications.in_app_toasts = val, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Keep \"Needs input\" toasts pinned",
+                    Some("Hold permission and question alerts until you click or dismiss them."),
+                    tokens,
+                    Switch::new("sw-notif-sticky")
+                        .checked(ncfg.sticky_needs_input)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let val = *checked;
+                            this.mutate_settings(|s| s.notifications.sticky_needs_input = val, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Native macOS desktop banners",
+                    Some("Deliver to macOS Notification Center when TermEmu is in the background."),
+                    tokens,
+                    Switch::new("sw-notif-os")
+                        .checked(ncfg.desktop_notifications)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let val = *checked;
+                            this.mutate_settings(|s| s.notifications.desktop_notifications = val, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Show macOS banners even when focused",
+                    Some("Also mirror alerts to macOS Notification Center while using TermEmu."),
+                    tokens,
+                    Switch::new("sw-notif-os-focused")
+                        .checked(ncfg.desktop_when_focused)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let val = *checked;
+                            this.mutate_settings(|s| s.notifications.desktop_when_focused = val, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Suppress alerts for the active pane",
+                    Some("Skip toasts and sounds when you are already viewing that focused pane."),
+                    tokens,
+                    Switch::new("sw-notif-suppress")
+                        .checked(ncfg.suppress_focused_pane)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let val = *checked;
+                            this.mutate_settings(|s| s.notifications.suppress_focused_pane = val, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Promote terminal bell (BEL) to alert",
+                    Some("Turn BEL signals from background or agent panes into clickable alerts."),
+                    tokens,
+                    Switch::new("sw-notif-bell")
+                        .checked(ncfg.promote_agent_bell)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let val = *checked;
+                            this.mutate_settings(|s| s.notifications.promote_agent_bell = val, cx);
+                        }))
+                        .into_any_element(),
+                ))
+                .child(setting_row(
+                    "Notify when background pane exits",
+                    Some("Alert when a process in an unfocused tab or split finishes or fails."),
+                    tokens,
+                    Switch::new("sw-notif-exit")
+                        .checked(ncfg.notify_on_background_exit)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let val = *checked;
+                            this.mutate_settings(
+                                |s| s.notifications.notify_on_background_exit = val,
+                                cx,
+                            );
+                        }))
+                        .into_any_element(),
+                ))
+                // Sound picker row
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(8.0))
+                        .border_t_1()
+                        .border_color(tokens.border_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.5))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(tokens.text)
+                                                .child("Alert sound"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(tokens.text_muted)
+                                                .child("Native macOS system chime played for incoming alerts."),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("notif-sound-preview")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Play)
+                                        .label("Preview")
+                                        .disabled(preview_sound.eq_ignore_ascii_case("off"))
+                                        .on_click(move |_, _, _| {
+                                            play_notification_sound(&preview_sound);
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .children(NOTIFICATION_SOUNDS.iter().map(|&snd| {
+                                    let selected = current_sound.eq_ignore_ascii_case(snd);
+                                    div()
+                                        .id(SharedString::from(format!("notif-snd-{snd}")))
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.5))
+                                        .when(selected, |d| {
+                                            d.bg(active_bg)
+                                                .border_1()
+                                                .border_color(accent.opacity(0.55))
+                                        })
+                                        .when(!selected, |d| {
+                                            d.border_1()
+                                                .border_color(tokens.border_subtle)
+                                                .hover(move |s| s.bg(hover_bg))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .font_weight(if selected {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if selected {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_muted
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.mutate_settings(
+                                                |s| s.notifications.sound = snd.to_string(),
+                                                cx,
+                                            );
+                                            play_notification_sound(snd);
+                                        }))
+                                        .child(snd)
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        ))
+        .into_any_element()
+}
+
+fn render_keyboard_page(
+    shell: &ShellView,
+    settings: &AppSettings,
+    tokens: &crate::theme::ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let kt = cx.theme().clone();
+    let query = shell.shortcut_search_query.trim().to_lowercase();
+    let recording_id = shell.recording_shortcut_id;
+    let overrides = &settings.keybinding_overrides;
+
+    // Detect duplicate bindings within the same key context.
+    let mut binding_counts: HashMap<(Option<&'static str>, String), usize> = HashMap::new();
+    for def in SHORTCUT_DEFS {
+        let eff = effective_binding(def, overrides).trim().to_ascii_lowercase();
+        if !eff.is_empty() {
+            *binding_counts.entry((def.context, eff)).or_insert(0) += 1;
+        }
+    }
+
+    let hover_bg = tokens.hover_bg;
+    let accent = tokens.accent;
+
+    let mut group_order: Vec<&'static str> = Vec::new();
+    let mut grouped: HashMap<&'static str, Vec<&'static crate::actions::ShortcutDef>> =
+        HashMap::new();
+    for def in SHORTCUT_DEFS {
+        let eff = effective_binding(def, overrides);
+        let disp = format_keystroke_display(eff).to_lowercase();
+        let matches = query.is_empty()
+            || def.label.to_lowercase().contains(&query)
+            || def.group.to_lowercase().contains(&query)
+            || eff.to_lowercase().contains(&query)
+            || disp.contains(&query);
+        if !matches {
+            continue;
+        }
+        if !grouped.contains_key(def.group) {
+            group_order.push(def.group);
+        }
+        grouped.entry(def.group).or_default().push(def);
+    }
+
+    let group_cards: Vec<AnyElement> = group_order
+        .into_iter()
+        .filter_map(|group_name| {
+            let defs = grouped.remove(group_name)?;
+            let rows: Vec<AnyElement> = defs
+                .into_iter()
+                .enumerate()
+                .map(|(i, def)| {
+                    let eff = effective_binding(def, overrides);
+                    let is_recording = recording_id == Some(def.id);
+                    let is_modified = overrides.contains_key(def.id);
+                    let is_unbound = eff.trim().is_empty();
+                    let is_conflict = !is_unbound
+                        && binding_counts
+                            .get(&(def.context, eff.trim().to_ascii_lowercase()))
+                            .copied()
+                            .unwrap_or(0)
+                            > 1;
+                    let display = format_keystroke_display(eff);
+                    let def_id = def.id;
+
+                    div()
+                        .id(SharedString::from(format!("kb-row-{}", def.id)))
+                        .w_full()
+                        .min_h(px(38.0))
+                        .py(px(5.0))
+                        .when(i > 0, |d| d.border_t_1().border_color(tokens.border_subtle))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(tokens.text)
+                                        .truncate()
+                                        .child(def.label),
+                                )
+                                .when(is_modified, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(5.5))
+                                            .h(px(16.0))
+                                            .rounded_full()
+                                            .bg(accent.opacity(0.16))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(accent)
+                                            .child("Edited"),
+                                    )
+                                })
+                                .when(is_conflict, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(5.5))
+                                            .h(px(16.0))
+                                            .rounded_full()
+                                            .bg(kt.warning.opacity(0.18))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(kt.warning)
+                                            .child("Conflict"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("kb-bind-{}", def.id)))
+                                        .h(px(26.0))
+                                        .min_w(px(70.0))
+                                        .px(px(9.0))
+                                        .rounded(px(6.5))
+                                        .border_1()
+                                        .border_color(if is_recording {
+                                            accent
+                                        } else if is_conflict {
+                                            kt.warning.opacity(0.75)
+                                        } else {
+                                            tokens.border_strong
+                                        })
+                                        .bg(if is_recording {
+                                            accent.opacity(0.18)
+                                        } else {
+                                            tokens.pane_bg.opacity(0.65)
+                                        })
+                                        .when(!is_recording, |d| d.hover(move |s| s.bg(hover_bg)))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .font_family(tokens.ui_sans.clone())
+                                        .text_size(px(11.5))
+                                        .line_height(px(14.0))
+                                        .font_weight(if is_recording {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if is_recording {
+                                            accent
+                                        } else if is_unbound {
+                                            tokens.text_faint
+                                        } else {
+                                            tokens.text
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.start_recording_shortcut(def_id, window, cx);
+                                        }))
+                                        .child(if is_recording {
+                                            "Press keys…".to_string()
+                                        } else {
+                                            display
+                                        }),
+                                )
+                                .when(is_modified, |d| {
+                                    d.child(
+                                        Button::new(SharedString::from(format!(
+                                            "kb-reset-{}",
+                                            def.id
+                                        )))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::RotateCcw)
+                                        .tooltip("Reset to default shortcut")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.reset_shortcut_override(def_id, cx);
+                                        })),
+                                    )
+                                }),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            Some(section_block(
+                group_name,
+                None,
+                tokens,
+                div().w_full().flex().flex_col().children(rows).into_any_element(),
+            ))
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(18.0))
+        .child(section_block(
+            "Code Editor Keybindings",
+            Some("Switch the built-in code editor between Direct Edit, Vim, Emacs, Helix, and Nano bindings live."),
+            tokens,
+            render_editor_keymap_selector("kb-editor-km", settings, tokens, cx),
+        ))
+        .child(
+            div()
+                .w_full()
+                .p(px(12.0))
+                .rounded(px(11.0))
+                .bg(tokens.hover_bg.opacity(0.24))
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div().flex_1().child(
+                                Input::new(&shell.settings_controls.shortcut_search_input)
+                                    .small()
+                                    .cleanable(true)
+                                    .prefix(
+                                        Icon::new(IconName::Search)
+                                            .size(px(12.5))
+                                            .text_color(tokens.text_faint),
+                                    ),
+                            ),
+                        )
+                        .when(!overrides.is_empty(), |d| {
+                            d.child(
+                                Button::new("kb-reset-all")
+                                    .outline()
+                                    .xsmall()
+                                    .icon(IconName::RotateCcw)
+                                    .label("Reset all")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reset_all_shortcuts(cx);
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if recording_id.is_some() {
+                            accent
+                        } else {
+                            tokens.text_muted
+                        })
+                        .child(if recording_id.is_some() {
+                            "Listening — press your new key combination now (Esc cancels · Backspace unbinds)."
+                        } else {
+                            "Click any keycap to record a custom shortcut. Changes apply live immediately and sync to ⌘K."
+                        }),
+                ),
+        )
+        .children(group_cards)
+        .into_any_element()
+}
+
+fn render_editor_keymap_selector(
+    id_prefix: &'static str,
+    settings: &AppSettings,
+    tokens: &crate::theme::ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let active = settings.editor_keymap;
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.0))
+                .children(EditorKeymap::ALL.iter().copied().map(|km| {
+                    let selected = active == km;
+                    pill_button(
+                        SharedString::from(format!("{id_prefix}-{}", km.short_label())),
+                        km.label(),
+                        selected,
+                        tokens,
+                        cx.listener(move |this, _, _, cx| {
+                            this.mutate_settings(|s| s.editor_keymap = km, cx);
+                            this.show_toast(format!("Editor bindings: {}", km.label()), cx);
+                        }),
+                    )
+                })),
+        )
+        .child(
+            div()
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .bg(tokens.hover_bg.opacity(0.32))
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .font_family(tokens.ui_mono.clone())
+                .text_size(px(10.5))
+                .text_color(tokens.text_muted)
+                .child(active.description()),
+        )
         .into_any_element()
 }
 
@@ -1916,11 +5091,128 @@ fn render_sessions_page(
             .into_any_element(),
     };
 
+    let home_dir = dirs::home_dir();
+    let short_dir = |p: &std::path::Path| -> String {
+        if let Some(h) = &home_dir
+            && let Ok(rel) = p.strip_prefix(h)
+        {
+            let s = rel.display().to_string();
+            return if s.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{s}")
+            };
+        }
+        p.display().to_string()
+    };
+
+    let workspace_rows: Vec<AnyElement> = shell
+        .workspace
+        .tabs
+        .iter()
+        .enumerate()
+        .map(|(i, tab)| {
+            let tid = tab.id;
+            let is_active = tid == shell.workspace.active_tab_id;
+            let cwd_label = short_dir(&tab.focused_cwd());
+            let group_label = tab.group.clone();
+            div()
+                .id(SharedString::from(format!("sess-tab-row-{}", tid.0)))
+                .w_full()
+                .py(px(8.0))
+                .when(i > 0, |d| d.border_t_1().border_color(tokens.border_subtle))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.text)
+                                        .truncate()
+                                        .child(tab.display_title()),
+                                )
+                                .when_some(group_label, |d, g| {
+                                    d.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .h(px(17.0))
+                                            .rounded_full()
+                                            .bg(tokens.accent.opacity(0.15))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(tokens.accent)
+                                            .child(g),
+                                    )
+                                })
+                                .when(is_active, |d| {
+                                    d.child(
+                                        div()
+                                            .px(px(5.5))
+                                            .h(px(16.0))
+                                            .rounded_full()
+                                            .bg(tokens.hover_bg)
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(9.5))
+                                            .text_color(tokens.text_faint)
+                                            .child("Active"),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(11.0))
+                                .text_color(tokens.text_muted)
+                                .truncate()
+                                .child(cwd_label),
+                        ),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("sess-mv-{}", tid.0)))
+                        .outline()
+                        .xsmall()
+                        .icon(IconName::FolderOpen)
+                        .label("Move folder…")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.prompt_change_tab_folder(tid, window, cx);
+                        })),
+                )
+                .into_any_element()
+        })
+        .collect();
+
     div()
         .w_full()
         .flex()
         .flex_col()
         .gap(px(24.0))
+        .child(section_block(
+            "Workspaces & base folders",
+            Some("Move any tab or workspace to a different base folder, or organize tabs into Rail groups."),
+            tokens,
+            div()
+                .flex()
+                .flex_col()
+                .children(workspace_rows)
+                .into_any_element(),
+        ))
         .child(section_block(
             "Updates",
             Some("Automatically check and install releases from justinhandsman/term-emu (SHA-256 verified)."),
@@ -1998,8 +5290,33 @@ fn render_sessions_page(
                 .into_any_element(),
         ))
         .child(section_block(
+            "Session restore",
+            Some("Automatically save open tabs, split panes, directories, custom titles, and color tags."),
+            tokens,
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(setting_row(
+                    "Restore previous workspace on launch",
+                    Some("Reopen your last tabs and split layout automatically when TermEmu starts."),
+                    tokens,
+                    Switch::new("sw-restore-session")
+                        .checked(settings.restore_session_on_launch)
+                        .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                            let val = *checked;
+                            this.mutate_settings(|s| s.restore_session_on_launch = val, cx);
+                            if val {
+                                this.schedule_session_save(cx);
+                            }
+                        }))
+                        .into_any_element(),
+                ))
+                .into_any_element(),
+        ))
+        .child(section_block(
             "Configuration",
-            Some("All layout, theme, and terminal preferences persist automatically."),
+            Some("All layout, theme, shortcut, and terminal preferences persist automatically."),
             tokens,
             div()
                 .flex()
@@ -2057,21 +5374,28 @@ fn render_search_results_page(
 ) -> AnyElement {
     let mut hits: Vec<(&'static str, &'static str, SettingsCategory)> = Vec::new();
     let entries: &[(&'static str, &'static str, SettingsCategory)] = &[
-        ("Workspace layout (Rail, Float, Studio, Dock)", "Appearance", SettingsCategory::Appearance),
+        ("Workspace layout (Rail, Float, Studio, Dock, Zen, Deck, Focus, Edge)", "Appearance", SettingsCategory::Appearance),
         ("Window material (Glass, Clear, Solid)", "Appearance", SettingsCategory::Appearance),
-        ("Design schemas & presets", "Appearance", SettingsCategory::Appearance),
-        ("Color schemes (26 palettes)", "Appearance", SettingsCategory::Appearance),
-        ("Window & pane opacity", "Appearance", SettingsCategory::Appearance),
-        ("Rounded panes / seamless hairline", "Appearance", SettingsCategory::Appearance),
-        ("Corner radius & padding", "Appearance", SettingsCategory::Appearance),
+        ("Design presets (visual workspace previews)", "Appearance", SettingsCategory::Appearance),
+        ("Color schemes & accent override (26 palettes)", "Appearance", SettingsCategory::Appearance),
+        ("Window, pane opacity & chrome contrast", "Appearance", SettingsCategory::Appearance),
+        ("Rounded panes, corner radius, horizontal/vertical padding & pane gap", "Appearance", SettingsCategory::Appearance),
         ("Color adjustments (Brightness, Contrast, Gamma, Saturation, Vibrance, Warmth)", "Appearance", SettingsCategory::Appearance),
         ("Reduce motion", "Appearance", SettingsCategory::Appearance),
-        ("Font size & line height", "Terminal", SettingsCategory::Terminal),
-        ("Cursor shape & bell behavior", "Terminal", SettingsCategory::Terminal),
-        ("Copy on select & Option as Meta", "Terminal", SettingsCategory::Terminal),
-        ("Show hidden files & line numbers", "Files & viewer", SettingsCategory::FilesAndViewer),
-        ("Viewer font size", "Files & viewer", SettingsCategory::FilesAndViewer),
-        ("Keyboard shortcuts", "Keyboard", SettingsCategory::Keyboard),
+        ("Font family picker, font size & line height", "Terminal", SettingsCategory::Terminal),
+        ("Native Prompt Studio (14 zsh presets, colors, shapes, segments)", "Terminal", SettingsCategory::Terminal),
+        ("Cursor shape, cursor blink & bell behavior", "Terminal", SettingsCategory::Terminal),
+        ("Multiline paste guard, copy on select, trim whitespace & word boundaries", "Terminal", SettingsCategory::Terminal),
+        ("Scrollbar visibility & scroll speed multiplier", "Terminal", SettingsCategory::Terminal),
+        ("Default shell, startup directory & confirm close running pane", "Terminal", SettingsCategory::Terminal),
+        ("Show hidden files & auto-hide Files sidebar on open", "Files & viewer", SettingsCategory::FilesAndViewer),
+        ("Code editor line numbers, font size, tab size, spaces, word wrap & save options", "Files & viewer", SettingsCategory::FilesAndViewer),
+        ("Agent notification hooks (Antigravity, Claude, Codex, Gemini)", "Notifications", SettingsCategory::Notifications),
+        ("Floating notification toasts & sticky input alerts", "Notifications", SettingsCategory::Notifications),
+        ("macOS desktop banners & notification sounds", "Notifications", SettingsCategory::Notifications),
+        ("Do Not Disturb & agent BEL promotion", "Notifications", SettingsCategory::Notifications),
+        ("Custom editable keyboard shortcuts & conflict detection", "Keyboard", SettingsCategory::Keyboard),
+        ("Restore previous tabs & splits on launch", "Sessions", SettingsCategory::Sessions),
         ("settings.json configuration path", "Sessions", SettingsCategory::Sessions),
         ("Check for updates (GitHub Releases)", "Sessions", SettingsCategory::Sessions),
     ];
@@ -2132,12 +5456,7 @@ fn render_search_results_page(
                             .items_center()
                             .justify_between()
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.settings_category = cat;
-                                this.settings_search_query.clear();
-                                this.settings_controls.search_input.update(cx, |inp, cx| {
-                                    inp.set_value("", window, cx);
-                                });
-                                cx.notify();
+                                this.select_settings_category(cat, window, cx);
                             }))
                             .child(div().text_size(px(12.5)).text_color(tokens.text).child(label))
                             .child(
@@ -2150,17 +5469,30 @@ fn render_search_results_page(
             )
         })
         .when(!theme_hits.is_empty(), |el| {
+            let hit_rows: Vec<AnyElement> = theme_hits
+                .chunks(2)
+                .map(|pair| {
+                    div()
+                        .w_full()
+                        .flex()
+                        .gap(px(10.0))
+                        .children(pair.iter().map(|p| {
+                            render_theme_swatch_card(p, settings.theme_id == p.id, tokens, cx)
+                        }))
+                        .when(pair.len() == 1, |d| d.child(div().flex_1().min_w_0()))
+                        .into_any_element()
+                })
+                .collect();
             el.child(section_block(
                 "Matching color schemes",
                 None,
                 tokens,
                 div()
+                    .w_full()
                     .flex()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .children(theme_hits.into_iter().map(|p| {
-                        render_theme_swatch_card(p, settings.theme_id == p.id, tokens, cx)
-                    }))
+                    .flex_col()
+                    .gap(px(10.0))
+                    .children(hit_rows)
                     .into_any_element(),
             ))
         })

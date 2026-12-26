@@ -1,10 +1,71 @@
 use crate::split_tree::{
     Direction, PaneDropZone, PaneId, Rect, RemoveResult, SplitAxis, SplitId, SplitNode,
 };
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceGitContext {
+    pub repo_root: PathBuf,
+    pub worktree_path: Option<PathBuf>,
+    pub branch: Option<String>,
+}
+
+/// Inspects `dir` and its ancestors for a `.git` directory or worktree pointer,
+/// extracting repo root and current branch without spawning subprocesses.
+pub fn detect_git_context(dir: &Path) -> Option<SpaceGitContext> {
+    let mut current = if dir.is_file() {
+        dir.parent()?.to_path_buf()
+    } else {
+        dir.to_path_buf()
+    };
+
+    loop {
+        let dot_git = current.join(".git");
+        if dot_git.is_dir() {
+            let branch = read_git_head_branch(&dot_git.join("HEAD"));
+            return Some(SpaceGitContext {
+                repo_root: current,
+                worktree_path: None,
+                branch,
+            });
+        } else if dot_git.is_file()
+            && let Ok(contents) = fs::read_to_string(&dot_git)
+            && let Some(raw_path) = contents.trim().strip_prefix("gitdir:")
+        {
+            let p = PathBuf::from(raw_path.trim());
+            let gitdir = if p.is_absolute() { p } else { current.join(p) };
+            let branch = read_git_head_branch(&gitdir.join("HEAD"));
+            return Some(SpaceGitContext {
+                repo_root: current.clone(),
+                worktree_path: Some(current),
+                branch,
+            });
+        }
+
+        if !current.pop() {
+            return None;
+        }
+    }
+}
+
+fn read_git_head_branch(head_path: &Path) -> Option<String> {
+    let content = fs::read_to_string(head_path).ok()?;
+    let trimmed = content.trim();
+    if let Some(rest) = trimmed.strip_prefix("ref: refs/heads/") {
+        Some(rest.to_string())
+    } else if let Some(rest) = trimmed.strip_prefix("ref: ") {
+        Some(rest.rsplit('/').next().unwrap_or(rest).to_string())
+    } else if trimmed.len() >= 7 {
+        Some(trimmed[..7].to_string())
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -27,6 +88,11 @@ pub enum PaneKind {
     #[default]
     Terminal,
     FilePreview { path: PathBuf },
+    Settings,
+    Agent {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,12 +106,25 @@ pub struct PaneInfo {
 
 impl PaneInfo {
     pub fn display_name(&self) -> String {
-        if let PaneKind::FilePreview { path } = &self.kind {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|s| !s.is_empty())
-            {
-                return name.to_string();
+        match &self.kind {
+            PaneKind::Settings => return "Settings".to_string(),
+            PaneKind::Agent { .. } => {
+                if let Some(t) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    return t.to_string();
+                }
+                return "OMP Agent".to_string();
             }
-            return path.display().to_string();
+            PaneKind::FilePreview { path } => {
+                if let Some(name) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    return name.to_string();
+                }
+                return path.display().to_string();
+            }
+            PaneKind::Terminal => {}
         }
         if let Some(t) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             return t.to_string();
@@ -66,6 +145,12 @@ pub struct TerminalTab {
     pub focused_pane: PaneId,
     pub maximized_pane: Option<PaneId>,
     pub panes: HashMap<PaneId, PaneInfo>,
+    #[serde(default)]
+    pub custom_title: Option<String>,
+    #[serde(default)]
+    pub color_tag: Option<u8>,
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 impl TerminalTab {
@@ -87,6 +172,9 @@ impl TerminalTab {
             focused_pane: pane_id,
             maximized_pane: None,
             panes,
+            custom_title: None,
+            color_tag: None,
+            group: None,
         }
     }
 
@@ -98,6 +186,14 @@ impl TerminalTab {
     }
 
     pub fn display_title(&self) -> String {
+        if let Some(custom) = self
+            .custom_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return custom.to_string();
+        }
         self.panes
             .get(&self.focused_pane)
             .map(PaneInfo::display_name)
@@ -317,6 +413,200 @@ impl WorkspaceState {
         Some((old_id, new_id))
     }
 
+    /// Returns `(tab_id, pane_id)` of any open `PaneKind::Settings` pane across tabs.
+    pub fn find_settings_pane(&self) -> Option<(TabId, PaneId)> {
+        if let Some(tab) = self.active_tab()
+            && let Some((&pid, _)) = tab
+                .panes
+                .iter()
+                .find(|(_, info)| matches!(info.kind, PaneKind::Settings))
+        {
+            return Some((tab.id, pid));
+        }
+        for tab in &self.tabs {
+            if let Some((&pid, _)) = tab
+                .panes
+                .iter()
+                .find(|(_, info)| matches!(info.kind, PaneKind::Settings))
+            {
+                return Some((tab.id, pid));
+            }
+        }
+        None
+    }
+
+    /// Opens Settings as a split pane beside the focused pane (or focuses any existing
+    /// Settings pane without duplicating it). Returns `(pane_id, created_new)`.
+    pub fn open_settings_pane(&mut self, axis: SplitAxis) -> Option<(PaneId, bool)> {
+        if let Some((tab_id, existing_id)) = self.find_settings_pane() {
+            self.select_tab(tab_id);
+            if let Some(tab) = self.active_tab_mut() {
+                tab.focused_pane = existing_id;
+                if tab.maximized_pane.is_some_and(|m| m != existing_id) {
+                    tab.maximized_pane = None;
+                }
+            }
+            return Some((existing_id, false));
+        }
+        let tab = self.active_tab_mut()?;
+        let cwd = tab.focused_cwd();
+        let new_pane = PaneId::new();
+        if tab.root.split_pane(tab.focused_pane, axis, new_pane) {
+            tab.panes.insert(
+                new_pane,
+                PaneInfo {
+                    id: new_pane,
+                    cwd,
+                    title: Some("Settings".to_string()),
+                    kind: PaneKind::Settings,
+                },
+            );
+            // Give Settings a comfortable 62% width on horizontal splits beside a terminal.
+            if axis == SplitAxis::Horizontal
+                && let SplitNode::Split { id, .. } = &tab.root
+            {
+                let root_split_id = *id;
+                tab.root.set_ratio(root_split_id, 0.38);
+            }
+            tab.focused_pane = new_pane;
+            tab.maximized_pane = None;
+            Some((new_pane, true))
+        } else {
+            None
+        }
+    }
+
+    /// Replaces the active tab's sole Terminal pane in-place with a Settings pane so
+    /// opening Settings from an empty terminal opens full-pane cleanly.
+    pub fn replace_single_pane_with_settings(&mut self) -> Option<(PaneId, PaneId)> {
+        let tab = self.active_tab_mut()?;
+        if tab.root.pane_count() != 1 {
+            return None;
+        }
+        let old_id = tab.root.pane_ids().into_iter().next()?;
+        if !matches!(tab.panes.get(&old_id)?.kind, PaneKind::Terminal) {
+            return None;
+        }
+        let cwd = tab.focused_cwd();
+        let new_id = PaneId::new();
+        tab.panes.remove(&old_id);
+        tab.panes.insert(
+            new_id,
+            PaneInfo {
+                id: new_id,
+                cwd,
+                title: Some("Settings".to_string()),
+                kind: PaneKind::Settings,
+            },
+        );
+        tab.root = SplitNode::leaf(new_id);
+        tab.focused_pane = new_id;
+        tab.maximized_pane = None;
+        Some((old_id, new_id))
+    }
+
+    /// Opens an OMP ACP + MCP Agent pane inside the active tab (splitting beside the
+    /// focused pane, or replacing a sole empty terminal if `replace_single` is requested).
+    pub fn open_agent_pane(
+        &mut self,
+        axis: SplitAxis,
+        session_id: Option<String>,
+    ) -> Option<(PaneId, PathBuf)> {
+        let tab = self.active_tab_mut()?;
+        let cwd = tab.focused_cwd();
+        let new_pane = PaneId::new();
+        if tab.root.split_pane(tab.focused_pane, axis, new_pane) {
+            tab.panes.insert(
+                new_pane,
+                PaneInfo {
+                    id: new_pane,
+                    cwd: cwd.clone(),
+                    title: Some("OMP Agent".to_string()),
+                    kind: PaneKind::Agent { session_id },
+                },
+            );
+            tab.focused_pane = new_pane;
+            tab.maximized_pane = None;
+            Some((new_pane, cwd))
+        } else {
+            None
+        }
+    }
+
+    /// Replaces `pane_id` in-place with an `Agent` pane (preserving position & cwd) for
+    /// seamless CLI ⇄ ACP switching. Returns `(new_pane_id, cwd)`.
+    pub fn convert_pane_to_agent(
+        &mut self,
+        pane_id: PaneId,
+        session_id: Option<String>,
+    ) -> Option<(PaneId, PathBuf)> {
+        let tab = self.tabs.iter_mut().find(|t| t.panes.contains_key(&pane_id))?;
+        let cwd = tab.panes.get(&pane_id)?.cwd.clone();
+        let new_id = PaneId::new();
+        if !tab.root.replace_pane_id(pane_id, new_id) {
+            return None;
+        }
+        tab.panes.remove(&pane_id);
+        tab.panes.insert(
+            new_id,
+            PaneInfo {
+                id: new_id,
+                cwd: cwd.clone(),
+                title: Some("OMP Agent".to_string()),
+                kind: PaneKind::Agent { session_id },
+            },
+        );
+        if tab.focused_pane == pane_id {
+            tab.focused_pane = new_id;
+        }
+        if tab.maximized_pane == Some(pane_id) {
+            tab.maximized_pane = Some(new_id);
+        }
+        Some((new_id, cwd))
+    }
+
+    /// Replaces `pane_id` in-place with a `Terminal` pane (preserving position & cwd) for
+    /// seamless ACP → CLI handoff. Returns `(new_pane_id, cwd)`.
+    pub fn convert_pane_to_terminal(&mut self, pane_id: PaneId) -> Option<(PaneId, PathBuf)> {
+        let tab = self.tabs.iter_mut().find(|t| t.panes.contains_key(&pane_id))?;
+        let cwd = tab.panes.get(&pane_id)?.cwd.clone();
+        let new_id = PaneId::new();
+        if !tab.root.replace_pane_id(pane_id, new_id) {
+            return None;
+        }
+        tab.panes.remove(&pane_id);
+        tab.panes.insert(
+            new_id,
+            PaneInfo {
+                id: new_id,
+                cwd: cwd.clone(),
+                title: Some("omp".to_string()),
+                kind: PaneKind::Terminal,
+            },
+        );
+        if tab.focused_pane == pane_id {
+            tab.focused_pane = new_id;
+        }
+        if tab.maximized_pane == Some(pane_id) {
+            tab.maximized_pane = Some(new_id);
+        }
+        Some((new_id, cwd))
+    }
+
+    /// Updates the stored ACP `session_id` on an `Agent` pane so session restore & CLI toggle preserve it.
+    pub fn update_agent_session_id(&mut self, pane_id: PaneId, session_id: Option<String>) {
+        for tab in &mut self.tabs {
+            if let Some(info) = tab.panes.get_mut(&pane_id)
+                && let PaneKind::Agent {
+                    session_id: ref mut slot,
+                } = info.kind
+            {
+                *slot = session_id;
+                return;
+            }
+        }
+    }
+
     /// Closes a pane; if it was the last pane in the tab, closes the tab cleanly.
     pub fn close_pane(&mut self, pane_id: PaneId) -> (Vec<PaneId>, Option<PaneId>) {
         let Some(tab_pos) = self.tabs.iter().position(|t| t.panes.contains_key(&pane_id)) else {
@@ -414,6 +704,96 @@ impl WorkspaceState {
         true
     }
 
+    pub fn rename_tab(&mut self, tab_id: TabId, title: Option<String>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        let normalized = title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if tab.custom_title == normalized {
+            return false;
+        }
+        tab.custom_title = normalized;
+        true
+    }
+
+    pub fn set_tab_color(&mut self, tab_id: TabId, color: Option<u8>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        let clamped = color.map(|c| c.min(7));
+        if tab.color_tag == clamped {
+            return false;
+        }
+        tab.color_tag = clamped;
+        true
+    }
+
+    pub fn set_tab_group(&mut self, tab_id: TabId, group: Option<String>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return false;
+        };
+        let normalized = group
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if tab.group == normalized {
+            return false;
+        }
+        tab.group = normalized;
+        true
+    }
+
+    pub fn existing_tab_groups(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for tab in &self.tabs {
+            if let Some(g) = &tab.group
+                && !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(g))
+            {
+                out.push(g.clone());
+            }
+        }
+        out
+    }
+
+    pub fn create_tab_in_group(&mut self, cwd: PathBuf, group: Option<String>) -> (TabId, PaneId) {
+        let (tid, pid) = self.create_tab(cwd);
+        self.set_tab_group(tid, group);
+        (tid, pid)
+    }
+
+    pub fn set_tab_base_folder(&mut self, tab_id: TabId, dir: PathBuf) -> Vec<PaneId> {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return Vec::new();
+        };
+        let mut terminal_panes = Vec::new();
+        for (&pid, info) in &mut tab.panes {
+            if matches!(info.kind, PaneKind::Terminal) {
+                info.cwd = dir.clone();
+                terminal_panes.push(pid);
+            } else if matches!(info.kind, PaneKind::Settings | PaneKind::Agent { .. }) {
+                info.cwd = dir.clone();
+            }
+        }
+        terminal_panes
+    }
+
+    pub fn move_tab_by(&mut self, tab_id: TabId, delta: isize) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return false;
+        };
+        let target = (idx as isize + delta).clamp(0, (self.tabs.len() - 1) as isize) as usize;
+        if target == idx {
+            return false;
+        }
+        let tab = self.tabs.remove(idx);
+        self.tabs.insert(target, tab);
+        true
+    }
+
     pub fn focus_pane(&mut self, pane_id: PaneId) -> bool {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.panes.contains_key(&pane_id)) {
             tab.focused_pane = pane_id;
@@ -472,6 +852,83 @@ impl WorkspaceState {
             }
         }
     }
+
+    /// Validates restored session data so every tab has a valid split tree, existing cwd,
+    /// and valid `active_tab_id` / `focused_pane`.
+    pub fn sanitize_restored(&mut self, fallback_cwd: &Path) {
+        self.tabs.retain_mut(|tab| {
+            let live_ids = tab.root.pane_ids();
+            if live_ids.is_empty() {
+                return false;
+            }
+            tab.panes.retain(|pid, info| {
+                if !live_ids.contains(pid) {
+                    return false;
+                }
+                if !info.cwd.is_dir() {
+                    info.cwd = fallback_cwd.to_path_buf();
+                }
+                if let PaneKind::FilePreview { path } = &info.kind
+                    && !path.is_file()
+                {
+                    info.kind = PaneKind::Terminal;
+                }
+                true
+            });
+            for pid in &live_ids {
+                tab.panes.entry(*pid).or_insert_with(|| PaneInfo {
+                    id: *pid,
+                    cwd: fallback_cwd.to_path_buf(),
+                    title: None,
+                    kind: PaneKind::Terminal,
+                });
+            }
+            if !tab.panes.contains_key(&tab.focused_pane) {
+                tab.focused_pane = live_ids[0];
+            }
+            if let Some(max_id) = tab.maximized_pane
+                && !tab.panes.contains_key(&max_id)
+            {
+                tab.maximized_pane = None;
+            }
+            true
+        });
+
+        if self.tabs.is_empty() {
+            *self = Self::new(fallback_cwd.to_path_buf());
+        } else if !self.tabs.iter().any(|t| t.id == self.active_tab_id) {
+            self.active_tab_id = self.tabs[0].id;
+        }
+    }
+}
+
+pub fn default_session_path() -> Option<PathBuf> {
+    dirs::data_dir().map(|base| base.join("term-emu").join("session.json"))
+}
+
+pub fn save_session(path: &Path, workspace: &WorkspaceState) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create session dir {}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_string_pretty(workspace).context("failed to serialize session")?;
+    fs::write(&tmp, json).with_context(|| format!("failed to write {}", tmp.display()))?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("failed to move session into {}", path.display()))?;
+    Ok(())
+}
+
+pub fn load_session(path: &Path, fallback_cwd: &Path) -> Result<Option<WorkspaceState>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read session {}", path.display()))?;
+    let mut ws: WorkspaceState = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse session {}", path.display()))?;
+    ws.sanitize_restored(fallback_cwd);
+    Ok(Some(ws))
 }
 
 #[cfg(test)]

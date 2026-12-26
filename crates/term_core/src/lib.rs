@@ -1,6 +1,9 @@
+pub mod agent;
 pub mod files;
 pub mod input;
+pub mod notifications;
 pub mod osc;
+pub mod prompt_render;
 pub mod selection;
 pub mod settings;
 pub mod split_tree;
@@ -8,6 +11,13 @@ pub mod terminal;
 pub mod updater;
 pub mod workspace;
 
+pub use agent::{
+    AcpAgentSession, AgentConfigChoice, AgentConfigOption, AgentInlineDiff, AgentPendingAlert,
+    AgentPermissionOption, AgentPermissionPrompt, AgentPlanEntry, AgentRunStatus, AgentToolCall,
+    AgentToolCategory, AgentToolStatus, AgentTranscriptItem, AgentTranscriptState, McpConfigScope,
+    McpServerEntry, McpTransport, apply_acp_method, build_omp_cli_command, discover_mcp_servers,
+    encode_acp_mcp_servers, parse_mcp_config_json, resolve_omp_binary,
+};
 pub use files::{
     FileEntry, FileViewerContent, collect_git_modified_paths, language_for_extension,
     list_directory, load_file_for_viewer,
@@ -16,23 +26,48 @@ pub use input::{
     KeyInput, KeyModifiers, MouseAction, MouseButton, encode_key, encode_mouse, encode_paste,
     should_report_mouse,
 };
-pub use osc::{OscEvent, OscScanner, SessionKind, classify_session};
+pub use notifications::{
+    AgentHookKind, AgentHookStatus, AgentNotification, DEFAULT_TOAST_DURATION_MS,
+    IncomingHookPayload, MAX_NOTIFICATIONS, NOTIFICATION_SOUNDS, NotificationCenter,
+    NotificationFilter, NotificationId, NotificationKind, NotificationOrigin, NotifySocketGuard,
+    classify_notification_kind, default_notify_socket_path, deliver_os_notification,
+    detect_all_agent_hooks, format_relative_time, install_agent_hook, normalize_agent_label,
+    parse_agent_hook_payload, play_notification_sound, resolve_notify_binary_path,
+    send_hook_notification, start_notify_listener, truncate_chars, uninstall_agent_hook,
+};
+pub use osc::{OscEvent, OscScanner, OscUrgency, SessionKind, classify_session, detect_agent_name};
+pub use prompt_render::{
+    PromptRenderContext, collect_prompt_render_context, native_prompt_config_path,
+    read_native_prompt_config, render_ansi_prompt, run_render_prompt_cli, should_use_native_prompt,
+    write_native_prompt_config,
+};
 pub use selection::{auto_scroll_delta, pixel_to_grid_point};
 pub use settings::{
-    AppSettings, AppearanceMode, BellBehavior, CloseOnExit, ColorAdjustments, CursorStyleSetting,
-    DEFAULT_APP_ZOOM, LayoutMode, MAX_APP_ZOOM, MIN_APP_ZOOM, UiDensity, WindowMaterial,
-    default_settings_path, load_settings, save_settings,
+    AccentPreset, AgentInterfaceMode, AppSettings, AppearanceMode, BellBehavior, CloseOnExit,
+    ColorAdjustments, CursorStyleSetting, CustomMcpServer, DEFAULT_APP_ZOOM,
+    DEFAULT_CHROME_CONTRAST, DEFAULT_SEMANTIC_ESCAPE_CHARS, EditorKeymap, LayoutMode,
+    MAX_APP_ZOOM, MAX_CHROME_CONTRAST, MIN_APP_ZOOM, MIN_CHROME_CONTRAST, NotificationSettings,
+    PromptClockStyle, PromptColorScheme, PromptDirectoryStyle, PromptFill, PromptFrame,
+    PromptGitStyle, PromptPreset, PromptSegment, PromptSeparator, PromptShape, PromptStyleSpec,
+    ScrollbarVisibility, TerminalPromptSettings, UiDensity, WindowMaterial, default_settings_path,
+    load_settings, save_settings,
 };
 pub use split_tree::{
     Direction, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneDropZone, PaneId, Rect, RemoveResult,
     SplitAxis, SplitId, SplitNode,
 };
 pub use terminal::{
-    RenderCell, RenderCursor, RenderRow, SearchMatch, TerminalEngine, TerminalNotification,
-    TerminalSnapshot, TerminalSpawnConfig, now_unix_ms, should_report_output_activity,
+    RenderCell, RenderCursor, RenderRow, SearchMatch, SearchOptions, TerminalEngine,
+    TerminalLinkTarget, TerminalNotification, TerminalSnapshot, TerminalSpawnConfig,
+    ensure_zsh_integration_dir, extract_terminal_link_at_col, extract_terminal_link_span_at_col,
+    format_native_prompt_env, native_prompt_env_path, now_unix_ms, should_report_output_activity,
+    write_native_prompt_env,
 };
 pub use updater::{
     CURRENT_VERSION, GITHUB_REPO, ReleaseInfo, check_for_update, download_and_install_update,
     is_newer_version, parse_release_json, parse_semver, schedule_relaunch,
 };
-pub use workspace::{PaneInfo, PaneKind, TabId, TerminalTab, WorkspaceState};
+pub use workspace::{
+    PaneInfo, PaneKind, SpaceGitContext, TabId, TerminalTab, WorkspaceState, default_session_path,
+    detect_git_context, load_session, save_session,
+};
