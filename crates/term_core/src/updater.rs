@@ -3,7 +3,10 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Exact TermEmu release version from repo-root `VERSION` (e.g. `"0.1.7"`, `"0.1.71"`, `"0.2.01"`).
+/// Kept separate from `CARGO_PKG_VERSION` so 2-digit hundredths patches like `0.2.01` preserve
+/// their leading zero while `Cargo.toml` stays valid SemVer (`0.2.1`).
+pub const CURRENT_VERSION: &str = include_str!("../../../VERSION").trim_ascii();
 pub const GITHUB_REPO: &str = "justinhandsman/term-emu";
 pub const RELEASES_LATEST_API: &str =
     "https://api.github.com/repos/justinhandsman/term-emu/releases/latest";
@@ -41,15 +44,45 @@ struct GhAsset {
     digest: Option<String>,
 }
 
-/// Parses `"v0.1.2"`, `"0.1.2"`, or `"0.1"` into `(major, minor, patch)`.
+/// Parses a TermEmu release version into `(major, minor, patch_hundredths)`.
+///
+/// Supports both legacy 1-digit patch versions (`"0.1.7"` -> `(0, 1, 70)`) and 2-digit
+/// `0.0.01`-increment versions (`"0.1.71"` -> `(0, 1, 71)`, `"0.2.01"` -> `(0, 2, 1)`).
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
     let core = trimmed.split(['-', '+']).next()?;
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
+    let patch_str = parts.next().unwrap_or("0");
+    if parts.next().is_some() || patch_str.is_empty() {
+        return None;
+    }
+    let patch_raw = patch_str.parse::<u64>().ok()?;
+    let patch_hundredths = if patch_str.len() == 1 {
+        patch_raw.checked_mul(10)?
+    } else {
+        patch_raw
+    };
+    Some((major, minor, patch_hundredths))
+}
+
+/// Increments a version string by `+0.0.01` (`0.1.7` -> `0.1.71`, `0.1.99` -> `0.2.00`,
+/// `0.2.00` -> `0.2.01`).
+pub fn increment_version(current: &str) -> Option<String> {
+    let (major, mut minor, mut hundredths) = parse_semver(current)?;
+    hundredths = hundredths.checked_add(1)?;
+    if hundredths >= 100 {
+        minor = minor.checked_add(hundredths / 100)?;
+        hundredths %= 100;
+    }
+    Some(format!("{major}.{minor}.{hundredths:02}"))
+}
+
+/// Converts a TermEmu release version (e.g. `"0.2.01"`) to a valid Cargo SemVer string (`"0.2.1"`).
+pub fn cargo_semver_string(version: &str) -> Option<String> {
+    let (major, minor, hundredths) = parse_semver(version)?;
+    Some(format!("{major}.{minor}.{hundredths}"))
 }
 
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
@@ -284,12 +317,43 @@ mod tests {
 
     #[test]
     fn semver_comparison_handles_tags_and_prefixes() {
-        assert_eq!(parse_semver("v0.1.2"), Some((0, 1, 2)));
+        assert_eq!(parse_semver("v0.1.2"), Some((0, 1, 20)));
+        assert_eq!(parse_semver("0.1.7"), Some((0, 1, 70)));
+        assert_eq!(parse_semver("v0.1.71"), Some((0, 1, 71)));
         assert_eq!(parse_semver("0.2"), Some((0, 2, 0)));
+        assert_eq!(parse_semver("0.2.01"), Some((0, 2, 1)));
+        assert_eq!(parse_semver("0.2.10"), Some((0, 2, 10)));
         assert!(is_newer_version("0.1.0", "v0.1.1"));
+        assert!(is_newer_version("0.1.7", "v0.1.71"));
+        assert!(is_newer_version("0.1.71", "v0.1.72"));
+        assert!(is_newer_version("0.1.79", "v0.1.80"));
+        assert!(is_newer_version("0.1.99", "v0.2.00"));
+        assert!(is_newer_version("0.2.00", "v0.2.01"));
+        assert!(is_newer_version("0.2.09", "v0.2.10"));
         assert!(is_newer_version("0.1.9", "v0.2.0"));
         assert!(!is_newer_version("0.1.1", "v0.1.1"));
+        assert!(!is_newer_version("0.1.80", "v0.1.8"));
+        assert!(!is_newer_version("0.2.01", "v0.2.01"));
+        assert!(!is_newer_version("0.2.0", "v0.1.99"));
         assert!(!is_newer_version("0.2.0", "v0.1.9"));
+    }
+
+    #[test]
+    fn increments_versions_by_hundredths_and_maps_to_cargo_semver() {
+        assert_eq!(increment_version("0.1.7").as_deref(), Some("0.1.71"));
+        assert_eq!(increment_version("0.1.71").as_deref(), Some("0.1.72"));
+        assert_eq!(increment_version("0.1.79").as_deref(), Some("0.1.80"));
+        assert_eq!(increment_version("0.1.99").as_deref(), Some("0.2.00"));
+        assert_eq!(increment_version("0.2.00").as_deref(), Some("0.2.01"));
+        assert_eq!(increment_version("0.2.09").as_deref(), Some("0.2.10"));
+        assert_eq!(increment_version("0.9.99").as_deref(), Some("0.10.00"));
+
+        assert_eq!(cargo_semver_string("0.1.71").as_deref(), Some("0.1.71"));
+        assert_eq!(cargo_semver_string("0.2.00").as_deref(), Some("0.2.0"));
+        assert_eq!(cargo_semver_string("0.2.01").as_deref(), Some("0.2.1"));
+        assert_eq!(cargo_semver_string("0.2.10").as_deref(), Some("0.2.10"));
+        assert!(!CURRENT_VERSION.is_empty());
+        assert!(parse_semver(CURRENT_VERSION).is_some());
     }
 
     #[test]

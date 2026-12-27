@@ -174,8 +174,9 @@ pub use terminal::{
     write_native_prompt_env,
 };
 pub use updater::{
-    CURRENT_VERSION, GITHUB_REPO, ReleaseInfo, check_for_update, download_and_install_update,
-    is_newer_version, parse_release_json, parse_semver, schedule_relaunch,
+    CURRENT_VERSION, GITHUB_REPO, ReleaseInfo, cargo_semver_string, check_for_update,
+    download_and_install_update, increment_version, is_newer_version, parse_release_json,
+    parse_semver, schedule_relaunch,
 };
 pub use workspace::{
     PaneInfo, PaneKind, SpaceGitContext, TabId, TerminalTab, WorkspaceState, default_session_path,

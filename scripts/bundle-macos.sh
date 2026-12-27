@@ -9,6 +9,7 @@ APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
 ICON_PNG="$ROOT_DIR/assets/icons/AppIcon-1024.png"
 ICON_ICNS="$ROOT_DIR/assets/icons/AppIcon.icns"
 INFO_PLIST="$ROOT_DIR/macos/Info.plist"
+VERSION_FILE="$ROOT_DIR/VERSION"
 
 SKIP_BUILD=0
 INSTALL_APP=0
@@ -82,8 +83,17 @@ touch "$APP_BUNDLE"
 
 echo "Bundled: $APP_BUNDLE"
 
+PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO_PLIST" 2>/dev/null || echo "")"
+if [[ -f "$VERSION_FILE" ]]; then
+  FILE_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+  if [[ -n "$PLIST_VERSION" && "$FILE_VERSION" != "$PLIST_VERSION" ]]; then
+    echo "Version mismatch: VERSION ($FILE_VERSION) != macos/Info.plist ($PLIST_VERSION). Run scripts/bump-version.sh." >&2
+    exit 1
+  fi
+fi
+
 if [[ "$BUILD_DMG" -eq 1 ]]; then
-  VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$INFO_PLIST" 2>/dev/null || echo "0.1.0")"
+  VERSION="${PLIST_VERSION:-0.1.0}"
   ARCH="$(uname -m)"
   DMG_PATH="$DIST_DIR/$APP_NAME-$VERSION-$ARCH.dmg"
   DMG_STAGE="$(mktemp -d /tmp/TermEmu-dmg.XXXXXX)"
