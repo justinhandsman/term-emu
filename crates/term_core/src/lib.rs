@@ -57,8 +57,9 @@ pub use automations::{
     validate_workflow, verify_webhook_signature, would_create_cycle,
 };
 pub use files::{
-    FileEntry, FileViewerContent, collect_git_modified_paths, language_for_extension,
-    list_directory, load_directory_for_viewer, load_file_for_viewer,
+    FileEntry, FileViewerContent, GitDiffLine, GitDiffLineKind, GitFileDiff, GitFileStatus,
+    collect_git_modified_paths, collect_git_working_diffs, language_for_extension, list_directory,
+    load_directory_for_viewer, load_file_for_viewer, parse_unified_git_diff,
 };
 pub use input::{
     KeyInput, KeyModifiers, MouseAction, MouseButton, encode_key, encode_mouse, encode_paste,

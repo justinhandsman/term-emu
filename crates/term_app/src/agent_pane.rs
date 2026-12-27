@@ -1,15 +1,14 @@
 use crate::agent_canvas::{
-    effort_index_for_ratio, effort_slider_ratio_from_x, render_ambient_agent_backdrop,
-    render_dot_matrix_wordmark, render_mini_telemetry_bar, render_progress_ring,
-    render_sailry_effort_track, render_streaming_shimmer_bar, render_working_ring,
+    render_ambient_agent_backdrop, render_dot_matrix_wordmark, render_mini_telemetry_bar,
+    render_progress_ring, render_streaming_shimmer_bar, render_working_ring,
     thinking_effort_colors,
 };
 use crate::agent_rich_blocks::{
     RichBlockUiState, render_rich_markdown_body, render_tool_script_card,
 };
 use crate::motion::{
-    nav_spring, popover_transition, progress_spring, sample_enter, sample_presence, slider_spring,
-    smooth_reveal, spring_f32,
+    nav_spring, popover_transition, progress_spring, sample_enter, sample_presence, smooth_reveal,
+    spring_f32,
 };
 use crate::provider_assets::render_provider_svg;
 use crate::theme::{
@@ -26,18 +25,16 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardEntry, ClipboardItem, Context, CursorStyle,
-    DragMoveEvent, EmptyView, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, Hsla, Image as GpuiImage, ImageFormat, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement, PathPromptOptions, Render,
-    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage as _, Subscription, Task, Window, canvas, div, img, relative,
+    AnyElement, App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, Hsla, Image as GpuiImage, ImageFormat,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement,
+    PathPromptOptions, Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage as _, Subscription, Task, Window, div, img,
+    relative,
 };
 use serde_json::{Map, Value, json};
-use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use term_core::{
@@ -48,8 +45,9 @@ use term_core::{
     AgentSandboxPolicy, AgentSession, AgentSlashCommand, AgentSubagentWorker, AgentToolCall,
     AgentToolCategory, AgentToolDisplay, AgentToolStatus, AgentTranscriptItem,
     AgentTranscriptState, AgentUserBubbleStyle, ContextSliceRole, CustomMcpServer,
-    EPHEMERAL_SANDBOX_INSTALL_CMD, IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo,
-    McpServerEntry, PaneId, build_isolation_mcp_servers, collect_git_modified_paths,
+    EPHEMERAL_SANDBOX_INSTALL_CMD, GitDiffLine, GitDiffLineKind, GitFileDiff, GitFileStatus,
+    IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo, McpServerEntry, PaneId,
+    build_isolation_mcp_servers, collect_git_modified_paths, collect_git_working_diffs,
     compute_context_breakdown, compute_word_diff, default_notify_socket_path,
     default_plan_save_path, detect_git_context, detect_isolation_infra,
     discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
@@ -72,11 +70,6 @@ impl ComposerAttachment {
         let preview = Arc::new(GpuiImage::from_bytes(fmt, data.bytes.clone()));
         Self { data, preview }
     }
-}
-
-#[derive(Clone, Copy)]
-struct ThinkingSliderDrag {
-    pane_key: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -133,9 +126,17 @@ enum ActiveOverlay {
     ModelAndProvider,
     ContextBreakdown,
     TodoPane,
+    DiffPane,
     McpDrawer,
     WorkspacePopover,
     SandboxPopover,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DiffPaneSource {
+    #[default]
+    GitWorkingTree,
+    SessionEdits,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -214,8 +215,6 @@ pub struct AgentPaneView {
     transcript_scroll: ScrollHandle,
     worker_scroll: ScrollHandle,
     overlay: ActiveOverlay,
-    thinking_slider_bounds: Rc<Cell<(f32, f32)>>,
-    thinking_drag_ratio: Option<f32>,
     local_thinking_override: Option<String>,
     omp_compaction_cfg: (bool, u32, u32),
     model_search_input: Entity<InputState>,
@@ -228,6 +227,7 @@ pub struct AgentPaneView {
     queue_expanded: bool,
     last_queued_msg: Option<(String, Instant)>,
     inspecting_worker_id: Option<String>,
+    inspecting_bg_job_id: Option<String>,
     expanded_read_groups: HashSet<String>,
     expanded_work_groups: HashSet<String>,
     collapsed_work_groups: HashSet<String>,
@@ -235,6 +235,10 @@ pub struct AgentPaneView {
     pending_scroll_to_user_turn: Option<usize>,
     copied_item: Option<(String, u64)>,
     diff_style_override: Option<AgentDiffViewStyle>,
+    diff_pane_files: Vec<GitFileDiff>,
+    diff_pane_selected: Option<String>,
+    diff_pane_source: DiffPaneSource,
+    diff_pane_split: bool,
     elicitation_answers: HashMap<String, HashMap<String, String>>,
     plan_active_id: Option<String>,
     plan_card_mode: PlanCardMode,
@@ -291,7 +295,7 @@ impl AgentPaneView {
             st
         });
         let model_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search models or providers…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
         let mcp_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Server name (e.g. github)"));
         let mcp_target_input = cx.new(|cx| {
@@ -560,8 +564,6 @@ impl AgentPaneView {
             transcript_scroll: ScrollHandle::new(),
             worker_scroll: ScrollHandle::new(),
             overlay: ActiveOverlay::None,
-            thinking_slider_bounds: Rc::new(Cell::new((0.0, 1.0))),
-            thinking_drag_ratio: None,
             local_thinking_override: None,
             omp_compaction_cfg: (true, 40, 16_384),
             model_search_input,
@@ -570,10 +572,11 @@ impl AgentPaneView {
             mcp_name_input,
             mcp_target_input,
             mcp_new_transport: NewMcpTransportKind::Stdio,
-            workers_dock_expanded: true,
+            workers_dock_expanded: false,
             queue_expanded: false,
             last_queued_msg: None,
             inspecting_worker_id: None,
+            inspecting_bg_job_id: None,
             expanded_read_groups: HashSet::new(),
             expanded_work_groups: HashSet::new(),
             collapsed_work_groups: HashSet::new(),
@@ -581,6 +584,10 @@ impl AgentPaneView {
             pending_scroll_to_user_turn: None,
             copied_item: None,
             diff_style_override: None,
+            diff_pane_files: Vec::new(),
+            diff_pane_selected: None,
+            diff_pane_source: DiffPaneSource::GitWorkingTree,
+            diff_pane_split: false,
             elicitation_answers: HashMap::new(),
             plan_active_id: None,
             plan_card_mode: PlanCardMode::Preview,
@@ -643,6 +650,7 @@ impl AgentPaneView {
         self.agent_kind = next;
         self.last_emitted_sid = None;
         self.inspecting_worker_id = None;
+        self.inspecting_bg_job_id = None;
         self.local_thinking_override = None;
         self.pending_policy_restart = false;
         self.stream_reveal_bytes.clear();
@@ -1267,8 +1275,8 @@ impl AgentPaneView {
     ) {
         if let Some(sess) = &self.session {
             self.overlay = ActiveOverlay::None;
-            self.thinking_drag_ratio = None;
             self.inspecting_worker_id = None;
+            self.inspecting_bg_job_id = None;
             self.auto_follow = true;
             self.pinned_start_turn = None;
             self.active_rail_turn = None;
@@ -1360,7 +1368,125 @@ impl AgentPaneView {
                     };
                 }
             }
+            LocalSlashAction::OpenDiff => {
+                if self.overlay == ActiveOverlay::DiffPane {
+                    self.overlay = ActiveOverlay::None;
+                } else {
+                    self.open_diff_pane(None, cx);
+                    return;
+                }
+            }
         }
+        cx.notify();
+    }
+
+    fn collect_session_file_diffs(&self) -> Vec<GitFileDiff> {
+        let mut by_path: BTreeMap<String, Vec<&AgentInlineDiff>> = BTreeMap::new();
+        for item in &self.snapshot.items {
+            if let AgentTranscriptItem::Tool(tc) = item {
+                if let Some(d) = &tc.diff {
+                    by_path
+                        .entry(self.relative_display_path(&d.path))
+                        .or_default()
+                        .push(d);
+                }
+                for d in &tc.extra_diffs {
+                    by_path
+                        .entry(self.relative_display_path(&d.path))
+                        .or_default()
+                        .push(d);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(by_path.len());
+        for (rel_path, edits) in by_path {
+            let mut added = 0usize;
+            let mut removed = 0usize;
+            let mut lines = Vec::new();
+            let mut old_ln = 1usize;
+            let mut new_ln = 1usize;
+            for (idx, d) in edits.iter().enumerate() {
+                if edits.len() > 1 {
+                    lines.push(GitDiffLine {
+                        kind: GitDiffLineKind::HunkHeader,
+                        old_line: None,
+                        new_line: None,
+                        text: format!("@@ edit {} of {} @@", idx + 1, edits.len()),
+                    });
+                }
+                let (a, r) = d.line_stats();
+                added += a;
+                removed += r;
+                for l in d.old_text.lines() {
+                    lines.push(GitDiffLine {
+                        kind: GitDiffLineKind::Removed,
+                        old_line: Some(old_ln),
+                        new_line: None,
+                        text: l.to_string(),
+                    });
+                    old_ln += 1;
+                }
+                for l in d.new_text.lines() {
+                    lines.push(GitDiffLine {
+                        kind: GitDiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(new_ln),
+                        text: l.to_string(),
+                    });
+                    new_ln += 1;
+                }
+            }
+            let status = if removed == 0 && added > 0 {
+                GitFileStatus::Added
+            } else if added == 0 && removed > 0 {
+                GitFileStatus::Deleted
+            } else {
+                GitFileStatus::Modified
+            };
+            out.push(GitFileDiff {
+                path: rel_path,
+                status,
+                added,
+                removed,
+                lines,
+                is_binary: false,
+            });
+        }
+        out
+    }
+
+    fn open_diff_pane(&mut self, focus_path: Option<String>, cx: &mut Context<Self>) {
+        self.diff_pane_files = collect_git_working_diffs(&self.cwd);
+        self.git_dirty_count = collect_git_modified_paths(&self.cwd).len();
+        let session_diffs = self.collect_session_file_diffs();
+        if let Some(target) = &focus_path {
+            if self.diff_pane_files.iter().any(|f| f.path == *target) {
+                self.diff_pane_source = DiffPaneSource::GitWorkingTree;
+                self.diff_pane_selected = Some(target.clone());
+            } else if session_diffs.iter().any(|f| f.path == *target) {
+                self.diff_pane_source = DiffPaneSource::SessionEdits;
+                self.diff_pane_selected = Some(target.clone());
+            } else if !self.diff_pane_files.is_empty() {
+                self.diff_pane_source = DiffPaneSource::GitWorkingTree;
+                self.diff_pane_selected = self.diff_pane_files.first().map(|f| f.path.clone());
+            } else {
+                self.diff_pane_source = DiffPaneSource::SessionEdits;
+                self.diff_pane_selected = session_diffs.first().map(|f| f.path.clone());
+            }
+        } else if !self.diff_pane_files.is_empty() {
+            self.diff_pane_source = DiffPaneSource::GitWorkingTree;
+            if self
+                .diff_pane_selected
+                .as_ref()
+                .is_none_or(|sel| !self.diff_pane_files.iter().any(|f| &f.path == sel))
+            {
+                self.diff_pane_selected = self.diff_pane_files.first().map(|f| f.path.clone());
+            }
+        } else {
+            self.diff_pane_source = DiffPaneSource::SessionEdits;
+            self.diff_pane_selected = session_diffs.first().map(|f| f.path.clone());
+        }
+        self.overlay = ActiveOverlay::DiffPane;
         cx.notify();
     }
 
@@ -1369,6 +1495,7 @@ impl AgentPaneView {
             collect_effective_mcp_servers(self.agent_kind, &self.cwd, cx);
         let policy = self.current_sandbox_policy(cx);
         self.inspecting_worker_id = None;
+        self.inspecting_bg_job_id = None;
         self.overlay = ActiveOverlay::None;
         self.pending_policy_restart = false;
         self.stream_reveal_bytes.clear();
@@ -1689,13 +1816,13 @@ impl AgentPaneView {
             }
             if self.overlay != ActiveOverlay::None {
                 self.overlay = ActiveOverlay::None;
-                self.thinking_drag_ratio = None;
                 cx.notify();
                 cx.stop_propagation();
                 return;
             }
-            if self.inspecting_worker_id.is_some() {
+            if self.inspecting_worker_id.is_some() || self.inspecting_bg_job_id.is_some() {
                 self.inspecting_worker_id = None;
+                self.inspecting_bg_job_id = None;
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -3854,6 +3981,25 @@ impl AgentPaneView {
                                     }))
                                     .child(st.label())
                             }))
+                            .child({
+                                let pane_rel = self.relative_display_path(&diff.path);
+                                div()
+                                    .id(SharedString::from(format!("diff-pane-{}", tc.call_id)))
+                                    .cursor_pointer()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .hover(|s| s.bg(Hsla::white().opacity(0.08)))
+                                    .text_size(px(10.0))
+                                    .text_color(tokens.text_muted)
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("Open in Git Diff pane").build(w, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_diff_pane(Some(pane_rel.clone()), cx);
+                                    }))
+                                    .child("Diff Pane")
+                            })
                             .child(
                                 div()
                                     .id(SharedString::from(format!("diff-exp-{}", tc.call_id)))
@@ -6109,6 +6255,141 @@ impl AgentPaneView {
             .into_any_element()
     }
 
+    fn render_bg_job_inspector(
+        &self,
+        job: &AgentToolCall,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dark = tokens.is_dark;
+        let card_bg = if is_dark {
+            rgb_hex(0x131416).opacity(0.84)
+        } else {
+            Hsla::black().opacity(0.04)
+        };
+        let border_c = if is_dark {
+            Hsla::white().opacity(0.09)
+        } else {
+            Hsla::black().opacity(0.10)
+        };
+        let top_pad_px = content_top_clearance(&cx.global::<AppThemeState>().settings);
+        let cmd_preview = extract_command_preview(&job.input_json, &job.title);
+        let output_body = if !job.terminal_output.trim().is_empty() {
+            job.terminal_output.clone()
+        } else if !job.output_text.trim().is_empty() {
+            job.output_text.clone()
+        } else {
+            "Waiting for output…".to_string()
+        };
+
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                div()
+                    .id("agent-bg-job-inspector")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.worker_scroll)
+                    .px(px(24.0))
+                    .pt(px(top_pad_px))
+                    .pb(px(14.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(780.0))
+                            .mx_auto()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .p(px(12.0))
+                                    .rounded(px(10.0))
+                                    .bg(card_bg)
+                                    .border_1()
+                                    .border_color(border_c)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .child(if job.status == AgentToolStatus::Running {
+                                                        render_working_ring(self.anim_phase, 12.0)
+                                                    } else {
+                                                        Icon::new(if job.status == AgentToolStatus::Failed {
+                                                            IconName::CircleX
+                                                        } else {
+                                                            IconName::Check
+                                                        })
+                                                        .size(px(12.5))
+                                                        .text_color(tool_status_color(job.status))
+                                                        .into_any_element()
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(tokens.text)
+                                                            .child(job.title.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(tokens.ui_mono.clone())
+                                                    .text_size(px(10.5))
+                                                    .text_color(tokens.text_faint)
+                                                    .child(job.category.badge_label()),
+                                            ),
+                                    )
+                                    .when(!cmd_preview.is_empty() && cmd_preview != job.title, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(if is_dark {
+                                                    Hsla::white().opacity(0.04)
+                                                } else {
+                                                    Hsla::black().opacity(0.04)
+                                                })
+                                                .font_family(tokens.ui_mono.clone())
+                                                .text_size(px(11.0))
+                                                .text_color(tokens.text_muted)
+                                                .child(cmd_preview),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .p(px(12.0))
+                                    .rounded(px(10.0))
+                                    .bg(card_bg)
+                                    .border_1()
+                                    .border_color(border_c)
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(11.5))
+                                    .line_height(px(17.5))
+                                    .text_color(tokens.text)
+                                    .child(output_body),
+                            ),
+                    ),
+            )
+            .vertical_scrollbar(&self.worker_scroll)
+            .into_any_element()
+    }
+
     // ── Unified Composer Dock (Subagent/Job Tray + Context Bar + Composer) ──
     // Faithfully matches Reference Screenshot 11.19.21 PM + Sailry frame_02/03/04!
 
@@ -6559,13 +6840,28 @@ impl AgentPaneView {
         let todo_trigger_el = (!hero_mode && !self.snapshot.plan.is_empty())
             .then(|| self.render_composer_todo_button(tokens, window, cx));
 
-        // Build upper accessories (status line, context line, subagent dock, pending approval, queue)
-        // so FullExtended can keep accessories centered while the bottom composer bar runs edge-to-edge.
+        let is_inspecting_sub =
+            self.inspecting_worker_id.is_some() || self.inspecting_bg_job_id.is_some();
+        let workers_running_count = self
+            .snapshot
+            .subagents
+            .iter()
+            .filter(|w| w.status == AgentToolStatus::Running)
+            .count()
+            + bg_jobs_running;
+        let show_status_row = !hero_mode
+            && (is_streaming
+                || pending_perms > 0
+                || pending_asks > 0
+                || self.snapshot.compaction.is_some()
+                || self.snapshot.retry.is_some()
+                || todo_trigger_el.is_some()
+                || (has_workers && !self.workers_dock_expanded && !is_inspecting_sub));
+
+        // Build upper accessories (quiet status row, hairline context bar, subagent dock, approvals, queue)
         let upper_accessories = div()
             .w_full()
-            .when(full_bleed_dock, |d| {
-                d.px(px(22.0))
-            })
+            .when(full_bleed_dock, |d| d.px(px(22.0)))
             .child(
                 div()
                     .w_full()
@@ -6574,70 +6870,85 @@ impl AgentPaneView {
                     })
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
-            // 1. Live Status Line + Sailry Activity Capsules (active conversation only)
-            .when(!hero_mode, |el| {
+                    .gap(px(4.0))
+            // 1. Quiet status row (collapsed worker chip on left matching reference, live status/todo)
+            .when(show_status_row, |el| {
                 el.child(
                     div()
-                        .px(px(4.0))
+                        .px(px(8.0))
                         .flex()
                         .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
                         .child(
-                            // Left: Working timer + Sailry telemetry capsules (diff, tasks, compaction, retry)
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(7.0))
+                                .when(has_workers && !self.workers_dock_expanded && !is_inspecting_sub, |r| {
+                                    let all_done = workers_running_count == 0 && workers_total > 0;
+                                    let chip_lbl = if all_done {
+                                        format!("{workers_total}")
+                                    } else {
+                                        format!("{workers_done}/{workers_total}")
+                                    };
+                                    r.child(
+                                        div()
+                                            .id("workers-expand-pill")
+                                            .h(px(20.0))
+                                            .px(px(6.0))
+                                            .rounded(px(5.0))
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(if all_done {
+                                                tokens.text_muted
+                                            } else {
+                                                rgb_hex(0xE8B968)
+                                            })
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("Show subagents & background jobs")
+                                                    .build(w, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.workers_dock_expanded = true;
+                                                cx.notify();
+                                            }))
+                                            .child(if all_done {
+                                                Icon::new(IconName::Check)
+                                                    .size(px(11.0))
+                                                    .text_color(rgb_hex(0x5EB878))
+                                                    .into_any_element()
+                                            } else {
+                                                render_working_ring(self.anim_phase, 10.5)
+                                            })
+                                            .child(chip_lbl),
+                                    )
+                                })
                                 .when(is_streaming, |r| {
                                     r.child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
-                                            .text_size(px(11.5))
+                                            .text_size(px(11.2))
                                             .text_color(tokens.text_muted)
-                                            .child(render_working_ring(self.anim_phase, 13.0))
+                                            .child(render_working_ring(self.anim_phase, 12.0))
                                             .when_some(turn_elapsed.clone(), |t, dur| t.child(dur))
                                             .child("Working"),
-                                    )
-                                })
-                                .when(diff_add > 0 || diff_del > 0, |r| {
-                                    r.child(
-                                        div()
-                                            .h(px(22.0))
-                                            .px(px(8.0))
-                                            .rounded_full()
-                                            .bg(Hsla::white().opacity(0.05))
-                                            .border_1()
-                                            .border_color(Hsla::white().opacity(0.09))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .font_family("Menlo")
-                                            .text_size(px(10.5))
-                                            .child(
-                                                div()
-                                                    .text_color(rgb_hex(0x5EB878))
-                                                    .child(format!("+{diff_add}")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(rgb_hex(0xF27983))
-                                                    .child(format!("−{diff_del}")),
-                                            ),
                                     )
                                 })
                                 .when(pending_perms > 0, |r| {
                                     r.child(
                                         div()
                                             .id("capsule-approvals")
-                                            .cursor_pointer()
-                                            .h(px(22.0))
-                                            .px(px(9.0))
+                                            .h(px(21.0))
+                                            .px(px(8.0))
                                             .rounded_full()
                                             .bg(rgb_hex(0xEAB308).opacity(0.14))
                                             .border_1()
@@ -6659,9 +6970,8 @@ impl AgentPaneView {
                                     r.child(
                                         div()
                                             .id("capsule-asks")
-                                            .cursor_pointer()
-                                            .h(px(22.0))
-                                            .px(px(9.0))
+                                            .h(px(21.0))
+                                            .px(px(8.0))
                                             .rounded_full()
                                             .bg(rgb_hex(0x60A5FA).opacity(0.14))
                                             .border_1()
@@ -6681,7 +6991,7 @@ impl AgentPaneView {
                                 .when_some(self.snapshot.compaction.as_ref(), |r, c| {
                                     r.child(
                                         div()
-                                            .h(px(22.0))
+                                            .h(px(21.0))
                                             .px(px(8.0))
                                             .rounded_full()
                                             .bg(rgb_hex(0x4C847E).opacity(0.20))
@@ -6702,7 +7012,7 @@ impl AgentPaneView {
                                 .when_some(self.snapshot.retry.as_ref(), |r, rt| {
                                     r.child(
                                         div()
-                                            .h(px(22.0))
+                                            .h(px(21.0))
                                             .px(px(8.0))
                                             .rounded_full()
                                             .bg(rgb_hex(0xF59E0B).opacity(0.16))
@@ -6719,8 +7029,6 @@ impl AgentPaneView {
                                     )
                                 }),
                         )
-                        // Right: OG TermEmu inline Todo trigger (`[ring] active task  done/total ^`)
-                        // + collapsed worker count toggle (`✓ 2`) when dock is collapsed
                         .child(
                             div()
                                 .ml_auto()
@@ -6730,94 +7038,117 @@ impl AgentPaneView {
                                 .items_center()
                                 .justify_end()
                                 .gap(px(6.0))
-                                .when_some(todo_trigger_el, |r, el| r.child(el))
-                                .when(has_workers && !self.workers_dock_expanded, |r| {
-                                    r.child(
+                                .when_some(todo_trigger_el, |r, el| r.child(el)),
+                        ),
+                )
+            })
+            // 2. Minimal hairline Context Bar (`28%` anchored above fill tip, `1M` on right edge)
+            .when(
+                show_ctx_line
+                    && !hero_mode
+                    && !is_inspecting_sub
+                    && self.snapshot.usage.context_window > 0,
+                |el| {
+                    let pct_f = smooth_ctx_ratio.clamp(0.015, 1.0);
+                    let pct_anchor = smooth_ctx_ratio.clamp(0.08, 0.86);
+                    let pct_str = format_context_percent(&self.snapshot.usage);
+                    let used_str = format_tokens(self.snapshot.usage.context_tokens);
+                    let cost_part = if self.snapshot.usage.cost_usd > 0.0005 {
+                        format!(" · ${:.3}", self.snapshot.usage.cost_usd)
+                    } else {
+                        String::new()
+                    };
+                    let tip = format!(
+                        "{pct_str} context ({used_str} / {ctx_window_label}{cost_part}) — click for breakdown"
+                    );
+                    let fill_col = if ratio >= 0.88 {
+                        rgb_hex(0xF27983)
+                    } else if ratio >= 0.68 {
+                        rgb_hex(0xE8B968)
+                    } else if is_dark {
+                        Hsla::white().opacity(0.32)
+                    } else {
+                        Hsla::black().opacity(0.28)
+                    };
+                    let track_col = if is_dark {
+                        Hsla::white().opacity(0.08)
+                    } else {
+                        Hsla::black().opacity(0.08)
+                    };
+                    el.child(
+                        div()
+                            .id("composer-context-line")
+                            .px(px(14.0))
+                            .pt(px(1.0))
+                            .pb(px(1.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.overlay = if this.overlay == ActiveOverlay::ContextBreakdown {
+                                    ActiveOverlay::None
+                                } else {
+                                    ActiveOverlay::ContextBreakdown
+                                };
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .h(px(13.0))
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.0))
+                                    .text_color(tokens.text_faint)
+                                    .child(
                                         div()
-                                            .id("workers-expand-pill")
-                                            .cursor_pointer()
-                                            .px(px(7.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .hover(move |s| s.bg(hover_bg))
+                                            .w(relative(pct_anchor))
+                                            .h_full()
                                             .flex()
                                             .items_center()
-                                            .gap(px(4.0))
-                                            .text_size(px(11.0))
-                                            .text_color(rgb_hex(0x5EB878))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workers_dock_expanded = true;
-                                                cx.notify();
-                                            }))
-                                            .child(format!("✓ {workers_done}/{workers_total}")),
+                                            .justify_end()
+                                            .child(pct_str),
                                     )
-                                }),
-                        ),
-                )
-            })
-            // 2. Clickable thin Context Line (`30% ────── 1M`) directly above subagents/composer
-            //    (matching Reference Screenshots 11.18.57, 11.19.21 & 11.33.18 PM!)
-            .when(show_ctx_line && !hero_mode && self.snapshot.usage.context_window > 0, |el| {
-                let pct_f = smooth_ctx_ratio.clamp(0.02, 1.0);
-                el.child(
-                    div()
-                        .id("composer-context-line")
-                        .cursor_pointer()
-                        .px(px(4.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .hover(move |s| s.bg(hover_bg.opacity(0.6)))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.5))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.overlay = if this.overlay == ActiveOverlay::ContextBreakdown {
-                                ActiveOverlay::None
-                            } else {
-                                ActiveOverlay::ContextBreakdown
-                            };
-                            cx.notify();
-                        }))
-                        .child({
-                            let pct_str = format_context_percent(&self.snapshot.usage);
-                            let used_str = format_tokens(self.snapshot.usage.context_tokens);
-                            let cost_part = if self.snapshot.usage.cost_usd > 0.0005 {
-                                format!(" · ${:.3}", self.snapshot.usage.cost_usd)
-                            } else {
-                                String::new()
-                            };
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .font_family(tokens.ui_mono.clone())
-                                .text_size(px(10.0))
-                                .text_color(tokens.text_faint)
-                                .child(format!("{pct_str} · {used_str}{cost_part}"))
-                                .child(ctx_window_label)
-                        })
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(2.5))
-                                .rounded_full()
-                                .bg(Hsla::white().opacity(0.08))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(pct_f))
-                                        .rounded_full()
-                                        .bg(context_ring_color(ratio).opacity(0.82)),
-                                ),
-                        ),
-                )
-            })
-            // 3. SUBAGENTS & BACKGROUND JOBS DOCK RIGHT ABOVE THE COMPOSER
-            //    (EXACT layout from Reference Screenshot 11.19.21 PM — click any card to inspect!)
-            .when_some(workers_dock_reveal, |el, dock| el.child(dock))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .right_0()
+                                            .h_full()
+                                            .flex()
+                                            .items_center()
+                                            .child(ctx_window_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(1.5))
+                                    .rounded_full()
+                                    .bg(track_col)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(pct_f))
+                                            .rounded_full()
+                                            .bg(fill_col),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            // 3. Subagents & Background Jobs Dock tucked directly above composer
+            .when_some(
+                if has_workers && is_inspecting_sub && !self.workers_dock_expanded {
+                    Some(self.render_subagent_dock_above_composer(tokens, window, cx))
+                } else {
+                    workers_dock_reveal
+                },
+                |el, dock| el.child(dock),
+            )
             // 3b. OLDEST-FIRST PENDING APPROVAL / QUESTION QUEUE (`docs/emu-acp-audit.md`)
             //     Shows exactly ONE request at a time with `1 of N pending` badge so approvals
             //     never flood or hide the conversation!
@@ -7164,12 +7495,14 @@ impl AgentPaneView {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tokens.text)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.overlay = if this.overlay == ActiveOverlay::ModelAndProvider {
-                            ActiveOverlay::None
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.overlay == ActiveOverlay::ModelAndProvider {
+                            this.overlay = ActiveOverlay::None;
                         } else {
-                            ActiveOverlay::ModelAndProvider
-                        };
+                            this.overlay = ActiveOverlay::ModelAndProvider;
+                            let fh = this.model_search_input.read(cx).focus_handle(cx);
+                            window.focus(&fh, cx);
+                        }
                         cx.notify();
                     }))
                     .when(show_provider_icon, |el| {
@@ -7671,7 +8004,62 @@ impl AgentPaneView {
                     } else {
                         "MCP".to_string()
                     }),
-            );
+            )
+            // Dedicated Git Diff Pane trigger (only when repo has dirty files or session edits)
+            .when(self.git_dirty_count > 0 || diff_add > 0 || diff_del > 0, |el| {
+                let diff_open = self.overlay == ActiveOverlay::DiffPane;
+                let file_count = if self.git_dirty_count > 0 {
+                    self.git_dirty_count
+                } else {
+                    self.collect_session_file_diffs().len()
+                };
+                el.child(
+                    div()
+                        .id("composer-diff-btn")
+                        .h(px(24.0))
+                        .px(px(7.0))
+                        .rounded(px(6.0))
+                        .when(diff_open, |d| d.bg(trigger_active_bg))
+                        .hover(move |s| s.bg(if diff_open { trigger_active_bg } else { hover_bg }))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .text_color(if diff_open {
+                            tokens.text
+                        } else {
+                            tokens.text_muted
+                        })
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Open Git Diff pane (/diff)").build(window, cx)
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.overlay == ActiveOverlay::DiffPane {
+                                this.overlay = ActiveOverlay::None;
+                                cx.notify();
+                            } else {
+                                this.open_diff_pane(None, cx);
+                            }
+                        }))
+                        .child(
+                            Icon::new(IconName::FilePen)
+                                .size(px(11.5))
+                                .text_color(if diff_open {
+                                    tokens.text
+                                } else {
+                                    tokens.text_muted
+                                }),
+                        )
+                        .child(if file_count > 0 {
+                            format!(
+                                "Diff · {file_count}"
+                            )
+                        } else {
+                            "Diff".to_string()
+                        }),
+                )
+            });
 
         // Assemble composer body according to selected AgentComposerLayout
         let (composer_body, bubble_footer_model): (AnyElement, Option<AnyElement>) =
@@ -7887,12 +8275,158 @@ impl AgentPaneView {
                     }),
             );
 
+        if is_inspecting_sub {
+            let (kind_label, subject_title) = if let Some(wid) = self.inspecting_worker_id.as_deref()
+            {
+                let title = self
+                    .snapshot
+                    .subagents
+                    .iter()
+                    .find(|w| w.id == wid)
+                    .map(|w| w.description.clone())
+                    .unwrap_or_else(|| "Subagent".to_string());
+                ("Task", title)
+            } else if let Some(jid) = self.inspecting_bg_job_id.as_deref() {
+                let title = self
+                    .snapshot
+                    .items
+                    .iter()
+                    .find_map(|it| match it {
+                        AgentTranscriptItem::Tool(tc) if tc.call_id == jid => {
+                            Some(tc.title.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "Background Job".to_string());
+                ("Job", title)
+            } else {
+                ("Task", "Worker".to_string())
+            };
+
+            let readonly_bar = div()
+                .w_full()
+                .when(full_bleed_dock, |d| {
+                    d.border_t_1()
+                        .border_color(border_c)
+                        .bg(composer_bg)
+                        .px(px(22.0))
+                        .py(px(10.0))
+                })
+                .when(!full_bleed_dock, |d| {
+                    d.rounded(px(13.0))
+                        .bg(composer_bg)
+                        .border_1()
+                        .border_color(border_c)
+                        .px(px(14.0))
+                        .py(px(10.0))
+                })
+                .child(
+                    div()
+                        .w_full()
+                        .when(full_bleed_dock, |d| {
+                            d.when_some(col_max_w, |el, mw| el.max_w(px(mw))).mx_auto()
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    Icon::new(IconName::Eye)
+                                        .size(px(13.5))
+                                        .text_color(rgb_hex(0xE8B968)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(tokens.text_muted)
+                                        .child(kind_label),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(260.0))
+                                        .truncate()
+                                        .px(px(9.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(rgb_hex(0xC99E57).opacity(0.14))
+                                        .border_1()
+                                        .border_color(rgb_hex(0xC99E57).opacity(0.45))
+                                        .text_size(px(11.2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb_hex(0xE8C87A))
+                                        .child(subject_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(tokens.text_faint)
+                                        .child("read-only"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("inspector-back-main")
+                                .h(px(24.0))
+                                .px(px(7.0))
+                                .rounded(px(6.0))
+                                .hover(move |s| s.bg(hover_bg))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.inspecting_worker_id = None;
+                                    this.inspecting_bg_job_id = None;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(if is_dark {
+                                            Hsla::white().opacity(0.08)
+                                        } else {
+                                            Hsla::black().opacity(0.07)
+                                        })
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.0))
+                                        .text_color(tokens.text_muted)
+                                        .child("esc"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.text_muted)
+                                        .child("Back"),
+                                ),
+                        ),
+                );
+
+            return div()
+                .relative()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(0.0))
+                .child(upper_accessories)
+                .child(readonly_bar)
+                .into_any_element();
+        }
+
         div()
             .relative()
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(5.0))
+            .gap(px(4.0))
             .child(upper_accessories)
             .child(composer_box)
             .when_some(outer_footer, |d, f| d.child(f))
@@ -7916,7 +8450,7 @@ impl AgentPaneView {
     fn render_subagent_dock_above_composer(
         &self,
         tokens: &ThemeTokens,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
@@ -7940,56 +8474,27 @@ impl AgentPaneView {
             .filter(|w| w.status == AgentToolStatus::Running)
             .count()
             + bg_jobs.len();
-        let prog_ratio = done as f32 / total.max(1) as f32;
-        let smooth_prog_ratio = spring_f32(
-            ("agent-sub-prog", self.pane_id.0.as_u128() as u64),
-            prog_ratio,
-            progress_spring(),
-            window,
-            cx,
-        )
-        .clamp(0.0, 1.0);
-
-        let header_meta = if !workers.is_empty() && !bg_jobs.is_empty() {
-            format!(
-                "{} subagent{} · {} job{}",
-                workers.len(),
-                if workers.len() == 1 { "" } else { "s" },
-                bg_jobs.len(),
-                if bg_jobs.len() == 1 { "" } else { "s" },
-            )
-        } else if !bg_jobs.is_empty() {
-            format!(
-                "{} background job{}",
-                bg_jobs.len(),
-                if bg_jobs.len() == 1 { "" } else { "s" },
-            )
+        let is_inspecting =
+            self.inspecting_worker_id.is_some() || self.inspecting_bg_job_id.is_some();
+        let hover_bg = tokens.hover_bg;
+        let border_c = tokens.border_subtle;
+        let dock_bg = if is_dark {
+            rgb_hex(0x111214).opacity(0.94)
         } else {
-            format!(
-                "{} subagent{}",
-                workers.len(),
-                if workers.len() == 1 { "" } else { "s" },
-            )
+            cx.theme().popover
         };
+        let equal_width = total <= 3;
 
         let mut cards: Vec<AnyElement> = Vec::with_capacity(total);
+        let mut seg_statuses: Vec<(AgentToolStatus, bool)> = Vec::with_capacity(total);
+
         for (idx, w) in workers.iter().enumerate() {
             let wid = w.id.clone();
             let inspected = self.inspecting_worker_id.as_deref() == Some(w.id.as_str());
-            let is_highlighted =
-                inspected || (self.inspecting_worker_id.is_none() && idx == 0 && bg_jobs.is_empty());
             let is_running = w.status == AgentToolStatus::Running;
             let is_failed = w.status == AgentToolStatus::Failed;
+            seg_statuses.push((w.status, inspected));
 
-            let card_border = if is_highlighted {
-                rgb_hex(0xC99E57).opacity(0.68)
-            } else if is_failed {
-                rgb_hex(0xEF6A70).opacity(0.50)
-            } else if is_dark {
-                Hsla::white().opacity(0.09)
-            } else {
-                Hsla::black().opacity(0.10)
-            };
             let summary_line = w
                 .current_tool
                 .as_ref()
@@ -8001,7 +8506,7 @@ impl AgentPaneView {
                 .or_else(|| {
                     w.final_output
                         .as_deref()
-                        .and_then(|s| s.lines().next())
+                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
                         .map(str::to_string)
                 })
                 .or_else(|| w.recent_output.last().cloned())
@@ -8010,103 +8515,114 @@ impl AgentPaneView {
             let meta_right = if w.duration_ms > 0 {
                 format!("{}/{}", format_duration_ms(w.duration_ms), w.tool_count)
             } else {
-                format!("{} tools", w.tool_count)
+                format!("{}", w.tool_count)
             };
 
-            cards.push(
-                div()
-                    .id(SharedString::from(format!("dock-subagent-{}", w.id)))
-                    .cursor_pointer()
-                    .w(px(236.0))
-                    .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(7.5))
-                    .rounded(px(8.5))
-                    .bg(if inspected {
-                        rgb_hex(0xC99E57).opacity(0.10)
-                    } else if is_dark {
-                        Hsla::white().opacity(0.03)
+            let card = div()
+                .id(SharedString::from(format!("dock-subagent-{}", w.id)))
+                .when(equal_width, |d| d.flex_1().min_w(px(160.0)))
+                .when(!equal_width, |d| d.w(px(230.0)).flex_shrink_0())
+                .px(px(10.0))
+                .py(px(8.0))
+                .when(inspected, |d| {
+                    d.bg(rgb_hex(0xC99E57).opacity(if is_dark { 0.09 } else { 0.10 }))
+                        .border_1()
+                        .border_color(rgb_hex(0xC99E57).opacity(0.68))
+                        .rounded(px(6.0))
+                })
+                .when(!inspected, |d| {
+                    d.when(idx > 0, |e| e.border_l_1().border_color(border_c))
+                        .hover(move |s| s.bg(hover_bg))
+                })
+                .flex()
+                .flex_col()
+                .gap(px(3.5))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.inspecting_worker_id.as_deref() == Some(&wid) {
+                        this.inspecting_worker_id = None;
                     } else {
-                        Hsla::white().opacity(0.65)
-                    })
-                    .border_1()
-                    .border_color(card_border)
-                    .hover(|s| s.bg(rgb_hex(0xC99E57).opacity(0.12)))
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.inspecting_worker_id =
-                            if this.inspecting_worker_id.as_deref() == Some(&wid) {
-                                None
-                            } else {
-                                Some(wid.clone())
-                            };
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(if is_running {
-                                        render_working_ring(self.anim_phase, 11.5)
+                        this.inspecting_worker_id = Some(wid.clone());
+                        this.inspecting_bg_job_id = None;
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(if is_running {
+                                    render_working_ring(self.anim_phase, 11.0)
+                                } else {
+                                    Icon::new(if is_failed {
+                                        IconName::CircleX
                                     } else {
-                                        Icon::new(if is_failed {
-                                            IconName::CircleX
-                                        } else {
-                                            subagent_role_icon(&w.agent_role)
-                                        })
-                                        .size(px(12.0))
-                                        .text_color(if is_failed {
-                                            rgb_hex(0xF27983)
-                                        } else {
-                                            rgb_hex(0x5EB878)
-                                        })
-                                        .into_any_element()
+                                        IconName::Check
                                     })
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.8))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(tokens.text)
-                                            .child(w.description.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .font_family("Menlo")
-                                    .text_size(px(10.5))
-                                    .text_color(tokens.text_faint)
-                                    .child(meta_right),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.0))
-                            .text_color(tokens.text_muted)
-                            .child(summary_line),
-                    )
-                    .into_any_element(),
-            );
+                                    .size(px(11.5))
+                                    .text_color(if is_failed {
+                                        rgb_hex(0xF27983)
+                                    } else {
+                                        rgb_hex(0x5EB878)
+                                    })
+                                    .into_any_element()
+                                })
+                                .when(inspected, |el| {
+                                    el.child(
+                                        Icon::new(IconName::Eye)
+                                            .size(px(11.5))
+                                            .text_color(rgb_hex(0xE8B968)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(tokens.text)
+                                        .child(w.description.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.5))
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.5))
+                                .text_color(tokens.text_faint)
+                                .child(meta_right)
+                                .child(
+                                    Icon::new(IconName::Settings)
+                                        .size(px(10.0))
+                                        .text_color(tokens.text_faint),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(tokens.text_muted)
+                        .child(summary_line),
+                )
+                .into_any_element();
+            cards.push(card);
         }
 
-        for tc in &bg_jobs {
+        for (j_idx, tc) in bg_jobs.iter().enumerate() {
             let call_id = tc.call_id.clone();
+            let inspected = self.inspecting_bg_job_id.as_deref() == Some(tc.call_id.as_str());
+            seg_statuses.push((tc.status, inspected));
             let detail = tc
                 .intent
                 .as_deref()
@@ -8125,24 +8641,37 @@ impl AgentPaneView {
                 })
                 .unwrap_or("Running in background…")
                 .to_string();
+            let has_prev = !workers.is_empty() || j_idx > 0;
+
             cards.push(
                 div()
                     .id(SharedString::from(format!("dock-bgjob-{}", tc.call_id)))
-                    .w(px(236.0))
-                    .flex_shrink_0()
+                    .when(equal_width, |d| d.flex_1().min_w(px(160.0)))
+                    .when(!equal_width, |d| d.w(px(230.0)).flex_shrink_0())
                     .px(px(10.0))
-                    .py(px(7.5))
-                    .rounded(px(8.5))
-                    .bg(if is_dark {
-                        rgb_hex(0x38BDF8).opacity(0.06)
-                    } else {
-                        rgb_hex(0x0284C7).opacity(0.06)
+                    .py(px(8.0))
+                    .when(inspected, |d| {
+                        d.bg(rgb_hex(0xC99E57).opacity(if is_dark { 0.09 } else { 0.10 }))
+                            .border_1()
+                            .border_color(rgb_hex(0xC99E57).opacity(0.68))
+                            .rounded(px(6.0))
                     })
-                    .border_1()
-                    .border_color(rgb_hex(0x38BDF8).opacity(0.32))
+                    .when(!inspected, |d| {
+                        d.when(has_prev, |e| e.border_l_1().border_color(border_c))
+                            .hover(move |s| s.bg(hover_bg))
+                    })
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
+                    .gap(px(3.5))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.inspecting_bg_job_id.as_deref() == Some(&call_id) {
+                            this.inspecting_bg_job_id = None;
+                        } else {
+                            this.inspecting_bg_job_id = Some(call_id.clone());
+                            this.inspecting_worker_id = None;
+                        }
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .flex()
@@ -8155,12 +8684,19 @@ impl AgentPaneView {
                                     .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .child(render_working_ring(self.anim_phase, 11.5))
+                                    .gap(px(5.0))
+                                    .child(render_working_ring(self.anim_phase, 11.0))
+                                    .when(inspected, |el| {
+                                        el.child(
+                                            Icon::new(IconName::Eye)
+                                                .size(px(11.5))
+                                                .text_color(rgb_hex(0xE8B968)),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(px(11.8))
+                                            .text_size(px(12.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(tokens.text)
                                             .child(tc.title.clone()),
@@ -8169,13 +8705,9 @@ impl AgentPaneView {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb_hex(0x38BDF8).opacity(0.14))
                                     .font_family(tokens.ui_mono.clone())
-                                    .text_size(px(9.5))
-                                    .text_color(rgb_hex(0x7DD3FC))
+                                    .text_size(px(10.0))
+                                    .text_color(tokens.text_faint)
                                     .child(tc.category.badge_label()),
                             ),
                     )
@@ -8189,98 +8721,961 @@ impl AgentPaneView {
                     )
                     .into_any_element(),
             );
-            let _ = call_id;
         }
 
+        let all_done = running == 0 && total > 0;
+        let collapse_lbl = if all_done {
+            format!("{total}")
+        } else {
+            format!("{done}/{total}")
+        };
+
         div()
-            .rounded(px(11.0))
-            .bg(if is_dark {
-                rgb_hex(0x121315).opacity(0.88)
-            } else {
-                Hsla::black().opacity(0.04)
-            })
+            .rounded(px(10.0))
+            .bg(dock_bg)
             .border_1()
-            .border_color(if is_dark {
-                Hsla::white().opacity(0.09)
-            } else {
-                Hsla::black().opacity(0.10)
-            })
-            .p(px(7.0))
+            .border_color(border_c)
+            .overflow_hidden()
             .flex()
-            .flex_col()
-            .gap(px(6.0))
-            // Single-row horizontal scrolling pane for all subagents & running background jobs
+            .flex_row()
+            // Left `Main` return rail whenever inspecting a subagent or background job
+            .when(is_inspecting, |el| {
+                el.child(
+                    div()
+                        .id("dock-return-main")
+                        .w(px(50.0))
+                        .flex_shrink_0()
+                        .border_r_1()
+                        .border_color(border_c)
+                        .bg(if is_dark {
+                            Hsla::white().opacity(0.025)
+                        } else {
+                            Hsla::black().opacity(0.025)
+                        })
+                        .hover(move |s| s.bg(hover_bg))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(3.0))
+                        .tooltip(|w, cx| Tooltip::new("Back to Main Agent (Esc)").build(w, cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.inspecting_worker_id = None;
+                            this.inspecting_bg_job_id = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::ArrowLeft)
+                                .size(px(11.0))
+                                .text_color(tokens.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child("Main"),
+                        ),
+                )
+            })
             .child(
                 div()
-                    .id(("dock-hscroll", self.pane_id.0.as_u128() as u64))
-                    .w_full()
-                    .overflow_x_scroll()
-                    .pb(px(2.0))
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .flex_nowrap()
-                    .gap(px(7.0))
-                    .children(cards),
-            )
-            // Bottom micro progress line + counts + collapse button
-            .child(
-                div()
-                    .px(px(2.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
+                    .flex_col()
+                    // Card tray
                     .child(
                         div()
-                            .flex_none()
-                            .text_size(px(10.5))
-                            .font_family(tokens.ui_mono.clone())
-                            .text_color(tokens.text_faint)
-                            .child(if running > 0 {
-                                format!("{header_meta} · {running} running")
-                            } else {
-                                header_meta
-                            }),
+                            .id(("dock-hscroll", self.pane_id.0.as_u128() as u64))
+                            .w_full()
+                            .when(!equal_width, |d| d.overflow_x_scroll())
+                            .p(px(4.0))
+                            .flex()
+                            .flex_nowrap()
+                            .items_stretch()
+                            .children(cards),
                     )
+                    // Segmented timeline bar + right-aligned collapse count (`✓ 2`)
                     .child(
                         div()
-                            .flex_1()
-                            .h(px(2.5))
-                            .rounded_full()
-                            .bg(Hsla::white().opacity(0.08))
-                            .overflow_hidden()
+                            .px(px(10.0))
+                            .pb(px(6.0))
+                            .pt(px(2.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .h_full()
-                                    .w(relative(smooth_prog_ratio.max(0.06)))
-                                    .rounded_full()
-                                    .bg(if done == total && total > 0 {
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .children(seg_statuses.into_iter().map(|(st, selected)| {
+                                        let seg_col = match st {
+                                            AgentToolStatus::Completed => rgb_hex(0x5EB878),
+                                            AgentToolStatus::Running => rgb_hex(0xE8B968),
+                                            AgentToolStatus::Failed => rgb_hex(0xF27983),
+                                        };
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .w(px(4.0))
+                                                    .h(px(4.0))
+                                                    .rounded_full()
+                                                    .when(selected, |d| d.bg(rgb_hex(0xE8B968))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(2.5))
+                                                    .rounded_full()
+                                                    .bg(seg_col.opacity(if selected {
+                                                        1.0
+                                                    } else {
+                                                        0.72
+                                                    })),
+                                            )
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("dock-subagent-collapse")
+                                    .h(px(18.0))
+                                    .px(px(5.0))
+                                    .rounded(px(4.0))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(if all_done {
                                         rgb_hex(0x5EB878)
                                     } else {
                                         rgb_hex(0xE8B968)
-                                    }),
+                                    })
+                                    .tooltip(|w, cx| Tooltip::new("Collapse tray").build(w, cx))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.workers_dock_expanded = false;
+                                        cx.notify();
+                                    }))
+                                    .child(if all_done {
+                                        Icon::new(IconName::Check)
+                                            .size(px(10.5))
+                                            .text_color(rgb_hex(0x5EB878))
+                                            .into_any_element()
+                                    } else {
+                                        render_working_ring(self.anim_phase, 10.0)
+                                    })
+                                    .child(collapse_lbl),
                             ),
-                    )
-                    .child(
-                        div()
-                            .id("dock-subagent-collapse")
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.5))
-                            .text_size(px(10.5))
-                            .font_family(tokens.ui_mono.clone())
-                            .text_color(rgb_hex(0x5EB878))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.workers_dock_expanded = false;
-                                cx.notify();
-                            }))
-                            .child(Icon::new(IconName::Check).size(px(10.5)))
-                            .child(format!("{done}/{total}")),
                     ),
             )
             .into_any_element()
     }
 
-    // ── Upgraded Unified Model & Provider Selector + Sailry Effort Slider ───
+    // ── Dedicated Git Diff Pane Overlay ─────────────────────────────────────
+
+    fn render_git_diff_pane(
+        &self,
+        tokens: &ThemeTokens,
+        open_t: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dark = tokens.is_dark;
+        let pop_bg = cx.theme().popover;
+        let border_subtle = tokens.border_subtle;
+        let row_hover = tokens.hover_bg;
+        let row_selected = tokens.active_bg;
+        let seg_track_bg = if is_dark {
+            Hsla::white().opacity(0.05)
+        } else {
+            Hsla::black().opacity(0.045)
+        };
+        let seg_active_bg = if is_dark {
+            Hsla::white().opacity(0.14)
+        } else {
+            Hsla::white()
+        };
+
+        let session_diffs = self.collect_session_file_diffs();
+        let active_list: &[GitFileDiff] = match self.diff_pane_source {
+            DiffPaneSource::GitWorkingTree => &self.diff_pane_files,
+            DiffPaneSource::SessionEdits => &session_diffs,
+        };
+        let total_added: usize = active_list.iter().map(|f| f.added).sum();
+        let total_removed: usize = active_list.iter().map(|f| f.removed).sum();
+        let selected_file = self
+            .diff_pane_selected
+            .as_deref()
+            .and_then(|p| active_list.iter().find(|f| f.path == p))
+            .or_else(|| active_list.first());
+
+        let top_pad = content_top_clearance(&cx.global::<AppThemeState>().settings);
+
+        let file_rows: Vec<AnyElement> = active_list
+            .iter()
+            .map(|f| {
+                let is_sel = selected_file.is_some_and(|s| s.path == f.path);
+                let path_click = f.path.clone();
+                let (dir_part, file_name) = match f.path.rsplit_once('/') {
+                    Some((d, n)) => (Some(d.to_string()), n.to_string()),
+                    None => (None, f.path.clone()),
+                };
+                let status_col = match f.status {
+                    GitFileStatus::Added | GitFileStatus::Untracked => rgb_hex(0x5EB878),
+                    GitFileStatus::Deleted => rgb_hex(0xF27983),
+                    GitFileStatus::Modified | GitFileStatus::Renamed => rgb_hex(0xE8B968),
+                };
+                div()
+                    .id(SharedString::from(format!("gdp-file-{}", f.path)))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .when(is_sel, |d| d.bg(row_selected))
+                    .hover(move |s| s.bg(if is_sel { row_selected } else { row_hover }))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.diff_pane_selected = Some(path_click.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w(px(14.0))
+                                    .flex_shrink_0()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(status_col)
+                                    .child(f.status.badge()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .font_weight(if is_sel {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(tokens.text)
+                                            .child(file_name),
+                                    )
+                                    .when_some(dir_part, |el, dir| {
+                                        el.child(
+                                            div()
+                                                .truncate()
+                                                .font_family(tokens.ui_mono.clone())
+                                                .text_size(px(9.5))
+                                                .text_color(tokens.text_faint)
+                                                .child(dir),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .font_family(tokens.ui_mono.clone())
+                            .text_size(px(10.0))
+                            .when(f.added > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(rgb_hex(0x5EB878))
+                                        .child(format!("+{}", f.added)),
+                                )
+                            })
+                            .when(f.removed > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(rgb_hex(0xF27983))
+                                        .child(format!("−{}", f.removed)),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let diff_body: AnyElement = if let Some(file) = selected_file {
+            let open_path = self.resolve_path(&file.path);
+            let del_bg = rgb_hex(0xF27983).opacity(if is_dark { 0.13 } else { 0.11 });
+            let add_bg = rgb_hex(0x5EB878).opacity(if is_dark { 0.13 } else { 0.11 });
+            let hunk_bg = if is_dark {
+                Hsla::white().opacity(0.04)
+            } else {
+                Hsla::black().opacity(0.04)
+            };
+
+            let content_el: AnyElement = if file.is_binary {
+                div()
+                    .p(px(20.0))
+                    .text_size(px(12.0))
+                    .text_color(tokens.text_muted)
+                    .child("Binary file changed.")
+                    .into_any_element()
+            } else if file.lines.is_empty() {
+                div()
+                    .p(px(20.0))
+                    .text_size(px(12.0))
+                    .text_color(tokens.text_muted)
+                    .child("No textual diff lines.")
+                    .into_any_element()
+            } else if self.diff_pane_split {
+                let mut rows: Vec<(Option<&GitDiffLine>, Option<&GitDiffLine>)> = Vec::new();
+                let mut i = 0;
+                while i < file.lines.len() {
+                    let l = &file.lines[i];
+                    match l.kind {
+                        GitDiffLineKind::HunkHeader | GitDiffLineKind::Context => {
+                            rows.push((Some(l), Some(l)));
+                            i += 1;
+                        }
+                        GitDiffLineKind::Removed => {
+                            let start_r = i;
+                            while i < file.lines.len()
+                                && file.lines[i].kind == GitDiffLineKind::Removed
+                            {
+                                i += 1;
+                            }
+                            let start_a = i;
+                            while i < file.lines.len()
+                                && file.lines[i].kind == GitDiffLineKind::Added
+                            {
+                                i += 1;
+                            }
+                            let rem_slice = &file.lines[start_r..start_a];
+                            let add_slice = &file.lines[start_a..i];
+                            let n = rem_slice.len().max(add_slice.len());
+                            for k in 0..n {
+                                rows.push((rem_slice.get(k), add_slice.get(k)));
+                            }
+                        }
+                        GitDiffLineKind::Added => {
+                            rows.push((None, Some(l)));
+                            i += 1;
+                        }
+                    }
+                }
+                let del_word_bg = rgb_hex(0xF27983).opacity(0.28);
+                let add_word_bg = rgb_hex(0x5EB878).opacity(0.28);
+                div()
+                    .w_full()
+                    .font_family(tokens.ui_mono.clone())
+                    .text_size(px(11.0))
+                    .line_height(px(17.5))
+                    .flex()
+                    .flex_col()
+                    .children(rows.into_iter().take(600).map(|(left, right)| {
+                        if left.is_some_and(|l| l.kind == GitDiffLineKind::HunkHeader) {
+                            return div()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .bg(hunk_bg)
+                                .text_size(px(10.2))
+                                .text_color(tokens.text_faint)
+                                .child(left.unwrap().text.clone())
+                                .into_any_element();
+                        }
+                        let is_paired_change = left
+                            .is_some_and(|l| l.kind == GitDiffLineKind::Removed)
+                            && right.is_some_and(|r| r.kind == GitDiffLineKind::Added);
+                        let (l_spans, r_spans) = if is_paired_change {
+                            compute_word_diff(&left.unwrap().text, &right.unwrap().text)
+                        } else {
+                            (Vec::new(), Vec::new())
+                        };
+                        div()
+                            .w_full()
+                            .flex()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .border_r_1()
+                                    .border_color(border_subtle)
+                                    .px(px(6.0))
+                                    .bg(if left.is_some_and(|l| l.kind == GitDiffLineKind::Removed)
+                                    {
+                                        del_bg
+                                    } else {
+                                        Hsla::transparent_black()
+                                    })
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(32.0))
+                                            .flex_shrink_0()
+                                            .text_color(tokens.text_faint)
+                                            .child(
+                                                left.and_then(|l| l.old_line)
+                                                    .map(|n| format!("{n:>4}"))
+                                                    .unwrap_or_default(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(
+                                                if left.is_some_and(|l| {
+                                                    l.kind == GitDiffLineKind::Removed
+                                                }) {
+                                                    rgb_hex(0xF27983)
+                                                } else {
+                                                    tokens.text_muted
+                                                },
+                                            )
+                                            .child(if is_paired_change {
+                                                render_word_spans(&l_spans, del_word_bg)
+                                            } else {
+                                                div().child(
+                                                    left.map(|l| l.text.clone())
+                                                        .unwrap_or_default(),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(6.0))
+                                    .bg(if right.is_some_and(|r| r.kind == GitDiffLineKind::Added)
+                                    {
+                                        add_bg
+                                    } else {
+                                        Hsla::transparent_black()
+                                    })
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(32.0))
+                                            .flex_shrink_0()
+                                            .text_color(tokens.text_faint)
+                                            .child(
+                                                right
+                                                    .and_then(|r| r.new_line)
+                                                    .map(|n| format!("{n:>4}"))
+                                                    .unwrap_or_default(),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(
+                                                if right.is_some_and(|r| {
+                                                    r.kind == GitDiffLineKind::Added
+                                                }) {
+                                                    rgb_hex(0x5EB878)
+                                                } else {
+                                                    tokens.text_muted
+                                                },
+                                            )
+                                            .child(if is_paired_change {
+                                                render_word_spans(&r_spans, add_word_bg)
+                                            } else {
+                                                div().child(
+                                                    right
+                                                        .map(|r| r.text.clone())
+                                                        .unwrap_or_default(),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .into_any_element()
+                    }))
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .font_family(tokens.ui_mono.clone())
+                    .text_size(px(11.2))
+                    .line_height(px(18.0))
+                    .flex()
+                    .flex_col()
+                    .children(file.lines.iter().take(800).map(|l| match l.kind {
+                        GitDiffLineKind::HunkHeader => div()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .bg(hunk_bg)
+                            .text_size(px(10.2))
+                            .text_color(tokens.text_faint)
+                            .child(l.text.clone())
+                            .into_any_element(),
+                        GitDiffLineKind::Added | GitDiffLineKind::Removed | GitDiffLineKind::Context => {
+                            let (bg, marker, fg) = match l.kind {
+                                GitDiffLineKind::Added => (add_bg, "+", rgb_hex(0x5EB878)),
+                                GitDiffLineKind::Removed => (del_bg, "−", rgb_hex(0xF27983)),
+                                _ => (Hsla::transparent_black(), " ", tokens.text_muted),
+                            };
+                            div()
+                                .w_full()
+                                .px(px(8.0))
+                                .bg(bg)
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .w(px(32.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .text_color(tokens.text_faint)
+                                        .child(
+                                            l.old_line
+                                                .map(|n| format!("{n:>4}"))
+                                                .unwrap_or_default(),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(32.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .text_color(tokens.text_faint)
+                                        .child(
+                                            l.new_line
+                                                .map(|n| format!("{n:>4}"))
+                                                .unwrap_or_default(),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(10.0))
+                                        .flex_shrink_0()
+                                        .text_color(fg)
+                                        .child(marker),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(if l.kind == GitDiffLineKind::Context {
+                                            tokens.text_muted
+                                        } else {
+                                            tokens.text
+                                        })
+                                        .child(l.text.clone()),
+                                )
+                                .into_any_element()
+                        }
+                    }))
+                    .into_any_element()
+            };
+
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .border_b_1()
+                        .border_color(border_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.text)
+                                        .child(file.path.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.5))
+                                        .when(file.added > 0, |e| {
+                                            e.child(
+                                                div()
+                                                    .text_color(rgb_hex(0x5EB878))
+                                                    .child(format!("+{}", file.added)),
+                                            )
+                                        })
+                                        .when(file.removed > 0, |e| {
+                                            e.child(
+                                                div()
+                                                    .text_color(rgb_hex(0xF27983))
+                                                    .child(format!("−{}", file.removed)),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            Button::new("gdp-open-file")
+                                .label("Open File")
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.overlay = ActiveOverlay::None;
+                                    cx.emit(AgentPaneEvent::OpenFile {
+                                        path: open_path.clone(),
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("gdp-diff-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .py(px(6.0))
+                        .child(content_el),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(tokens.text_muted)
+                .child("No changes to display.")
+                .into_any_element()
+        };
+
+        let is_git_src = self.diff_pane_source == DiffPaneSource::GitWorkingTree;
+        let is_split = self.diff_pane_split;
+
+        div()
+            .id("agent-git-diff-pane-backdrop")
+            .absolute()
+            .inset_0()
+            .pt(px(top_pad))
+            .px(px(14.0))
+            .pb(px(14.0))
+            .opacity(open_t)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("agent-git-diff-pane")
+                    .size_full()
+                    .max_w(px(1080.0))
+                    .rounded(px(12.0))
+                    .bg(pop_bg)
+                    .border_1()
+                    .border_color(tokens.border_strong)
+                    .shadow(popover_shadows(is_dark))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(border_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Icon::new(IconName::FilePen)
+                                            .size(px(13.5))
+                                            .text_color(tokens.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text)
+                                            .child("Changes"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(tokens.text_faint)
+                                            .child(format!(
+                                                "{} file{}",
+                                                active_list.len(),
+                                                if active_list.len() == 1 { "" } else { "s" }
+                                            )),
+                                    )
+                                    .when(total_added > 0 || total_removed > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .font_family(tokens.ui_mono.clone())
+                                                .text_size(px(10.5))
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb_hex(0x5EB878))
+                                                        .child(format!("+{total_added}")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb_hex(0xF27983))
+                                                        .child(format!("−{total_removed}")),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    // Source segmented toggle: Git | Session
+                                    .child(
+                                        div()
+                                            .p(px(2.0))
+                                            .rounded(px(6.0))
+                                            .bg(seg_track_bg)
+                                            .border_1()
+                                            .border_color(border_subtle)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .id("gdp-src-git")
+                                                    .h(px(20.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(4.0))
+                                                    .when(is_git_src, |d| d.bg(seg_active_bg))
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(if is_git_src {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if is_git_src {
+                                                        tokens.text
+                                                    } else {
+                                                        tokens.text_muted
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.diff_pane_source =
+                                                            DiffPaneSource::GitWorkingTree;
+                                                        this.diff_pane_files =
+                                                            collect_git_working_diffs(&this.cwd);
+                                                        this.diff_pane_selected = this
+                                                            .diff_pane_files
+                                                            .first()
+                                                            .map(|f| f.path.clone());
+                                                        cx.notify();
+                                                    }))
+                                                    .child(format!(
+                                                        "Working Tree ({})",
+                                                        self.diff_pane_files.len()
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("gdp-src-session")
+                                                    .h(px(20.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(4.0))
+                                                    .when(!is_git_src, |d| d.bg(seg_active_bg))
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(if !is_git_src {
+                                                        FontWeight::MEDIUM
+                                                    } else {
+                                                        FontWeight::NORMAL
+                                                    })
+                                                    .text_color(if !is_git_src {
+                                                        tokens.text
+                                                    } else {
+                                                        tokens.text_muted
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.diff_pane_source =
+                                                            DiffPaneSource::SessionEdits;
+                                                        let sd = this.collect_session_file_diffs();
+                                                        this.diff_pane_selected =
+                                                            sd.first().map(|f| f.path.clone());
+                                                        cx.notify();
+                                                    }))
+                                                    .child(format!(
+                                                        "Session ({})",
+                                                        session_diffs.len()
+                                                    )),
+                                            ),
+                                    )
+                                    // View mode segmented toggle: Unified | Split
+                                    .child(
+                                        div()
+                                            .p(px(2.0))
+                                            .rounded(px(6.0))
+                                            .bg(seg_track_bg)
+                                            .border_1()
+                                            .border_color(border_subtle)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .id("gdp-mode-unified")
+                                                    .h(px(20.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(4.0))
+                                                    .when(!is_split, |d| d.bg(seg_active_bg))
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(10.5))
+                                                    .text_color(if !is_split {
+                                                        tokens.text
+                                                    } else {
+                                                        tokens.text_muted
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.diff_pane_split = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Unified"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("gdp-mode-split")
+                                                    .h(px(20.0))
+                                                    .px(px(7.0))
+                                                    .rounded(px(4.0))
+                                                    .when(is_split, |d| d.bg(seg_active_bg))
+                                                    .flex()
+                                                    .items_center()
+                                                    .text_size(px(10.5))
+                                                    .text_color(if is_split {
+                                                        tokens.text
+                                                    } else {
+                                                        tokens.text_muted
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.diff_pane_split = true;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Split"),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("gdp-refresh")
+                                            .icon(IconName::RotateCcw)
+                                            .ghost()
+                                            .xsmall()
+                                            .tooltip("Refresh git diff")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.diff_pane_files =
+                                                    collect_git_working_diffs(&this.cwd);
+                                                this.git_dirty_count =
+                                                    collect_git_modified_paths(&this.cwd).len();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("gdp-close")
+                                            .icon(IconName::X)
+                                            .ghost()
+                                            .xsmall()
+                                            .tooltip("Close (Esc)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.overlay = ActiveOverlay::None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // Body: File Sidebar + Diff Viewer
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .child(
+                                div()
+                                    .id("gdp-files-scroll")
+                                    .w(px(230.0))
+                                    .flex_shrink_0()
+                                    .h_full()
+                                    .border_r_1()
+                                    .border_color(border_subtle)
+                                    .overflow_y_scrollbar()
+                                    .p(px(6.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .children(file_rows),
+                            )
+                            .child(diff_body),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    // ── Compact Model & Provider Picker ──────────────────────────────────────
 
     #[allow(clippy::too_many_arguments)]
     fn render_model_and_provider_popover(
@@ -8288,8 +9683,6 @@ impl AgentPaneView {
         model_opt: Option<&AgentConfigOption>,
         thinking_opt: Option<&AgentConfigOption>,
         active_model_raw: &str,
-        active_model_label: &str,
-        active_prov_name: &'static str,
         hero_mode: bool,
         tokens: &ThemeTokens,
         open_t: f32,
@@ -8298,6 +9691,20 @@ impl AgentPaneView {
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
         let pop_bg = cx.theme().popover;
+        let row_hover = tokens.hover_bg;
+        let row_selected = tokens.active_bg;
+        let border_subtle = tokens.border_subtle;
+        let seg_track_bg = if is_dark {
+            Hsla::white().opacity(0.05)
+        } else {
+            Hsla::black().opacity(0.045)
+        };
+        let seg_active_bg = if is_dark {
+            Hsla::white().opacity(0.14)
+        } else {
+            Hsla::white()
+        };
+
         let fallback_levels = ["off", "low", "medium", "high", "xhigh"];
         let effort_choices: Vec<(String, String)> = thinking_opt
             .map(|o| {
@@ -8325,44 +9732,21 @@ impl AgentPaneView {
             .iter()
             .position(|(v, _)| v.eq_ignore_ascii_case(&cur_think))
             .unwrap_or(effort_choices.len().saturating_sub(2));
-        let (effort_fg, effort_bg) = thinking_effort_colors(&cur_think);
-        let default_effort = effort_choices
-            .get(effort_choices.len() / 2)
-            .map(|(v, _)| v.clone())
-            .unwrap_or_else(|| "medium".to_string());
-        let tid_reset = think_id.clone();
+
         let pane_key = self.pane_id.0.as_u128() as u64;
-        let step_ratio = if effort_choices.len() <= 1 {
-            0.0
-        } else {
-            step_idx as f32 / (effort_choices.len() - 1) as f32
-        };
-        let target_ratio = self.thinking_drag_ratio.unwrap_or(step_ratio);
-        let is_dragging_effort = self.thinking_drag_ratio.is_some();
-        let visual_ratio = spring_f32(
-            ("agent-think-ratio", pane_key),
-            target_ratio,
-            slider_spring(is_dragging_effort),
-            window,
-            cx,
-        )
-        .clamp(0.0, 1.0);
-        let filter_key = self
-            .selected_provider_filter
-            .as_deref()
-            .unwrap_or("all");
+        let filter_key = self.selected_provider_filter.as_deref().unwrap_or("all");
         let list_enter_t = sample_enter(
             SharedString::from(format!("agent-mdl-list-{pane_key}-{filter_key}")),
-            135,
+            110,
             window,
             cx,
         )
         .clamp(0.0, 1.0);
 
-        let query = self.model_search_input.read(cx).value().trim().to_ascii_lowercase();
+        let raw_query = self.model_search_input.read(cx).value();
+        let query = raw_query.trim().to_ascii_lowercase();
         let active_provider_filter = self.selected_provider_filter.as_deref();
 
-        // Collect all models grouped by provider
         let model_cfg_id = model_opt
             .map(|o| o.id.clone())
             .unwrap_or_else(|| "model".to_string());
@@ -8373,60 +9757,48 @@ impl AgentPaneView {
         struct ModelRowInfo {
             value: String,
             name: String,
-            slug: String,
             prov_key: String,
             prov_name: &'static str,
             prov_col: Hsla,
-            badges: Vec<String>,
+            ctx_label: Option<String>,
             active: bool,
         }
 
         let mut all_rows: Vec<ModelRowInfo> = Vec::new();
-        let mut provider_counts: BTreeMap<String, (&'static str, &'static str, Hsla, usize)> =
-            BTreeMap::new();
+        let mut provider_counts: BTreeMap<String, (&'static str, Hsla, usize)> = BTreeMap::new();
 
         if let Some(mo) = model_opt {
             for choice in &mo.options {
-                let (pkey, pname, pmono, pcol) = infer_provider_meta(&choice.value);
+                let (pkey, pname, _pmono, pcol) = infer_provider_meta(&choice.value);
                 let slug = choice
                     .value
                     .rsplit('/')
                     .next()
-                    .unwrap_or(&choice.value)
-                    .to_string();
-                let entry = provider_counts
-                    .entry(pkey.clone())
-                    .or_insert((pname, pmono, pcol, 0));
-                entry.3 += 1;
-                let ctx_win = self
+                    .unwrap_or(&choice.value);
+                let entry = provider_counts.entry(pkey.clone()).or_insert((pname, pcol, 0));
+                entry.2 += 1;
+                let ctx_label = self
                     .snapshot
                     .model_context_windows
                     .get(&choice.value)
                     .copied()
-                    .or_else(|| self.snapshot.model_context_windows.get(&slug).copied());
-                let mut badges: Vec<String> = infer_model_badges(&choice.value, &choice.name)
-                    .into_iter()
-                    .map(str::to_string)
-                    .collect();
-                if let Some(cw) = ctx_win
-                    && cw > 0
-                {
-                    badges.push(format_tokens(cw));
-                }
+                    .or_else(|| self.snapshot.model_context_windows.get(slug).copied())
+                    .filter(|&cw| cw > 0)
+                    .map(format_tokens);
                 all_rows.push(ModelRowInfo {
                     value: choice.value.clone(),
                     name: choice.name.clone(),
-                    slug,
                     prov_key: pkey,
                     prov_name: pname,
                     prov_col: pcol,
-                    badges,
+                    ctx_label,
                     active: choice.value == cur_model_val,
                 });
             }
         }
 
         let total_models = all_rows.len();
+        let show_provider_tabs = provider_counts.len() > 1;
         let filtered: Vec<ModelRowInfo> = all_rows
             .into_iter()
             .filter(|m| {
@@ -8440,58 +9812,33 @@ impl AgentPaneView {
             })
             .collect();
 
-        // Group filtered models by provider name for crisp section headers
         let mut grouped: BTreeMap<String, Vec<ModelRowInfo>> = BTreeMap::new();
         for m in filtered {
             grouped.entry(m.prov_name.to_string()).or_default().push(m);
         }
-
-        let surface_subtle = if is_dark {
-            Hsla::white().opacity(0.04)
-        } else {
-            Hsla::black().opacity(0.035)
-        };
-        let border_subtle = if is_dark {
-            Hsla::white().opacity(0.08)
-        } else {
-            Hsla::black().opacity(0.09)
-        };
-        let hover_bg = if is_dark {
-            Hsla::white().opacity(0.08)
-        } else {
-            Hsla::black().opacity(0.06)
-        };
+        let show_group_headers = grouped.len() > 1;
 
         let mut grouped_sections: Vec<AnyElement> = Vec::with_capacity(grouped.len());
         for (prov_title, rows) in grouped {
-            let group_count = rows.len();
-            let mut row_els: Vec<AnyElement> = Vec::with_capacity(group_count);
+            let mut row_els: Vec<AnyElement> = Vec::with_capacity(rows.len());
             for m in rows {
                 let cid = model_cfg_id.clone();
                 let val = m.value.clone();
+                let tip_val = m.value.clone();
+                let selected = m.active;
                 row_els.push(
                     div()
                         .id(SharedString::from(format!("mdl-{}", m.value)))
-                        .cursor_pointer()
-                        .px(px(8.5))
-                        .py(px(6.5))
-                        .rounded(px(8.5))
-                        .bg(if m.active {
-                            m.prov_col.opacity(0.16)
-                        } else {
-                            Hsla::transparent_black()
-                        })
-                        .border_1()
-                        .border_color(if m.active {
-                            m.prov_col.opacity(0.50)
-                        } else {
-                            Hsla::transparent_black()
-                        })
-                        .hover(move |s| s.bg(hover_bg))
+                        .h(px(28.0))
+                        .px(px(7.0))
+                        .rounded(px(6.0))
+                        .when(selected, |d| d.bg(row_selected))
+                        .hover(move |s| s.bg(if selected { row_selected } else { row_hover }))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(9.0))
+                        .gap(px(8.0))
+                        .tooltip(move |w, cx| Tooltip::new(tip_val.clone()).build(w, cx))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(sess) = &this.session {
                                 sess.set_config_option(&cid, &val);
@@ -8506,48 +9853,29 @@ impl AgentPaneView {
                                 .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.5))
+                                .gap(px(7.0))
                                 .child(
                                     div()
-                                        .w(px(24.0))
-                                        .h(px(24.0))
-                                        .rounded(px(6.5))
+                                        .w(px(14.0))
                                         .flex_shrink_0()
-                                        .bg(m.prov_col.opacity(0.16))
-                                        .border_1()
-                                        .border_color(m.prov_col.opacity(0.36))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(render_provider_svg(&m.value, 13.5, m.prov_col)),
+                                        .child(render_provider_svg(&m.value, 12.0, m.prov_col)),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.0))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(11.8))
-                                                .font_weight(if m.active {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(tokens.text)
-                                                .child(m.name),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font_family(tokens.ui_mono.clone())
-                                                .text_size(px(9.8))
-                                                .text_color(tokens.text_faint)
-                                                .child(m.slug),
-                                        ),
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_weight(if selected {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(tokens.text)
+                                        .child(m.name),
                                 ),
                         )
                         .child(
@@ -8555,26 +9883,30 @@ impl AgentPaneView {
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(4.5))
-                                .children(m.badges.into_iter().map(|b| {
-                                    div()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(surface_subtle)
-                                        .border_1()
-                                        .border_color(border_subtle)
-                                        .text_size(px(9.2))
-                                        .text_color(tokens.text_muted)
-                                        .child(b)
-                                }))
-                                .when(m.active, |r| {
-                                    r.child(
-                                        Icon::new(IconName::Check)
-                                            .size(px(12.5))
-                                            .text_color(m.prov_col),
+                                .gap(px(6.0))
+                                .when_some(m.ctx_label, |el, cw| {
+                                    el.child(
+                                        div()
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.0))
+                                            .text_color(tokens.text_faint)
+                                            .child(cw),
                                     )
-                                }),
+                                })
+                                .child(
+                                    div()
+                                        .w(px(14.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(selected, |r| {
+                                            r.child(
+                                                Icon::new(IconName::Check)
+                                                    .size(px(12.5))
+                                                    .text_color(tokens.text),
+                                            )
+                                        }),
+                                ),
                         )
                         .into_any_element(),
                 );
@@ -8583,19 +9915,19 @@ impl AgentPaneView {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .px(px(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(9.8))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens.text_faint)
-                            .child(prov_title.to_uppercase())
-                            .child(format!("{group_count}")),
-                    )
+                    .gap(px(1.0))
+                    .when(show_group_headers, |el| {
+                        el.child(
+                            div()
+                                .px(px(7.0))
+                                .pt(px(5.0))
+                                .pb(px(2.0))
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text_faint)
+                                .child(prov_title.to_uppercase()),
+                        )
+                    })
                     .children(row_els)
                     .into_any_element(),
             );
@@ -8604,331 +9936,83 @@ impl AgentPaneView {
 
         let card = div()
             .id("agent-model-provider-popover")
-            .w(px(470.0))
-            .max_h(px(540.0))
-            .rounded(px(15.0))
+            .w(px(340.0))
+            .max_h(px(400.0))
+            .rounded(px(11.0))
             .bg(pop_bg)
             .border_1()
-            .border_color(tokens.border_strong)
-            .shadow(popover_shadows(is_dark))
-            .p(px(13.0))
+            .border_color(border_subtle)
+            .shadow_md()
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap(px(9.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            // 1. Top Header: Model & Provider + Active Summary + Close
+            // 1. Compact search input header
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(
-                                Icon::new(IconName::Cpu)
-                                    .size(px(14.0))
-                                    .text_color(rgb_hex(0x8AC5BD)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.8))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(tokens.text)
-                                    .child("Model & Provider"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.5))
-                                    .py(px(1.5))
-                                    .rounded(px(5.0))
-                                    .bg(surface_subtle)
-                                    .border_1()
-                                    .border_color(border_subtle)
-                                    .text_size(px(10.0))
-                                    .text_color(tokens.text_muted)
-                                    .child(format!("{active_prov_name} · {active_model_label}")),
-                            ),
-                    )
-                    .child(
-                        Button::new("mdl-pop-close")
-                            .icon(IconName::X)
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.overlay = ActiveOverlay::None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            // 2. Sailry Tactile Thinking Effort Card
-            .child(
-                div()
-                    .p(px(10.0))
-                    .rounded(px(11.0))
-                    .bg(surface_subtle)
-                    .border_1()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .border_b_1()
                     .border_color(border_subtle)
                     .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        Icon::new(
-                                            if cur_think.eq_ignore_ascii_case("xhigh")
-                                                || cur_think.eq_ignore_ascii_case("max")
-                                            {
-                                                IconName::Flame
-                                            } else {
-                                                IconName::Zap
-                                            },
-                                        )
-                                        .size(px(12.5))
-                                        .text_color(effort_fg),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(tokens.text_muted)
-                                            .child("Thinking Effort"),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(6.5))
-                                            .py(px(1.0))
-                                            .rounded(px(5.0))
-                                            .bg(effort_bg)
-                                            .text_size(px(10.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(effort_fg)
-                                            .child(cur_think.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("effort-reset-btn")
-                                    .cursor_pointer()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(10.0))
-                                    .text_color(tokens.text_faint)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.thinking_drag_ratio = None;
-                                        this.apply_thinking_level(&tid_reset, &default_effort, cx);
-                                    }))
-                                    .child(Icon::new(IconName::RotateCcw).size(px(10.5)))
-                                    .child("Reset"),
-                            ),
-                    )
-                    .child({
-                        let bounds_measure = Rc::clone(&self.thinking_slider_bounds);
-                        let bounds_click = Rc::clone(&self.thinking_slider_bounds);
-                        let bounds_tracker = canvas(
-                            move |bounds, _window, _cx| {
-                                let w = f32::from(bounds.size.width);
-                                if w > 1.0 {
-                                    bounds_measure.set((f32::from(bounds.origin.x), w));
-                                }
-                            },
-                            |_bounds, _, _window, _cx| {},
-                        )
-                        .size_full()
-                        .absolute()
-                        .top_0()
-                        .left_0();
-
-                        let levels_down: Vec<String> =
-                            effort_choices.iter().map(|(v, _)| v.clone()).collect();
-                        let levels_drag = levels_down.clone();
-                        let tid_down = think_id.clone();
-                        let tid_drag = think_id.clone();
-
-                        div()
-                            .id(("thinking-effort-slider", pane_key))
-                            .relative()
-                            .w_full()
-                            .h(px(34.0))
-                            .cursor(CursorStyle::ResizeLeftRight)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    let (ox, w) = bounds_click.get();
-                                    if w > 1.0 && !levels_down.is_empty() {
-                                        let ratio = effort_slider_ratio_from_x(
-                                            f32::from(ev.position.x),
-                                            ox,
-                                            w,
-                                        );
-                                        // Keep `thinking_drag_ratio` unset on initial click so the
-                                        // thumb glides via the 120Hz critically-damped spring to
-                                        // the clicked notch; dragging takes over 1:1 tracking.
-                                        this.thinking_drag_ratio = None;
-                                        let idx =
-                                            effort_index_for_ratio(ratio, levels_down.len());
-                                        if let Some(next_val) = levels_down.get(idx) {
-                                            this.apply_thinking_level(&tid_down, next_val, cx);
-                                        }
-                                    }
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .on_drag(ThinkingSliderDrag { pane_key }, |_, _, _, cx| {
-                                cx.new(|_| EmptyView)
-                            })
-                            .on_drag_move::<ThinkingSliderDrag>(cx.listener(
-                                move |this, ev: &DragMoveEvent<ThinkingSliderDrag>, _, cx| {
-                                    if ev.drag(cx).pane_key != pane_key || levels_drag.is_empty() {
-                                        return;
-                                    }
-                                    let ratio = effort_slider_ratio_from_x(
-                                        f32::from(ev.event.position.x),
-                                        f32::from(ev.bounds.origin.x),
-                                        f32::from(ev.bounds.size.width),
-                                    );
-                                    this.thinking_drag_ratio = Some(ratio);
-                                    let idx = effort_index_for_ratio(ratio, levels_drag.len());
-                                    if let Some(next_val) = levels_drag.get(idx) {
-                                        this.apply_thinking_level(&tid_drag, next_val, cx);
-                                    }
-                                    cx.notify();
-                                },
-                            ))
-                            .on_drop::<ThinkingSliderDrag>(cx.listener(|this, _, _, cx| {
-                                this.thinking_drag_ratio = None;
-                                cx.notify();
-                            }))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.thinking_drag_ratio = None;
-                                    cx.notify();
-                                }),
-                            )
-                            .on_mouse_up_out(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.thinking_drag_ratio = None;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(bounds_tracker)
-                            .child(render_sailry_effort_track(
-                                step_idx,
-                                effort_choices.len(),
-                                visual_ratio,
-                                is_dragging_effort,
-                                &cur_think,
-                                self.anim_phase,
-                                is_dark,
-                            ))
-                    })
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .children(effort_choices.into_iter().enumerate().map(|(i, (val, _))| {
-                                let active = i == step_idx;
-                                let tid = think_id.clone();
-                                let v_click = val.clone();
-                                div()
-                                    .id(("effort-lbl", i))
-                                    .cursor_pointer()
-                                    .px(px(3.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .text_size(px(10.0))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if active {
-                                        effort_fg
-                                    } else {
-                                        tokens.text_faint
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.thinking_drag_ratio = None;
-                                        this.apply_thinking_level(&tid, &v_click, cx);
-                                    }))
-                                    .child(val)
-                            })),
-                    ),
-            )
-            // 3. Search Bar
-            .child(
-                div()
-                    .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(4.0))
                     .child(
-                        div()
-                            .flex_1()
-                            .child(
-                                Input::new(&self.model_search_input)
-                                    .small()
-                                    .prefix(
-                                        Icon::new(IconName::Search)
-                                            .size(px(12.5))
-                                            .text_color(tokens.text_muted),
-                                    ),
-                            ),
-                    ),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.model_search_input)
+                                .xsmall()
+                                .appearance(false)
+                                .prefix(
+                                    Icon::new(IconName::Search)
+                                        .size(px(12.0))
+                                        .text_color(tokens.text_faint),
+                                ),
+                        ),
+                    )
+                    .when(!query.is_empty(), |el| {
+                        el.child(
+                            Button::new("mdl-search-clear")
+                                .icon(IconName::X)
+                                .ghost()
+                                .xsmall()
+                                .accessibility_label("Clear model search")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.model_search_input
+                                        .update(cx, |st, cx| st.set_value("", window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
-            // 4. Visual Provider Selector Rail (Colored Monogram Chips + Model Count!)
-            .when(!provider_counts.is_empty(), |el| {
+            // 2. Quiet provider filter strip (only when multiple providers exist)
+            .when(show_provider_tabs, |el| {
                 let all_active = active_provider_filter.is_none();
                 el.child(
                     div()
+                        .px(px(7.0))
+                        .py(px(5.0))
+                        .border_b_1()
+                        .border_color(border_subtle)
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(5.0))
+                        .gap(px(2.0))
                         .child(
                             div()
                                 .id("prov-chip-all")
-                                .cursor_pointer()
-                                .h(px(25.0))
-                                .px(px(9.0))
-                                .rounded(px(7.0))
-                                .bg(if all_active {
-                                    rgb_hex(0x4C847E).opacity(0.28)
-                                } else {
-                                    surface_subtle
+                                .h(px(22.0))
+                                .px(px(7.0))
+                                .rounded(px(5.0))
+                                .when(all_active, |d| d.bg(row_selected))
+                                .hover(move |s| {
+                                    s.bg(if all_active { row_selected } else { row_hover })
                                 })
-                                .border_1()
-                                .border_color(if all_active {
-                                    rgb_hex(0x8AC5BD).opacity(0.55)
-                                } else {
-                                    border_subtle
-                                })
-                                .hover(move |s| s.bg(hover_bg))
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(4.0))
                                 .text_size(px(11.0))
                                 .font_weight(if all_active {
-                                    FontWeight::SEMIBOLD
+                                    FontWeight::MEDIUM
                                 } else {
                                     FontWeight::NORMAL
                                 })
@@ -8941,45 +10025,28 @@ impl AgentPaneView {
                                     this.selected_provider_filter = None;
                                     cx.notify();
                                 }))
-                                .child("All")
-                                .child(
-                                    div()
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(9.5))
-                                        .text_color(tokens.text_faint)
-                                        .child(format!("{total_models}")),
-                                ),
+                                .child("All"),
                         )
                         .children(provider_counts.into_iter().map(
-                            |(pkey, (pname, _pmono, pcol, count))| {
+                            |(pkey, (pname, pcol, _count))| {
                                 let active = active_provider_filter
                                     .is_some_and(|pf| pf.eq_ignore_ascii_case(&pkey));
                                 let pk_click = pkey.clone();
                                 div()
                                     .id(SharedString::from(format!("prov-chip-{pkey}")))
-                                    .cursor_pointer()
-                                    .h(px(25.0))
-                                    .pl(px(5.0))
-                                    .pr(px(8.0))
-                                    .rounded(px(7.0))
-                                    .bg(if active {
-                                        pcol.opacity(0.20)
-                                    } else {
-                                        surface_subtle
+                                    .h(px(22.0))
+                                    .px(px(6.5))
+                                    .rounded(px(5.0))
+                                    .when(active, |d| d.bg(row_selected))
+                                    .hover(move |s| {
+                                        s.bg(if active { row_selected } else { row_hover })
                                     })
-                                    .border_1()
-                                    .border_color(if active {
-                                        pcol.opacity(0.60)
-                                    } else {
-                                        border_subtle
-                                    })
-                                    .hover(move |s| s.bg(pcol.opacity(0.14)))
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.5))
+                                    .gap(px(4.5))
                                     .text_size(px(11.0))
                                     .font_weight(if active {
-                                        FontWeight::SEMIBOLD
+                                        FontWeight::MEDIUM
                                     } else {
                                         FontWeight::NORMAL
                                     })
@@ -9000,57 +10067,40 @@ impl AgentPaneView {
                                         };
                                         cx.notify();
                                     }))
-                                    .child(
-                                        div()
-                                            .w(px(17.0))
-                                            .h(px(17.0))
-                                            .rounded(px(4.5))
-                                            .bg(pcol.opacity(0.18))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(render_provider_svg(&pkey, 10.5, pcol)),
-                                    )
+                                    .child(render_provider_svg(&pkey, 11.0, pcol))
                                     .child(pname)
-                                    .child(
-                                        div()
-                                            .font_family(tokens.ui_mono.clone())
-                                            .text_size(px(9.5))
-                                            .text_color(tokens.text_faint)
-                                            .child(format!("{count}")),
-                                    )
                             },
                         )),
                 )
             })
-            // 5. Grouped Scrollable Model List
+            // 3. Compact scrollable model list
             .child(
                 div()
                     .id("agent-model-list-scroll")
                     .flex_1()
-                    .min_h(px(110.0))
-                    .max_h(px(230.0))
+                    .min_h(px(96.0))
+                    .max_h(px(236.0))
                     .overflow_y_scrollbar()
+                    .px(px(5.0))
+                    .py(px(4.0))
                     .opacity(list_enter_t)
                     .flex()
                     .flex_col()
-                    .gap(px(7.0))
+                    .gap(px(2.0))
                     .when(model_opt.is_none(), |el| {
                         el.child(
                             div()
-                                .py(px(16.0))
-                                .px(px(10.0))
-                                .rounded(px(9.0))
-                                .bg(surface_subtle)
+                                .py(px(14.0))
+                                .px(px(8.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .gap(px(8.0))
-                                .text_size(px(11.5))
+                                .gap(px(7.0))
+                                .text_size(px(11.2))
                                 .text_color(tokens.text_muted)
-                                .child(render_working_ring(self.anim_phase, 13.0))
+                                .child(render_working_ring(self.anim_phase, 12.0))
                                 .child(format!(
-                                    "Loading available models from {}…",
+                                    "Loading models from {}…",
                                     self.agent_kind.display_name()
                                 )),
                         )
@@ -9058,19 +10108,87 @@ impl AgentPaneView {
                     .when(model_opt.is_some() && grouped_empty, |el| {
                         el.child(
                             div()
-                                .py(px(16.0))
-                                .px(px(10.0))
-                                .text_size(px(11.5))
+                                .py(px(14.0))
+                                .px(px(8.0))
+                                .text_size(px(11.2))
                                 .text_color(tokens.text_muted)
-                                .child("No models match your search or provider filter."),
+                                .child("No matching models."),
                         )
                     })
                     .children(grouped_sections),
             )
-            // 6. Footer: Configure Providers & Tiers shortcut
+            // 4. Compact segmented Thinking Effort row
             .child(
                 div()
-                    .pt(px(6.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .border_t_1()
+                    .border_color(border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.text_muted)
+                            .child("Effort"),
+                    )
+                    .child(
+                        div()
+                            .p(px(2.0))
+                            .rounded(px(6.5))
+                            .bg(seg_track_bg)
+                            .border_1()
+                            .border_color(border_subtle)
+                            .flex()
+                            .items_center()
+                            .gap(px(1.0))
+                            .children(effort_choices.into_iter().enumerate().map(|(i, (val, _))| {
+                                let active = i == step_idx;
+                                let tid = think_id.clone();
+                                let v_click = val.clone();
+                                let label = short_effort_label(&val);
+                                div()
+                                    .id(("effort-seg", i))
+                                    .h(px(20.0))
+                                    .px(px(7.0))
+                                    .rounded(px(4.5))
+                                    .when(active, |d| d.bg(seg_active_bg))
+                                    .hover(move |s| {
+                                        if active {
+                                            s.bg(seg_active_bg)
+                                        } else {
+                                            s.bg(row_hover)
+                                        }
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.5))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_muted
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.apply_thinking_level(&tid, &v_click, cx);
+                                    }))
+                                    .child(label)
+                            })),
+                    ),
+            )
+            // 5. Quiet footer
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(5.5))
                     .border_t_1()
                     .border_color(border_subtle)
                     .flex()
@@ -9078,48 +10196,66 @@ impl AgentPaneView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(10.2))
+                            .text_size(px(10.5))
                             .text_color(tokens.text_faint)
-                            .child(format!(
-                                "Synced live with {} session",
-                                self.agent_kind.display_name()
-                            )),
+                            .child(if total_models > 0 {
+                                format!(
+                                    "{} · {} model{}",
+                                    self.agent_kind.display_name(),
+                                    total_models,
+                                    if total_models == 1 { "" } else { "s" }
+                                )
+                            } else {
+                                self.agent_kind.display_name().to_string()
+                            }),
                     )
                     .child(
                         div()
                             .id("mdl-pop-open-settings")
-                            .cursor_pointer()
-                            .px(px(7.0))
-                            .py(px(2.5))
-                            .rounded(px(5.5))
-                            .hover(move |s| s.bg(hover_bg))
+                            .h(px(20.0))
+                            .px(px(6.0))
+                            .rounded(px(4.5))
+                            .hover(move |s| s.bg(row_hover))
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
-                            .text_size(px(10.8))
+                            .gap(px(3.5))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb_hex(0x8AC5BD))
+                            .text_color(tokens.text_muted)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.overlay = ActiveOverlay::None;
                                 cx.emit(AgentPaneEvent::OpenAgentSettings);
                                 cx.notify();
                             }))
-                            .child("Providers & Tiers")
-                            .child(Icon::new(IconName::ArrowRight).size(px(10.5))),
+                            .child("Providers")
+                            .child(Icon::new(IconName::ArrowRight).size(px(10.0))),
                     ),
             );
 
         if hero_mode {
+            let col_max_w = cx
+                .global::<AppThemeState>()
+                .settings
+                .agent_transcript_width
+                .max_width_px()
+                .unwrap_or(920.0)
+                .min(720.0);
             div()
                 .absolute()
-                .top(px(68.0 - (1.0 - open_t) * 10.0))
+                .top(px(52.0 - (1.0 - open_t) * 8.0))
                 .left_0()
                 .right_0()
-                .px(px(24.0))
+                .px(px(28.0))
                 .opacity(open_t)
-                .flex()
-                .justify_center()
-                .child(card)
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(col_max_w))
+                        .mx_auto()
+                        .flex()
+                        .justify_start()
+                        .child(card),
+                )
                 .into_any_element()
         } else {
             let col_max_w = cx
@@ -9129,7 +10265,7 @@ impl AgentPaneView {
                 .max_width_px();
             div()
                 .absolute()
-                .bottom(px(116.0 - (1.0 - open_t) * 10.0))
+                .bottom(px(96.0 - (1.0 - open_t) * 8.0))
                 .left_0()
                 .right_0()
                 .px(px(22.0))
@@ -10730,7 +11866,9 @@ impl Render for AgentPaneView {
         let theme_state = cx.global::<AppThemeState>();
         let tokens = theme_state.tokens.clone();
         let backdrop_style = theme_state.settings.agent_backdrop_style;
-        let is_hero = !self.has_conversation() && self.inspecting_worker_id.is_none();
+        let is_hero = !self.has_conversation()
+            && self.inspecting_worker_id.is_none()
+            && self.inspecting_bg_job_id.is_none();
         let is_streaming = self.snapshot.status.is_busy();
         let has_running_workers = self.snapshot.active_subagent_count() > 0;
         let now = Instant::now();
@@ -10743,7 +11881,7 @@ impl Render for AgentPaneView {
         let stream_catching_up = self.advance_smooth_stream(dt, cx.reduce_motion());
 
         // Native 120Hz ProMotion frame-clock for smooth streaming output reveal, top shimmer,
-        // working ring, animated pixelated start-page backdrop, and effort slider sheen.
+        // working ring, and animated pixelated start-page backdrop.
         let has_running_scripts = self.rich_ui.has_running_scripts();
         let needs_clock = is_streaming
             || stream_catching_up
@@ -10751,7 +11889,8 @@ impl Render for AgentPaneView {
             || has_running_scripts
             || self.layerfs_busy
             || is_hero
-            || self.overlay == ActiveOverlay::ModelAndProvider;
+            || (self.overlay == ActiveOverlay::ModelAndProvider
+                && self.snapshot.config_option("model").is_none());
         if needs_clock && !cx.reduce_motion() {
             let speed = if is_streaming
                 || has_running_workers
@@ -10777,12 +11916,20 @@ impl Render for AgentPaneView {
                 .find(|w| w.id == wid)
                 .cloned()
         });
+        let inspected_bg_job = self.inspecting_bg_job_id.as_deref().and_then(|jid| {
+            self.snapshot.items.iter().find_map(|it| match it {
+                AgentTranscriptItem::Tool(tc) if tc.call_id == jid => Some(tc.clone()),
+                _ => None,
+            })
+        });
 
         let pane_key = self.pane_id.0.as_u128() as u64;
         let stage_id = if is_hero {
             "hero".to_string()
         } else if let Some(w) = inspected_worker.as_ref() {
             format!("worker-{}", w.id)
+        } else if let Some(j) = inspected_bg_job.as_ref() {
+            format!("bgjob-{}", j.call_id)
         } else {
             "main".to_string()
         };
@@ -10843,6 +11990,13 @@ impl Render for AgentPaneView {
             window,
             cx,
         );
+        let diff_pane_pres = sample_presence(
+            ("agent-ov-diff", pane_key),
+            self.overlay == ActiveOverlay::DiffPane,
+            popover_transition(),
+            window,
+            cx,
+        );
 
         let stage_el = if is_hero {
             self.render_hero_stage(&tokens, window, cx)
@@ -10855,6 +12009,8 @@ impl Render for AgentPaneView {
                 .flex_col()
                 .child(if let Some(worker) = inspected_worker.as_ref() {
                     self.render_worker_inspector(worker, &tokens, cx)
+                } else if let Some(job) = inspected_bg_job.as_ref() {
+                    self.render_bg_job_inspector(job, &tokens, cx)
                 } else {
                     self.render_transcript(&tokens, window, cx)
                 })
@@ -10893,20 +12049,14 @@ impl Render for AgentPaneView {
                 .snapshot
                 .config_option("thought_level")
                 .or_else(|| self.snapshot.config_option("thinking"));
-            let (fallback_id, fallback_label) = self.agent_kind.default_model_placeholder();
+            let (fallback_id, _) = self.agent_kind.default_model_placeholder();
             let model_raw_id = model_opt
                 .map(|o| o.current_value.clone())
                 .unwrap_or_else(|| fallback_id.to_string());
-            let model_label = model_opt
-                .map(|o| shorten_model_label(o.current_label()))
-                .unwrap_or_else(|| fallback_label.to_string());
-            let (_, prov_name, _, _) = infer_provider_meta(&model_raw_id);
             self.render_model_and_provider_popover(
                 model_opt,
                 thinking_opt,
                 &model_raw_id,
-                &model_label,
-                prov_name,
                 is_hero,
                 &tokens,
                 model_pres.progress.clamp(0.0, 1.0),
@@ -10945,6 +12095,9 @@ impl Render for AgentPaneView {
         });
         let sandbox_overlay = sandbox_pres.should_render().then(|| {
             self.render_sandbox_popover(is_hero, &tokens, sandbox_pres.progress.clamp(0.0, 1.0), cx)
+        });
+        let diff_pane_overlay = diff_pane_pres.should_render().then(|| {
+            self.render_git_diff_pane(&tokens, diff_pane_pres.progress.clamp(0.0, 1.0), cx)
         });
 
         let lightbox_overlay = self.lightbox_image.clone().map(|(name, preview)| {
@@ -11052,16 +12205,6 @@ impl Render for AgentPaneView {
                     }
                     if this.overlay != ActiveOverlay::None {
                         this.overlay = ActiveOverlay::None;
-                        this.thinking_drag_ratio = None;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.thinking_drag_ratio.is_some() {
-                        this.thinking_drag_ratio = None;
                         cx.notify();
                     }
                 }),
@@ -11096,6 +12239,7 @@ impl Render for AgentPaneView {
             .when_some(ws_overlay, |el, ov| el.child(ov))
             .when_some(agent_switch_overlay, |el, ov| el.child(ov))
             .when_some(sandbox_overlay, |el, ov| el.child(ov))
+            .when_some(diff_pane_overlay, |el, ov| el.child(ov))
             .when_some(lightbox_overlay, |el, ov| el.child(ov))
     }
 }
@@ -11507,27 +12651,23 @@ pub fn infer_provider_meta(model_id: &str) -> (String, &'static str, &'static st
     }
 }
 
-fn infer_model_badges(value: &str, name: &str) -> Vec<&'static str> {
-    let hay = format!("{value} {name}").to_ascii_lowercase();
-    let mut badges = Vec::new();
-    if hay.contains("opus")
-        || hay.contains("neon")
-        || hay.contains("hydrogen")
-        || hay.contains("-pro")
-        || hay.contains(" pro")
-    {
-        badges.push("Frontier");
-    } else if hay.contains("flash")
-        || hay.contains("haiku")
-        || hay.contains("helium")
-        || hay.contains("-mini")
-        || hay.contains(" mini")
-        || hay.contains("-fast")
-        || hay.contains("smol")
-    {
-        badges.push("Fast");
+fn short_effort_label(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => "Off".to_string(),
+        "minimal" | "min" => "Min".to_string(),
+        "low" => "Low".to_string(),
+        "medium" | "med" => "Med".to_string(),
+        "high" => "High".to_string(),
+        "xhigh" => "XHigh".to_string(),
+        "max" => "Max".to_string(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
     }
-    badges
 }
 
 fn subagent_role_icon(role: &str) -> IconName {
@@ -11579,6 +12719,7 @@ enum LocalSlashAction {
     OpenModel,
     OpenContext,
     ToggleTasks,
+    OpenDiff,
 }
 
 const LOCAL_SLASH_COMMANDS: &[(&str, &str)] = &[
@@ -11588,6 +12729,7 @@ const LOCAL_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("codex", "Switch this pane to OpenAI Codex"),
     ("pi", "Switch this pane to Pi"),
     ("omp", "Switch this pane to OMP"),
+    ("diff", "Open Git Diff pane for working tree & session changes"),
     ("sandbox", "Configure Agent Permissions & Sandbox"),
     ("mcp", "Open MCP Servers drawer"),
     ("layerfs", "Open LayerFS & Ephemeral Sandbox controls"),
@@ -11621,6 +12763,7 @@ fn parse_local_slash_command(input: &str) -> Option<LocalSlashAction> {
         "model" | "models" => Some(LocalSlashAction::OpenModel),
         "context" | "ctx" => Some(LocalSlashAction::OpenContext),
         "tasks" | "todo" | "todos" => Some(LocalSlashAction::ToggleTasks),
+        "diff" | "changes" => Some(LocalSlashAction::OpenDiff),
         _ => None,
     }
 }

@@ -6,6 +6,53 @@ use std::process::Command;
 
 const MAX_VIEWER_BYTES: usize = 512 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitFileStatus {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+}
+
+impl GitFileStatus {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Modified => "M",
+            Self::Added => "A",
+            Self::Deleted => "D",
+            Self::Renamed => "R",
+            Self::Untracked => "U",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitDiffLineKind {
+    HunkHeader,
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitDiffLine {
+    pub kind: GitDiffLineKind,
+    pub old_line: Option<usize>,
+    pub new_line: Option<usize>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitFileDiff {
+    pub path: String,
+    pub status: GitFileStatus,
+    pub added: usize,
+    pub removed: usize,
+    pub lines: Vec<GitDiffLine>,
+    pub is_binary: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEntry {
     pub name: String,
@@ -195,6 +242,192 @@ pub fn load_file_for_viewer(path: &Path) -> Result<FileViewerContent> {
     })
 }
 
+/// Parses unified `git diff` output (`--no-color --unified=3`) into structured per-file diffs
+/// with accurate old/new line numbers per hunk.
+pub fn parse_unified_git_diff(raw: &str) -> Vec<GitFileDiff> {
+    let mut files: Vec<GitFileDiff> = Vec::new();
+    let mut cur: Option<GitFileDiff> = None;
+    let mut old_ln: usize = 0;
+    let mut new_ln: usize = 0;
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if let Some(prev) = cur.take() {
+                files.push(prev);
+            }
+            let path = rest
+                .split(" b/")
+                .nth(1)
+                .map(|s| s.trim_matches('"').to_string())
+                .unwrap_or_else(|| rest.trim().to_string());
+            cur = Some(GitFileDiff {
+                path,
+                status: GitFileStatus::Modified,
+                added: 0,
+                removed: 0,
+                lines: Vec::new(),
+                is_binary: false,
+            });
+            old_ln = 0;
+            new_ln = 0;
+            continue;
+        }
+        let Some(file) = cur.as_mut() else {
+            continue;
+        };
+        if line.starts_with("new file mode") {
+            file.status = GitFileStatus::Added;
+        } else if line.starts_with("deleted file mode") {
+            file.status = GitFileStatus::Deleted;
+        } else if line.starts_with("rename from ") {
+            file.status = GitFileStatus::Renamed;
+        } else if let Some(p) = line.strip_prefix("rename to ") {
+            file.path = p.trim().trim_matches('"').to_string();
+        } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+            file.is_binary = true;
+        } else if line.starts_with("@@ ") {
+            if let Some((o, n)) = parse_hunk_header_starts(line) {
+                old_ln = o;
+                new_ln = n;
+            }
+            file.lines.push(GitDiffLine {
+                kind: GitDiffLineKind::HunkHeader,
+                old_line: None,
+                new_line: None,
+                text: line.to_string(),
+            });
+        } else if line.starts_with("+++ ") || line.starts_with("--- ") || line.starts_with("index ")
+        {
+            continue;
+        } else if let Some(body) = line.strip_prefix('+') {
+            file.added += 1;
+            file.lines.push(GitDiffLine {
+                kind: GitDiffLineKind::Added,
+                old_line: None,
+                new_line: Some(new_ln),
+                text: body.to_string(),
+            });
+            new_ln += 1;
+        } else if let Some(body) = line.strip_prefix('-') {
+            file.removed += 1;
+            file.lines.push(GitDiffLine {
+                kind: GitDiffLineKind::Removed,
+                old_line: Some(old_ln),
+                new_line: None,
+                text: body.to_string(),
+            });
+            old_ln += 1;
+        } else if let Some(body) = line.strip_prefix(' ') {
+            file.lines.push(GitDiffLine {
+                kind: GitDiffLineKind::Context,
+                old_line: Some(old_ln),
+                new_line: Some(new_ln),
+                text: body.to_string(),
+            });
+            old_ln += 1;
+            new_ln += 1;
+        }
+    }
+
+    if let Some(last) = cur.take() {
+        files.push(last);
+    }
+    files
+}
+
+fn parse_hunk_header_starts(header: &str) -> Option<(usize, usize)> {
+    // Format: @@ -12,7 +14,9 @@ optional context
+    let inner = header.strip_prefix("@@ ")?.split(" @@").next()?;
+    let mut parts = inner.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let old_start = old_part.split(',').next()?.parse::<usize>().ok()?;
+    let new_start = new_part.split(',').next()?.parse::<usize>().ok()?;
+    Some((old_start, new_start))
+}
+
+/// Collects live working-tree diffs (`git diff HEAD` plus untracked text files) for `root`.
+pub fn collect_git_working_diffs(root: &Path) -> Vec<GitFileDiff> {
+    let diff_out = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["diff", "HEAD", "--no-color", "--unified=3"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .or_else(|| {
+            Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["diff", "--no-color", "--unified=3"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+        });
+
+    let mut files = diff_out
+        .map(|o| parse_unified_git_diff(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+
+    let seen: HashSet<String> = files.iter().map(|f| f.path.clone()).collect();
+    if let Ok(untracked) = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "--others", "--exclude-standard"])
+        .output()
+        && untracked.status.success()
+    {
+        for rel in String::from_utf8_lossy(&untracked.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .take(40)
+        {
+            if seen.contains(rel) {
+                continue;
+            }
+            let full = root.join(rel);
+            let Ok(bytes) = fs::read(&full) else {
+                continue;
+            };
+            if bytes.len() > 256 * 1024 || bytes.iter().take(4096).any(|&b| b == 0) {
+                files.push(GitFileDiff {
+                    path: rel.to_string(),
+                    status: GitFileStatus::Untracked,
+                    added: 0,
+                    removed: 0,
+                    lines: Vec::new(),
+                    is_binary: true,
+                });
+                continue;
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let mut lines = Vec::new();
+            let mut added = 0usize;
+            for (idx, l) in text.lines().take(500).enumerate() {
+                added += 1;
+                lines.push(GitDiffLine {
+                    kind: GitDiffLineKind::Added,
+                    old_line: None,
+                    new_line: Some(idx + 1),
+                    text: l.to_string(),
+                });
+            }
+            files.push(GitFileDiff {
+                path: rel.to_string(),
+                status: GitFileStatus::Untracked,
+                added,
+                removed: 0,
+                lines,
+                is_binary: false,
+            });
+        }
+    }
+
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,5 +482,34 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn parses_unified_git_diff_with_line_numbers_and_stats() {
+        let sample = "\
+diff --git a/src/app.rs b/src/app.rs
+index 1111111..2222222 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -10,3 +10,4 @@ fn main() {
+ let a = 1;
+-let b = 2;
++let b = 3;
++let c = 4;
+";
+        let diffs = parse_unified_git_diff(sample);
+        assert_eq!(diffs.len(), 1);
+        assert_eq!(diffs[0].path, "src/app.rs");
+        assert_eq!(diffs[0].status, GitFileStatus::Modified);
+        assert_eq!(diffs[0].added, 2);
+        assert_eq!(diffs[0].removed, 1);
+        assert_eq!(diffs[0].lines.len(), 5);
+        assert_eq!(diffs[0].lines[1].old_line, Some(10));
+        assert_eq!(diffs[0].lines[1].new_line, Some(10));
+        assert_eq!(diffs[0].lines[2].kind, GitDiffLineKind::Removed);
+        assert_eq!(diffs[0].lines[2].old_line, Some(11));
+        assert_eq!(diffs[0].lines[3].kind, GitDiffLineKind::Added);
+        assert_eq!(diffs[0].lines[3].new_line, Some(11));
+        assert_eq!(diffs[0].lines[4].new_line, Some(12));
     }
 }

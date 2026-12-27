@@ -30,6 +30,7 @@ use crate::pane_context_menu::{
     PaneContextMenu, RenameTabState, TabContextMenu, TabModalMode, render_pane_context_menu,
     render_rename_tab_modal, render_tab_context_menu, tab_color_hsla,
 };
+use crate::provider_assets::render_provider_svg;
 use crate::settings_view::{
     AgentSettingsTab, SettingsCategory, SettingsControls, ThemeFilter, render_settings_pane,
 };
@@ -39,7 +40,7 @@ use crate::terminal_element::set_defer_pty_resize;
 use crate::terminal_pane::{TerminalPaneEvent, TerminalPaneView};
 use crate::theme::{
     AppThemeState, DESIGN_SCHEMAS, ThemeTokens, app_zoom, floating_shadows, px, rail_card_shadows,
-    sync_kit_theme, theme_pack_by_id, window_background_for_material,
+    rgb_hex, sync_kit_theme, theme_pack_by_id, window_background_for_material,
 };
 use crate::usage_insights_view::{UsageInsightsEvent, UsageInsightsView};
 use gpui_kit::assets::IconName;
@@ -4247,6 +4248,22 @@ impl ShellView {
             PaneKind::Automations => (IconName::Workflow, tokens.accent, None),
             PaneKind::Agent { .. } => (IconName::Sparkles, tokens.accent, None),
         };
+        let hdr_agent_kind = match self.pane_kind(pane_id) {
+            PaneKind::Agent { agent, .. } => Some(agent),
+            PaneKind::Terminal => detect_agent_name(&pane_title, None)
+                .and_then(AgentKind::from_detected_name),
+            _ => None,
+        };
+        let hdr_icon_el: AnyElement = if let Some(agent) = hdr_agent_kind {
+            render_provider_svg(agent.brand_icon_key(), 12.0, rgb_hex(agent.accent_hex()))
+                .into_any_element()
+        } else {
+            Icon::new(hdr_icon)
+                .size(px(12.0))
+                .flex_none()
+                .text_color(hdr_icon_color)
+                .into_any_element()
+        };
 
         let rel_dir = editor_meta.as_ref().and_then(|(r, _, _, _, _)| r.clone());
         let is_dirty = editor_meta.as_ref().is_some_and(|(_, _, d, _, _)| *d);
@@ -4290,12 +4307,7 @@ impl ShellView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
-                        Icon::new(hdr_icon)
-                            .size(px(12.0))
-                            .flex_none()
-                            .text_color(hdr_icon_color),
-                    )
+                    .child(hdr_icon_el)
                     .child(
                         div()
                             .flex_none()
@@ -5098,6 +5110,67 @@ impl ShellView {
 
     // ── Layout 1: Rail (airy frosted glass + soft card depth & seam shadow) ─
 
+    fn tab_agent_kind(tab: &TerminalTab) -> Option<AgentKind> {
+        if let Some(p) = tab.panes.get(&tab.focused_pane) {
+            match &p.kind {
+                PaneKind::Agent { agent, .. } => return Some(*agent),
+                PaneKind::Terminal => {
+                    if let Some(kind) = p
+                        .title
+                        .as_deref()
+                        .and_then(|t| detect_agent_name(t, None))
+                        .and_then(AgentKind::from_detected_name)
+                    {
+                        return Some(kind);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for p in tab.panes.values() {
+            if let PaneKind::Agent { agent, .. } = &p.kind {
+                return Some(*agent);
+            }
+        }
+        detect_agent_name(&tab.display_title(), None).and_then(AgentKind::from_detected_name)
+    }
+
+    fn tab_icon_element(
+        tab: &TerminalTab,
+        size_px: f32,
+        fallback_color: gpui_kit::Hsla,
+        tokens: &ThemeTokens,
+    ) -> AnyElement {
+        if let Some(agent) = Self::tab_agent_kind(tab) {
+            return render_provider_svg(
+                agent.brand_icon_key(),
+                size_px,
+                rgb_hex(agent.accent_hex()),
+            )
+            .into_any_element();
+        }
+        let (ico, col) = tab
+            .panes
+            .get(&tab.focused_pane)
+            .map(|p| match &p.kind {
+                PaneKind::FilePreview { path } => {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    language_icon_and_color(name, tokens)
+                }
+                PaneKind::Terminal => (IconName::Terminal, fallback_color),
+                PaneKind::Settings => (IconName::Settings, tokens.accent),
+                PaneKind::UsageInsights => (IconName::ChartSpline, tokens.accent),
+                PaneKind::Automations => (IconName::Workflow, tokens.accent),
+                PaneKind::Agent { .. } => (IconName::Sparkles, tokens.accent),
+            })
+            .unwrap_or((IconName::Terminal, fallback_color));
+        Icon::new(ico)
+            .size(px(size_px))
+            .flex_none()
+            .text_color(col)
+            .into_any_element()
+    }
+
     fn render_rail_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tokens = cx.global::<AppThemeState>().tokens.clone();
         let active_tab_id = self.workspace.active_tab_id;
@@ -5239,15 +5312,16 @@ impl ShellView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(
-                                            Icon::new(IconName::Terminal)
-                                                .size(px(13.0))
-                                                .text_color(if selected {
-                                                    tokens.text
-                                                } else {
-                                                    tokens.text_muted
-                                                }),
-                                        ),
+                                        .child(Self::tab_icon_element(
+                                            tab,
+                                            13.5,
+                                            if selected {
+                                                tokens.text
+                                            } else {
+                                                tokens.text_muted
+                                            },
+                                            &tokens,
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -5690,15 +5764,16 @@ impl ShellView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(tid, window, cx);
                     }))
-                    .child(
-                        Icon::new(IconName::Terminal)
-                            .size(px(14.0))
-                            .text_color(if selected {
-                                tokens.text
-                            } else {
-                                tokens.text_muted
-                            }),
-                    )
+                    .child(Self::tab_icon_element(
+                        tab,
+                        14.5,
+                        if selected {
+                            tokens.text
+                        } else {
+                            tokens.text_muted
+                        },
+                        &tokens,
+                    ))
                     .when(tab_unread > 0, |d| {
                         let c = kind_color(
                             tab_unread_kind.unwrap_or(NotificationKind::Info),
@@ -6086,6 +6161,13 @@ impl ShellView {
                                 .bg(tab_color_hsla(tag)),
                         )
                     })
+                    .when_some(Self::tab_agent_kind(tab), |d, agent| {
+                        d.child(render_provider_svg(
+                            agent.brand_icon_key(),
+                            12.0,
+                            rgb_hex(agent.accent_hex()),
+                        ))
+                    })
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -6332,28 +6414,13 @@ impl ShellView {
                 let tid = tab.id;
                 let selected = tid == active_tab_id;
                 let is_hovered = can_close_tab && self.hovered_dock_tab == Some(tid);
-                let (tab_icon, tab_icon_color) = tab
-                    .panes
-                    .get(&tab.focused_pane)
-                    .map(|p| match &p.kind {
-                        PaneKind::FilePreview { path } => {
-                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                            language_icon_and_color(name, &tokens)
-                        }
-                        PaneKind::Terminal => (
-                            IconName::Terminal,
-                            if selected {
-                                tokens.text
-                            } else {
-                                tokens.text_muted
-                            },
-                        ),
-                        PaneKind::Settings => (IconName::Settings, tokens.accent),
-                        PaneKind::UsageInsights => (IconName::ChartSpline, tokens.accent),
-                        PaneKind::Automations => (IconName::Workflow, tokens.accent),
-                        PaneKind::Agent { .. } => (IconName::Sparkles, tokens.accent),
-                    })
-                    .unwrap_or((IconName::Terminal, tokens.text_muted));
+                let dock_fallback_color = tab.color_tag.map(tab_color_hsla).unwrap_or(if selected {
+                    tokens.text
+                } else {
+                    tokens.text_muted
+                });
+                let dock_tab_icon_el =
+                    Self::tab_icon_element(tab, 13.5, dock_fallback_color, &tokens);
 
                 let pane_ids = tab.root.pane_ids();
                 let (tab_unread, tab_unread_kind) =
@@ -6411,12 +6478,7 @@ impl ShellView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(tid, window, cx);
                     }))
-                    .child(
-                        Icon::new(tab_icon)
-                            .size(px(13.5))
-                            .flex_none()
-                            .text_color(tab.color_tag.map(tab_color_hsla).unwrap_or(tab_icon_color)),
-                    )
+                    .child(dock_tab_icon_el)
                     .child(
                         div()
                             .max_w(px(160.0))
@@ -6765,15 +6827,16 @@ impl ShellView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(tid, window, cx);
                     }))
-                    .child(
-                        Icon::new(IconName::Terminal)
-                            .size(px(12.0))
-                            .text_color(tab.color_tag.map(tab_color_hsla).unwrap_or(if selected {
-                                tokens.text
-                            } else {
-                                tokens.text_faint
-                            })),
-                    )
+                    .child(Self::tab_icon_element(
+                        tab,
+                        12.5,
+                        tab.color_tag.map(tab_color_hsla).unwrap_or(if selected {
+                            tokens.text
+                        } else {
+                            tokens.text_faint
+                        }),
+                        &tokens,
+                    ))
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -7021,6 +7084,13 @@ impl ShellView {
                             })
                             .child(format!("{num}:")),
                     )
+                    .when_some(Self::tab_agent_kind(tab), |d, agent| {
+                        d.child(render_provider_svg(
+                            agent.brand_icon_key(),
+                            11.5,
+                            rgb_hex(agent.accent_hex()),
+                        ))
+                    })
                     .child(
                         div()
                             .max_w(px(130.0))
