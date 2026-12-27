@@ -1,7 +1,12 @@
+use crate::agent_backends::{
+    ClaudeWire, CodexWire, PiWire, apply_claude_stream_json_line, apply_codex_notification,
+    apply_codex_response, apply_pi_rpc_line, infer_known_context_window, spawn_claude_process,
+    spawn_codex_process, spawn_pi_process, spawn_stderr_watcher,
+};
 use crate::sandbox::{
     AgentSandboxPolicy, build_omp_config_overlay_yaml, build_omp_launch_command,
 };
-use crate::settings::CustomMcpServer;
+use crate::settings::{AgentPermissionMode, AgentSandboxMode, CustomMcpServer};
 use crate::terminal::now_unix_ms;
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
@@ -15,6 +20,137 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
 use uuid::Uuid;
+
+// ── Supported Coding Agent Backends ──────────────────────────────────────────
+
+/// Coding agent backends supported inside TermEmu's unified visual agent surface.
+/// All five agents share the exact same `AgentTranscriptState` and GPUI rendering
+/// pipeline so visual improvements automatically stay in sync across every agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentKind {
+    #[default]
+    Omp,
+    ClaudeCode,
+    Antigravity,
+    Codex,
+    Pi,
+}
+
+impl AgentKind {
+    pub const ALL: &[Self] = &[
+        Self::Omp,
+        Self::ClaudeCode,
+        Self::Antigravity,
+        Self::Codex,
+        Self::Pi,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Omp => "OMP",
+            Self::ClaudeCode => "Claude Code",
+            Self::Antigravity => "Antigravity",
+            Self::Codex => "Codex",
+            Self::Pi => "Pi",
+        }
+    }
+
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::Omp => "omp",
+            Self::ClaudeCode => "claude",
+            Self::Antigravity => "agy",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+        }
+    }
+
+    pub fn pane_title(self) -> &'static str {
+        match self {
+            Self::Omp => "OMP Agent",
+            Self::ClaudeCode => "Claude Code",
+            Self::Antigravity => "Antigravity",
+            Self::Codex => "Codex",
+            Self::Pi => "Pi",
+        }
+    }
+
+    pub fn cli_binary_name(self) -> &'static str {
+        match self {
+            Self::Omp => "omp",
+            Self::ClaudeCode => "claude",
+            Self::Antigravity => "agy",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+        }
+    }
+
+    pub fn protocol_label(self) -> &'static str {
+        match self {
+            Self::Omp => "ACP",
+            Self::ClaudeCode => "Stream",
+            Self::Antigravity => "ACP",
+            Self::Codex => "App Server",
+            Self::Pi => "RPC",
+        }
+    }
+
+    /// Key matched by `term_app::provider_assets::provider_icon_path`.
+    pub fn brand_icon_key(self) -> &'static str {
+        match self {
+            Self::Omp => "omp",
+            Self::ClaudeCode => "anthropic",
+            Self::Antigravity => "google",
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+        }
+    }
+
+    pub fn accent_hex(self) -> u32 {
+        match self {
+            Self::Omp => 0x8AC5BD,
+            Self::ClaudeCode => 0xE89B6C,
+            Self::Antigravity => 0x60A5FA,
+            Self::Codex => 0x34D399,
+            Self::Pi => 0xC084FC,
+        }
+    }
+
+    /// Fallback `(model_id, display_label)` shown only while the backend is still
+    /// completing its startup handshake before reporting its active model.
+    pub fn default_model_placeholder(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Omp => ("google-ai-ultra/gemini-4-neon", "OMP Default"),
+            Self::ClaudeCode => ("anthropic/claude", "Claude"),
+            Self::Antigravity => ("google/gemini", "Antigravity"),
+            Self::Codex => ("openai-codex/gpt", "Codex"),
+            Self::Pi => ("pi/default", "Pi Model"),
+        }
+    }
+
+    pub fn install_hint(self) -> &'static str {
+        match self {
+            Self::Omp => "Install OMP or configure its path in Settings → Agent.",
+            Self::ClaudeCode => "Install Claude Code (`claude`) or configure its path in Settings → Agent.",
+            Self::Antigravity => "Install Antigravity CLI (`agy`) or configure its path in Settings → Agent.",
+            Self::Codex => "Install OpenAI Codex CLI (`codex`) or configure its path in Settings → Agent.",
+            Self::Pi => "Install Pi (`pi`) or configure its path in Settings → Agent.",
+        }
+    }
+
+    /// Maps an OSC/process-detected agent label (from `osc::detect_agent_name`) to `AgentKind`.
+    pub fn from_detected_name(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "omp" | "oh-my-pi" => Some(Self::Omp),
+            "claude" | "claude code" | "claude-code" => Some(Self::ClaudeCode),
+            "agy" | "antigravity" | "antigravity-cli" => Some(Self::Antigravity),
+            "codex" | "openai codex" => Some(Self::Codex),
+            "pi" | "pi-coding-agent" => Some(Self::Pi),
+            _ => None,
+        }
+    }
+}
 
 // ── MCP Server Discovery & Encoding ──────────────────────────────────────────
 
@@ -157,6 +293,12 @@ pub fn discover_mcp_servers_with_enabled(
                 .join("antigravity")
                 .join("mcp_config.json"),
             "~/.gemini/antigravity/mcp_config.json".to_string(),
+            McpConfigScope::User,
+            true,
+        ));
+        candidates.push((
+            home.join(".pi").join("agent").join("mcp.json"),
+            "~/.pi/agent/mcp.json".to_string(),
             McpConfigScope::User,
             true,
         ));
@@ -324,35 +466,53 @@ pub fn parse_mcp_config_json(
 
 /// Serializes enabled `McpServerEntry` items into the ACP 1.0 `session/new` `mcpServers` schema.
 pub fn encode_acp_mcp_servers(servers: &[McpServerEntry]) -> Vec<Value> {
+    encode_acp_mcp_servers_filtered(servers, true, true)
+}
+
+/// Serializes enabled `McpServerEntry` items for ACP, filtering HTTP/SSE transports
+/// according to the target ACP server's advertised `mcpCapabilities`.
+pub fn encode_acp_mcp_servers_filtered(
+    servers: &[McpServerEntry],
+    allow_http: bool,
+    allow_sse: bool,
+) -> Vec<Value> {
     servers
         .iter()
         .filter(|s| s.enabled)
-        .map(|s| match &s.transport {
-            McpTransport::Stdio { command, args } => json!({
+        .filter_map(|s| match &s.transport {
+            McpTransport::Stdio { command, args } => Some(json!({
                 "name": s.name,
                 "command": command,
                 "args": args,
                 "env": []
-            }),
-            McpTransport::Http { url } => json!({
+            })),
+            McpTransport::Http { url } if allow_http => Some(json!({
                 "type": "http",
                 "name": s.name,
                 "url": url,
                 "headers": []
-            }),
-            McpTransport::Sse { url } => json!({
+            })),
+            McpTransport::Sse { url } if allow_sse => Some(json!({
                 "type": "sse",
                 "name": s.name,
                 "url": url,
                 "headers": []
-            }),
+            })),
+            _ => None,
         })
         .collect()
 }
 
-// ── OMP Binary Resolution & CLI Command Builder ──────────────────────────────
+// ── Multi-Agent Binary Resolution, Shell Interception & CLI Command Builder ──
 
 pub fn resolve_omp_binary(override_path: Option<&str>) -> Option<PathBuf> {
+    resolve_agent_binary(AgentKind::Omp, override_path)
+}
+
+/// Locates the executable binary for any of the 5 supported coding agents
+/// (`omp`, `claude`, `agy`/`antigravity`, `codex`, `pi`), honoring an explicit
+/// override, `$PATH`, standard package manager directories, and Node/NVM installs.
+pub fn resolve_agent_binary(kind: AgentKind, override_path: Option<&str>) -> Option<PathBuf> {
     if let Some(raw) = override_path.map(str::trim).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(raw);
         if p.is_file() {
@@ -360,52 +520,100 @@ pub fn resolve_omp_binary(override_path: Option<&str>) -> Option<PathBuf> {
         }
     }
 
+    let names: &[&str] = match kind {
+        AgentKind::Omp => &["omp"],
+        AgentKind::ClaudeCode => &["claude"],
+        AgentKind::Antigravity => &["agy", "antigravity"],
+        AgentKind::Codex => &["codex"],
+        AgentKind::Pi => &["pi"],
+    };
+
     if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("omp");
-            if candidate.is_file() {
-                return Some(candidate);
+        for name in names {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
             }
         }
     }
 
     let mut fallback_dirs: Vec<PathBuf> = Vec::new();
     if let Some(home) = dirs::home_dir() {
-        fallback_dirs.push(
-            home.join("Library")
-                .join("Application Support")
-                .join("Tern")
-                .join("omp")
-                .join("bin"),
-        );
-        fallback_dirs.push(home.join(".omp").join("bin"));
+        match kind {
+            AgentKind::Omp => {
+                fallback_dirs.push(
+                    home.join("Library")
+                        .join("Application Support")
+                        .join("Tern")
+                        .join("omp")
+                        .join("bin"),
+                );
+                fallback_dirs.push(home.join(".omp").join("bin"));
+            }
+            AgentKind::ClaudeCode => {
+                fallback_dirs.push(home.join(".claude").join("local"));
+            }
+            AgentKind::Antigravity => {
+                fallback_dirs.push(home.join(".gemini").join("antigravity-cli").join("bin"));
+            }
+            AgentKind::Codex => {
+                fallback_dirs.push(home.join(".cargo").join("bin"));
+                fallback_dirs.push(PathBuf::from("/Applications/Codex.app/Contents/Resources"));
+            }
+            AgentKind::Pi => {}
+        }
         fallback_dirs.push(home.join(".local").join("bin"));
+        fallback_dirs.push(home.join(".npm-global").join("bin"));
         fallback_dirs.push(home.join(".bun").join("bin"));
+        fallback_dirs.push(home.join(".volta").join("bin"));
+        fallback_dirs.push(home.join(".asdf").join("shims"));
+        fallback_dirs.push(home.join(".fnm").join("current").join("bin"));
+
+        // Scan versioned local Node/NVM installs so macOS GUI launches find npm-installed CLIs.
+        for parent in [home.join(".local"), home.join(".nvm").join("versions").join("node")] {
+            if let Ok(entries) = fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let bin_dir = entry.path().join("bin");
+                    if bin_dir.is_dir() {
+                        fallback_dirs.push(bin_dir);
+                    }
+                }
+            }
+        }
     }
     fallback_dirs.push(PathBuf::from("/opt/homebrew/bin"));
     fallback_dirs.push(PathBuf::from("/usr/local/bin"));
 
-    for dir in fallback_dirs {
-        let candidate = dir.join("omp");
-        if candidate.is_file() {
-            return Some(candidate);
+    for name in names {
+        for dir in &fallback_dirs {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
     }
     None
 }
 
-/// Parsed intent when a user types `omp ...` at a normal shell prompt.
+/// Parsed intent when a user types `omp`, `claude`, `agy`/`antigravity`, `codex`,
+/// or `pi` at a normal shell prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OmpShellLaunch {
+pub struct AgentShellLaunch {
+    pub agent: AgentKind,
     pub initial_prompt: Option<String>,
     pub resume_session_id: Option<String>,
+    pub continue_latest: bool,
 }
 
-/// Detects whether a typed shell command invokes interactive `omp` so TermEmu can
-/// open its native ACP + MCP visual frontend when `AgentInterfaceMode::AcpFrontend` is enabled.
-/// Utility invocations (`omp --help`, `omp --version`, `omp --mode ...`, `omp agents ...`,
-/// pipelines, or chained commands) return `None` and run normally in the shell.
-pub fn parse_omp_shell_invocation(raw_line: &str) -> Option<OmpShellLaunch> {
+/// Detects whether a typed shell command invokes an interactive coding agent
+/// (`omp`, `claude`, `agy`/`antigravity`, `codex`, `pi`) so TermEmu can open its
+/// unified visual agent surface when `AgentInterfaceMode::AcpFrontend` is enabled.
+/// Utility invocations (`--help`, `--version`, `--print`, subcommands like `mcp`/`auth`/
+/// `config`/`exec`/`acp`, pipelines, or chained commands) return `None` and run normally
+/// inside the terminal shell.
+pub fn parse_agent_shell_invocation(raw_line: &str) -> Option<AgentShellLaunch> {
     let trimmed = raw_line.trim();
     if trimmed.is_empty()
         || trimmed.contains(['|', ';', '&', '>', '<', '`', '\n', '\r'])
@@ -415,39 +623,92 @@ pub fn parse_omp_shell_invocation(raw_line: &str) -> Option<OmpShellLaunch> {
 
     let mut parts = trimmed.split_whitespace();
     let cmd = parts.next()?;
-    let is_omp = cmd == "omp" || cmd.ends_with("/omp");
-    if !is_omp {
-        return None;
-    }
+    let basename = cmd.rsplit('/').next().unwrap_or(cmd);
+    let agent = match basename {
+        "omp" => AgentKind::Omp,
+        "claude" => AgentKind::ClaudeCode,
+        "agy" | "antigravity" => AgentKind::Antigravity,
+        "codex" => AgentKind::Codex,
+        "pi" => AgentKind::Pi,
+        _ => return None,
+    };
 
     let rest: Vec<&str> = parts.collect();
     if rest.is_empty() {
-        return Some(OmpShellLaunch {
+        return Some(AgentShellLaunch {
+            agent,
             initial_prompt: None,
             resume_session_id: None,
+            continue_latest: false,
         });
     }
 
     let first = rest[0];
-    if matches!(
-        first,
-        "agents" | "auth" | "login" | "logout" | "config" | "update" | "upgrade" | "mcp"
-            | "skills" | "sessions" | "help" | "-h" | "--help" | "-v" | "--version" | "-p"
-            | "--print"
-    ) {
+    let is_utility_subcmd = match agent {
+        AgentKind::Omp => matches!(
+            first,
+            "agents" | "auth" | "login" | "logout" | "config" | "update" | "upgrade" | "mcp"
+                | "skills" | "sessions" | "models" | "help" | "-h" | "--help" | "-v"
+                | "--version" | "-p" | "--print"
+        ),
+        AgentKind::ClaudeCode => matches!(
+            first,
+            "mcp" | "config" | "update" | "upgrade" | "doctor" | "install" | "setup-token"
+                | "login" | "logout" | "auth" | "plugin" | "plugins" | "migrate-installer"
+                | "help" | "-h" | "--help" | "-v" | "--version" | "-p" | "--print"
+        ),
+        AgentKind::Antigravity => matches!(
+            first,
+            "acp" | "agent" | "agents" | "agentview" | "changelog" | "conversations" | "help"
+                | "install" | "login" | "logout" | "mcp" | "mic-serve" | "models" | "plugin"
+                | "plugins" | "remote-control" | "server" | "update" | "usage" | "-h" | "--help"
+                | "-v" | "--version" | "-p" | "--print" | "--prompt" | "--hub"
+        ),
+        AgentKind::Codex => matches!(
+            first,
+            "exec" | "e" | "app-server" | "mcp" | "mcp-server" | "login" | "logout" | "auth"
+                | "completion" | "sandbox" | "debug" | "apply" | "a" | "cloud" | "features"
+                | "fork" | "help" | "-h" | "--help" | "-V" | "-v" | "--version"
+        ),
+        AgentKind::Pi => matches!(
+            first,
+            "install" | "remove" | "uninstall" | "update" | "list" | "config" | "auth" | "mcp"
+                | "help" | "-h" | "--help" | "-v" | "--version" | "-p" | "--print" | "--export"
+                | "--list-models"
+        ),
+    };
+    if is_utility_subcmd {
         return None;
     }
 
     let mut resume_session_id: Option<String> = None;
+    let mut continue_latest = false;
     let mut prompt_tokens: Vec<&str> = Vec::new();
     let mut i = 0;
+
+    // Codex uses `codex resume <session-id> [prompt...]` as a subcommand.
+    if agent == AgentKind::Codex && first == "resume" {
+        if let Some(val) = rest.get(1)
+            && !val.starts_with('-')
+        {
+            resume_session_id = Some((*val).to_string());
+            i = 2;
+        } else {
+            return None;
+        }
+    }
+
     while i < rest.len() {
         let tok = rest[i];
-        if tok == "-c" || tok == "--continue" {
+        if (tok == "-c" || tok == "--continue") && agent != AgentKind::Codex {
+            continue_latest = true;
             i += 1;
             continue;
         }
-        if tok == "-r" || tok == "--resume" || tok == "--session" {
+        if matches!(
+            tok,
+            "-r" | "--resume" | "--session" | "--session-id" | "--conversation"
+        ) {
             if let Some(val) = rest.get(i + 1)
                 && !val.starts_with('-')
             {
@@ -460,12 +721,22 @@ pub fn parse_omp_shell_invocation(raw_line: &str) -> Option<OmpShellLaunch> {
         if let Some(val) = tok
             .strip_prefix("--resume=")
             .or_else(|| tok.strip_prefix("--session="))
+            .or_else(|| tok.strip_prefix("--session-id="))
+            .or_else(|| tok.strip_prefix("--conversation="))
         {
             if !val.trim().is_empty() {
                 resume_session_id = Some(val.trim().to_string());
             }
             i += 1;
             continue;
+        }
+        if agent == AgentKind::Antigravity && (tok == "-i" || tok == "--prompt-interactive") {
+            if let Some(val) = rest.get(i + 1) {
+                prompt_tokens.push(val);
+                i += 2;
+                continue;
+            }
+            return None;
         }
         if tok.starts_with('-') {
             return None;
@@ -488,27 +759,36 @@ pub fn parse_omp_shell_invocation(raw_line: &str) -> Option<OmpShellLaunch> {
         (!unquoted.is_empty()).then_some(unquoted)
     };
 
-    Some(OmpShellLaunch {
+    Some(AgentShellLaunch {
+        agent,
         initial_prompt,
         resume_session_id,
+        continue_latest,
     })
 }
 
-/// Builds a shell-safe interactive CLI command to launch `omp` in a Terminal pane,
-/// optionally resuming an ACP session ID for seamless ACP ⇄ CLI handoff.
-pub fn build_omp_cli_command(omp_binary: Option<&Path>, session_id: Option<&str>) -> String {
-    build_omp_cli_command_with_mcp(omp_binary, session_id, None)
+/// Builds a shell-safe interactive CLI command for any of the 5 supported coding agents,
+/// optionally resuming a session ID for seamless Visual ⇄ CLI handoff.
+pub fn build_agent_cli_command(
+    kind: AgentKind,
+    binary: Option<&Path>,
+    session_id: Option<&str>,
+) -> String {
+    build_agent_cli_command_with_mcp(kind, binary, session_id, None)
 }
 
-pub fn build_omp_cli_command_with_mcp(
-    omp_binary: Option<&Path>,
+pub fn build_agent_cli_command_with_mcp(
+    kind: AgentKind,
+    binary: Option<&Path>,
     session_id: Option<&str>,
     enabled_mcp_names: Option<&[String]>,
 ) -> String {
-    let mut cmd = omp_binary
+    let mut cmd = binary
         .map(|p| shell_quote(&p.to_string_lossy()))
-        .unwrap_or_else(|| "omp".to_string());
-    if let Some(names) = enabled_mcp_names {
+        .unwrap_or_else(|| kind.cli_binary_name().to_string());
+    if kind == AgentKind::Omp
+        && let Some(names) = enabled_mcp_names
+    {
         let only = if names.is_empty() {
             "__none__".to_string()
         } else {
@@ -517,9 +797,34 @@ pub fn build_omp_cli_command_with_mcp(
         cmd.push_str(&format!(" --only-mcp {}", shell_quote(&only)));
     }
     if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd.push_str(&format!(" --resume {}", shell_quote(sid)));
+        let q = shell_quote(sid);
+        match kind {
+            AgentKind::Omp | AgentKind::ClaudeCode | AgentKind::Antigravity => {
+                cmd.push_str(&format!(" --resume {q}"));
+            }
+            AgentKind::Codex => {
+                cmd.push_str(&format!(" resume {q}"));
+            }
+            AgentKind::Pi => {
+                cmd.push_str(&format!(" --session {q}"));
+            }
+        }
     }
     cmd
+}
+
+/// Builds a shell-safe interactive CLI command to launch `omp` in a Terminal pane,
+/// optionally resuming an ACP session ID for seamless ACP ⇄ CLI handoff.
+pub fn build_omp_cli_command(omp_binary: Option<&Path>, session_id: Option<&str>) -> String {
+    build_agent_cli_command_with_mcp(AgentKind::Omp, omp_binary, session_id, None)
+}
+
+pub fn build_omp_cli_command_with_mcp(
+    omp_binary: Option<&Path>,
+    session_id: Option<&str>,
+    enabled_mcp_names: Option<&[String]>,
+) -> String {
+    build_agent_cli_command_with_mcp(AgentKind::Omp, omp_binary, session_id, enabled_mcp_names)
 }
 
 fn shell_quote(s: &str) -> String {
@@ -1322,6 +1627,7 @@ pub struct AgentPendingAlert {
 
 #[derive(Debug, Clone)]
 pub struct AgentTranscriptState {
+    pub agent_kind: AgentKind,
     pub status: AgentRunStatus,
     pub agent_version: Option<String>,
     pub session_id: Option<String>,
@@ -1345,8 +1651,9 @@ pub struct AgentTranscriptState {
 }
 
 impl AgentTranscriptState {
-    pub fn new(cwd: PathBuf, mcp_servers: Vec<McpServerEntry>) -> Self {
+    pub fn new(agent_kind: AgentKind, cwd: PathBuf, mcp_servers: Vec<McpServerEntry>) -> Self {
         Self {
+            agent_kind,
             status: AgentRunStatus::Connecting,
             agent_version: None,
             session_id: None,
@@ -1374,6 +1681,18 @@ impl AgentTranscriptState {
         self.config_options
             .iter()
             .find(|c| c.id == id || c.category == id)
+    }
+
+    pub(crate) fn upsert_config_option(&mut self, incoming: AgentConfigOption) {
+        if let Some(existing) = self
+            .config_options
+            .iter_mut()
+            .find(|c| c.id == incoming.id || c.category == incoming.category)
+        {
+            *existing = incoming;
+        } else {
+            self.config_options.push(incoming);
+        }
     }
 
     pub fn sync_context_window_from_model(&mut self) -> bool {
@@ -1479,11 +1798,11 @@ impl AgentTranscriptState {
         Some(self.queued_messages.remove(idx))
     }
 
-    fn bump(&mut self) {
+    pub(crate) fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    fn append_thinking(&mut self, delta: &str) {
+    pub(crate) fn append_thinking(&mut self, delta: &str) {
         if let Some(AgentTranscriptItem::Thinking { text, .. }) = self.items.last_mut() {
             text.push_str(delta);
         } else {
@@ -1496,7 +1815,7 @@ impl AgentTranscriptState {
         self.bump();
     }
 
-    fn append_assistant_text(&mut self, delta: &str) {
+    pub(crate) fn append_assistant_text(&mut self, delta: &str) {
         let has_user_turn = self
             .items
             .iter()
@@ -1525,7 +1844,7 @@ impl AgentTranscriptState {
         self.bump();
     }
 
-    fn append_user_replay(&mut self, delta: &str) {
+    pub(crate) fn append_user_replay(&mut self, delta: &str) {
         if let Some(AgentTranscriptItem::User { text, .. }) = self.items.last_mut() {
             text.push_str(delta);
         } else {
@@ -1553,7 +1872,7 @@ impl AgentTranscriptState {
         self.bump();
     }
 
-    fn upsert_tool(&mut self, incoming: AgentToolCall) {
+    pub(crate) fn upsert_tool(&mut self, incoming: AgentToolCall) {
         if let Some(existing) = self.items.iter_mut().rev().find_map(|item| match item {
             AgentTranscriptItem::Tool(tc) if tc.call_id == incoming.call_id => Some(tc),
             _ => None,
@@ -1632,7 +1951,7 @@ impl AgentTranscriptState {
         self.bump();
     }
 
-    fn upsert_subagents(&mut self, workers: Vec<AgentSubagentWorker>) {
+    pub(crate) fn upsert_subagents(&mut self, workers: Vec<AgentSubagentWorker>) {
         if workers.is_empty() {
             return;
         }
@@ -1651,9 +1970,10 @@ impl AgentTranscriptState {
     }
 }
 
-// ── Live ACP Process Session ─────────────────────────────────────────────────
+// ── Live Multi-Agent Process Session (ACP / Claude stream-json / Codex / Pi) ──
 
 struct AcpWire {
+    agent_kind: AgentKind,
     stdin: ChildStdin,
     next_id: u64,
     init_req_id: Option<u64>,
@@ -1665,6 +1985,8 @@ struct AcpWire {
     /// responses from rapid slider drags never overwrite a newer selection.
     pending_config_reqs: HashMap<u64, String>,
     latest_config_req_by_key: HashMap<String, u64>,
+    allow_http_mcp: bool,
+    allow_sse_mcp: bool,
     cwd: PathBuf,
     mcp_servers: Vec<McpServerEntry>,
     resume_session_id: Option<String>,
@@ -1712,7 +2034,11 @@ impl AcpWire {
         let id = self.alloc_id();
         self.session_req_id = Some(id);
         self.tried_load_session = false;
-        let mcp = encode_acp_mcp_servers(&self.mcp_servers);
+        let mcp = encode_acp_mcp_servers_filtered(
+            &self.mcp_servers,
+            self.allow_http_mcp,
+            self.allow_sse_mcp,
+        );
         self.send_json(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1728,7 +2054,11 @@ impl AcpWire {
         let id = self.alloc_id();
         self.session_req_id = Some(id);
         self.tried_load_session = true;
-        let mcp = encode_acp_mcp_servers(&self.mcp_servers);
+        let mcp = encode_acp_mcp_servers_filtered(
+            &self.mcp_servers,
+            self.allow_http_mcp,
+            self.allow_sse_mcp,
+        );
         self.send_json(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1848,242 +2178,141 @@ impl AcpWire {
     }
 }
 
-pub struct AcpAgentSession {
-    state: Arc<Mutex<AgentTranscriptState>>,
-    wire: Arc<Mutex<Option<AcpWire>>>,
-    child: Mutex<Option<Child>>,
-    sandbox_policy: AgentSandboxPolicy,
-    overlay_config_path: Option<PathBuf>,
+enum SessionBackend {
+    Acp(AcpWire),
+    Claude(ClaudeWire),
+    Codex(CodexWire),
+    Pi(PiWire),
 }
 
-impl AcpAgentSession {
+pub struct AgentSession {
+    agent_kind: AgentKind,
+    state: Arc<Mutex<AgentTranscriptState>>,
+    backend: Arc<Mutex<Option<SessionBackend>>>,
+    child: Mutex<Option<Child>>,
+    sandbox_policy: AgentSandboxPolicy,
+    binary_path: PathBuf,
+    env_extra: Vec<(String, String)>,
+    temp_files: Mutex<Vec<PathBuf>>,
+}
+
+impl AgentSession {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
+        agent_kind: AgentKind,
         cwd: PathBuf,
         resume_session_id: Option<String>,
-        omp_override: Option<&str>,
+        continue_latest: bool,
+        binary_override: Option<&str>,
         mcp_servers: Vec<McpServerEntry>,
         env_extra: Vec<(String, String)>,
         sandbox_policy: AgentSandboxPolicy,
     ) -> Result<Self> {
-        let Some(omp_bin) = resolve_omp_binary(omp_override) else {
+        let Some(binary_path) = resolve_agent_binary(agent_kind, binary_override) else {
             bail!(
-                "Could not locate `omp` binary. Install OMP or configure its path in Settings → Agent."
+                "Could not locate `{}` binary. {}",
+                agent_kind.cli_binary_name(),
+                agent_kind.install_hint()
             );
         };
 
-        let overlay_config_path = if let Some(yaml) = build_omp_config_overlay_yaml(&sandbox_policy)
-        {
-            let path = std::env::temp_dir()
-                .join(format!("term-emu-omp-sandbox-{}.yml", Uuid::new_v4()));
-            fs::write(&path, yaml)
-                .with_context(|| format!("failed to write sandbox overlay {}", path.display()))?;
-            Some(path)
-        } else {
-            None
-        };
-
-        let enabled_mcp_names: Vec<String> = mcp_servers
-            .iter()
-            .filter(|s| s.enabled)
-            .map(|s| s.name.clone())
-            .collect();
-        let mut cmd = build_omp_launch_command(
-            &omp_bin,
-            &cwd,
-            &sandbox_policy,
-            overlay_config_path.as_deref(),
-            &enabled_mcp_names,
-        );
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (k, v) in env_extra {
-            cmd.env(k, v);
-        }
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(err) => {
-                if let Some(p) = &overlay_config_path {
-                    let _ = fs::remove_file(p);
-                }
-                return Err(err).with_context(|| format!("failed to spawn {}", omp_bin.display()));
-            }
-        };
-        let stdin = child.stdin.take().context("omp ACP stdin unavailable")?;
-        let stdout = child.stdout.take().context("omp ACP stdout unavailable")?;
-        let stderr = child.stderr.take();
-
         let state = Arc::new(Mutex::new(AgentTranscriptState::new(
+            agent_kind,
             cwd.clone(),
             mcp_servers.clone(),
         )));
+        let backend: Arc<Mutex<Option<SessionBackend>>> = Arc::new(Mutex::new(None));
+        let mut temp_files = Vec::new();
 
-        let mut wire_inner = AcpWire {
-            stdin,
-            next_id: 1,
-            init_req_id: None,
-            session_req_id: None,
-            tried_load_session: false,
-            active_prompt_id: None,
-            pending_prompts: VecDeque::new(),
-            pending_config_reqs: HashMap::new(),
-            latest_config_req_by_key: HashMap::new(),
-            cwd,
-            mcp_servers,
-            resume_session_id,
+        let child = match agent_kind {
+            AgentKind::Omp => spawn_omp_acp_session(
+                &binary_path,
+                cwd,
+                resume_session_id,
+                mcp_servers,
+                &env_extra,
+                &sandbox_policy,
+                Arc::clone(&state),
+                Arc::clone(&backend),
+                &mut temp_files,
+            )?,
+            AgentKind::Antigravity => spawn_antigravity_acp_session(
+                &binary_path,
+                cwd,
+                resume_session_id,
+                mcp_servers,
+                &env_extra,
+                &sandbox_policy,
+                Arc::clone(&state),
+                Arc::clone(&backend),
+            )?,
+            AgentKind::ClaudeCode => {
+                let (mut ch, wire, mcp_temp) = spawn_claude_process(
+                    &binary_path,
+                    &cwd,
+                    resume_session_id.as_deref(),
+                    continue_latest,
+                    &mcp_servers,
+                    &env_extra,
+                    &sandbox_policy,
+                    Arc::clone(&state),
+                )?;
+                if let Some(p) = mcp_temp {
+                    temp_files.push(p);
+                }
+                let stdout = ch.stdout.take().context("claude stdout unavailable")?;
+                *backend.lock() = Some(SessionBackend::Claude(wire));
+                spawn_claude_reader(stdout, Arc::clone(&state), Arc::clone(&backend));
+                ch
+            }
+            AgentKind::Codex => {
+                let (mut ch, wire) = spawn_codex_process(
+                    &binary_path,
+                    &cwd,
+                    resume_session_id,
+                    &env_extra,
+                    &sandbox_policy,
+                    Arc::clone(&state),
+                )?;
+                let stdout = ch
+                    .stdout
+                    .take()
+                    .context("codex app-server stdout unavailable")?;
+                *backend.lock() = Some(SessionBackend::Codex(wire));
+                spawn_codex_reader(stdout, Arc::clone(&state), Arc::clone(&backend));
+                ch
+            }
+            AgentKind::Pi => {
+                let (mut ch, wire) = spawn_pi_process(
+                    &binary_path,
+                    &cwd,
+                    resume_session_id.as_deref(),
+                    continue_latest,
+                    &env_extra,
+                    &sandbox_policy,
+                    Arc::clone(&state),
+                )?;
+                let stdout = ch.stdout.take().context("pi RPC stdout unavailable")?;
+                *backend.lock() = Some(SessionBackend::Pi(wire));
+                spawn_pi_reader(stdout, Arc::clone(&state), Arc::clone(&backend));
+                ch
+            }
         };
-        if !wire_inner.send_initialize() {
-            let _ = child.kill();
-            bail!("Failed to send ACP initialize handshake to omp");
-        }
-
-        let wire = Arc::new(Mutex::new(Some(wire_inner)));
-
-        if let Some(err_stream) = stderr {
-            let state_err = Arc::clone(&state);
-            thread::spawn(move || {
-                let reader = BufReader::new(err_stream);
-                for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() && trimmed.to_ascii_lowercase().contains("fatal") {
-                        let mut st = state_err.lock();
-                        st.items.push(AgentTranscriptItem::Notice {
-                            id: Uuid::new_v4().to_string(),
-                            text: trimmed.to_string(),
-                            is_error: true,
-                        });
-                        st.bump();
-                    }
-                }
-            });
-        }
-
-        let state_bg = Arc::clone(&state);
-        let wire_bg = Arc::clone(&wire);
-        thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                process_acp_line(&line, &state_bg, &wire_bg);
-            }
-            let mut st = state_bg.lock();
-            if !matches!(st.status, AgentRunStatus::Error(_)) {
-                st.status = AgentRunStatus::Error("OMP ACP session disconnected".to_string());
-                st.bump();
-            }
-        });
-
-        // Background hook #1: fetch exact model contextWindow catalog directly from `omp models --json`
-        let state_models = Arc::downgrade(&state);
-        let omp_bin_for_models = omp_bin.clone();
-        thread::spawn(move || {
-            let windows = load_omp_model_context_windows(&omp_bin_for_models);
-            if !windows.is_empty()
-                && let Some(st_arc) = state_models.upgrade()
-            {
-                let mut st = st_arc.lock();
-                st.model_context_windows = windows;
-                if st.sync_context_window_from_model() {
-                    st.bump();
-                } else {
-                    st.bump();
-                }
-            }
-        });
-
-        // Background hook #2: tail OMP's live session JSONL file for real-time mid-turn
-        // context occupancy, token breakdown, and exact USD cost directly from OMP!
-        let state_usage = Arc::downgrade(&state);
-        thread::spawn(move || {
-            let mut cached_path: Option<(String, PathBuf)> = None;
-            let mut last_sig: Option<(u64, std::time::SystemTime)> = None;
-            loop {
-                thread::sleep(std::time::Duration::from_millis(750));
-                let Some(st_arc) = state_usage.upgrade() else {
-                    break;
-                };
-                let sid = {
-                    let st = st_arc.lock();
-                    if matches!(st.status, AgentRunStatus::Error(_)) {
-                        break;
-                    }
-                    st.session_id.clone()
-                };
-                let Some(sid) = sid else {
-                    continue;
-                };
-                let path = if let Some((cached_sid, p)) = &cached_path
-                    && cached_sid == &sid
-                    && p.is_file()
-                {
-                    p.clone()
-                } else if let Some(found) = find_omp_session_jsonl(&sid) {
-                    cached_path = Some((sid.clone(), found.clone()));
-                    last_sig = None;
-                    found
-                } else {
-                    continue;
-                };
-                let Ok(meta) = fs::metadata(&path) else {
-                    continue;
-                };
-                let Ok(modified) = meta.modified() else {
-                    continue;
-                };
-                let sig = (meta.len(), modified);
-                if last_sig == Some(sig) {
-                    continue;
-                }
-                last_sig = Some(sig);
-                if let Some(parsed) = parse_omp_session_jsonl_usage(&path) {
-                    let mut st = st_arc.lock();
-                    let mut changed = false;
-                    if parsed.context_tokens > 0 && st.usage.context_tokens != parsed.context_tokens
-                    {
-                        st.usage.context_tokens = parsed.context_tokens;
-                        changed = true;
-                    }
-                    if parsed.input_tokens != st.usage.input_tokens {
-                        st.usage.input_tokens = parsed.input_tokens;
-                        changed = true;
-                    }
-                    if parsed.output_tokens != st.usage.output_tokens {
-                        st.usage.output_tokens = parsed.output_tokens;
-                        changed = true;
-                    }
-                    if parsed.cache_read_tokens != st.usage.cache_read_tokens {
-                        st.usage.cache_read_tokens = parsed.cache_read_tokens;
-                        changed = true;
-                    }
-                    if parsed.cache_write_tokens != st.usage.cache_write_tokens {
-                        st.usage.cache_write_tokens = parsed.cache_write_tokens;
-                        changed = true;
-                    }
-                    if parsed.reasoning_tokens != st.usage.reasoning_tokens {
-                        st.usage.reasoning_tokens = parsed.reasoning_tokens;
-                        changed = true;
-                    }
-                    if parsed.cost_usd > st.usage.cost_usd {
-                        st.usage.cost_usd = parsed.cost_usd;
-                        changed = true;
-                    }
-                    if st.sync_context_window_from_model() {
-                        changed = true;
-                    }
-                    if changed {
-                        st.bump();
-                    }
-                }
-            }
-        });
 
         Ok(Self {
+            agent_kind,
             state,
-            wire,
+            backend,
             child: Mutex::new(Some(child)),
             sandbox_policy,
-            overlay_config_path,
+            binary_path,
+            env_extra,
+            temp_files: Mutex::new(temp_files),
         })
+    }
+
+    pub fn agent_kind(&self) -> AgentKind {
+        self.agent_kind
     }
 
     pub fn sandbox_policy(&self) -> &AgentSandboxPolicy {
@@ -2115,19 +2344,28 @@ impl AcpAgentSession {
         if text.is_empty() && images.is_empty() {
             return;
         }
-        let (session_id, is_streaming) = {
+        let (session_id, is_streaming, sel_model, sel_effort, sel_mode) = {
             let mut st = self.state.lock();
             let busy = matches!(st.status, AgentRunStatus::Streaming);
+            let supports_mid_turn_steer = matches!(
+                self.agent_kind,
+                AgentKind::Omp | AgentKind::Codex | AgentKind::Pi
+            );
             if busy {
-                // Mid-turn steering via OMP `_session/steering`.
-                st.queued_messages.push(AgentQueuedMessage {
-                    id: Uuid::new_v4().to_string(),
-                    text: text.to_string(),
-                    images: images.clone(),
-                    is_steering: true,
-                });
-                st.bump();
-                (st.session_id.clone(), true)
+                if supports_mid_turn_steer {
+                    st.queued_messages.push(AgentQueuedMessage {
+                        id: Uuid::new_v4().to_string(),
+                        text: text.to_string(),
+                        images: images.clone(),
+                        is_steering: true,
+                    });
+                    st.bump();
+                    (st.session_id.clone(), true, None, None, None)
+                } else {
+                    // Claude Code & Antigravity queue follow-ups locally and drain on turn end.
+                    st.enqueue_pending_message_with_images(text, images);
+                    return;
+                }
             } else {
                 st.items.push(AgentTranscriptItem::User {
                     id: Uuid::new_v4().to_string(),
@@ -2139,25 +2377,77 @@ impl AcpAgentSession {
                 st.usage.turn_started_ms = Some(now_unix_ms());
                 st.compaction = None;
                 st.retry = None;
+                let m = st.config_option("model").map(|c| c.current_value.clone());
+                let e = st
+                    .config_option("thought_level")
+                    .map(|c| c.current_value.clone());
+                let md = st.config_option("mode").map(|c| c.current_value.clone());
                 st.bump();
-                (st.session_id.clone(), false)
+                (st.session_id.clone(), false, m, e, md)
             }
         };
 
-        let mut wire_guard = self.wire.lock();
-        if let Some(wire) = wire_guard.as_mut() {
-            if is_streaming {
-                if let Some(sid) = session_id {
-                    let _ = wire.send_steering(&sid, text, &images, true);
+        let mut guard = self.backend.lock();
+        let Some(backend) = guard.as_mut() else {
+            return;
+        };
+        match backend {
+            SessionBackend::Acp(wire) => {
+                if is_streaming {
+                    if let Some(sid) = session_id {
+                        let _ = wire.send_steering(&sid, text, &images, true);
+                    }
+                } else if let Some(sid) = session_id {
+                    if !wire.send_prompt(&sid, text, &images) {
+                        let mut st = self.state.lock();
+                        st.status = AgentRunStatus::Error(format!(
+                            "Failed to write prompt to {} ACP",
+                            self.agent_kind.display_name()
+                        ));
+                        st.bump();
+                    }
+                } else {
+                    wire.pending_prompts.push_back((text.to_string(), images));
                 }
-            } else if let Some(sid) = session_id {
-                if !wire.send_prompt(&sid, text, &images) {
+            }
+            SessionBackend::Claude(wire) => {
+                if !wire.send_user_message(text, &images) {
                     let mut st = self.state.lock();
-                    st.status = AgentRunStatus::Error("Failed to write prompt to omp ACP".into());
+                    st.status = AgentRunStatus::Error(
+                        "Failed to write prompt to Claude Code".to_string(),
+                    );
                     st.bump();
                 }
-            } else {
-                wire.pending_prompts.push_back((text.to_string(), images));
+            }
+            SessionBackend::Codex(wire) => {
+                if is_streaming {
+                    let _ = wire.send_turn_steer(text, &images);
+                } else if !wire.send_turn_start(
+                    text,
+                    &images,
+                    sel_model.as_deref(),
+                    sel_effort.as_deref(),
+                    sel_mode.as_deref(),
+                ) {
+                    let mut st = self.state.lock();
+                    st.status =
+                        AgentRunStatus::Error("Failed to write turn to Codex app-server".into());
+                    st.bump();
+                }
+            }
+            SessionBackend::Pi(wire) => {
+                if is_streaming {
+                    let _ = wire.send_steering(text, &images, true);
+                } else if wire.initialized {
+                    if !wire.send_prompt(text, &images) {
+                        let mut st = self.state.lock();
+                        st.status =
+                            AgentRunStatus::Error("Failed to write prompt to Pi RPC".into());
+                        st.bump();
+                    }
+                } else {
+                    wire.pending_prompts.push_back((text.to_string(), images));
+                }
             }
         }
     }
@@ -2199,6 +2489,20 @@ impl AcpAgentSession {
                 st.status,
                 AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
             ) {
+                if self.agent_kind == AgentKind::Antigravity {
+                    // Antigravity ACP does not expose `_session/steering`; move target to front of local queue.
+                    if let Some(tid) = target_id
+                        && let Some(pos) = st
+                            .queued_messages
+                            .iter()
+                            .position(|q| !q.is_steering && q.id == tid)
+                    {
+                        let item = st.queued_messages.remove(pos);
+                        st.queued_messages.insert(0, item);
+                        st.bump();
+                    }
+                    return false;
+                }
                 st.promote_pending_message_with_images(target_id)
                     .map(|(_, text, images)| (true, st.session_id.clone(), text, images))
             } else {
@@ -2222,10 +2526,23 @@ impl AcpAgentSession {
         };
 
         if is_busy {
-            if let Some(sid) = sid {
-                let mut wire_guard = self.wire.lock();
-                if let Some(wire) = wire_guard.as_mut() {
-                    let _ = wire.send_steering(&sid, &text, &images, true);
+            let mut guard = self.backend.lock();
+            if let Some(backend) = guard.as_mut() {
+                match backend {
+                    SessionBackend::Acp(wire) => {
+                        if let Some(sid) = sid {
+                            let _ = wire.send_steering(&sid, &text, &images, true);
+                        }
+                    }
+                    SessionBackend::Claude(wire) => {
+                        let _ = wire.send_user_message(&text, &images);
+                    }
+                    SessionBackend::Codex(wire) => {
+                        let _ = wire.send_turn_steer(&text, &images);
+                    }
+                    SessionBackend::Pi(wire) => {
+                        let _ = wire.send_steering(&text, &images, true);
+                    }
                 }
             }
         } else {
@@ -2240,7 +2557,7 @@ impl AcpAgentSession {
     }
 
     /// Sends a mid-turn steering (`is_steering = true`) or post-turn follow-up (`is_steering = false`)
-    /// message over OMP's `_session/steering` extension.
+    /// message using the active backend's native queue/steering mechanism.
     pub fn send_steering(&self, raw_text: &str, is_steering: bool) {
         self.send_steering_with_images(raw_text, Vec::new(), is_steering);
     }
@@ -2265,6 +2582,12 @@ impl AcpAgentSession {
                 self.send_prompt_with_images(text, images);
                 return;
             }
+            if matches!(self.agent_kind, AgentKind::Antigravity | AgentKind::ClaudeCode)
+                && !is_steering
+            {
+                st.enqueue_pending_message_with_images(text, images);
+                return;
+            }
             st.queued_messages.push(AgentQueuedMessage {
                 id: Uuid::new_v4().to_string(),
                 text: text.to_string(),
@@ -2274,20 +2597,50 @@ impl AcpAgentSession {
             st.bump();
             st.session_id.clone()
         };
-        if let Some(sid) = sid {
-            let mut wire_guard = self.wire.lock();
-            if let Some(wire) = wire_guard.as_mut() {
-                let _ = wire.send_steering(&sid, text, &images, is_steering);
+        let mut guard = self.backend.lock();
+        if let Some(backend) = guard.as_mut() {
+            match backend {
+                SessionBackend::Acp(wire) => {
+                    if wire.agent_kind == AgentKind::Omp
+                        && let Some(sid) = sid
+                    {
+                        let _ = wire.send_steering(&sid, text, &images, is_steering);
+                    }
+                }
+                SessionBackend::Claude(wire) => {
+                    let _ = wire.send_user_message(text, &images);
+                }
+                SessionBackend::Codex(wire) => {
+                    let _ = wire.send_turn_steer(text, &images);
+                }
+                SessionBackend::Pi(wire) => {
+                    let _ = wire.send_steering(text, &images, is_steering);
+                }
             }
         }
     }
 
     pub fn cancel_turn(&self) {
         let sid = self.state.lock().session_id.clone();
-        if let Some(sid) = sid {
-            let mut wire_guard = self.wire.lock();
-            if let Some(wire) = wire_guard.as_mut() {
-                wire.send_cancel(&sid);
+        {
+            let mut guard = self.backend.lock();
+            if let Some(backend) = guard.as_mut() {
+                match backend {
+                    SessionBackend::Acp(wire) => {
+                        if let Some(sid) = sid {
+                            wire.send_cancel(&sid);
+                        }
+                    }
+                    SessionBackend::Claude(wire) => {
+                        let _ = wire.send_interrupt();
+                    }
+                    SessionBackend::Codex(wire) => {
+                        let _ = wire.send_turn_interrupt();
+                    }
+                    SessionBackend::Pi(wire) => {
+                        wire.send_abort();
+                    }
+                }
             }
         }
         let mut st = self.state.lock();
@@ -2319,10 +2672,48 @@ impl AcpAgentSession {
                 (st.session_id.clone(), config_id.to_string())
             }
         };
-        if let Some(sid) = sid {
-            let mut wire_guard = self.wire.lock();
-            if let Some(wire) = wire_guard.as_mut() {
-                let _ = wire.send_set_config(&sid, &wire_config_id, value);
+        let mut guard = self.backend.lock();
+        if let Some(backend) = guard.as_mut() {
+            match backend {
+                SessionBackend::Acp(wire) => {
+                    if let Some(sid) = sid {
+                        let _ = wire.send_set_config(&sid, &wire_config_id, value);
+                    }
+                }
+                SessionBackend::Claude(wire) => {
+                    let _ = wire.send_set_config(&wire_config_id, value);
+                    if wire_config_id == "model"
+                        && let Some(effs) = wire.model_efforts.get(value).cloned()
+                    {
+                        let mut st = self.state.lock();
+                        let cur = st
+                            .config_option("thought_level")
+                            .map(|c| c.current_value.clone())
+                            .unwrap_or_default();
+                        st.upsert_config_option(crate::agent_backends::effort_config_option(
+                            &effs, &cur,
+                        ));
+                        st.bump();
+                    }
+                }
+                SessionBackend::Codex(wire) => {
+                    if wire_config_id == "model"
+                        && let Some((def_eff, choices)) = wire.model_efforts.get(value).cloned()
+                    {
+                        let mut st = self.state.lock();
+                        st.upsert_config_option(AgentConfigOption {
+                            id: "thought_level".into(),
+                            name: "Reasoning Effort".into(),
+                            category: "thought_level".into(),
+                            current_value: def_eff,
+                            options: choices,
+                        });
+                        st.bump();
+                    }
+                }
+                SessionBackend::Pi(wire) => {
+                    let _ = wire.send_set_config(&wire_config_id, value);
+                }
             }
         }
     }
@@ -2348,10 +2739,23 @@ impl AcpAgentSession {
             found_rpc
         };
 
-        if let Some(rpc_id) = rpc_id {
-            let mut wire_guard = self.wire.lock();
-            if let Some(wire) = wire_guard.as_mut() {
-                let _ = wire.send_permission_response(rpc_id, option_id);
+        let mut guard = self.backend.lock();
+        if let Some(backend) = guard.as_mut() {
+            match backend {
+                SessionBackend::Acp(wire) => {
+                    if let Some(rpc_id) = rpc_id {
+                        let _ = wire.send_permission_response(rpc_id, option_id);
+                    }
+                }
+                SessionBackend::Claude(wire) => {
+                    let _ = wire.send_permission_response(prompt_id, option_id);
+                }
+                SessionBackend::Codex(wire) => {
+                    let _ = wire.send_permission_response(prompt_id, option_id);
+                }
+                SessionBackend::Pi(wire) => {
+                    let _ = wire.send_permission_response(prompt_id, option_id);
+                }
             }
         }
     }
@@ -2383,17 +2787,29 @@ impl AcpAgentSession {
             found_rpc
         };
 
-        if let Some(rpc_id) = rpc_id {
-            let mut wire_guard = self.wire.lock();
-            if let Some(wire) = wire_guard.as_mut() {
-                let _ = wire.send_elicitation_response(rpc_id, action, content);
+        let mut guard = self.backend.lock();
+        if let Some(backend) = guard.as_mut() {
+            match backend {
+                SessionBackend::Acp(wire) => {
+                    if let Some(rpc_id) = rpc_id {
+                        let _ = wire.send_elicitation_response(rpc_id, action, content);
+                    }
+                }
+                SessionBackend::Claude(wire) => {
+                    let _ = wire.send_elicitation_response(prompt_id, action, content);
+                }
+                SessionBackend::Codex(wire) => {
+                    let _ = wire.send_elicitation_response(prompt_id, action, content);
+                }
+                SessionBackend::Pi(wire) => {
+                    let _ = wire.send_elicitation_response(prompt_id, action, content);
+                }
             }
         }
     }
 
     /// Resolves a plan-review elicitation (`Approve and execute` / `Refine plan`), optionally
-    /// following up immediately via `_session/steering` (or `session/prompt` when idle) so
-    /// revision notes or edited plan content reach the agent right after rejection.
+    /// following up immediately via steering/prompt so revision notes reach the agent right away.
     pub fn respond_plan_review(
         &self,
         prompt_id: &str,
@@ -2410,11 +2826,13 @@ impl AcpAgentSession {
         }
     }
 
-    /// Starts a fresh ACP session on the live `omp` process with an updated MCP server set
-    /// and optional new working directory (e.g. a mounted LayerFS isolated workspace).
+    /// Starts a fresh session with an updated MCP server set and optional new working
+    /// directory (e.g. a mounted LayerFS isolated workspace). Reuses the live process
+    /// for ACP/Codex/Pi-same-cwd, or respawns cleanly for Claude Code / Pi-new-cwd.
     pub fn reset_with_workspace(&self, cwd: PathBuf, mcp_servers: Vec<McpServerEntry>) {
-        {
+        let old_cwd = {
             let mut st = self.state.lock();
+            let prev = st.cwd.clone();
             st.cwd = cwd.clone();
             st.items.clear();
             st.plan.clear();
@@ -2430,14 +2848,116 @@ impl AcpAgentSession {
             st.active_mcp_servers = mcp_servers.clone();
             st.status = AgentRunStatus::Connecting;
             st.bump();
+            prev
+        };
+
+        let mut needs_respawn = false;
+        {
+            let mut guard = self.backend.lock();
+            match guard.as_mut() {
+                Some(SessionBackend::Acp(wire)) => {
+                    wire.cwd = cwd.clone();
+                    wire.mcp_servers = mcp_servers.clone();
+                    wire.resume_session_id = None;
+                    wire.active_prompt_id = None;
+                    let _ = wire.send_session_new();
+                }
+                Some(SessionBackend::Codex(wire)) => {
+                    let mode = self
+                        .state
+                        .lock()
+                        .config_option("mode")
+                        .map(|c| c.current_value.clone())
+                        .unwrap_or_else(|| "on-request".into());
+                    wire.cwd = cwd.clone();
+                    wire.resume_session_id = None;
+                    wire.thread_id = None;
+                    wire.active_turn_id = None;
+                    wire.pending_requests.clear();
+                    let _ = wire.send_thread_start(&mode);
+                }
+                Some(SessionBackend::Pi(wire)) if old_cwd == cwd => {
+                    wire.pending_ui.clear();
+                    let _ = wire.send_new_session();
+                }
+                _ => {
+                    needs_respawn = true;
+                }
+            }
         }
-        let mut wire_guard = self.wire.lock();
-        if let Some(wire) = wire_guard.as_mut() {
-            wire.cwd = cwd;
-            wire.mcp_servers = mcp_servers;
-            wire.resume_session_id = None;
-            wire.active_prompt_id = None;
-            let _ = wire.send_session_new();
+
+        if needs_respawn {
+            *self.backend.lock() = None;
+            if let Some(mut old) = self.child.lock().take() {
+                let _ = old.kill();
+                let _ = old.wait();
+            }
+            for p in self.temp_files.lock().drain(..) {
+                let _ = fs::remove_file(p);
+            }
+            match self.agent_kind {
+                AgentKind::ClaudeCode => {
+                    match spawn_claude_process(
+                        &self.binary_path,
+                        &cwd,
+                        None,
+                        false,
+                        &mcp_servers,
+                        &self.env_extra,
+                        &self.sandbox_policy,
+                        Arc::clone(&self.state),
+                    ) {
+                        Ok((mut ch, wire, mcp_temp)) => {
+                            if let Some(p) = mcp_temp {
+                                self.temp_files.lock().push(p);
+                            }
+                            if let Some(stdout) = ch.stdout.take() {
+                                *self.backend.lock() = Some(SessionBackend::Claude(wire));
+                                *self.child.lock() = Some(ch);
+                                spawn_claude_reader(
+                                    stdout,
+                                    Arc::clone(&self.state),
+                                    Arc::clone(&self.backend),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let mut st = self.state.lock();
+                            st.status = AgentRunStatus::Error(err.to_string());
+                            st.bump();
+                        }
+                    }
+                }
+                AgentKind::Pi => {
+                    match spawn_pi_process(
+                        &self.binary_path,
+                        &cwd,
+                        None,
+                        false,
+                        &self.env_extra,
+                        &self.sandbox_policy,
+                        Arc::clone(&self.state),
+                    ) {
+                        Ok((mut ch, wire)) => {
+                            if let Some(stdout) = ch.stdout.take() {
+                                *self.backend.lock() = Some(SessionBackend::Pi(wire));
+                                *self.child.lock() = Some(ch);
+                                spawn_pi_reader(
+                                    stdout,
+                                    Arc::clone(&self.state),
+                                    Arc::clone(&self.backend),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let mut st = self.state.lock();
+                            st.status = AgentRunStatus::Error(err.to_string());
+                            st.bump();
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
@@ -2466,17 +2986,505 @@ impl AcpAgentSession {
     }
 }
 
-impl Drop for AcpAgentSession {
+impl Drop for AgentSession {
     fn drop(&mut self) {
-        *self.wire.lock() = None;
+        *self.backend.lock() = None;
         if let Some(mut child) = self.child.lock().take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Some(path) = self.overlay_config_path.take() {
+        for path in self.temp_files.lock().drain(..) {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+// ── Per-Backend Spawners & Reader Threads ────────────────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_omp_acp_session(
+    omp_bin: &Path,
+    cwd: PathBuf,
+    resume_session_id: Option<String>,
+    mcp_servers: Vec<McpServerEntry>,
+    env_extra: &[(String, String)],
+    sandbox_policy: &AgentSandboxPolicy,
+    state: Arc<Mutex<AgentTranscriptState>>,
+    backend: Arc<Mutex<Option<SessionBackend>>>,
+    temp_files: &mut Vec<PathBuf>,
+) -> Result<Child> {
+    let overlay_config_path = if let Some(yaml) = build_omp_config_overlay_yaml(sandbox_policy) {
+        let path =
+            std::env::temp_dir().join(format!("term-emu-omp-sandbox-{}.yml", Uuid::new_v4()));
+        fs::write(&path, yaml)
+            .with_context(|| format!("failed to write sandbox overlay {}", path.display()))?;
+        temp_files.push(path.clone());
+        Some(path)
+    } else {
+        None
+    };
+
+    let enabled_mcp_names: Vec<String> = mcp_servers
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| s.name.clone())
+        .collect();
+    let mut cmd = build_omp_launch_command(
+        omp_bin,
+        &cwd,
+        sandbox_policy,
+        overlay_config_path.as_deref(),
+        &enabled_mcp_names,
+    );
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env_extra {
+        cmd.env(k, v);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            for p in temp_files.drain(..) {
+                let _ = fs::remove_file(p);
+            }
+            return Err(err).with_context(|| format!("failed to spawn {}", omp_bin.display()));
+        }
+    };
+    let stdin = child.stdin.take().context("omp ACP stdin unavailable")?;
+    let stdout = child.stdout.take().context("omp ACP stdout unavailable")?;
+    if let Some(err_stream) = child.stderr.take() {
+        spawn_stderr_watcher(err_stream, Arc::clone(&state), "OMP");
+    }
+
+    let mut wire = AcpWire {
+        agent_kind: AgentKind::Omp,
+        stdin,
+        next_id: 1,
+        init_req_id: None,
+        session_req_id: None,
+        tried_load_session: false,
+        active_prompt_id: None,
+        pending_prompts: VecDeque::new(),
+        pending_config_reqs: HashMap::new(),
+        latest_config_req_by_key: HashMap::new(),
+        allow_http_mcp: true,
+        allow_sse_mcp: true,
+        cwd,
+        mcp_servers,
+        resume_session_id,
+    };
+    if !wire.send_initialize() {
+        let _ = child.kill();
+        bail!("Failed to send ACP initialize handshake to omp");
+    }
+    *backend.lock() = Some(SessionBackend::Acp(wire));
+
+    spawn_acp_reader(stdout, AgentKind::Omp, Arc::clone(&state), Arc::clone(&backend));
+
+    // Background hook #1: fetch exact model contextWindow catalog directly from `omp models --json`
+    let state_models = Arc::downgrade(&state);
+    let omp_bin_for_models = omp_bin.to_path_buf();
+    thread::spawn(move || {
+        let windows = load_omp_model_context_windows(&omp_bin_for_models);
+        if !windows.is_empty()
+            && let Some(st_arc) = state_models.upgrade()
+        {
+            let mut st = st_arc.lock();
+            st.model_context_windows = windows;
+            st.sync_context_window_from_model();
+            st.bump();
+        }
+    });
+
+    // Background hook #2: tail OMP's live session JSONL file for real-time mid-turn
+    // context occupancy, token breakdown, and exact USD cost directly from OMP!
+    let state_usage = Arc::downgrade(&state);
+    thread::spawn(move || {
+        let mut cached_path: Option<(String, PathBuf)> = None;
+        let mut last_sig: Option<(u64, std::time::SystemTime)> = None;
+        loop {
+            thread::sleep(std::time::Duration::from_millis(750));
+            let Some(st_arc) = state_usage.upgrade() else {
+                break;
+            };
+            let sid = {
+                let st = st_arc.lock();
+                if matches!(st.status, AgentRunStatus::Error(_)) {
+                    break;
+                }
+                st.session_id.clone()
+            };
+            let Some(sid) = sid else {
+                continue;
+            };
+            let path = if let Some((cached_sid, p)) = &cached_path
+                && cached_sid == &sid
+                && p.is_file()
+            {
+                p.clone()
+            } else if let Some(found) = find_omp_session_jsonl(&sid) {
+                cached_path = Some((sid.clone(), found.clone()));
+                last_sig = None;
+                found
+            } else {
+                continue;
+            };
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            let sig = (meta.len(), modified);
+            if last_sig == Some(sig) {
+                continue;
+            }
+            last_sig = Some(sig);
+            if let Some(parsed) = parse_omp_session_jsonl_usage(&path) {
+                let mut st = st_arc.lock();
+                let mut changed = false;
+                if parsed.context_tokens > 0 && st.usage.context_tokens != parsed.context_tokens {
+                    st.usage.context_tokens = parsed.context_tokens;
+                    changed = true;
+                }
+                if parsed.input_tokens != st.usage.input_tokens {
+                    st.usage.input_tokens = parsed.input_tokens;
+                    changed = true;
+                }
+                if parsed.output_tokens != st.usage.output_tokens {
+                    st.usage.output_tokens = parsed.output_tokens;
+                    changed = true;
+                }
+                if parsed.cache_read_tokens != st.usage.cache_read_tokens {
+                    st.usage.cache_read_tokens = parsed.cache_read_tokens;
+                    changed = true;
+                }
+                if parsed.cache_write_tokens != st.usage.cache_write_tokens {
+                    st.usage.cache_write_tokens = parsed.cache_write_tokens;
+                    changed = true;
+                }
+                if parsed.reasoning_tokens != st.usage.reasoning_tokens {
+                    st.usage.reasoning_tokens = parsed.reasoning_tokens;
+                    changed = true;
+                }
+                if parsed.cost_usd > st.usage.cost_usd {
+                    st.usage.cost_usd = parsed.cost_usd;
+                    changed = true;
+                }
+                if st.sync_context_window_from_model() {
+                    changed = true;
+                }
+                if changed {
+                    st.bump();
+                }
+            }
+        }
+    });
+
+    Ok(child)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_antigravity_acp_session(
+    agy_bin: &Path,
+    cwd: PathBuf,
+    resume_session_id: Option<String>,
+    mcp_servers: Vec<McpServerEntry>,
+    env_extra: &[(String, String)],
+    sandbox_policy: &AgentSandboxPolicy,
+    state: Arc<Mutex<AgentTranscriptState>>,
+    backend: Arc<Mutex<Option<SessionBackend>>>,
+) -> Result<Child> {
+    let mut cmd = Command::new(agy_bin);
+    cmd.arg("acp");
+    if sandbox_policy.permission_mode == AgentPermissionMode::FullAccess {
+        cmd.arg("--dangerously-skip-permissions");
+    }
+    if sandbox_policy.sandbox_mode != AgentSandboxMode::Off {
+        cmd.arg("--sandbox");
+    }
+    cmd.current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env_extra {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn {} acp", agy_bin.display()))?;
+    let stdin = child.stdin.take().context("agy ACP stdin unavailable")?;
+    let stdout = child.stdout.take().context("agy ACP stdout unavailable")?;
+    if let Some(err_stream) = child.stderr.take() {
+        spawn_stderr_watcher(err_stream, Arc::clone(&state), "Antigravity");
+    }
+
+    let mut wire = AcpWire {
+        agent_kind: AgentKind::Antigravity,
+        stdin,
+        next_id: 1,
+        init_req_id: None,
+        session_req_id: None,
+        tried_load_session: false,
+        active_prompt_id: None,
+        pending_prompts: VecDeque::new(),
+        pending_config_reqs: HashMap::new(),
+        latest_config_req_by_key: HashMap::new(),
+        allow_http_mcp: true,
+        allow_sse_mcp: false,
+        cwd,
+        mcp_servers,
+        resume_session_id,
+    };
+    if !wire.send_initialize() {
+        let _ = child.kill();
+        bail!("Failed to send ACP initialize handshake to agy");
+    }
+    *backend.lock() = Some(SessionBackend::Acp(wire));
+
+    spawn_acp_reader(
+        stdout,
+        AgentKind::Antigravity,
+        Arc::clone(&state),
+        Arc::clone(&backend),
+    );
+    Ok(child)
+}
+
+fn spawn_acp_reader(
+    stdout: std::process::ChildStdout,
+    kind: AgentKind,
+    state_bg: Arc<Mutex<AgentTranscriptState>>,
+    backend_bg: Arc<Mutex<Option<SessionBackend>>>,
+) {
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            process_acp_line(&line, &state_bg, &backend_bg);
+        }
+        let mut st = state_bg.lock();
+        if !matches!(st.status, AgentRunStatus::Error(_)) {
+            st.status =
+                AgentRunStatus::Error(format!("{} ACP session disconnected", kind.display_name()));
+            st.bump();
+        }
+    });
+}
+
+fn spawn_claude_reader(
+    stdout: std::process::ChildStdout,
+    state_bg: Arc<Mutex<AgentTranscriptState>>,
+    backend_bg: Arc<Mutex<Option<SessionBackend>>>,
+) {
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let mut guard = backend_bg.lock();
+            let Some(SessionBackend::Claude(wire)) = guard.as_mut() else {
+                break;
+            };
+            let effect = {
+                let mut st = state_bg.lock();
+                let init_id = wire.init_req_id.clone();
+                let eff = apply_claude_stream_json_line(
+                    &mut st,
+                    &line,
+                    &mut wire.streamed_text_this_msg,
+                    &mut wire.streamed_thinking_this_msg,
+                    &mut wire.current_stream_msg_id,
+                    &mut wire.pending_controls,
+                    &mut wire.model_efforts,
+                    init_id.as_deref(),
+                );
+                if let Some(sid) = st.session_id.clone()
+                    && !sid.is_empty()
+                {
+                    wire.session_id = sid;
+                }
+                eff
+            };
+            if let Some((req_id, err)) = effect.unknown_control_error {
+                let _ = wire.send_control_error(&req_id, &err);
+            }
+            if effect.turn_finished {
+                let next_queued = {
+                    let mut st = state_bg.lock();
+                    let next = st.take_next_queued_after_turn();
+                    if let Some(q) = &next {
+                        st.items.push(AgentTranscriptItem::User {
+                            id: q.id.clone(),
+                            text: q.text.clone(),
+                            images: q.images.clone(),
+                            timestamp_ms: now_unix_ms(),
+                        });
+                        st.status = AgentRunStatus::Streaming;
+                        st.usage.turn_started_ms = Some(now_unix_ms());
+                        st.compaction = None;
+                        st.retry = None;
+                        st.pending_alert = None;
+                        st.bump();
+                    }
+                    next
+                };
+                if let Some(next) = next_queued {
+                    let _ = wire.send_user_message(&next.text, &next.images);
+                }
+            }
+        }
+        let mut st = state_bg.lock();
+        if !matches!(st.status, AgentRunStatus::Error(_)) {
+            st.status = AgentRunStatus::Error("Claude Code session disconnected".to_string());
+            st.bump();
+        }
+    });
+}
+
+fn spawn_codex_reader(
+    stdout: std::process::ChildStdout,
+    state_bg: Arc<Mutex<AgentTranscriptState>>,
+    backend_bg: Arc<Mutex<Option<SessionBackend>>>,
+) {
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || !trimmed.starts_with('{') {
+                continue;
+            }
+            let Ok(json) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let mut guard = backend_bg.lock();
+            let Some(SessionBackend::Codex(wire)) = guard.as_mut() else {
+                break;
+            };
+            if let Some(method) = json.get("method").and_then(Value::as_str) {
+                let params = json.get("params").unwrap_or(&Value::Null);
+                let turn_finished = {
+                    let mut st = state_bg.lock();
+                    apply_codex_notification(
+                        &mut st,
+                        method,
+                        params,
+                        json.get("id"),
+                        &mut wire.active_turn_id,
+                        &mut wire.streamed_item_ids,
+                        &mut wire.pending_requests,
+                    )
+                };
+                if turn_finished {
+                    let next_payload = {
+                        let mut st = state_bg.lock();
+                        let next = st.take_next_queued_after_turn();
+                        if let Some(q) = next {
+                            st.items.push(AgentTranscriptItem::User {
+                                id: q.id,
+                                text: q.text.clone(),
+                                images: q.images.clone(),
+                                timestamp_ms: now_unix_ms(),
+                            });
+                            st.status = AgentRunStatus::Streaming;
+                            st.usage.turn_started_ms = Some(now_unix_ms());
+                            st.compaction = None;
+                            st.retry = None;
+                            st.pending_alert = None;
+                            let m = st.config_option("model").map(|c| c.current_value.clone());
+                            let e = st
+                                .config_option("thought_level")
+                                .map(|c| c.current_value.clone());
+                            let md = st.config_option("mode").map(|c| c.current_value.clone());
+                            st.bump();
+                            Some((q.text, q.images, m, e, md))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((text, images, m, e, md)) = next_payload {
+                        let _ = wire.send_turn_start(
+                            &text,
+                            &images,
+                            m.as_deref(),
+                            e.as_deref(),
+                            md.as_deref(),
+                        );
+                    }
+                }
+            } else if let Some(resp_id) = json.get("id").and_then(Value::as_u64) {
+                apply_codex_response(wire, &state_bg, resp_id, &json);
+            }
+        }
+        let mut st = state_bg.lock();
+        if !matches!(st.status, AgentRunStatus::Error(_)) {
+            st.status = AgentRunStatus::Error("Codex app-server disconnected".to_string());
+            st.bump();
+        }
+    });
+}
+
+fn spawn_pi_reader(
+    stdout: std::process::ChildStdout,
+    state_bg: Arc<Mutex<AgentTranscriptState>>,
+    backend_bg: Arc<Mutex<Option<SessionBackend>>>,
+) {
+    thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            let mut guard = backend_bg.lock();
+            let Some(SessionBackend::Pi(wire)) = guard.as_mut() else {
+                break;
+            };
+            let effect = {
+                let mut st = state_bg.lock();
+                apply_pi_rpc_line(&mut st, &line, &mut wire.pending_ui)
+            };
+            if effect.became_ready {
+                wire.initialized = true;
+                if let Some((prompt, images)) = wire.pending_prompts.pop_front() {
+                    let mut st = state_bg.lock();
+                    st.status = AgentRunStatus::Streaming;
+                    st.usage.turn_started_ms = Some(now_unix_ms());
+                    st.bump();
+                    drop(st);
+                    let _ = wire.send_prompt(&prompt, &images);
+                }
+            }
+            if effect.request_stats {
+                wire.send_request_stats();
+            }
+            if effect.turn_settled {
+                let next_queued = {
+                    let mut st = state_bg.lock();
+                    let next = st.take_next_queued_after_turn();
+                    if let Some(q) = &next {
+                        st.items.push(AgentTranscriptItem::User {
+                            id: q.id.clone(),
+                            text: q.text.clone(),
+                            images: q.images.clone(),
+                            timestamp_ms: now_unix_ms(),
+                        });
+                        st.status = AgentRunStatus::Streaming;
+                        st.usage.turn_started_ms = Some(now_unix_ms());
+                        st.compaction = None;
+                        st.retry = None;
+                        st.pending_alert = None;
+                        st.bump();
+                    }
+                    next
+                };
+                if let Some(next) = next_queued {
+                    let _ = wire.send_prompt(&next.text, &next.images);
+                }
+            }
+        }
+        let mut st = state_bg.lock();
+        if !matches!(st.status, AgentRunStatus::Error(_)) {
+            st.status = AgentRunStatus::Error("Pi RPC session disconnected".to_string());
+            st.bump();
+        }
+    });
 }
 
 // ── ACP JSON-RPC Line Processor ──────────────────────────────────────────────
@@ -2484,7 +3492,7 @@ impl Drop for AcpAgentSession {
 fn process_acp_line(
     raw_line: &str,
     state_lock: &Arc<Mutex<AgentTranscriptState>>,
-    wire_lock: &Arc<Mutex<Option<AcpWire>>>,
+    backend_lock: &Arc<Mutex<Option<SessionBackend>>>,
 ) {
     let trimmed = raw_line.trim();
     if trimmed.is_empty() {
@@ -2507,8 +3515,8 @@ fn process_acp_line(
         return;
     };
 
-    let mut wire_guard = wire_lock.lock();
-    let Some(wire) = wire_guard.as_mut() else {
+    let mut guard = backend_lock.lock();
+    let Some(SessionBackend::Acp(wire)) = guard.as_mut() else {
         return;
     };
 
@@ -2519,6 +3527,14 @@ fn process_acp_line(
             st.status = AgentRunStatus::Error(extract_rpc_error(err));
             st.bump();
             return;
+        }
+        if let Some(mcp_caps) = json.pointer("/result/agentCapabilities/mcpCapabilities") {
+            if let Some(http) = mcp_caps.get("http").and_then(Value::as_bool) {
+                wire.allow_http_mcp = http;
+            }
+            if let Some(sse) = mcp_caps.get("sse").and_then(Value::as_bool) {
+                wire.allow_sse_mcp = sse;
+            }
         }
         if let Some(ver) = json
             .pointer("/result/agentInfo/version")
@@ -2554,7 +3570,103 @@ fn process_acp_line(
             .and_then(Value::as_str)
             .map(str::to_string)
             .or_else(|| wire.resume_session_id.clone());
-        let parsed_opts = parse_config_options(result.get("configOptions"));
+        let mut parsed_opts = parse_config_options(result.get("configOptions"));
+
+        // ACP servers like Antigravity may also populate top-level `models` / `modes`.
+        if !parsed_opts.iter().any(|c| c.id == "model" || c.category == "model")
+            && let Some(models_obj) = result.get("models")
+            && let Some(avail) = models_obj
+                .get("availableModels")
+                .and_then(Value::as_array)
+        {
+            let cur = models_obj
+                .get("currentModelId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let choices: Vec<AgentConfigChoice> = avail
+                .iter()
+                .filter_map(|m| {
+                    let v = m
+                        .get("modelId")
+                        .or_else(|| m.get("id"))
+                        .and_then(Value::as_str)?
+                        .to_string();
+                    let name = m
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&v)
+                        .to_string();
+                    let desc = m
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    Some(AgentConfigChoice {
+                        value: v,
+                        name,
+                        description: desc,
+                    })
+                })
+                .collect();
+            if !choices.is_empty() {
+                parsed_opts.push(AgentConfigOption {
+                    id: "model".into(),
+                    name: "Model".into(),
+                    category: "model".into(),
+                    current_value: if cur.is_empty() {
+                        choices[0].value.clone()
+                    } else {
+                        cur
+                    },
+                    options: choices,
+                });
+            }
+        }
+        if !parsed_opts.iter().any(|c| c.id == "mode" || c.category == "mode")
+            && let Some(modes_obj) = result.get("modes")
+            && let Some(avail) = modes_obj
+                .get("availableModes")
+                .and_then(Value::as_array)
+        {
+            let cur = modes_obj
+                .get("currentModeId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let choices: Vec<AgentConfigChoice> = avail
+                .iter()
+                .filter_map(|m| {
+                    let v = m.get("id").and_then(Value::as_str)?.to_string();
+                    let name = m
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&v)
+                        .to_string();
+                    let desc = m
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    Some(AgentConfigChoice {
+                        value: v,
+                        name,
+                        description: desc,
+                    })
+                })
+                .collect();
+            if !choices.is_empty() {
+                parsed_opts.push(AgentConfigOption {
+                    id: "mode".into(),
+                    name: "Mode".into(),
+                    category: "mode".into(),
+                    current_value: if cur.is_empty() {
+                        choices[0].value.clone()
+                    } else {
+                        cur
+                    },
+                    options: choices,
+                });
+            }
+        }
 
         let next_prompt = wire.pending_prompts.pop_front();
         {
@@ -2563,6 +3675,17 @@ fn process_acp_line(
                 st.session_id = Some(s);
             }
             if !parsed_opts.is_empty() {
+                for opt in &parsed_opts {
+                    if opt.id == "model" || opt.category == "model" {
+                        for c in &opt.options {
+                            if !st.model_context_windows.contains_key(&c.value)
+                                && let Some(cw) = infer_known_context_window(&c.value)
+                            {
+                                st.model_context_windows.insert(c.value.clone(), cw);
+                            }
+                        }
+                    }
+                }
                 st.config_options = parsed_opts;
                 st.sync_context_window_from_model();
             }
@@ -2583,6 +3706,7 @@ fn process_acp_line(
     if wire.active_prompt_id == Some(resp_id) {
         wire.active_prompt_id = None;
         let mut st = state_lock.lock();
+        let agent_name = st.agent_kind.display_name();
         for item in &mut st.items {
             if let AgentTranscriptItem::Tool(tc) = item
                 && tc.status == AgentToolStatus::Running
@@ -2596,8 +3720,6 @@ fn process_acp_line(
             }
         }
         if let Some(usage) = json.pointer("/result/usage") {
-            // `/result/usage` is cumulative per-turn API usage (not live context occupancy),
-            // so record token breakdown without overwriting OMP's true `context_tokens`!
             let turn_in = usage.get("inputTokens").and_then(Value::as_u64).unwrap_or(0);
             let turn_out = usage
                 .get("outputTokens")
@@ -2623,12 +3745,14 @@ fn process_acp_line(
             if st.usage.cache_write_tokens == 0 && turn_cw > 0 {
                 st.usage.cache_write_tokens = turn_cw;
             }
+            if st.usage.context_tokens == 0 && turn_in > 0 {
+                st.usage.context_tokens = turn_in + turn_out;
+            }
         }
         st.usage.turn_started_ms = None;
         st.retry = None;
 
         if let Some(err) = json.get("error") {
-            // Drop steering items consumed by this turn, but keep unsent local queued follow-ups.
             st.queued_messages.retain(|q| !q.is_steering);
             let msg = extract_rpc_error(err);
             st.items.push(AgentTranscriptItem::Notice {
@@ -2638,7 +3762,7 @@ fn process_acp_line(
             });
             st.status = AgentRunStatus::Idle;
             st.pending_alert = Some(AgentPendingAlert {
-                title: "OMP Agent error".to_string(),
+                title: format!("{agent_name} error"),
                 body: msg,
                 needs_input: false,
             });
@@ -2662,7 +3786,9 @@ fn process_acp_line(
             drop(st);
             if !wire.send_prompt(&sid, &next.text, &next.images) {
                 let mut st_err = state_lock.lock();
-                st_err.status = AgentRunStatus::Error("Failed to write prompt to omp ACP".into());
+                st_err.status = AgentRunStatus::Error(format!(
+                    "Failed to write prompt to {agent_name} ACP"
+                ));
                 st_err.bump();
             }
             return;
@@ -2681,7 +3807,7 @@ fn process_acp_line(
             })
             .unwrap_or_else(|| "Response ready".to_string());
         st.pending_alert = Some(AgentPendingAlert {
-            title: "OMP finished".to_string(),
+            title: format!("{agent_name} finished"),
             body: preview,
             needs_input: false,
         });
@@ -2690,7 +3816,6 @@ fn process_acp_line(
     }
 
     if let Some(cfg_key) = wire.pending_config_reqs.remove(&resp_id) {
-        // Ignore stale in-flight config responses when a newer drag/click request is already active.
         let is_latest = wire
             .latest_config_req_by_key
             .get(&cfg_key)
@@ -2701,7 +3826,6 @@ fn process_acp_line(
         }
         wire.latest_config_req_by_key.remove(&cfg_key);
         if let Some(err) = json.get("error") {
-            // Non-fatal config option error (e.g. model/effort rejected): keep session alive.
             let msg = extract_rpc_error(err);
             let mut st = state_lock.lock();
             st.items.push(AgentTranscriptItem::Notice {
@@ -2830,11 +3954,18 @@ pub fn apply_acp_method(
             st.bump();
         }
         "elicitation/create" => {
-            let prompt = parse_elicitation_prompt(params, rpc_id, &st.plan_draft, &st.cwd);
+            let agent_name = st.agent_kind.display_name();
+            let prompt = parse_elicitation_prompt_for_agent(
+                params,
+                rpc_id,
+                &st.plan_draft,
+                &st.cwd,
+                st.agent_kind,
+            );
             let (alert_title, preview) = if let Some(meta) = &prompt.plan_review {
-                ("OMP proposed a plan".to_string(), meta.title.clone())
+                (format!("{agent_name} proposed a plan"), meta.title.clone())
             } else {
-                ("OMP has a question".to_string(), prompt.message.clone())
+                (format!("{agent_name} has a question"), prompt.message.clone())
             };
             st.items.push(AgentTranscriptItem::Elicitation(prompt));
             st.status = AgentRunStatus::WaitingApproval;
@@ -2916,10 +4047,11 @@ pub fn apply_acp_method(
                 options,
                 resolved: None,
             };
+            let agent_name = st.agent_kind.display_name();
             st.items.push(AgentTranscriptItem::Permission(prompt));
             st.status = AgentRunStatus::WaitingApproval;
             st.pending_alert = Some(AgentPendingAlert {
-                title: "OMP needs approval".to_string(),
+                title: format!("{agent_name} needs approval"),
                 body: summary,
                 needs_input: true,
             });
@@ -3307,17 +4439,19 @@ pub fn apply_acp_method(
     }
 }
 
-fn parse_elicitation_prompt(
+pub(crate) fn parse_elicitation_prompt_for_agent(
     params: &Value,
     rpc_id: Option<&Value>,
     plan_draft: &AgentPlanDraft,
     cwd: &Path,
+    agent_kind: AgentKind,
 ) -> AgentElicitationPrompt {
+    let default_msg = format!("{} needs your input", agent_kind.display_name());
     let message = params
         .get("message")
         .and_then(Value::as_str)
-        .unwrap_or("OMP needs your input")
-        .to_string();
+        .map(str::to_string)
+        .unwrap_or(default_msg);
 
     let required_set: HashSet<String> = params
         .pointer("/requestedSchema/required")
@@ -4186,7 +5320,7 @@ pub fn extract_subagent_workers(
     workers
 }
 
-fn summarize_tool_input_label(raw_name: &str, raw_input: &Value) -> Option<String> {
+pub(crate) fn summarize_tool_input_label(raw_name: &str, raw_input: &Value) -> Option<String> {
     if raw_input.is_null() {
         return None;
     }
@@ -4370,7 +5504,7 @@ fn parse_config_options(val: Option<&Value>) -> Vec<AgentConfigOption> {
 
 /// Resolves exact MCP server & tool names from OMP's `rawOutput.details.serverName`
 /// (most reliable) or OMP's `mcp__<server>_<tool>` / `mcp__<server>__<tool>` convention.
-fn detect_mcp_server_and_tool(
+pub(crate) fn detect_mcp_server_and_tool(
     name: &str,
     title: &str,
     raw_output: Option<&Value>,
@@ -4424,33 +5558,41 @@ fn detect_mcp_server_and_tool(
     (None, None)
 }
 
-/// Dispatches OMP tool categories primarily by exact OMP tool `name`, since ACP `kind`
-/// collapses `task`, `ask`, `lsp`, `ast_edit`, `debug`, `github`, `checkpoint`, `memory`, etc. into `"other"`.
-fn classify_tool_category(kind: Option<&str>, name: &str, title: &str) -> AgentToolCategory {
+/// Dispatches tool categories across all 5 coding agents (OMP, Claude Code, Antigravity,
+/// Codex, Pi) by normalized tool `name`, falling back to ACP `kind` and title hints.
+pub(crate) fn classify_tool_category(
+    kind: Option<&str>,
+    name: &str,
+    title: &str,
+) -> AgentToolCategory {
     let exact = name.trim().to_ascii_lowercase();
     match exact.as_str() {
-        "read" => return AgentToolCategory::Read,
-        "edit" | "write" | "notebook" | "ast_edit" => return AgentToolCategory::Edit,
-        "bash" | "python" | "ssh" | "eval" | "shell" => return AgentToolCategory::Shell,
-        "grep" | "find" | "glob" | "ast_grep" | "search_tool_bm25" => {
-            return AgentToolCategory::Search;
-        }
-        "web_search" | "fetch" | "web" => return AgentToolCategory::Web,
+        "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item"
+        | "list_dir" | "ls" => return AgentToolCategory::Read,
+        "edit" | "write" | "write_file" | "write_to_file" | "replace_file_content"
+        | "multi_replace_file_content" | "multiedit" | "notebook" | "notebookedit"
+        | "ast_edit" | "apply_patch" => return AgentToolCategory::Edit,
+        "bash" | "python" | "ssh" | "eval" | "shell" | "run_command" | "command_status"
+        | "send_command_input" => return AgentToolCategory::Shell,
+        "grep" | "find" | "glob" | "ast_grep" | "search_tool_bm25" | "grep_search"
+        | "find_by_name" | "codebase_search" => return AgentToolCategory::Search,
+        "web_search" | "websearch" | "fetch" | "webfetch" | "read_url_content"
+        | "search_web" | "web" => return AgentToolCategory::Web,
         "lsp" => return AgentToolCategory::Lsp,
         "debug" => return AgentToolCategory::Debug,
-        "todo" | "todos" | "todo_write" | "todo_read" | "exit_plan_mode" | "plan" => {
+        "todo" | "todos" | "todo_write" | "todowrite" | "todo_read" | "todoread"
+        | "exit_plan_mode" | "exitplanmode" | "enterplanmode" | "plan" => {
             return AgentToolCategory::Todo;
         }
-        "ask" => return AgentToolCategory::Ask,
+        "ask" | "askuserquestion" => return AgentToolCategory::Ask,
         "github" | "gitlab" => return AgentToolCategory::GitHub,
         "checkpoint" | "rewind" => return AgentToolCategory::Checkpoint,
         "retain" | "recall" | "reflect" | "memory_edit" | "learn" | "manage_skill"
-        | "load_skill" => return AgentToolCategory::Memory,
+        | "load_skill" | "skill" => return AgentToolCategory::Memory,
         "security_scan" => return AgentToolCategory::Security,
-        "browser" | "computer" | "render_mermaid" | "generate_image" | "inspect_image" => {
-            return AgentToolCategory::Browser;
-        }
-        "task" | "wait" => return AgentToolCategory::Subagent,
+        "browser" | "browser_subagent" | "computer" | "render_mermaid" | "generate_image"
+        | "inspect_image" => return AgentToolCategory::Browser,
+        "task" | "agent" | "wait" | "subagent" => return AgentToolCategory::Subagent,
         _ => {}
     }
 
@@ -4460,11 +5602,19 @@ fn classify_tool_category(kind: Option<&str>, name: &str, title: &str) -> AgentT
         AgentToolCategory::Edit
     } else if k.contains("read") || n.starts_with("read") {
         AgentToolCategory::Read
-    } else if k.contains("execute") || k.contains("bash") || n.contains("bash") || n.contains("shell") {
+    } else if k.contains("execute")
+        || k.contains("bash")
+        || n.contains("bash")
+        || n.contains("shell")
+    {
         AgentToolCategory::Shell
     } else if k.contains("fetch") || n.contains("web_search") || n.contains("fetch ") {
         AgentToolCategory::Web
-    } else if k.contains("search") || n.contains("grep") || n.contains("glob") || n.contains("find") {
+    } else if k.contains("search")
+        || n.contains("grep")
+        || n.contains("glob")
+        || n.contains("find")
+    {
         AgentToolCategory::Search
     } else if k.contains("subagent") || n.contains("subagent") || n.starts_with("task") {
         AgentToolCategory::Subagent
@@ -4473,7 +5623,7 @@ fn classify_tool_category(kind: Option<&str>, name: &str, title: &str) -> AgentT
     }
 }
 
-fn extract_inline_diffs(update: &Value, raw_input: &Value) -> Vec<AgentInlineDiff> {
+pub(crate) fn extract_inline_diffs(update: &Value, raw_input: &Value) -> Vec<AgentInlineDiff> {
     let mut diffs = Vec::new();
     if let Some(arr) = update.get("content").and_then(Value::as_array) {
         for item in arr {
@@ -4501,27 +5651,60 @@ fn extract_inline_diffs(update: &Value, raw_input: &Value) -> Vec<AgentInlineDif
             }
         }
     }
-    if diffs.is_empty()
-        && let Some(old_text) = raw_input
-            .get("old_text")
-            .or_else(|| raw_input.get("oldText"))
-            .and_then(Value::as_str)
-        && let Some(new_text) = raw_input
-            .get("new_text")
-            .or_else(|| raw_input.get("newText"))
-            .and_then(Value::as_str)
-    {
+    if diffs.is_empty() {
         let path = raw_input
             .get("path")
             .or_else(|| raw_input.get("file_path"))
+            .or_else(|| raw_input.get("TargetFile"))
             .and_then(Value::as_str)
             .unwrap_or("file")
             .to_string();
-        diffs.push(AgentInlineDiff {
-            path,
-            old_text: old_text.to_string(),
-            new_text: new_text.to_string(),
-        });
+
+        // Single-edit shape: OMP (`old_text`/`new_text`), Claude Code (`old_string`/`new_string`),
+        // Antigravity (`TargetContent`/`ReplacementContent`).
+        if let Some(old_text) = raw_input
+            .get("old_text")
+            .or_else(|| raw_input.get("oldText"))
+            .or_else(|| raw_input.get("old_string"))
+            .or_else(|| raw_input.get("TargetContent"))
+            .and_then(Value::as_str)
+            && let Some(new_text) = raw_input
+                .get("new_text")
+                .or_else(|| raw_input.get("newText"))
+                .or_else(|| raw_input.get("new_string"))
+                .or_else(|| raw_input.get("ReplacementContent"))
+                .and_then(Value::as_str)
+        {
+            diffs.push(AgentInlineDiff {
+                path: path.clone(),
+                old_text: old_text.to_string(),
+                new_text: new_text.to_string(),
+            });
+        } else if let Some(edits) = raw_input
+            .get("edits")
+            .or_else(|| raw_input.get("ReplacementChunks"))
+            .and_then(Value::as_array)
+        {
+            for ed in edits {
+                if let Some(old_text) = ed
+                    .get("old_string")
+                    .or_else(|| ed.get("old_text"))
+                    .or_else(|| ed.get("TargetContent"))
+                    .and_then(Value::as_str)
+                    && let Some(new_text) = ed
+                        .get("new_string")
+                        .or_else(|| ed.get("new_text"))
+                        .or_else(|| ed.get("ReplacementContent"))
+                        .and_then(Value::as_str)
+                {
+                    diffs.push(AgentInlineDiff {
+                        path: path.clone(),
+                        old_text: old_text.to_string(),
+                        new_text: new_text.to_string(),
+                    });
+                }
+            }
+        }
     }
     diffs
 }
@@ -4926,7 +6109,7 @@ mod tests {
 
     #[test]
     fn applies_acp_streaming_updates_and_omp_single_underscore_mcp_tools() {
-        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp"), Vec::new());
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), Vec::new());
         let thought = json!({
             "update": { "sessionUpdate": "agent_thought_chunk", "content": { "type": "text", "text": "Inspecting MCP..." } }
         });
@@ -4962,7 +6145,7 @@ mod tests {
 
     #[test]
     fn extracts_live_subagent_workers_usage_compaction_and_elicitation() {
-        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp"), Vec::new());
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), Vec::new());
 
         let task_update = json!({
             "update": {
@@ -5106,38 +6289,421 @@ mod tests {
     }
 
     #[test]
-    fn parses_omp_shell_invocations_and_ignores_cli_utilities() {
+    fn parses_all_five_agent_shell_invocations_and_ignores_cli_utilities() {
+        // OMP
         assert_eq!(
-            parse_omp_shell_invocation("omp"),
-            Some(OmpShellLaunch {
+            parse_agent_shell_invocation("omp"),
+            Some(AgentShellLaunch {
+                agent: AgentKind::Omp,
                 initial_prompt: None,
-                resume_session_id: None
+                resume_session_id: None,
+                continue_latest: false,
             })
         );
         assert_eq!(
-            parse_omp_shell_invocation("  omp --resume sess-42 "),
-            Some(OmpShellLaunch {
+            parse_agent_shell_invocation("  omp --resume sess-42 "),
+            Some(AgentShellLaunch {
+                agent: AgentKind::Omp,
                 initial_prompt: None,
-                resume_session_id: Some("sess-42".into())
+                resume_session_id: Some("sess-42".into()),
+                continue_latest: false,
             })
         );
         assert_eq!(
-            parse_omp_shell_invocation("omp \"explain this repo\""),
-            Some(OmpShellLaunch {
+            parse_agent_shell_invocation("omp \"explain this repo\""),
+            Some(AgentShellLaunch {
+                agent: AgentKind::Omp,
                 initial_prompt: Some("explain this repo".into()),
-                resume_session_id: None
+                resume_session_id: None,
+                continue_latest: false,
             })
         );
-        assert_eq!(parse_omp_shell_invocation("omp --help"), None);
-        assert_eq!(parse_omp_shell_invocation("omp --mode acp"), None);
-        assert_eq!(parse_omp_shell_invocation("omp agents unpack"), None);
-        assert_eq!(parse_omp_shell_invocation("omp | cat"), None);
-        assert_eq!(parse_omp_shell_invocation("which omp"), None);
+        assert_eq!(parse_agent_shell_invocation("omp --help"), None);
+        assert_eq!(parse_agent_shell_invocation("omp --mode acp"), None);
+        assert_eq!(parse_agent_shell_invocation("omp agents unpack"), None);
+        assert_eq!(parse_agent_shell_invocation("omp | cat"), None);
+        assert_eq!(parse_agent_shell_invocation("which omp"), None);
+
+        // Claude Code
+        assert_eq!(
+            parse_agent_shell_invocation("claude"),
+            Some(AgentShellLaunch {
+                agent: AgentKind::ClaudeCode,
+                initial_prompt: None,
+                resume_session_id: None,
+                continue_latest: false,
+            })
+        );
+        assert_eq!(
+            parse_agent_shell_invocation("claude -c"),
+            Some(AgentShellLaunch {
+                agent: AgentKind::ClaudeCode,
+                initial_prompt: None,
+                resume_session_id: None,
+                continue_latest: true,
+            })
+        );
+        assert_eq!(
+            parse_agent_shell_invocation("claude --resume abc-123 \"fix tests\""),
+            Some(AgentShellLaunch {
+                agent: AgentKind::ClaudeCode,
+                initial_prompt: Some("fix tests".into()),
+                resume_session_id: Some("abc-123".into()),
+                continue_latest: false,
+            })
+        );
+        assert_eq!(parse_agent_shell_invocation("claude -p 'hello'"), None);
+        assert_eq!(parse_agent_shell_invocation("claude mcp list"), None);
+        assert_eq!(parse_agent_shell_invocation("claude doctor"), None);
+
+        // Antigravity (`agy` and `antigravity`)
+        assert_eq!(
+            parse_agent_shell_invocation("agy"),
+            Some(AgentShellLaunch {
+                agent: AgentKind::Antigravity,
+                initial_prompt: None,
+                resume_session_id: None,
+                continue_latest: false,
+            })
+        );
+        assert_eq!(
+            parse_agent_shell_invocation("antigravity --conversation conv-7"),
+            Some(AgentShellLaunch {
+                agent: AgentKind::Antigravity,
+                initial_prompt: None,
+                resume_session_id: Some("conv-7".into()),
+                continue_latest: false,
+            })
+        );
+        assert_eq!(
+            parse_agent_shell_invocation("agy -i 'audit auth'"),
+            Some(AgentShellLaunch {
+                agent: AgentKind::Antigravity,
+                initial_prompt: Some("audit auth".into()),
+                resume_session_id: None,
+                continue_latest: false,
+            })
+        );
+        assert_eq!(parse_agent_shell_invocation("agy acp"), None);
+        assert_eq!(parse_agent_shell_invocation("agy models"), None);
+        assert_eq!(parse_agent_shell_invocation("agy --version"), None);
+
+        // Codex
+        assert_eq!(
+            parse_agent_shell_invocation("codex"),
+            Some(AgentShellLaunch {
+                agent: AgentKind::Codex,
+                initial_prompt: None,
+                resume_session_id: None,
+                continue_latest: false,
+            })
+        );
+        assert_eq!(
+            parse_agent_shell_invocation("codex resume thread-99"),
+            Some(AgentShellLaunch {
+                agent: AgentKind::Codex,
+                initial_prompt: None,
+                resume_session_id: Some("thread-99".into()),
+                continue_latest: false,
+            })
+        );
+        assert_eq!(parse_agent_shell_invocation("codex exec 'ls'"), None);
+        assert_eq!(parse_agent_shell_invocation("codex app-server"), None);
+        assert_eq!(parse_agent_shell_invocation("codex -c model=o3"), None);
+
+        // Pi
+        assert_eq!(
+            parse_agent_shell_invocation("pi"),
+            Some(AgentShellLaunch {
+                agent: AgentKind::Pi,
+                initial_prompt: None,
+                resume_session_id: None,
+                continue_latest: false,
+            })
+        );
+        assert_eq!(
+            parse_agent_shell_invocation("pi --continue"),
+            Some(AgentShellLaunch {
+                agent: AgentKind::Pi,
+                initial_prompt: None,
+                resume_session_id: None,
+                continue_latest: true,
+            })
+        );
+        assert_eq!(
+            parse_agent_shell_invocation("pi --session /tmp/s.jsonl \"refactor\""),
+            Some(AgentShellLaunch {
+                agent: AgentKind::Pi,
+                initial_prompt: Some("refactor".into()),
+                resume_session_id: Some("/tmp/s.jsonl".into()),
+                continue_latest: false,
+            })
+        );
+        assert_eq!(parse_agent_shell_invocation("pi --mode rpc"), None);
+        assert_eq!(parse_agent_shell_invocation("pi install pkg"), None);
+        assert_eq!(parse_agent_shell_invocation("pi --list-models"), None);
+    }
+
+    #[test]
+    fn builds_cli_handoff_commands_for_all_five_agents() {
+        assert_eq!(
+            build_agent_cli_command(AgentKind::Omp, None, Some("s-omp")),
+            "omp --resume s-omp"
+        );
+        assert_eq!(
+            build_agent_cli_command(AgentKind::ClaudeCode, None, Some("s-claude")),
+            "claude --resume s-claude"
+        );
+        assert_eq!(
+            build_agent_cli_command(AgentKind::Antigravity, None, Some("s-agy")),
+            "agy --resume s-agy"
+        );
+        assert_eq!(
+            build_agent_cli_command(AgentKind::Codex, None, Some("thr-1")),
+            "codex resume thr-1"
+        );
+        assert_eq!(
+            build_agent_cli_command(AgentKind::Pi, None, Some("s-pi")),
+            "pi --session s-pi"
+        );
+    }
+
+    #[test]
+    fn decodes_claude_codex_and_pi_protocol_streams_into_unified_transcript() {
+        // 1. Claude Code stream-json
+        let mut st_claude = AgentTranscriptState::new(
+            AgentKind::ClaudeCode,
+            PathBuf::from("/tmp/repo"),
+            Vec::new(),
+        );
+        let mut s_txt = false;
+        let mut s_thk = false;
+        let mut cur_msg = None;
+        let mut controls = HashMap::new();
+        let mut efforts = HashMap::new();
+
+        apply_claude_stream_json_line(
+            &mut st_claude,
+            r#"{"type":"system","subtype":"init","session_id":"cl-1","claude_code_version":"2.1.0","model":"claude-sonnet-4-6","permissionMode":"acceptEdits","slash_commands":["compact","review"]}"#,
+            &mut s_txt,
+            &mut s_thk,
+            &mut cur_msg,
+            &mut controls,
+            &mut efforts,
+            None,
+        );
+        assert_eq!(st_claude.session_id.as_deref(), Some("cl-1"));
+        assert_eq!(st_claude.agent_version.as_deref(), Some("2.1.0"));
+        assert_eq!(st_claude.usage.context_window, 200_000);
+        assert_eq!(st_claude.slash_commands.len(), 2);
+
+        apply_claude_stream_json_line(
+            &mut st_claude,
+            r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"tu-1","name":"Edit","input":{"file_path":"src/lib.rs","old_string":"old()","new_string":"new()"}}]}}"#,
+            &mut s_txt,
+            &mut s_thk,
+            &mut cur_msg,
+            &mut controls,
+            &mut efforts,
+            None,
+        );
+        let has_edit_diff = st_claude.items.iter().any(|it| match it {
+            AgentTranscriptItem::Tool(tc) => {
+                tc.category == AgentToolCategory::Edit
+                    && tc.diff.as_ref().is_some_and(|d| d.old_text == "old()" && d.new_text == "new()")
+            }
+            _ => false,
+        });
+        assert!(has_edit_diff);
+
+        apply_claude_stream_json_line(
+            &mut st_claude,
+            r#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"cargo test"}}}"#,
+            &mut s_txt,
+            &mut s_thk,
+            &mut cur_msg,
+            &mut controls,
+            &mut efforts,
+            None,
+        );
+        assert_eq!(st_claude.status, AgentRunStatus::WaitingApproval);
+        assert_eq!(controls.len(), 1);
+
+        // 2. Codex app-server notifications
+        let mut st_codex = AgentTranscriptState::new(
+            AgentKind::Codex,
+            PathBuf::from("/tmp/repo"),
+            Vec::new(),
+        );
+        let mut turn_id = None;
+        let mut streamed_ids = HashSet::new();
+        let mut codex_reqs = HashMap::new();
+        apply_codex_notification(
+            &mut st_codex,
+            "turn/started",
+            &json!({ "turn": { "id": "turn-1" } }),
+            None,
+            &mut turn_id,
+            &mut streamed_ids,
+            &mut codex_reqs,
+        );
+        assert_eq!(turn_id.as_deref(), Some("turn-1"));
+        apply_codex_notification(
+            &mut st_codex,
+            "item/completed",
+            &json!({
+                "item": {
+                    "type": "fileChange",
+                    "id": "fc-1",
+                    "status": "completed",
+                    "changes": [{
+                        "path": "src/main.rs",
+                        "diff": "@@ -1 +1 @@\n-fn a() {}\n+fn b() {}\n"
+                    }]
+                }
+            }),
+            None,
+            &mut turn_id,
+            &mut streamed_ids,
+            &mut codex_reqs,
+        );
+        let has_codex_diff = st_codex.items.iter().any(|it| match it {
+            AgentTranscriptItem::Tool(tc) => {
+                tc.diff
+                    .as_ref()
+                    .is_some_and(|d| d.path == "src/main.rs" && d.old_text == "fn a() {}" && d.new_text == "fn b() {}")
+            }
+            _ => false,
+        });
+        assert!(has_codex_diff);
+        let finished = apply_codex_notification(
+            &mut st_codex,
+            "turn/completed",
+            &json!({ "turn": { "id": "turn-1", "status": "completed" } }),
+            None,
+            &mut turn_id,
+            &mut streamed_ids,
+            &mut codex_reqs,
+        );
+        assert!(finished);
+        assert_eq!(st_codex.status, AgentRunStatus::Idle);
+
+        // 3. Pi RPC stream
+        let mut st_pi = AgentTranscriptState::new(
+            AgentKind::Pi,
+            PathBuf::from("/tmp/repo"),
+            Vec::new(),
+        );
+        let mut pi_ui = HashMap::new();
+        let eff = apply_pi_rpc_line(
+            &mut st_pi,
+            r#"{"id":"pi-init-state","type":"response","command":"get_state","success":true,"data":{"sessionId":"pi-s1","thinkingLevel":"high","isStreaming":false,"model":{"provider":"anthropic","id":"claude-sonnet-4-6","name":"Claude Sonnet 4.6","contextWindow":200000}}}"#,
+            &mut pi_ui,
+        );
+        assert!(eff.became_ready);
+        assert_eq!(st_pi.session_id.as_deref(), Some("pi-s1"));
+        assert_eq!(st_pi.usage.context_window, 200_000);
+        assert_eq!(
+            st_pi.config_option("model").map(|c| c.current_value.as_str()),
+            Some("anthropic/claude-sonnet-4-6")
+        );
+
+        let settled = apply_pi_rpc_line(
+            &mut st_pi,
+            r#"{"type":"agent_settled","aborted":false}"#,
+            &mut pi_ui,
+        );
+        assert!(settled.turn_settled);
+        assert!(settled.request_stats);
+        assert_eq!(st_pi.status, AgentRunStatus::Idle);
+    }
+
+    #[test]
+    fn decodes_antigravity_acp_tools_diffs_and_mcp_capability_filtering() {
+        let mut st = AgentTranscriptState::new(
+            AgentKind::Antigravity,
+            PathBuf::from("/tmp/repo"),
+            Vec::new(),
+        );
+        let edit_call = json!({
+            "sessionId": "agy-1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "agy-tc-1",
+                "toolName": "replace_file_content",
+                "title": "Edit src/app.rs",
+                "status": "completed",
+                "rawInput": {
+                    "TargetFile": "src/app.rs",
+                    "TargetContent": "let x = 1;",
+                    "ReplacementContent": "let x = 2;"
+                }
+            }
+        });
+        apply_acp_method(&mut st, "session/update", &edit_call, None);
+        let Some(AgentTranscriptItem::Tool(tc)) = st.items.last() else {
+            panic!("expected tool item");
+        };
+        assert_eq!(tc.category, AgentToolCategory::Edit);
+        assert_eq!(tc.diff.as_ref().map(|d| d.path.as_str()), Some("src/app.rs"));
+        assert_eq!(tc.diff.as_ref().map(|d| d.old_text.as_str()), Some("let x = 1;"));
+        assert_eq!(tc.diff.as_ref().map(|d| d.new_text.as_str()), Some("let x = 2;"));
+
+        // Antigravity advertises HTTP MCP (no SSE) — verify filtered encoding drops SSE only.
+        let servers = vec![
+            McpServerEntry {
+                name: "fs".into(),
+                transport: McpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["fs-mcp".into()],
+                },
+                source: "test".into(),
+                scope: McpConfigScope::Custom,
+                enabled: true,
+            },
+            McpServerEntry {
+                name: "remote-http".into(),
+                transport: McpTransport::Http {
+                    url: "https://example.com/mcp".into(),
+                },
+                source: "test".into(),
+                scope: McpConfigScope::Custom,
+                enabled: true,
+            },
+            McpServerEntry {
+                name: "legacy-sse".into(),
+                transport: McpTransport::Sse {
+                    url: "https://example.com/sse".into(),
+                },
+                source: "test".into(),
+                scope: McpConfigScope::Custom,
+                enabled: true,
+            },
+        ];
+        let encoded = encode_acp_mcp_servers_filtered(&servers, true, false);
+        assert_eq!(encoded.len(), 2);
+        assert_eq!(encoded[0]["name"], "fs");
+        assert_eq!(encoded[1]["name"], "remote-http");
+
+        // Alert titles use the active agent's display name, not hardcoded OMP.
+        apply_acp_method(
+            &mut st,
+            "session/request_permission",
+            &json!({
+                "toolCall": { "toolName": "run_command", "title": "cargo check" },
+                "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }]
+            }),
+            Some(&json!(9)),
+        );
+        assert_eq!(
+            st.pending_alert.as_ref().map(|a| a.title.as_str()),
+            Some("Antigravity needs approval")
+        );
     }
 
     #[test]
     fn computes_stacked_context_breakdown_with_auto_compact_headroom() {
-        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp/demo"), Vec::new());
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp/demo"), Vec::new());
         st.usage.context_window = 1_000_000;
         st.usage.context_tokens = 120_000;
         st.usage.cache_read_tokens = 40_000;
@@ -5168,7 +6734,7 @@ mod tests {
 
     #[test]
     fn extracts_phase_grouped_plan_entries_from_omp_todo_tool() {
-        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp/demo"), Vec::new());
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp/demo"), Vec::new());
         let update = json!({
             "sessionId": "s-todo",
             "update": {
@@ -5210,7 +6776,7 @@ mod tests {
 
     #[test]
     fn queues_promotes_removes_and_drains_messages_in_order() {
-        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp/demo"), Vec::new());
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp/demo"), Vec::new());
         let id1 = st.enqueue_pending_message("first follow-up");
         let id2 = st.enqueue_pending_message("urgent double-enter");
         let id3 = st.enqueue_pending_message("second follow-up");
@@ -5262,7 +6828,7 @@ mod tests {
 
     #[test]
     fn captures_full_plan_draft_edits_and_backfills_result_path() {
-        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp/demo"), Vec::new());
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp/demo"), Vec::new());
 
         // 1. Agent writes `local://PLAN.md` (>12 lines) in plan mode.
         let full_plan = (1..=16)
@@ -5384,7 +6950,7 @@ mod tests {
 
     #[test]
     fn falls_back_to_truncated_preview_and_leaves_regular_elicitations_plain() {
-        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp/demo"), Vec::new());
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp/demo"), Vec::new());
 
         let plan_elicit = json!({
             "message": "Approve plan \"Ship It\" and start implementation?\n\n# Ship It\n- One\n…",
@@ -5490,7 +7056,7 @@ mod tests {
         assert_eq!(img_only[0]["type"], "image");
 
         // Replay user_message_chunk with image content
-        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp/demo"), Vec::new());
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp/demo"), Vec::new());
         apply_acp_method(
             &mut st,
             "session/update",
@@ -5544,7 +7110,7 @@ mod tests {
 
     #[test]
     fn extracts_eval_python_language_and_title_metadata() {
-        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp"), vec![]);
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), vec![]);
         let call = json!({
             "update": {
                 "sessionUpdate": "tool_call",

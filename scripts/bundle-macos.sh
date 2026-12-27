@@ -97,7 +97,7 @@ if [[ "$BUILD_DMG" -eq 1 ]]; then
   STAGE_MB="$(du -sm "$DMG_STAGE" | awk '{print $1 + 64}')"
   echo "Creating compressed DMG at $DMG_PATH (${STAGE_MB}m headroom)..."
   rm -f "$DMG_PATH"
-  hdiutil create \
+  if ! hdiutil create \
     -volname "$APP_NAME" \
     -srcfolder "$DMG_STAGE" \
     -fs HFS+ \
@@ -105,7 +105,22 @@ if [[ "$BUILD_DMG" -eq 1 ]]; then
     -ov \
     -format UDZO \
     -imagekey zlib-level=9 \
-    "$DMG_PATH" >/dev/null
+    "$DMG_PATH" >/dev/null 2>&1; then
+    echo "hdiutil create unavailable in this environment; using userspace makehybrid + UDZO convert..."
+    RAW_HYBRID="$DIST_DIR/.${APP_NAME}-${VERSION}-${ARCH}.hybrid"
+    rm -f "$RAW_HYBRID" "${RAW_HYBRID}.dmg"
+    hdiutil makehybrid \
+      -hfs \
+      -hfs-volume-name "$APP_NAME" \
+      -o "$RAW_HYBRID" \
+      "$DMG_STAGE" >/dev/null
+    hdiutil convert \
+      "${RAW_HYBRID}.dmg" \
+      -format UDZO \
+      -imagekey zlib-level=9 \
+      -o "$DMG_PATH" >/dev/null
+    rm -f "$RAW_HYBRID" "${RAW_HYBRID}.dmg"
+  fi
   rm -rf "$DMG_STAGE"
   echo "Created DMG: $DMG_PATH"
 fi

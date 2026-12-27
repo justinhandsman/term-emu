@@ -34,17 +34,17 @@ struct SettingsThinkingSliderDrag;
 use term_core::{
     AccentPreset, AgentBackdropStyle, AgentChatStyle, AgentComposerLayout, AgentComposerShape,
     AgentDensity,
-    AgentDiffViewStyle, AgentHeroStyle, AgentInterfaceMode, AgentIsolationMode, AgentOpenPlacement,
-    AgentPermissionMode, AgentSandboxMode, AgentToolDisplay, AgentTranscriptWidth,
-    AgentUserBubbleStyle, AppSettings, AppearanceMode,
-    BellBehavior, CloseOnExit, ColorAdjustments, CursorStyleSetting, DEFAULT_SEMANTIC_ESCAPE_CHARS,
+    AgentDiffViewStyle, AgentHeroStyle, AgentInterfaceMode, AgentIsolationMode, AgentKind,
+    AgentOpenPlacement, AgentPermissionMode, AgentSandboxMode, AgentToolDisplay,
+    AgentTranscriptWidth, AgentUserBubbleStyle, AppSettings, AppearanceMode, BellBehavior,
+    CloseOnExit, ColorAdjustments, CursorStyleSetting, DEFAULT_SEMANTIC_ESCAPE_CHARS,
     EPHEMERAL_SANDBOX_INSTALL_CMD, EditorKeymap, LAYERFS_INSTALL_CMD, LayoutMode,
     NOTIFICATION_SOUNDS, OMP_PROVIDERS, OmpConfigEntry, OmpProviderCategory,
     OmpProviderConnectionState, OmpValueType, PaneId, PromptClockStyle, PromptColorScheme,
     PromptDirectoryStyle, PromptFill, PromptFrame, PromptGitStyle, PromptPreset, PromptSegment,
     PromptSeparator, PromptShape, RailSide, ScrollbarVisibility, UiDensity, WindowMaterial,
     build_isolation_mcp_servers, default_settings_path, discover_mcp_servers_with_enabled,
-    play_notification_sound, resolve_notify_binary_path, resolve_omp_binary,
+    play_notification_sound, resolve_agent_binary, resolve_notify_binary_path, resolve_omp_binary,
 };
 
 const CURATED_MONO_FONTS: &[&str] = &[
@@ -257,6 +257,10 @@ pub struct SettingsControls {
     pub agent_visible_turns: Entity<SliderState>,
     pub agent_font_size: Entity<SliderState>,
     pub agent_omp_binary_input: Entity<InputState>,
+    pub agent_claude_binary_input: Entity<InputState>,
+    pub agent_antigravity_binary_input: Entity<InputState>,
+    pub agent_codex_binary_input: Entity<InputState>,
+    pub agent_pi_binary_input: Entity<InputState>,
     pub agent_layerfs_store_input: Entity<InputState>,
     pub omp_compact_threshold: Entity<SliderState>,
     pub omp_compact_reserve: Entity<SliderState>,
@@ -333,6 +337,30 @@ impl SettingsControls {
         let agent_omp_binary_input = make_input(
             "Auto-detect `omp` on PATH",
             initial.agent_omp_binary.as_deref().unwrap_or(""),
+            window,
+            cx,
+        );
+        let agent_claude_binary_input = make_input(
+            "Auto-detect `claude` on PATH",
+            initial.agent_claude_binary.as_deref().unwrap_or(""),
+            window,
+            cx,
+        );
+        let agent_antigravity_binary_input = make_input(
+            "Auto-detect `agy` on PATH",
+            initial.agent_antigravity_binary.as_deref().unwrap_or(""),
+            window,
+            cx,
+        );
+        let agent_codex_binary_input = make_input(
+            "Auto-detect `codex` on PATH",
+            initial.agent_codex_binary.as_deref().unwrap_or(""),
+            window,
+            cx,
+        );
+        let agent_pi_binary_input = make_input(
+            "Auto-detect `pi` on PATH",
+            initial.agent_pi_binary.as_deref().unwrap_or(""),
             window,
             cx,
         );
@@ -458,6 +486,54 @@ impl SettingsControls {
                 let next = (!raw.is_empty()).then_some(raw);
                 if cx.global::<AppThemeState>().settings.agent_omp_binary != next {
                     this.mutate_settings(|s| s.agent_omp_binary = next, cx);
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&agent_claude_binary_input, |this, state, ev: &InputEvent, cx| {
+            if this.settings_controls.syncing {
+                return;
+            }
+            if matches!(ev, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let raw = state.read(cx).value().trim().to_string();
+                let next = (!raw.is_empty()).then_some(raw);
+                if cx.global::<AppThemeState>().settings.agent_claude_binary != next {
+                    this.mutate_settings(|s| s.agent_claude_binary = next, cx);
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&agent_antigravity_binary_input, |this, state, ev: &InputEvent, cx| {
+            if this.settings_controls.syncing {
+                return;
+            }
+            if matches!(ev, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let raw = state.read(cx).value().trim().to_string();
+                let next = (!raw.is_empty()).then_some(raw);
+                if cx.global::<AppThemeState>().settings.agent_antigravity_binary != next {
+                    this.mutate_settings(|s| s.agent_antigravity_binary = next, cx);
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&agent_codex_binary_input, |this, state, ev: &InputEvent, cx| {
+            if this.settings_controls.syncing {
+                return;
+            }
+            if matches!(ev, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let raw = state.read(cx).value().trim().to_string();
+                let next = (!raw.is_empty()).then_some(raw);
+                if cx.global::<AppThemeState>().settings.agent_codex_binary != next {
+                    this.mutate_settings(|s| s.agent_codex_binary = next, cx);
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&agent_pi_binary_input, |this, state, ev: &InputEvent, cx| {
+            if this.settings_controls.syncing {
+                return;
+            }
+            if matches!(ev, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let raw = state.read(cx).value().trim().to_string();
+                let next = (!raw.is_empty()).then_some(raw);
+                if cx.global::<AppThemeState>().settings.agent_pi_binary != next {
+                    this.mutate_settings(|s| s.agent_pi_binary = next, cx);
                 }
             }
         }));
@@ -641,6 +717,10 @@ impl SettingsControls {
             agent_visible_turns,
             agent_font_size,
             agent_omp_binary_input,
+            agent_claude_binary_input,
+            agent_antigravity_binary_input,
+            agent_codex_binary_input,
+            agent_pi_binary_input,
             agent_layerfs_store_input,
             omp_compact_threshold,
             omp_compact_reserve,
@@ -713,6 +793,22 @@ impl SettingsControls {
         set_text!(
             self.agent_omp_binary_input,
             settings.agent_omp_binary.as_deref().unwrap_or("")
+        );
+        set_text!(
+            self.agent_claude_binary_input,
+            settings.agent_claude_binary.as_deref().unwrap_or("")
+        );
+        set_text!(
+            self.agent_antigravity_binary_input,
+            settings.agent_antigravity_binary.as_deref().unwrap_or("")
+        );
+        set_text!(
+            self.agent_codex_binary_input,
+            settings.agent_codex_binary.as_deref().unwrap_or("")
+        );
+        set_text!(
+            self.agent_pi_binary_input,
+            settings.agent_pi_binary.as_deref().unwrap_or("")
         );
         set_text!(self.agent_layerfs_store_input, &settings.agent_layerfs_store);
         self.syncing = false;
@@ -6128,6 +6224,10 @@ fn render_agent_page(
     let infra = &shell.isolation_infra;
     let omp_bin = resolve_omp_binary(settings.agent_omp_binary.as_deref());
     let omp_ok = omp_bin.is_some();
+    let installed_agents_count = AgentKind::ALL
+        .iter()
+        .filter(|&&k| resolve_agent_binary(k, settings.agent_binary_override(k)).is_some())
+        .count();
     let active_tab = shell.agent_settings_tab;
 
     let cwd = shell.workspace.focused_cwd();
@@ -6217,7 +6317,7 @@ fn render_agent_page(
                         .px(px(8.0))
                         .h(px(23.0))
                         .rounded_full()
-                        .bg(if omp_ok {
+                        .bg(if installed_agents_count > 0 {
                             kt.success.opacity(0.14)
                         } else {
                             kt.warning.opacity(0.16)
@@ -6227,18 +6327,29 @@ fn render_agent_page(
                         .gap(px(5.0))
                         .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if omp_ok { kt.success } else { kt.warning })
+                        .text_color(if installed_agents_count > 0 {
+                            kt.success
+                        } else {
+                            kt.warning
+                        })
                         .child(
                             div()
                                 .w(px(6.0))
                                 .h(px(6.0))
                                 .rounded_full()
-                                .bg(if omp_ok { kt.success } else { kt.warning }),
+                                .bg(if installed_agents_count > 0 {
+                                    kt.success
+                                } else {
+                                    kt.warning
+                                }),
                         )
-                        .child(if omp_ok {
-                            format!("OMP · {enabled_mcp} MCP")
+                        .child(if installed_agents_count > 0 {
+                            format!(
+                                "{installed_agents_count}/{} agents · {enabled_mcp} MCP",
+                                AgentKind::ALL.len()
+                            )
                         } else {
-                            "OMP not found".to_string()
+                            "No agents found".to_string()
                         }),
                 )
                 .child(
@@ -6288,14 +6399,14 @@ fn render_agent_page(
                             .flex_col()
                             .gap(px(4.0))
                             .child(setting_row(
-                                "Agent",
-                                Some("What agent blocks (⇧⌘A) and typing `omp` run. Switch any time with `/cli` or `/acp`."),
+                                "Interface mode",
+                                Some("What agent blocks (⇧⌘A) and typing `claude`, `agy`, `codex`, `pi`, or `omp` open. Switch any time with `/cli` or `/acp`."),
                                 tokens,
                                 segmented_control(
                                     "agent-interface-mode",
                                     [
                                         (
-                                            "Visual Agent (ACP)",
+                                            "Visual Agent",
                                             settings.agent_interface_mode
                                                 == AgentInterfaceMode::AcpFrontend,
                                         ),
@@ -6312,6 +6423,34 @@ fn render_agent_page(
                                             AgentInterfaceMode::CliTerminal
                                         };
                                         this.mutate_settings(|s| s.agent_interface_mode = mode, cx);
+                                    },
+                                    tokens,
+                                    cx,
+                                ),
+                            ))
+                            .child(card_divider(tokens))
+                            .child(setting_row(
+                                "Default coding agent",
+                                Some("Used when opening a new agent pane via ⇧⌘A or the toolbar. All 5 share the exact same visual surface."),
+                                tokens,
+                                segmented_control(
+                                    "agent-default-kind",
+                                    [
+                                        ("OMP", settings.agent_default_kind == AgentKind::Omp),
+                                        ("Claude", settings.agent_default_kind == AgentKind::ClaudeCode),
+                                        ("Agy", settings.agent_default_kind == AgentKind::Antigravity),
+                                        ("Codex", settings.agent_default_kind == AgentKind::Codex),
+                                        ("Pi", settings.agent_default_kind == AgentKind::Pi),
+                                    ],
+                                    |this, idx, cx| {
+                                        let kind = match idx {
+                                            0 => AgentKind::Omp,
+                                            1 => AgentKind::ClaudeCode,
+                                            2 => AgentKind::Antigravity,
+                                            3 => AgentKind::Codex,
+                                            _ => AgentKind::Pi,
+                                        };
+                                        this.mutate_settings(|s| s.agent_default_kind = kind, cx);
                                     },
                                     tokens,
                                     cx,
@@ -6353,22 +6492,159 @@ fn render_agent_page(
                                     cx,
                                 ),
                             ))
-                            .child(card_divider(tokens))
-                            .child(setting_row(
-                                "OMP binary path",
-                                Some("Optional path override for `omp`. Leave blank to auto-detect on PATH."),
-                                tokens,
-                                div()
-                                    .w(px(240.0))
-                                    .child(Input::new(&c.agent_omp_binary_input))
-                                    .into_any_element(),
-                            ))
                             .into_any_element(),
                     ))
                     .child(footnote_lines(
                         &["Agent opens: Replace takes the tab's only pane when it is a shell idle at its prompt, and splits otherwise."],
                         tokens,
                     )),
+            )
+            .child(
+                section_block(
+                    "Coding Agents & Binary Paths",
+                    Some("All 5 agents render inside TermEmu's unified visual surface. Leave binary paths blank to auto-detect on PATH."),
+                    tokens,
+                    {
+                        let agent_rows = [
+                            (AgentKind::Omp, &c.agent_omp_binary_input),
+                            (AgentKind::ClaudeCode, &c.agent_claude_binary_input),
+                            (AgentKind::Antigravity, &c.agent_antigravity_binary_input),
+                            (AgentKind::Codex, &c.agent_codex_binary_input),
+                            (AgentKind::Pi, &c.agent_pi_binary_input),
+                        ];
+                        let mut col = div().flex().flex_col().gap(px(4.0));
+                        for (idx, (kind, input_entity)) in agent_rows.into_iter().enumerate() {
+                            if idx > 0 {
+                                col = col.child(card_divider(tokens));
+                            }
+                            let resolved = resolve_agent_binary(
+                                kind,
+                                settings.agent_binary_override(kind),
+                            );
+                            let installed = resolved.is_some();
+                            let accent = rgb_hex(kind.accent_hex());
+                            let sub = if let Some(p) = resolved {
+                                format!("{} · {}", kind.protocol_label(), p.display())
+                            } else {
+                                format!(
+                                    "{} · `{}` not found on PATH",
+                                    kind.protocol_label(),
+                                    kind.cli_binary_name()
+                                )
+                            };
+                            col = col.child(
+                                div()
+                                    .py(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(9.0))
+                                            .child(
+                                                div()
+                                                    .w(px(24.0))
+                                                    .h(px(24.0))
+                                                    .rounded(px(6.5))
+                                                    .bg(accent.opacity(0.14))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        crate::provider_assets::render_provider_svg(
+                                                            kind.brand_icon_key(),
+                                                            13.0,
+                                                            accent,
+                                                        ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(1.5))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(tokens.text)
+                                                                    .child(kind.display_name()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px(px(5.5))
+                                                                    .py(px(1.0))
+                                                                    .rounded_full()
+                                                                    .bg(if installed {
+                                                                        kt.success.opacity(0.14)
+                                                                    } else {
+                                                                        tokens.hover_bg
+                                                                    })
+                                                                    .text_size(px(9.8))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(if installed {
+                                                                        kt.success
+                                                                    } else {
+                                                                        tokens.text_faint
+                                                                    })
+                                                                    .child(if installed {
+                                                                        "Installed"
+                                                                    } else {
+                                                                        "Not found"
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.8))
+                                                            .text_color(tokens.text_muted)
+                                                            .truncate()
+                                                            .child(sub),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .w(px(210.0))
+                                                    .child(Input::new(input_entity)),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "agent-open-kind-{}",
+                                                    kind.short_name()
+                                                )))
+                                                .outline()
+                                                .xsmall()
+                                                .label("Open")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.open_agent_kind(kind, window, cx);
+                                                })),
+                                            ),
+                                    ),
+                            );
+                        }
+                        col.into_any_element()
+                    },
+                ),
             )
             .child(
                 div()

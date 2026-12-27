@@ -20,10 +20,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use term_core::{
-    AgentInterfaceMode, BellBehavior, KeyInput, KeyModifiers, MouseAction,
+    AgentInterfaceMode, AgentKind, BellBehavior, KeyInput, KeyModifiers, MouseAction,
     MouseButton as CoreMouseButton, OscUrgency, PaneId, SearchMatch, SearchOptions, TabId,
     TerminalEngine, TerminalLinkTarget, TerminalNotification, TerminalSpawnConfig, encode_key,
-    encode_mouse, encode_paste, extract_terminal_link_span_at_col, parse_omp_shell_invocation,
+    encode_mouse, encode_paste, extract_terminal_link_span_at_col, parse_agent_shell_invocation,
     pixel_to_grid_point, should_report_mouse,
 };
 
@@ -49,10 +49,12 @@ pub enum TerminalPaneEvent {
         path: PathBuf,
         line: usize,
     },
-    LaunchOmpVisual {
+    LaunchAgentVisual {
         pane_id: PaneId,
+        agent: AgentKind,
         initial_prompt: Option<String>,
         resume_session_id: Option<String>,
+        continue_latest: bool,
     },
     Exited { pane_id: PaneId, exit_code: Option<i32> },
     ContextMenu { pane_id: PaneId, position: Point<Pixels> },
@@ -544,14 +546,16 @@ impl TerminalPaneView {
                     let typed = std::mem::take(&mut self.command_buf);
                     if cx.global::<AppThemeState>().settings.agent_interface_mode
                         == AgentInterfaceMode::AcpFrontend
-                        && let Some(launch) = parse_omp_shell_invocation(&typed)
+                        && let Some(launch) = parse_agent_shell_invocation(&typed)
                     {
-                        // Clear the typed `omp` command line without executing the CLI binary.
+                        // Clear the typed CLI command line without spawning the raw CLI TUI.
                         self.engine.write_bytes(b"\x15");
-                        cx.emit(TerminalPaneEvent::LaunchOmpVisual {
+                        cx.emit(TerminalPaneEvent::LaunchAgentVisual {
                             pane_id: self.pane_id,
+                            agent: launch.agent,
                             initial_prompt: launch.initial_prompt,
                             resume_session_id: launch.resume_session_id,
+                            continue_latest: launch.continue_latest,
                         });
                         cx.stop_propagation();
                         return;

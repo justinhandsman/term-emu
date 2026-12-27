@@ -71,6 +71,8 @@ pub fn provider_icon_path(provider_or_model: &str) -> &'static str {
         "icons/provider-mistral.svg"
     } else if lower.contains("kimi") || lower.contains("moonshot") {
         "icons/provider-moonshot.svg"
+    } else if lower == "pi" || lower.starts_with("pi/") {
+        "icons/provider-pi.svg"
     } else {
         "icons/provider-generic.svg"
     }
@@ -99,6 +101,7 @@ const PROVIDER_SVG_PATHS: &[&str] = &[
     "icons/provider-ollama.svg",
     "icons/provider-mistral.svg",
     "icons/provider-moonshot.svg",
+    "icons/provider-pi.svg",
     "icons/provider-generic.svg",
 ];
 
@@ -116,6 +119,7 @@ fn load_provider_svg(path: &str) -> Option<&'static str> {
         "icons/provider-ollama.svg" => Some(ICON_PROVIDER_OLLAMA),
         "icons/provider-mistral.svg" => Some(ICON_PROVIDER_MISTRAL),
         "icons/provider-moonshot.svg" => Some(ICON_PROVIDER_MOONSHOT),
+        "icons/provider-pi.svg" => Some(ICON_PROVIDER_PI),
         "icons/provider-generic.svg" => Some(ICON_PROVIDER_GENERIC),
         _ => None,
     }
@@ -156,6 +160,9 @@ const ICON_PROVIDER_MISTRAL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" 
 
 // Moonshot / Kimi crescent moon + star mark (24x24)
 const ICON_PROVIDER_MOONSHOT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M19.5 14.7A7.8 7.8 0 0 1 9.3 4.5a7.8 7.8 0 1 0 10.2 10.2z"/><circle cx="17.5" cy="6.5" r="1.6"/></svg>"##;
+
+// Pi coding agent geometric pi mark (24x24)
+const ICON_PROVIDER_PI: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 7H19.5"/><path d="M9 7V17.5C9 18.6 8.3 19.3 7.3 19.5"/><path d="M15 7V16.8C15 18.2 15.9 19.2 17.2 19.2C18.1 19.2 18.8 18.7 19.2 18"/></svg>"##;
 
 // Generic AI provider stacked layers mark (24x24)
 const ICON_PROVIDER_GENERIC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 21 7.8 12 12.6 3 7.8 12 3"/><polyline points="3 12.5 12 17.3 21 12.5"/><polyline points="3 17 12 21.8 21 17"/></svg>"##;

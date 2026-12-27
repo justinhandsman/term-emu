@@ -1774,7 +1774,17 @@ pub struct AppSettings {
     #[serde(default)]
     pub agent_attach_sandbox_obs_mcp: bool,
     #[serde(default)]
+    pub agent_default_kind: crate::agent::AgentKind,
+    #[serde(default)]
     pub agent_omp_binary: Option<String>,
+    #[serde(default)]
+    pub agent_claude_binary: Option<String>,
+    #[serde(default)]
+    pub agent_antigravity_binary: Option<String>,
+    #[serde(default)]
+    pub agent_codex_binary: Option<String>,
+    #[serde(default)]
+    pub agent_pi_binary: Option<String>,
     #[serde(default)]
     pub agent_custom_mcp_servers: Vec<CustomMcpServer>,
     #[serde(default)]
@@ -1888,7 +1898,12 @@ impl Default for AppSettings {
             agent_attach_sandbox_mgmt_mcp: false,
             agent_attach_sandbox_runtime_mcp: false,
             agent_attach_sandbox_obs_mcp: false,
+            agent_default_kind: crate::agent::AgentKind::Omp,
             agent_omp_binary: None,
+            agent_claude_binary: None,
+            agent_antigravity_binary: None,
+            agent_codex_binary: None,
+            agent_pi_binary: None,
             agent_custom_mcp_servers: Vec::new(),
             agent_enabled_mcp_servers: Vec::new(),
             agent_disabled_mcp_servers: Vec::new(),
@@ -1901,6 +1916,34 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn agent_binary_override(&self, kind: crate::agent::AgentKind) -> Option<&str> {
+        let slot = match kind {
+            crate::agent::AgentKind::Omp => &self.agent_omp_binary,
+            crate::agent::AgentKind::ClaudeCode => &self.agent_claude_binary,
+            crate::agent::AgentKind::Antigravity => &self.agent_antigravity_binary,
+            crate::agent::AgentKind::Codex => &self.agent_codex_binary,
+            crate::agent::AgentKind::Pi => &self.agent_pi_binary,
+        };
+        slot.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn set_agent_binary_override(
+        &mut self,
+        kind: crate::agent::AgentKind,
+        value: Option<String>,
+    ) {
+        let normalized = value
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        match kind {
+            crate::agent::AgentKind::Omp => self.agent_omp_binary = normalized,
+            crate::agent::AgentKind::ClaudeCode => self.agent_claude_binary = normalized,
+            crate::agent::AgentKind::Antigravity => self.agent_antigravity_binary = normalized,
+            crate::agent::AgentKind::Codex => self.agent_codex_binary = normalized,
+            crate::agent::AgentKind::Pi => self.agent_pi_binary = normalized,
+        }
+    }
+
     pub fn clamp(&mut self) {
         self.color_adjustments.clamp();
         if self.theme_id.trim().is_empty() {

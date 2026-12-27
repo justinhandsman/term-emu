@@ -1,3 +1,4 @@
+use crate::agent::AgentKind;
 use crate::split_tree::{
     Direction, PaneDropZone, PaneId, Rect, RemoveResult, SplitAxis, SplitId, SplitNode,
 };
@@ -93,6 +94,8 @@ pub enum PaneKind {
     Automations,
     Agent {
         #[serde(default)]
+        agent: AgentKind,
+        #[serde(default)]
         session_id: Option<String>,
     },
 }
@@ -112,11 +115,11 @@ impl PaneInfo {
             PaneKind::Settings => return "Settings".to_string(),
             PaneKind::UsageInsights => return "Usage Insights".to_string(),
             PaneKind::Automations => return "Automations".to_string(),
-            PaneKind::Agent { .. } => {
+            PaneKind::Agent { agent, .. } => {
                 if let Some(t) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     return t.to_string();
                 }
-                return "OMP Agent".to_string();
+                return agent.pane_title().to_string();
             }
             PaneKind::FilePreview { path } => {
                 if let Some(name) = path
@@ -697,11 +700,12 @@ impl WorkspaceState {
         Some((old_id, new_id))
     }
 
-    /// Opens an OMP ACP + MCP Agent pane inside the active tab (splitting beside the
-    /// focused pane, or replacing a sole empty terminal if `replace_single` is requested).
+    /// Opens a visual Agent pane for `agent` inside the active tab (splitting beside the
+    /// focused pane).
     pub fn open_agent_pane(
         &mut self,
         axis: SplitAxis,
+        agent: AgentKind,
         session_id: Option<String>,
     ) -> Option<(PaneId, PathBuf)> {
         let tab = self.active_tab_mut()?;
@@ -713,8 +717,8 @@ impl WorkspaceState {
                 PaneInfo {
                     id: new_pane,
                     cwd: cwd.clone(),
-                    title: Some("OMP Agent".to_string()),
-                    kind: PaneKind::Agent { session_id },
+                    title: Some(agent.pane_title().to_string()),
+                    kind: PaneKind::Agent { agent, session_id },
                 },
             );
             tab.focused_pane = new_pane;
@@ -726,10 +730,11 @@ impl WorkspaceState {
     }
 
     /// Replaces `pane_id` in-place with an `Agent` pane (preserving position & cwd) for
-    /// seamless CLI ⇄ ACP switching. Returns `(new_pane_id, cwd)`.
+    /// seamless CLI ⇄ visual switching. Returns `(new_pane_id, cwd)`.
     pub fn convert_pane_to_agent(
         &mut self,
         pane_id: PaneId,
+        agent: AgentKind,
         session_id: Option<String>,
     ) -> Option<(PaneId, PathBuf)> {
         let tab = self.tabs.iter_mut().find(|t| t.panes.contains_key(&pane_id))?;
@@ -744,8 +749,8 @@ impl WorkspaceState {
             PaneInfo {
                 id: new_id,
                 cwd: cwd.clone(),
-                title: Some("OMP Agent".to_string()),
-                kind: PaneKind::Agent { session_id },
+                title: Some(agent.pane_title().to_string()),
+                kind: PaneKind::Agent { agent, session_id },
             },
         );
         if tab.focused_pane == pane_id {
@@ -758,10 +763,17 @@ impl WorkspaceState {
     }
 
     /// Replaces `pane_id` in-place with a `Terminal` pane (preserving position & cwd) for
-    /// seamless ACP → CLI handoff. Returns `(new_pane_id, cwd)`.
+    /// seamless Visual → CLI handoff. Returns `(new_pane_id, cwd)`.
     pub fn convert_pane_to_terminal(&mut self, pane_id: PaneId) -> Option<(PaneId, PathBuf)> {
         let tab = self.tabs.iter_mut().find(|t| t.panes.contains_key(&pane_id))?;
-        let cwd = tab.panes.get(&pane_id)?.cwd.clone();
+        let (cwd, cli_title) = {
+            let info = tab.panes.get(&pane_id)?;
+            let label = match &info.kind {
+                PaneKind::Agent { agent, .. } => agent.cli_binary_name().to_string(),
+                _ => "terminal".to_string(),
+            };
+            (info.cwd.clone(), label)
+        };
         let new_id = PaneId::new();
         if !tab.root.replace_pane_id(pane_id, new_id) {
             return None;
@@ -772,7 +784,7 @@ impl WorkspaceState {
             PaneInfo {
                 id: new_id,
                 cwd: cwd.clone(),
-                title: Some("omp".to_string()),
+                title: Some(cli_title),
                 kind: PaneKind::Terminal,
             },
         );
@@ -785,15 +797,33 @@ impl WorkspaceState {
         Some((new_id, cwd))
     }
 
-    /// Updates the stored ACP `session_id` on an `Agent` pane so session restore & CLI toggle preserve it.
+    /// Updates the stored `session_id` on an `Agent` pane so session restore & CLI toggle preserve it.
     pub fn update_agent_session_id(&mut self, pane_id: PaneId, session_id: Option<String>) {
         for tab in &mut self.tabs {
             if let Some(info) = tab.panes.get_mut(&pane_id)
                 && let PaneKind::Agent {
                     session_id: ref mut slot,
+                    ..
                 } = info.kind
             {
                 *slot = session_id;
+                return;
+            }
+        }
+    }
+
+    /// Updates the active coding agent backend on an `Agent` pane (when switching agents in-pane).
+    pub fn update_agent_kind(&mut self, pane_id: PaneId, next_agent: AgentKind) {
+        for tab in &mut self.tabs {
+            if let Some(info) = tab.panes.get_mut(&pane_id)
+                && let PaneKind::Agent {
+                    ref mut agent,
+                    ref mut session_id,
+                } = info.kind
+            {
+                *agent = next_agent;
+                *session_id = None;
+                info.title = Some(next_agent.pane_title().to_string());
                 return;
             }
         }

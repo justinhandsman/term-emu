@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod agent_backends;
 pub mod automations;
 pub mod files;
 pub mod input;
@@ -21,20 +22,22 @@ pub mod updater;
 pub mod workspace;
 
 pub use agent::{
-    AcpAgentSession, AgentCompactionStatus, AgentConfigChoice, AgentConfigOption,
-    AgentElicitationField, AgentElicitationPrompt, AgentImageAttachment, AgentInlineDiff,
-    AgentPendingAlert, AgentPermissionOption, AgentPermissionPrompt, AgentPlanDraft,
-    AgentPlanEntry, AgentPlanReviewMeta, AgentQueuedMessage, AgentRetryStatus, AgentRunStatus,
-    AgentSlashCommand, AgentSubagentWorker, AgentToolCall, AgentToolCategory, AgentToolStatus,
-    AgentTranscriptItem, AgentTranscriptState, AgentUsageMetrics, ContextBreakdown, ContextSlice,
-    ContextSliceRole, MAX_IMAGE_ATTACHMENT_BYTES, McpConfigScope, McpServerEntry, McpTransport,
-    OmpShellLaunch, WordDiffSpan, WorkerRecentTool, apply_acp_method, build_acp_prompt_blocks,
-    build_omp_cli_command, compute_context_breakdown, compute_word_diff, decode_base64_bytes,
-    build_omp_cli_command_with_mcp, default_plan_save_path, detect_image_mime_type,
+    AgentCompactionStatus, AgentConfigChoice, AgentConfigOption, AgentElicitationField,
+    AgentElicitationPrompt, AgentImageAttachment, AgentInlineDiff, AgentKind, AgentPendingAlert,
+    AgentPermissionOption, AgentPermissionPrompt, AgentPlanDraft, AgentPlanEntry,
+    AgentPlanReviewMeta, AgentQueuedMessage, AgentRetryStatus, AgentRunStatus, AgentSession,
+    AgentShellLaunch, AgentSlashCommand, AgentSubagentWorker, AgentToolCall, AgentToolCategory,
+    AgentToolStatus, AgentTranscriptItem, AgentTranscriptState, AgentUsageMetrics,
+    ContextBreakdown, ContextSlice, ContextSliceRole, MAX_IMAGE_ATTACHMENT_BYTES, McpConfigScope,
+    McpServerEntry, McpTransport, WordDiffSpan, WorkerRecentTool, apply_acp_method,
+    build_acp_prompt_blocks, build_agent_cli_command, build_agent_cli_command_with_mcp,
+    build_omp_cli_command, build_omp_cli_command_with_mcp, compute_context_breakdown,
+    compute_word_diff, decode_base64_bytes, default_plan_save_path, detect_image_mime_type,
     discover_mcp_servers, discover_mcp_servers_with_enabled, encode_acp_mcp_servers,
-    encode_base64, extract_subagent_workers, image_attachment_from_bytes, is_plan_file_path,
-    load_image_attachment_from_path, parse_mcp_config_json, parse_omp_shell_invocation,
-    plan_filename_for_title, resolve_omp_binary, resolve_plan_disk_path, save_plan_markdown,
+    encode_acp_mcp_servers_filtered, encode_base64, extract_subagent_workers,
+    image_attachment_from_bytes, is_plan_file_path, load_image_attachment_from_path,
+    parse_agent_shell_invocation, parse_mcp_config_json, plan_filename_for_title,
+    resolve_agent_binary, resolve_omp_binary, resolve_plan_disk_path, save_plan_markdown,
 };
 pub use automations::{
     AutomationWebhookServer, AutomationWorkflow, AutomationsStore, CRON_PRESETS, CalendarEntry,

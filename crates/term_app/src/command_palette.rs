@@ -19,8 +19,8 @@ use gpui_kit::{
 use std::fs;
 use std::path::{Path, PathBuf};
 use term_core::{
-    AgentInterfaceMode, AppearanceMode, Direction, EditorKeymap, LayoutMode, RailSide, TabId,
-    WindowMaterial,
+    AgentInterfaceMode, AgentKind, AppearanceMode, Direction, EditorKeymap, LayoutMode, RailSide,
+    TabId, WindowMaterial, resolve_agent_binary,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -108,6 +108,7 @@ pub enum PaletteAction {
     OpenFile(PathBuf),
     SaveFile,
     OpenAgent,
+    OpenAgentKind(AgentKind),
     ToggleAgentInterface,
     ToggleAutomations,
     OpenSkillsMarketplace,
@@ -403,14 +404,19 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 action: PaletteAction::SaveFile,
             });
         }
+        let default_agent = settings.agent_default_kind;
         actions.extend([
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: match settings.agent_interface_mode {
-                    AgentInterfaceMode::AcpFrontend => "Open OMP Agent (ACP + MCP Frontend)".into(),
-                    AgentInterfaceMode::CliTerminal => "Open OMP Agent (CLI Terminal)".into(),
+                    AgentInterfaceMode::AcpFrontend => {
+                        format!("Open {} (Visual Agent)", default_agent.display_name())
+                    }
+                    AgentInterfaceMode::CliTerminal => {
+                        format!("Open {} (CLI Terminal)", default_agent.display_name())
+                    }
                 },
-                detail: "coding agent".into(),
+                detail: "default coding agent".into(),
                 icon: PaletteIcon::Glyph(IconName::Sparkles),
                 shortcut: sc("open_agent"),
                 is_active: false,
@@ -428,6 +434,25 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 is_active: false,
                 action: PaletteAction::ToggleAgentInterface,
             },
+        ]);
+        for &kind in AgentKind::ALL {
+            let ready =
+                resolve_agent_binary(kind, settings.agent_binary_override(kind)).is_some();
+            actions.push(PaletteItem {
+                section: PaletteSection::Actions,
+                label: format!("Open {} Agent", kind.display_name()),
+                detail: if ready {
+                    format!("{} · `{}` ready", kind.protocol_label(), kind.cli_binary_name())
+                } else {
+                    format!("{} · `{}` not found", kind.protocol_label(), kind.cli_binary_name())
+                },
+                icon: PaletteIcon::Glyph(IconName::Sparkles),
+                shortcut: None,
+                is_active: kind == default_agent,
+                action: PaletteAction::OpenAgentKind(kind),
+            });
+        }
+        actions.extend([
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Automations & Workflows".into(),

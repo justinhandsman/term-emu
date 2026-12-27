@@ -55,22 +55,23 @@ use gpui_kit::{
     canvas, div, relative,
 };
 use term_core::{
-    AgentHookKind, AgentHookStatus, AgentInterfaceMode, AgentOpenPlacement, AppSettings,
-    AppearanceMode, BellBehavior,
-    CURRENT_VERSION, CloseOnExit, DEFAULT_TOAST_DURATION_MS, Direction, IncomingHookPayload,
-    IncomingSocketMessage, IsolationInfraStatus, LayoutMode, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO,
-    NotificationCenter, NotificationFilter, NotificationId, NotificationKind, NotificationOrigin,
-    NotifySocketGuard, OmpLiveConfig, OmpProviderCategory, OmpProviderSnapshot, OmpValueType,
-    OscUrgency, PaneDropZone, PaneId, PaneKind, RailSide, ReleaseInfo, ShellCommand, SplitAxis,
-    SplitId, SplitNode, TabId, TerminalTab, WorkspaceState,     build_omp_cli_command_with_mcp, discover_mcp_servers_with_enabled,
-    check_for_update, classify_notification_kind, default_automations_path,
-    default_notify_socket_path, default_session_path, default_settings_path,
-    deliver_os_notification, detect_agent_name, detect_all_agent_hooks,
-    detect_isolation_infra, detect_provider_snapshot, download_and_install_update,
-    install_agent_hook, load_omp_live_config, load_session, now_unix_ms, play_notification_sound,
-    probe_omp_enum_options, reset_omp_config_value, resolve_notify_binary_path, resolve_omp_binary,
-    save_session, save_settings, schedule_relaunch, set_omp_config_value, start_ipc_listener,
-    truncate_chars, uninstall_agent_hook,
+    AgentHookKind, AgentHookStatus, AgentInterfaceMode, AgentKind, AgentOpenPlacement, AppSettings,
+    AppearanceMode, BellBehavior, CURRENT_VERSION, CloseOnExit, DEFAULT_TOAST_DURATION_MS,
+    Direction, IncomingHookPayload, IncomingSocketMessage, IsolationInfraStatus, LayoutMode,
+    MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, NotificationCenter, NotificationFilter, NotificationId,
+    NotificationKind, NotificationOrigin, NotifySocketGuard, OmpLiveConfig, OmpProviderCategory,
+    OmpProviderSnapshot, OmpValueType, OscUrgency, PaneDropZone, PaneId, PaneKind, RailSide,
+    ReleaseInfo, ShellCommand, SplitAxis, SplitId, SplitNode, TabId, TerminalTab, WorkspaceState,
+    build_agent_cli_command_with_mcp, check_for_update, classify_notification_kind,
+    default_automations_path, default_notify_socket_path, default_session_path,
+    default_settings_path, deliver_os_notification, detect_agent_name, detect_all_agent_hooks,
+    detect_isolation_infra, detect_provider_snapshot, discover_mcp_servers_with_enabled,
+    download_and_install_update, install_agent_hook, load_omp_live_config, load_session,
+    now_unix_ms, play_notification_sound, probe_omp_enum_options, reset_omp_config_value,
+    resolve_agent_binary, resolve_notify_binary_path, resolve_omp_binary, save_session,
+    save_settings,
+    schedule_relaunch, set_omp_config_value, start_ipc_listener, truncate_chars,
+    uninstall_agent_hook,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -534,9 +535,18 @@ impl ShellView {
                     PaneKind::FilePreview { path } => {
                         view.ensure_preview_spawned(pid, path, window, cx);
                     }
-                    PaneKind::Agent { session_id } => {
+                    PaneKind::Agent { agent, session_id } => {
                         let cwd = view.pane_cwd(pid);
-                        view.ensure_agent_spawned(pid, cwd, session_id, None, window, cx);
+                        view.ensure_agent_spawned(
+                            pid,
+                            agent,
+                            cwd,
+                            session_id,
+                            false,
+                            None,
+                            window,
+                            cx,
+                        );
                     }
                     PaneKind::UsageInsights => {
                         view.ensure_usage_spawned(pid, window, cx);
@@ -834,20 +844,32 @@ impl ShellView {
         let (_tid, new_id) = self.workspace.create_tab(target_cwd.clone());
         if let Some((converted, agent_cwd)) = self
             .workspace
-            .convert_pane_to_agent(new_id, session_id.clone())
+            .convert_pane_to_agent(new_id, AgentKind::Omp, session_id.clone())
         {
-            self.ensure_agent_spawned(converted, agent_cwd, session_id, None, window, cx);
+            self.ensure_agent_spawned(
+                converted,
+                AgentKind::Omp,
+                agent_cwd,
+                session_id,
+                false,
+                None,
+                window,
+                cx,
+            );
             self.focus_active_pane(window, cx);
             self.schedule_session_save(cx);
             cx.notify();
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_agent_spawned(
         &mut self,
         pane_id: PaneId,
+        agent: AgentKind,
         cwd: PathBuf,
         session_id: Option<String>,
+        continue_latest: bool,
         initial_prompt: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -855,8 +877,18 @@ impl ShellView {
         if let Some(existing) = self.agent_panes.get(&pane_id) {
             return existing.clone();
         }
-        let entity =
-            cx.new(|cx| AgentPaneView::new(pane_id, cwd, session_id, initial_prompt, window, cx));
+        let entity = cx.new(|cx| {
+            AgentPaneView::new(
+                pane_id,
+                agent,
+                cwd,
+                session_id,
+                continue_latest,
+                initial_prompt,
+                window,
+                cx,
+            )
+        });
         let sub = cx.subscribe_in(&entity, window, |this, _, ev: &AgentPaneEvent, window, cx| {
             match ev {
                 AgentPaneEvent::Focused(pid) => {
@@ -870,9 +902,19 @@ impl ShellView {
                 }
                 AgentPaneEvent::SwitchToCli {
                     pane_id,
+                    agent,
                     session_id,
                 } => {
-                    this.switch_agent_pane_to_cli(*pane_id, session_id.clone(), window, cx);
+                    this.switch_agent_pane_to_cli(*pane_id, *agent, session_id.clone(), window, cx);
+                }
+                AgentPaneEvent::AgentChanged { pane_id, agent } => {
+                    this.workspace.update_agent_kind(*pane_id, *agent);
+                    this.schedule_session_save(cx);
+                    this.show_toast(
+                        format!("Switched pane to {}", agent.display_name()),
+                        cx,
+                    );
+                    cx.notify();
                 }
                 AgentPaneEvent::SetAgentInterface(mode) => {
                     let m = *mode;
@@ -898,7 +940,11 @@ impl ShellView {
                 AgentPaneEvent::RunInTerminal { command } => {
                     this.run_command_in_terminal(command.clone(), window, cx);
                 }
-                AgentPaneEvent::Alert { pane_id, alert } => {
+                AgentPaneEvent::Alert {
+                    pane_id,
+                    agent,
+                    alert,
+                } => {
                     let kind = if alert.needs_input {
                         NotificationKind::NeedsInput
                     } else {
@@ -908,7 +954,7 @@ impl ShellView {
                     this.ingest_notification(
                         Some(*pane_id),
                         None,
-                        Some("OMP".to_string()),
+                        Some(agent.display_name().to_string()),
                         kind,
                         NotificationOrigin::AgentHook,
                         alert.title.clone(),
@@ -1010,15 +1056,26 @@ impl ShellView {
     }
 
     pub fn open_omp_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let default_agent = cx.global::<AppThemeState>().settings.agent_default_kind;
+        self.open_agent_kind(default_agent, window, cx);
+    }
+
+    pub fn open_agent_kind(
+        &mut self,
+        agent: AgentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mode = cx.global::<AppThemeState>().settings.agent_interface_mode;
         match mode {
-            AgentInterfaceMode::AcpFrontend => self.open_agent_acp_pane(None, window, cx),
-            AgentInterfaceMode::CliTerminal => self.open_agent_cli_pane(None, window, cx),
+            AgentInterfaceMode::AcpFrontend => self.open_agent_acp_pane(agent, None, window, cx),
+            AgentInterfaceMode::CliTerminal => self.open_agent_cli_pane(agent, None, window, cx),
         }
     }
 
     pub fn open_agent_acp_pane(
         &mut self,
+        agent: AgentKind,
         session_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1030,9 +1087,18 @@ impl ShellView {
             let (_tid, old_id) = self.workspace.create_tab(cwd);
             if let Some((new_id, agent_cwd)) = self
                 .workspace
-                .convert_pane_to_agent(old_id, session_id.clone())
+                .convert_pane_to_agent(old_id, agent, session_id.clone())
             {
-                self.ensure_agent_spawned(new_id, agent_cwd, session_id, None, window, cx);
+                self.ensure_agent_spawned(
+                    new_id,
+                    agent,
+                    agent_cwd,
+                    session_id,
+                    false,
+                    None,
+                    window,
+                    cx,
+                );
                 self.focus_active_pane(window, cx);
                 self.schedule_session_save(cx);
                 cx.notify();
@@ -1063,11 +1129,11 @@ impl ShellView {
             && let Some(old_id) = self.workspace.focused_pane_id()
             && let Some((new_id, cwd)) = self
                 .workspace
-                .convert_pane_to_agent(old_id, session_id.clone())
+                .convert_pane_to_agent(old_id, agent, session_id.clone())
         {
             self.panes.remove(&old_id);
             self.pane_subs.remove(&old_id);
-            self.ensure_agent_spawned(new_id, cwd, session_id, None, window, cx);
+            self.ensure_agent_spawned(new_id, agent, cwd, session_id, false, None, window, cx);
             self.focus_active_pane(window, cx);
             self.schedule_session_save(cx);
             cx.notify();
@@ -1076,9 +1142,9 @@ impl ShellView {
 
         if let Some((pid, cwd)) = self
             .workspace
-            .open_agent_pane(SplitAxis::Horizontal, session_id.clone())
+            .open_agent_pane(SplitAxis::Horizontal, agent, session_id.clone())
         {
-            self.ensure_agent_spawned(pid, cwd, session_id, None, window, cx);
+            self.ensure_agent_spawned(pid, agent, cwd, session_id, false, None, window, cx);
             self.focus_active_pane(window, cx);
             self.schedule_session_save(cx);
             cx.notify();
@@ -1087,12 +1153,13 @@ impl ShellView {
 
     pub fn open_agent_cli_pane(
         &mut self,
+        agent: AgentKind,
         session_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let settings = cx.global::<AppThemeState>().settings.clone();
-        let omp_bin = resolve_omp_binary(settings.agent_omp_binary.as_deref());
+        let bin = resolve_agent_binary(agent, settings.agent_binary_override(agent));
         let focus_cwd = self.workspace.focused_cwd();
         let enabled_mcp: Vec<String> = discover_mcp_servers_with_enabled(
             Some(&focus_cwd),
@@ -1104,8 +1171,9 @@ impl ShellView {
         .filter(|m| m.enabled)
         .map(|m| m.name)
         .collect();
-        let cmd = build_omp_cli_command_with_mcp(
-            omp_bin.as_deref(),
+        let cmd = build_agent_cli_command_with_mcp(
+            agent,
+            bin.as_deref(),
             session_id.as_deref(),
             Some(&enabled_mcp),
         );
@@ -1177,12 +1245,13 @@ impl ShellView {
     pub fn switch_agent_pane_to_cli(
         &mut self,
         pane_id: PaneId,
+        agent: AgentKind,
         session_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let settings = cx.global::<AppThemeState>().settings.clone();
-        let omp_bin = resolve_omp_binary(settings.agent_omp_binary.as_deref());
+        let bin = resolve_agent_binary(agent, settings.agent_binary_override(agent));
         let focus_cwd = self.pane_cwd(pane_id);
         let enabled_mcp: Vec<String> = discover_mcp_servers_with_enabled(
             Some(&focus_cwd),
@@ -1194,8 +1263,9 @@ impl ShellView {
         .filter(|m| m.enabled)
         .map(|m| m.name)
         .collect();
-        let cmd = build_omp_cli_command_with_mcp(
-            omp_bin.as_deref(),
+        let cmd = build_agent_cli_command_with_mcp(
+            agent,
+            bin.as_deref(),
             session_id.as_deref(),
             Some(&enabled_mcp),
         );
@@ -1208,26 +1278,41 @@ impl ShellView {
             pane.read(cx).engine.write_bytes(line.as_bytes());
             self.focus_active_pane(window, cx);
             self.schedule_session_save(cx);
-            self.show_toast("Switched pane to OMP CLI".into(), cx);
+            self.show_toast(
+                format!("Switched pane to {} CLI", agent.display_name()),
+                cx,
+            );
             cx.notify();
         }
     }
 
-    pub fn launch_omp_visual_from_terminal(
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_agent_visual_from_terminal(
         &mut self,
         pane_id: PaneId,
+        agent: AgentKind,
         initial_prompt: Option<String>,
         resume_session_id: Option<String>,
+        continue_latest: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some((new_pid, cwd)) = self
-            .workspace
-            .convert_pane_to_agent(pane_id, resume_session_id.clone())
+        if let Some((new_pid, cwd)) =
+            self.workspace
+                .convert_pane_to_agent(pane_id, agent, resume_session_id.clone())
         {
             self.panes.remove(&pane_id);
             self.pane_subs.remove(&pane_id);
-            self.ensure_agent_spawned(new_pid, cwd, resume_session_id, initial_prompt, window, cx);
+            self.ensure_agent_spawned(
+                new_pid,
+                agent,
+                cwd,
+                resume_session_id,
+                continue_latest,
+                initial_prompt,
+                window,
+                cx,
+            );
             self.focus_active_pane(window, cx);
             self.schedule_session_save(cx);
             cx.notify();
@@ -1237,26 +1322,51 @@ impl ShellView {
     pub fn toggle_agent_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pid) = self.workspace.focused_pane_id() {
             match self.pane_kind(pid) {
-                PaneKind::Agent { .. } => {
-                    let sid = self
+                PaneKind::Agent { agent, .. } => {
+                    let (live_agent, sid) = self
                         .agent_panes
                         .get(&pid)
-                        .and_then(|ap| ap.read(cx).session_id());
-                    self.switch_agent_pane_to_cli(pid, sid, window, cx);
+                        .map(|ap| {
+                            let view = ap.read(cx);
+                            (view.agent_kind, view.session_id())
+                        })
+                        .unwrap_or((agent, None));
+                    self.switch_agent_pane_to_cli(pid, live_agent, sid, window, cx);
                     return;
                 }
                 PaneKind::Terminal => {
-                    if let Some((new_pid, cwd)) = self.workspace.convert_pane_to_agent(pid, None) {
+                    let title = self.pane_title(pid);
+                    let detected_agent = detect_agent_name(&title, None)
+                        .and_then(AgentKind::from_detected_name)
+                        .unwrap_or_else(|| {
+                            cx.global::<AppThemeState>().settings.agent_default_kind
+                        });
+                    if let Some((new_pid, cwd)) =
+                        self.workspace
+                            .convert_pane_to_agent(pid, detected_agent, None)
+                    {
                         self.panes.remove(&pid);
                         self.pane_subs.remove(&pid);
                         self.mutate_settings(
                             |s| s.agent_interface_mode = AgentInterfaceMode::AcpFrontend,
                             cx,
                         );
-                        self.ensure_agent_spawned(new_pid, cwd, None, None, window, cx);
+                        self.ensure_agent_spawned(
+                            new_pid,
+                            detected_agent,
+                            cwd,
+                            None,
+                            false,
+                            None,
+                            window,
+                            cx,
+                        );
                         self.focus_active_pane(window, cx);
                         self.schedule_session_save(cx);
-                        self.show_toast("Switched to OMP ACP + MCP Frontend".into(), cx);
+                        self.show_toast(
+                            format!("Switched to {} Visual Agent", detected_agent.display_name()),
+                            cx,
+                        );
                         cx.notify();
                         return;
                     }
@@ -1376,15 +1486,19 @@ impl ShellView {
             TerminalPaneEvent::OpenFileAtLine { path, line } => {
                 self.open_file_at_line_in_viewer(path, line, window, cx);
             }
-            TerminalPaneEvent::LaunchOmpVisual {
+            TerminalPaneEvent::LaunchAgentVisual {
                 pane_id,
+                agent,
                 initial_prompt,
                 resume_session_id,
+                continue_latest,
             } => {
-                self.launch_omp_visual_from_terminal(
+                self.launch_agent_visual_from_terminal(
                     pane_id,
+                    agent,
                     initial_prompt,
                     resume_session_id,
+                    continue_latest,
                     window,
                     cx,
                 );
@@ -3817,6 +3931,7 @@ impl ShellView {
                 }
             }
             PaletteAction::OpenAgent => self.open_omp_agent(window, cx),
+            PaletteAction::OpenAgentKind(kind) => self.open_agent_kind(kind, window, cx),
             PaletteAction::ToggleAgentInterface => self.toggle_agent_interface(window, cx),
             PaletteAction::OpenSkillsMarketplace => {
                 self.open_skills_marketplace(None, None, None, window, cx);
@@ -4425,10 +4540,19 @@ impl ShellView {
                     PaneKind::FilePreview { path } => self
                         .ensure_preview_spawned(pane_id, path, window, cx)
                         .into_any_element(),
-                    PaneKind::Agent { session_id } => {
+                    PaneKind::Agent { agent, session_id } => {
                         let cwd = self.pane_cwd(pane_id);
-                        self.ensure_agent_spawned(pane_id, cwd, session_id, None, window, cx)
-                            .into_any_element()
+                        self.ensure_agent_spawned(
+                            pane_id,
+                            agent,
+                            cwd,
+                            session_id,
+                            false,
+                            None,
+                            window,
+                            cx,
+                        )
+                        .into_any_element()
                     }
                     PaneKind::UsageInsights => self
                         .ensure_usage_spawned(pane_id, window, cx)

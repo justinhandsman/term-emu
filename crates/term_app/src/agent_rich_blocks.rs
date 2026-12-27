@@ -1,6 +1,6 @@
 //! Interactive inline charts, diagrams, collapsible syntax-highlighted script/code cards,
-//! live inline script execution, and the Agent pane top tools bar — all rendered strictly
-//! in TermEmu's active theme palette (`ThemeTokens` + `cx.theme()`).
+//! and live inline script execution — all rendered strictly in TermEmu's active theme
+//! palette (`ThemeTokens` + `cx.theme()`).
 
 use crate::agent_canvas::render_working_ring;
 use crate::agent_pane::{AgentPaneEvent, AgentPaneView};
@@ -110,7 +110,6 @@ impl InlineScriptRun {
 pub struct RichBlockUiState {
     pub code_collapsed: HashMap<String, bool>,
     pub output_collapsed: HashMap<String, bool>,
-    pub all_scripts_collapsed: bool,
     pub code_runs: HashMap<String, InlineScriptRun>,
     pub chart_view_override: HashMap<String, ChartViewMode>,
     pub chart_hidden_series: HashMap<String, HashSet<usize>>,
@@ -131,23 +130,15 @@ impl RichBlockUiState {
     }
 
     pub fn is_code_collapsed(&self, block_id: &str, default_collapsed: bool) -> bool {
-        if let Some(&explicit) = self.code_collapsed.get(block_id) {
-            explicit
-        } else if self.all_scripts_collapsed {
-            true
-        } else {
-            default_collapsed
-        }
+        self.code_collapsed
+            .get(block_id)
+            .copied()
+            .unwrap_or(default_collapsed)
     }
 
     pub fn toggle_code_collapsed(&mut self, block_id: String, default_collapsed: bool) {
         let cur = self.is_code_collapsed(&block_id, default_collapsed);
         self.code_collapsed.insert(block_id, !cur);
-    }
-
-    pub fn toggle_all_scripts(&mut self) {
-        self.all_scripts_collapsed = !self.all_scripts_collapsed;
-        self.code_collapsed.clear();
     }
 
     pub fn start_script_run(
@@ -369,43 +360,6 @@ impl RichBlockUiState {
     }
 }
 
-// ── Transcript Counters (for Top Toolbar Badges) ──────────────────────────────
-
-#[derive(Debug, Default, Clone, Copy)]
-pub struct RichChatSummary {
-    pub charts: usize,
-    pub diagrams: usize,
-    pub scripts: usize,
-}
-
-pub fn summarize_rich_transcript(items: &[term_core::AgentTranscriptItem]) -> RichChatSummary {
-    let mut out = RichChatSummary::default();
-    for item in items {
-        match item {
-            term_core::AgentTranscriptItem::Assistant { text, .. } => {
-                if !text.contains("```") && !text.contains("~~~") {
-                    continue;
-                }
-                for seg in parse_rich_markdown(text) {
-                    match seg {
-                        RichMarkdownSegment::Chart(_) => out.charts += 1,
-                        RichMarkdownSegment::Diagram(_) => out.diagrams += 1,
-                        RichMarkdownSegment::Code(_) => out.scripts += 1,
-                        RichMarkdownSegment::Markdown(_) => {}
-                    }
-                }
-            }
-            term_core::AgentTranscriptItem::Tool(tc)
-                if tc.category == term_core::AgentToolCategory::Shell =>
-            {
-                out.scripts += 1;
-            }
-            _ => {}
-        }
-    }
-    out
-}
-
 // ── Shared Visual Helpers ─────────────────────────────────────────────────────
 
 fn card_surface_colors(tokens: &ThemeTokens, _cx: &gpui_kit::App) -> (Hsla, Hsla, Hsla) {
@@ -550,285 +504,6 @@ fn seamless_code_text_view(
             TextView::markdown(id.into(), md)
                 .style(tv_style)
                 .selectable(true),
-        )
-        .into_any_element()
-}
-
-// ── Top Tools Bar for the Agent Pane ──────────────────────────────────────────
-
-pub fn render_agent_top_toolbar(
-    view: &AgentPaneView,
-    is_hero: bool,
-    tokens: &ThemeTokens,
-    cx: &mut Context<AgentPaneView>,
-) -> AnyElement {
-    let settings = cx.global::<crate::theme::AppThemeState>().settings.clone();
-    let is_dark = tokens.is_dark;
-    let top_inset = match settings.layout {
-        term_core::LayoutMode::Float => 46.0,
-        term_core::LayoutMode::Rail if settings.rail_side == term_core::RailSide::Right => 30.0,
-        _ => 8.0,
-    };
-    let bar_bg = if is_dark {
-        mix_hsla(tokens.term_bg, Hsla::white(), 0.055).opacity(0.86)
-    } else {
-        mix_hsla(tokens.term_bg, Hsla::white(), 0.65).opacity(0.92)
-    };
-    let border_c = tokens.border_subtle;
-    let pal = tokens.chart_palette();
-    let summary = summarize_rich_transcript(&view.snapshot_ref().items);
-    let scripts_collapsed = view.rich_ui_ref().all_scripts_collapsed;
-    let mcp_count = view.snapshot_ref().enabled_mcp_count();
-    let repo_name = view
-        .cwd
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("workspace")
-        .to_string();
-
-    let col_max_w = settings.agent_transcript_width.max_width_px();
-
-    div()
-        .flex_shrink_0()
-        .w_full()
-        .pt(px(top_inset))
-        .pb(px(4.0))
-        .px(px(20.0))
-        .child(
-            div()
-                .w_full()
-                .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
-                .mx_auto()
-                .h(px(32.0))
-                .px(px(10.0))
-                .rounded(px(9.0))
-                .bg(bar_bg)
-                .border_1()
-                .border_color(border_c)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                // Left: workspace identity & inline artifact counters
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(11.2))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.text)
-                                .child(
-                                    Icon::new(IconName::Folder)
-                                        .size(px(11.5))
-                                        .text_color(tokens.accent),
-                                )
-                                .child(div().max_w(px(150.0)).truncate().child(repo_name)),
-                        )
-                        .when_some(view.git_branch_ref(), |el, branch| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.5))
-                                    .text_size(px(10.5))
-                                    .text_color(tokens.text_faint)
-                                    .child(Icon::new(IconName::GitBranch).size(px(10.0)))
-                                    .child(branch.to_string()),
-                            )
-                        })
-                        .when(!is_hero && (summary.charts > 0 || summary.diagrams > 0 || summary.scripts > 0), |el| {
-                            el.child(
-                                div()
-                                    .h(px(12.0))
-                                    .w(px(1.0))
-                                    .bg(border_c),
-                            )
-                            .when(summary.charts > 0, |r| {
-                                r.child(
-                                    div()
-                                        .px(px(5.5))
-                                        .py(px(1.5))
-                                        .rounded(px(5.0))
-                                        .bg(pal[0].opacity(0.14))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal[0])
-                                        .child(format!(
-                                            "{} chart{}",
-                                            summary.charts,
-                                            if summary.charts == 1 { "" } else { "s" }
-                                        )),
-                                )
-                            })
-                            .when(summary.diagrams > 0, |r| {
-                                r.child(
-                                    div()
-                                        .px(px(5.5))
-                                        .py(px(1.5))
-                                        .rounded(px(5.0))
-                                        .bg(pal[1].opacity(0.14))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal[1])
-                                        .child(format!(
-                                            "{} diagram{}",
-                                            summary.diagrams,
-                                            if summary.diagrams == 1 { "" } else { "s" }
-                                        )),
-                                )
-                            })
-                            .when(summary.scripts > 0, |r| {
-                                r.child(
-                                    div()
-                                        .px(px(5.5))
-                                        .py(px(1.5))
-                                        .rounded(px(5.0))
-                                        .bg(pal[3].opacity(0.14))
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal[3])
-                                        .child(format!(
-                                            "{} script{}",
-                                            summary.scripts,
-                                            if summary.scripts == 1 { "" } else { "s" }
-                                        )),
-                                )
-                            })
-                        }),
-                )
-                // Right: Top set of tools
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(3.0))
-                        .child(
-                            tool_pill_button(
-                                "agent-top-tool-chart",
-                                IconName::ChartColumn,
-                                "Chart",
-                                false,
-                                pal[0],
-                                tokens,
-                            )
-                            .tooltip(|w, cx| {
-                                Tooltip::new("Ask agent to analyze repo or data with an inline chart")
-                                    .build(w, cx)
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.prefill_composer_prompt(
-                                    "Analyze this repo's crates, files, and code distribution and show interactive charts.",
-                                    window,
-                                    cx,
-                                );
-                            })),
-                        )
-                        .child(
-                            tool_pill_button(
-                                "agent-top-tool-diagram",
-                                IconName::Workflow,
-                                "Diagram",
-                                false,
-                                pal[1],
-                                tokens,
-                            )
-                            .tooltip(|w, cx| {
-                                Tooltip::new("Ask agent for an interactive architecture diagram")
-                                    .build(w, cx)
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.prefill_composer_prompt(
-                                    "Draw an interactive mermaid architecture diagram of how this repository works.",
-                                    window,
-                                    cx,
-                                );
-                            })),
-                        )
-                        .when(!is_hero && summary.scripts > 0, |el| {
-                            el.child(
-                                tool_pill_button(
-                                    "agent-top-tool-scripts",
-                                    if scripts_collapsed {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronUp
-                                    },
-                                    if scripts_collapsed {
-                                        "Expand Scripts"
-                                    } else {
-                                        "Collapse Scripts"
-                                    },
-                                    scripts_collapsed,
-                                    pal[3],
-                                    tokens,
-                                )
-                                .tooltip(|w, cx| {
-                                    Tooltip::new("Collapse or expand all code & script cards")
-                                        .build(w, cx)
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_all_rich_scripts(cx);
-                                })),
-                            )
-                        })
-                        .child(div().h(px(12.0)).w(px(1.0)).mx(px(2.0)).bg(border_c))
-                        .child(
-                            tool_pill_button(
-                                "agent-top-tool-mcp",
-                                IconName::Blocks,
-                                if mcp_count > 0 {
-                                    format!("MCP ({mcp_count})")
-                                } else {
-                                    "MCP".to_string()
-                                },
-                                view.is_mcp_overlay_open(),
-                                pal[2],
-                                tokens,
-                            )
-                            .tooltip(|w, cx| Tooltip::new("Manage MCP servers").build(w, cx))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_mcp_overlay(cx);
-                            })),
-                        )
-                        .child(
-                            tool_pill_button(
-                                "agent-top-tool-ws",
-                                IconName::Shield,
-                                "Workspace",
-                                view.is_workspace_overlay_open(),
-                                pal[4],
-                                tokens,
-                            )
-                            .tooltip(|w, cx| {
-                                Tooltip::new("Sandbox & LayerFS isolation controls").build(w, cx)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_workspace_overlay(cx);
-                            })),
-                        )
-                        .child(
-                            tool_pill_button(
-                                "agent-top-tool-settings",
-                                IconName::SlidersHorizontal,
-                                "",
-                                false,
-                                tokens.accent,
-                                tokens,
-                            )
-                            .tooltip(|w, cx| Tooltip::new("Agent settings").build(w, cx))
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(AgentPaneEvent::OpenAgentSettings);
-                            })),
-                        ),
-                ),
         )
         .into_any_element()
 }
@@ -3596,9 +3271,7 @@ mod tests {
         assert!(!ui.is_code_collapsed("b1", false));
         ui.toggle_code_collapsed("b1".to_string(), false);
         assert!(ui.is_code_collapsed("b1", false));
-        ui.toggle_all_scripts();
-        assert!(ui.all_scripts_collapsed);
-        assert!(ui.is_code_collapsed("b2", false));
+        assert!(!ui.is_code_collapsed("b2", false));
         let _ = fs::remove_dir_all(&dir);
     }
 }

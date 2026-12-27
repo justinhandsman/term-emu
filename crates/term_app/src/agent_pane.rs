@@ -5,7 +5,7 @@ use crate::agent_canvas::{
     thinking_effort_colors,
 };
 use crate::agent_rich_blocks::{
-    RichBlockUiState, render_agent_top_toolbar, render_rich_markdown_body, render_tool_script_card,
+    RichBlockUiState, render_rich_markdown_body, render_tool_script_card,
 };
 use crate::motion::{
     nav_spring, popover_transition, progress_spring, sample_enter, sample_presence, slider_spring,
@@ -41,23 +41,23 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use term_core::{
-    AcpAgentSession, AgentChatStyle, AgentComposerLayout, AgentComposerShape, AgentConfigOption,
-    AgentDiffViewStyle,
+    AgentChatStyle, AgentComposerLayout, AgentComposerShape, AgentConfigOption, AgentDiffViewStyle,
     AgentElicitationPrompt, AgentHeroStyle, AgentImageAttachment, AgentInlineDiff,
-    AgentInterfaceMode, AgentIsolationMode, AgentPendingAlert, AgentPermissionMode,
+    AgentInterfaceMode, AgentIsolationMode, AgentKind, AgentPendingAlert, AgentPermissionMode,
     AgentPermissionPrompt, AgentPlanReviewMeta, AgentRunStatus, AgentSandboxMode,
-    AgentSandboxPolicy, AgentSlashCommand, AgentSubagentWorker, AgentToolCall, AgentToolCategory,
-    AgentToolDisplay, AgentToolStatus, AgentTranscriptItem, AgentTranscriptState,
-    AgentUserBubbleStyle, ContextSliceRole, CustomMcpServer, EPHEMERAL_SANDBOX_INSTALL_CMD,
-    IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo, McpServerEntry, PaneId,
-    build_isolation_mcp_servers, collect_git_modified_paths, compute_context_breakdown,
-    compute_word_diff, default_notify_socket_path, default_plan_save_path, detect_git_context,
-    detect_isolation_infra, discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
+    AgentSandboxPolicy, AgentSession, AgentSlashCommand, AgentSubagentWorker, AgentToolCall,
+    AgentToolCategory, AgentToolDisplay, AgentToolStatus, AgentTranscriptItem,
+    AgentTranscriptState, AgentUserBubbleStyle, ContextSliceRole, CustomMcpServer,
+    EPHEMERAL_SANDBOX_INSTALL_CMD, IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo,
+    McpServerEntry, PaneId, build_isolation_mcp_servers, collect_git_modified_paths,
+    compute_context_breakdown, compute_word_diff, default_notify_socket_path,
+    default_plan_save_path, detect_git_context, detect_isolation_infra,
+    discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
     ensure_layerfs_home_ready, image_attachment_from_bytes, is_os_sandbox_supported,
     isolation_env_vars, layerfs_branch_publish, layerfs_mount_isolated_workspace,
     layerfs_workspace_commit, layerfs_workspace_status, layerfs_workspace_unmount,
-    load_image_attachment_from_path, load_omp_live_config, now_unix_ms, resolve_plan_disk_path,
-    save_plan_markdown,
+    load_image_attachment_from_path, load_omp_live_config, now_unix_ms, resolve_agent_binary,
+    resolve_plan_disk_path, save_plan_markdown,
 };
 
 #[derive(Clone)]
@@ -87,7 +87,12 @@ pub enum AgentPaneEvent {
     },
     SwitchToCli {
         pane_id: PaneId,
+        agent: AgentKind,
         session_id: Option<String>,
+    },
+    AgentChanged {
+        pane_id: PaneId,
+        agent: AgentKind,
     },
     SetAgentInterface(AgentInterfaceMode),
     SessionIdChanged {
@@ -103,6 +108,7 @@ pub enum AgentPaneEvent {
     },
     Alert {
         pane_id: PaneId,
+        agent: AgentKind,
         alert: AgentPendingAlert,
     },
     ToggleMcpServer {
@@ -123,6 +129,7 @@ pub enum AgentPaneEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveOverlay {
     None,
+    AgentSwitcher,
     ModelAndProvider,
     ContextBreakdown,
     TodoPane,
@@ -179,11 +186,12 @@ impl NewMcpTransportKind {
 ///   model picker, and single-bar floating composer with checkout/branch/LayerFS telemetry.
 pub struct AgentPaneView {
     pub pane_id: PaneId,
+    pub agent_kind: AgentKind,
     focus_handle: FocusHandle,
     pub cwd: PathBuf,
     git_branch: Option<String>,
     git_dirty_count: usize,
-    session: Option<AcpAgentSession>,
+    session: Option<AgentSession>,
     start_error: Option<String>,
     snapshot: AgentTranscriptState,
     last_revision: u64,
@@ -263,10 +271,13 @@ impl Focusable for AgentPaneView {
 }
 
 impl AgentPaneView {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         pane_id: PaneId,
+        agent_kind: AgentKind,
         cwd: PathBuf,
         resume_session_id: Option<String>,
+        continue_latest: bool,
         initial_prompt: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -357,7 +368,12 @@ impl AgentPaneView {
         let git_ctx = detect_git_context(&cwd);
         let git_branch = git_ctx.as_ref().and_then(|g| g.branch.clone());
         let git_dirty_count = collect_git_modified_paths(&cwd).len();
-        let (omp_override, mcp_servers) = collect_effective_mcp_servers(&cwd, cx);
+        let (binary_override, mcp_servers) = collect_effective_mcp_servers(agent_kind, &cwd, cx);
+        let omp_override_for_cfg = cx
+            .global::<AppThemeState>()
+            .settings
+            .agent_omp_binary
+            .clone();
         let isolation_infra = detect_isolation_infra();
         let (isolation_mode, layerfs_store, sandbox_policy) = {
             let s = &cx.global::<AppThemeState>().settings;
@@ -380,10 +396,12 @@ impl AgentPaneView {
         }
         env_extra.extend(isolation_env_vars());
 
-        let (session, start_error, snapshot) = match AcpAgentSession::start(
+        let (session, start_error, snapshot) = match AgentSession::start(
+            agent_kind,
             cwd.clone(),
             resume_session_id,
-            omp_override.as_deref(),
+            continue_latest,
+            binary_override.as_deref(),
             mcp_servers.clone(),
             env_extra,
             sandbox_policy,
@@ -400,16 +418,16 @@ impl AgentPaneView {
                 (Some(sess), None, snap)
             }
             Err(err) => {
-                let mut snap = AgentTranscriptState::new(cwd.clone(), mcp_servers);
+                let mut snap = AgentTranscriptState::new(agent_kind, cwd.clone(), mcp_servers);
                 snap.status = AgentRunStatus::Error(err.to_string());
                 (None, Some(err.to_string()), snap)
             }
         };
 
-        // Automatic background bootstrap for LayerFS, Ephemeral Sandbox & OMP compaction thresholds
+        // Automatic background bootstrap for LayerFS, Ephemeral Sandbox & compaction thresholds
         let is_driver = std::env::var_os("GPUI_KIT_DRIVER").is_some();
         let auto_cwd = cwd.clone();
-        let omp_override_bg = omp_override.clone();
+        let omp_override_bg = omp_override_for_cfg;
         if !is_driver {
             cx.spawn(async move |this, cx| {
                 let (infra_after, mounted_ws, feedback, omp_comp) = cx
@@ -460,7 +478,8 @@ impl AgentPaneView {
                         let mount_path = ws.mount_path.clone();
                         view.layerfs_workspace = Some(ws);
                         view.cwd = mount_path.clone();
-                        let (_, servers) = collect_effective_mcp_servers(&mount_path, cx);
+                        let (_, servers) =
+                            collect_effective_mcp_servers(view.agent_kind, &mount_path, cx);
                         if let Some(sess) = &view.session {
                             sess.reset_with_workspace(mount_path, servers);
                         }
@@ -513,6 +532,7 @@ impl AgentPaneView {
         let focus_handle = cx.focus_handle();
         Self {
             pane_id,
+            agent_kind,
             focus_handle,
             cwd,
             git_branch,
@@ -597,14 +617,6 @@ impl AgentPaneView {
         &mut self.rich_ui
     }
 
-    pub(crate) fn snapshot_ref(&self) -> &AgentTranscriptState {
-        &self.snapshot
-    }
-
-    pub(crate) fn git_branch_ref(&self) -> Option<&str> {
-        self.git_branch.as_deref()
-    }
-
     pub(crate) fn anim_phase_val(&self) -> f32 {
         self.anim_phase
     }
@@ -622,60 +634,35 @@ impl AgentPaneView {
         self.copy_text_with_feedback(key, text, cx);
     }
 
-    pub(crate) fn prefill_composer_prompt(
-        &mut self,
-        prompt: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.composer.update(cx, |st, cx| {
-            st.set_value(prompt.to_string(), window, cx);
+    pub fn switch_agent_kind(&mut self, next: AgentKind, cx: &mut Context<Self>) {
+        self.overlay = ActiveOverlay::None;
+        if self.agent_kind == next && self.session.is_some() {
+            cx.notify();
+            return;
+        }
+        self.agent_kind = next;
+        self.last_emitted_sid = None;
+        self.inspecting_worker_id = None;
+        self.local_thinking_override = None;
+        self.pending_policy_restart = false;
+        self.stream_reveal_bytes.clear();
+        self.respawn_session_with_policy(false, cx);
+        cx.emit(AgentPaneEvent::AgentChanged {
+            pane_id: self.pane_id,
+            agent: next,
         });
-        let fh = self.composer.read(cx).focus_handle(cx);
-        window.focus(&fh, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_all_rich_scripts(&mut self, cx: &mut Context<Self>) {
-        self.rich_ui.toggle_all_scripts();
-        cx.notify();
-    }
-
-    pub(crate) fn is_mcp_overlay_open(&self) -> bool {
-        self.overlay == ActiveOverlay::McpDrawer
-    }
-
-    pub(crate) fn toggle_mcp_overlay(&mut self, cx: &mut Context<Self>) {
-        self.overlay = if self.overlay == ActiveOverlay::McpDrawer {
-            ActiveOverlay::None
-        } else {
-            ActiveOverlay::McpDrawer
-        };
-        cx.notify();
-    }
-
-    pub(crate) fn is_workspace_overlay_open(&self) -> bool {
-        self.overlay == ActiveOverlay::WorkspacePopover
-    }
-
-    pub(crate) fn toggle_workspace_overlay(&mut self, cx: &mut Context<Self>) {
-        self.overlay = if self.overlay == ActiveOverlay::WorkspacePopover {
-            ActiveOverlay::None
-        } else {
-            ActiveOverlay::WorkspacePopover
-        };
         cx.notify();
     }
 
     pub fn session_id(&self) -> Option<String> {
         self.session
             .as_ref()
-            .and_then(AcpAgentSession::session_id)
+            .and_then(AgentSession::session_id)
             .or_else(|| self.snapshot.session_id.clone())
     }
 
     pub fn sync_mcp_servers_from_settings(&mut self, reconnect: bool, cx: &mut Context<Self>) {
-        let (_, servers) = collect_effective_mcp_servers(&self.cwd, cx);
+        let (_, servers) = collect_effective_mcp_servers(self.agent_kind, &self.cwd, cx);
         self.snapshot.active_mcp_servers = servers.clone();
         if reconnect && let Some(sess) = &self.session {
             sess.reset_with_mcp_servers(servers);
@@ -748,7 +735,7 @@ impl AgentPaneView {
     }
 
     fn respawn_session_with_policy(&mut self, resume_existing: bool, cx: &mut Context<Self>) {
-        let (omp_override, servers) = collect_effective_mcp_servers(&self.cwd, cx);
+        let (binary_override, servers) = collect_effective_mcp_servers(self.agent_kind, &self.cwd, cx);
         let policy = self.current_sandbox_policy(cx);
         let resume_sid = if resume_existing && self.has_conversation() {
             self.session_id()
@@ -767,10 +754,12 @@ impl AgentPaneView {
 
         // Drop the old session first so the previous process exits cleanly before respawning.
         self.session = None;
-        match AcpAgentSession::start(
+        match AgentSession::start(
+            self.agent_kind,
             self.cwd.clone(),
             resume_sid,
-            omp_override.as_deref(),
+            false,
+            binary_override.as_deref(),
             servers.clone(),
             env_extra,
             policy,
@@ -779,7 +768,7 @@ impl AgentPaneView {
                 self.start_error = None;
                 let next_snap = sess.snapshot();
                 self.last_revision = next_snap.revision;
-                // Keep existing visible transcript while `session/load` reconnects cleanly.
+                // Keep existing visible transcript while session resume reconnects cleanly.
                 if !resume_existing || !self.has_conversation() {
                     self.snapshot = next_snap;
                     self.stream_reveal_bytes.clear();
@@ -788,7 +777,8 @@ impl AgentPaneView {
             }
             Err(err) => {
                 self.start_error = Some(err.to_string());
-                let mut snap = AgentTranscriptState::new(self.cwd.clone(), servers);
+                let mut snap =
+                    AgentTranscriptState::new(self.agent_kind, self.cwd.clone(), servers);
                 snap.status = AgentRunStatus::Error(err.to_string());
                 self.snapshot = snap;
             }
@@ -881,6 +871,7 @@ impl AgentPaneView {
             if let Some(alert) = sess.take_pending_alert() {
                 cx.emit(AgentPaneEvent::Alert {
                     pane_id: self.pane_id,
+                    agent: self.agent_kind,
                     alert,
                 });
             }
@@ -1295,8 +1286,20 @@ impl AgentPaneView {
                 self.overlay = ActiveOverlay::None;
                 cx.emit(AgentPaneEvent::SwitchToCli {
                     pane_id: self.pane_id,
+                    agent: self.agent_kind,
                     session_id: self.session_id(),
                 });
+            }
+            LocalSlashAction::OpenAgentSwitcher => {
+                self.overlay = if self.overlay == ActiveOverlay::AgentSwitcher {
+                    ActiveOverlay::None
+                } else {
+                    ActiveOverlay::AgentSwitcher
+                };
+            }
+            LocalSlashAction::SwitchAgent(kind) => {
+                self.switch_agent_kind(kind, cx);
+                return;
             }
             LocalSlashAction::SetAcpDefault => {
                 self.overlay = ActiveOverlay::None;
@@ -1362,13 +1365,15 @@ impl AgentPaneView {
     }
 
     fn restart_session(&mut self, cx: &mut Context<Self>) {
-        let (omp_override, servers) = collect_effective_mcp_servers(&self.cwd, cx);
+        let (binary_override, servers) =
+            collect_effective_mcp_servers(self.agent_kind, &self.cwd, cx);
         let policy = self.current_sandbox_policy(cx);
         self.inspecting_worker_id = None;
         self.overlay = ActiveOverlay::None;
         self.pending_policy_restart = false;
         self.stream_reveal_bytes.clear();
         if let Some(sess) = &self.session
+            && sess.agent_kind() == self.agent_kind
             && sess.sandbox_policy() == &policy
         {
             sess.reset_with_workspace(self.cwd.clone(), servers);
@@ -1386,10 +1391,12 @@ impl AgentPaneView {
             ));
         }
         env_extra.extend(isolation_env_vars());
-        match AcpAgentSession::start(
+        match AgentSession::start(
+            self.agent_kind,
             self.cwd.clone(),
             None,
-            omp_override.as_deref(),
+            false,
+            binary_override.as_deref(),
             servers.clone(),
             env_extra,
             policy,
@@ -1402,7 +1409,8 @@ impl AgentPaneView {
             }
             Err(err) => {
                 self.start_error = Some(err.to_string());
-                let mut snap = AgentTranscriptState::new(self.cwd.clone(), servers);
+                let mut snap =
+                    AgentTranscriptState::new(self.agent_kind, self.cwd.clone(), servers);
                 snap.status = AgentRunStatus::Error(err.to_string());
                 self.snapshot = snap;
             }
@@ -1481,7 +1489,8 @@ impl AgentPaneView {
                         ));
                         view.layerfs_workspace = Some(info);
                         view.cwd = mount_path.clone();
-                        let (_, servers) = collect_effective_mcp_servers(&mount_path, cx);
+                        let (_, servers) =
+                            collect_effective_mcp_servers(view.agent_kind, &mount_path, cx);
                         if let Some(sess) = &view.session {
                             sess.reset_with_workspace(mount_path, servers);
                         }
@@ -1536,7 +1545,7 @@ impl AgentPaneView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    layerfs_workspace_commit(&handle, "TermEmu OMP agent checkpoint")
+                    layerfs_workspace_commit(&handle, "TermEmu agent checkpoint")
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -1784,11 +1793,13 @@ impl AgentPaneView {
         let settings = cx.global::<AppThemeState>().settings.clone();
         let hero_style = settings.agent_hero_style;
         let col_max_w = settings.agent_transcript_width.max_width_px().unwrap_or(920.0);
+        let top_pad_px = content_top_clearance(&settings);
 
         div()
             .flex_1()
             .min_h_0()
             .w_full()
+            .pt(px(top_pad_px))
             .px(px(28.0))
             .pb(px(36.0))
             .flex()
@@ -2378,7 +2389,7 @@ impl AgentPaneView {
             Vec::new()
         };
 
-        let top_pad_px = 10.0;
+        let top_pad_px = content_top_clearance(&settings);
         div()
             .relative()
             .flex_1()
@@ -2441,7 +2452,7 @@ impl AgentPaneView {
                     div()
                         .absolute()
                         .right(px(4.0))
-                        .top(px(20.0))
+                        .top(px(top_pad_px + 6.0))
                         .bottom(px(20.0))
                         .w(px(22.0))
                         .children(user_turns.into_iter().enumerate().map(|(ti, (_, text))| {
@@ -5007,9 +5018,10 @@ impl AgentPaneView {
                     div()
                         .text_size(px(10.5))
                         .text_color(tokens.text_faint)
-                        .child(
-                            "Applying edits saves a copy and sends the updated markdown back so OMP refreshes its snapshot before executing.",
-                        ),
+                        .child(format!(
+                            "Applying edits saves a copy and sends the updated markdown back so {} refreshes its snapshot before executing.",
+                            self.agent_kind.display_name()
+                        )),
                 )
                 .into_any_element(),
             PlanCardMode::Revise => div()
@@ -5515,7 +5527,7 @@ impl AgentPaneView {
                                         .text_color(tokens.text_faint)
                                         .tooltip(|window, cx| {
                                             Tooltip::new(
-                                                "OMP over ACP truncates plan approval previews to 12 lines when no prior plan write was captured.",
+                                                "ACP truncates plan approval previews to 12 lines when no prior plan write was captured.",
                                             )
                                             .build(window, cx)
                                         })
@@ -5891,7 +5903,7 @@ impl AgentPaneView {
             Hsla::black().opacity(0.10)
         };
 
-        let top_pad_px = 10.0;
+        let top_pad_px = content_top_clearance(&cx.global::<AppThemeState>().settings);
         div()
             .relative()
             .flex_1()
@@ -6197,12 +6209,14 @@ impl AgentPaneView {
             .or_else(|| self.snapshot.config_option("thinking"));
         let mode_opt = self.snapshot.config_option("mode");
 
+        let (fallback_model_id, fallback_model_label) =
+            self.agent_kind.default_model_placeholder();
         let model_raw_id = model_opt
             .map(|o| o.current_value.clone())
-            .unwrap_or_else(|| "google-ai-ultra/gemini-4-neon".to_string());
+            .unwrap_or_else(|| fallback_model_id.to_string());
         let model_label = model_opt
             .map(|o| shorten_model_label(o.current_label()))
-            .unwrap_or_else(|| "Gemini 4 Neon".to_string());
+            .unwrap_or_else(|| fallback_model_label.to_string());
         let (_, _, _, prov_col) = infer_provider_meta(&model_raw_id);
         let thinking_val = self
             .local_thinking_override
@@ -7393,9 +7407,14 @@ impl AgentPaneView {
                     .into_any_element()
             });
 
-        // 6. Quiet Permissions & Sandbox + Repo/Branch footer strip (also holds model/mode in BubbleInline layout)
+        // 6. Quiet Agent + Permissions & Sandbox + Repo/Branch + MCP footer strip (also holds model/mode in BubbleInline layout)
+        let switcher_open = self.overlay == ActiveOverlay::AgentSwitcher;
         let sandbox_open = self.overlay == ActiveOverlay::SandboxPopover;
         let ws_open = self.overlay == ActiveOverlay::WorkspacePopover;
+        let mcp_open = self.overlay == ActiveOverlay::McpDrawer;
+        let mcp_count = self.snapshot.enabled_mcp_count();
+        let active_agent = self.agent_kind;
+        let agent_accent = rgb_hex(active_agent.accent_hex());
         let perm_icon = permission_mode_icon(self.permission_mode);
         let sandbox_icon = sandbox_mode_badge_icon(self.sandbox_mode);
         let offline_badge =
@@ -7412,6 +7431,54 @@ impl AgentPaneView {
             .flex()
             .items_center()
             .gap(px(6.0))
+            // Active coding agent switcher trigger
+            .child(
+                div()
+                    .id("composer-agent-switcher-btn")
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
+                    .when(switcher_open, |d| d.bg(trigger_active_bg))
+                    .hover(move |s| s.bg(if switcher_open { trigger_active_bg } else { hover_bg }))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if switcher_open {
+                        tokens.text
+                    } else {
+                        tokens.text_muted
+                    })
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(format!(
+                            "Active agent: {} ({}) — click to switch",
+                            active_agent.display_name(),
+                            active_agent.protocol_label()
+                        ))
+                        .build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.overlay = if this.overlay == ActiveOverlay::AgentSwitcher {
+                            ActiveOverlay::None
+                        } else {
+                            ActiveOverlay::AgentSwitcher
+                        };
+                        cx.notify();
+                    }))
+                    .child(render_provider_svg(
+                        active_agent.brand_icon_key(),
+                        12.0,
+                        agent_accent,
+                    ))
+                    .child(active_agent.display_name())
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(px(10.5))
+                            .text_color(tokens.text_faint),
+                    ),
+            )
             // Permissions & Sandbox dropdown trigger
             .child(
                 div()
@@ -7561,6 +7628,49 @@ impl AgentPaneView {
                             .size(px(10.5))
                             .text_color(tokens.text_faint),
                     ),
+            )
+            // MCP servers drawer trigger
+            .child(
+                div()
+                    .id("composer-mcp-btn")
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
+                    .when(mcp_open, |d| d.bg(trigger_active_bg))
+                    .hover(move |s| s.bg(if mcp_open { trigger_active_bg } else { hover_bg }))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .text_color(if mcp_open {
+                        tokens.text
+                    } else {
+                        tokens.text_muted
+                    })
+                    .tooltip(|window, cx| Tooltip::new("Manage MCP servers").build(window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.overlay = if this.overlay == ActiveOverlay::McpDrawer {
+                            ActiveOverlay::None
+                        } else {
+                            ActiveOverlay::McpDrawer
+                        };
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(IconName::Blocks)
+                            .size(px(11.5))
+                            .text_color(if mcp_open {
+                                tokens.text
+                            } else {
+                                tokens.text_muted
+                            }),
+                    )
+                    .child(if mcp_count > 0 {
+                        format!("MCP · {mcp_count}")
+                    } else {
+                        "MCP".to_string()
+                    }),
             );
 
         // Assemble composer body according to selected AgentComposerLayout
@@ -8939,7 +9049,10 @@ impl AgentPaneView {
                                 .text_size(px(11.5))
                                 .text_color(tokens.text_muted)
                                 .child(render_working_ring(self.anim_phase, 13.0))
-                                .child("Loading available models from OMP…"),
+                                .child(format!(
+                                    "Loading available models from {}…",
+                                    self.agent_kind.display_name()
+                                )),
                         )
                     })
                     .when(model_opt.is_some() && grouped_empty, |el| {
@@ -8967,7 +9080,10 @@ impl AgentPaneView {
                         div()
                             .text_size(px(10.2))
                             .text_color(tokens.text_faint)
-                            .child("Synced live with OMP session"),
+                            .child(format!(
+                                "Synced live with {} session",
+                                self.agent_kind.display_name()
+                            )),
                     )
                     .child(
                         div()
@@ -9450,6 +9566,229 @@ impl AgentPaneView {
                     })),
             )
             .into_any_element()
+    }
+
+    // ── Floating Coding Agent Switcher Popover ──────────────────────────────
+
+    fn render_agent_switcher_popover(
+        &self,
+        hero_mode: bool,
+        tokens: &ThemeTokens,
+        open_t: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pop_bg = cx.theme().popover;
+        let row_hover = tokens.hover_bg;
+        let row_selected = tokens.active_bg;
+        let active_kind = self.agent_kind;
+        let settings = cx.global::<AppThemeState>().settings.clone();
+
+        let mut rows = Vec::with_capacity(AgentKind::ALL.len());
+        for &kind in AgentKind::ALL {
+            let selected = kind == active_kind;
+            let installed =
+                resolve_agent_binary(kind, settings.agent_binary_override(kind)).is_some();
+            let accent = rgb_hex(kind.accent_hex());
+            let proto = kind.protocol_label();
+            let cli_cmd = kind.cli_binary_name();
+            rows.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "agent-switch-opt-{}",
+                        kind.short_name()
+                    )))
+                    .mx(px(5.0))
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(row_selected))
+                    .hover(move |s| s.bg(if selected { row_selected } else { row_hover }))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_agent_kind(kind, cx);
+                    }))
+                    .child(
+                        div()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(6.0))
+                            .bg(accent.opacity(if selected { 0.18 } else { 0.10 }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(render_provider_svg(kind.brand_icon_key(), 13.0, accent)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.2))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(tokens.text)
+                                            .child(kind.display_name()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(tokens.hover_bg)
+                                            .text_size(px(9.5))
+                                            .text_color(tokens.text_faint)
+                                            .child(proto),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(if installed {
+                                        tokens.text_muted
+                                    } else {
+                                        tokens.text_faint
+                                    })
+                                    .child(if installed {
+                                        format!("`{cli_cmd}` ready")
+                                    } else {
+                                        format!("`{cli_cmd}` not found on PATH")
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
+                                if installed {
+                                    rgb_hex(0x5EB878)
+                                } else {
+                                    tokens.text_faint.opacity(0.45)
+                                },
+                            ))
+                            .when(selected, |el| {
+                                el.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(13.5))
+                                        .text_color(tokens.text),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let card = div()
+            .id("agent-switcher-popover-card")
+            .w(px(276.0))
+            .rounded(px(11.0))
+            .bg(pop_bg)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .shadow_md()
+            .py(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(12.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.text_faint)
+                            .child("CODING AGENT"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(tokens.text_faint)
+                            .child("Same visual surface"),
+                    ),
+            )
+            .children(rows)
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .pt(px(6.0))
+                    .px(px(12.0))
+                    .border_t_1()
+                    .border_color(tokens.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.2))
+                            .text_color(tokens.text_faint)
+                            .child("Or type `claude`, `agy`, `codex`, `pi`, `omp`"),
+                    ),
+            );
+
+        if hero_mode {
+            let col_max_w = settings
+                .agent_transcript_width
+                .max_width_px()
+                .unwrap_or(920.0)
+                .min(720.0);
+            div()
+                .absolute()
+                .top(px(52.0 - (1.0 - open_t) * 8.0))
+                .left_0()
+                .right_0()
+                .px(px(28.0))
+                .opacity(open_t)
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(col_max_w))
+                        .mx_auto()
+                        .flex()
+                        .justify_start()
+                        .child(card),
+                )
+                .into_any_element()
+        } else {
+            let col_max_w = settings.agent_transcript_width.max_width_px();
+            div()
+                .absolute()
+                .bottom(px(46.0 - (1.0 - open_t) * 8.0))
+                .left_0()
+                .right_0()
+                .px(px(22.0))
+                .opacity(open_t)
+                .child(
+                    div()
+                        .w_full()
+                        .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
+                        .mx_auto()
+                        .flex()
+                        .justify_start()
+                        .child(card),
+                )
+                .into_any_element()
+        }
     }
 
     // ── Floating Permissions & Sandbox Popover ──────────────────────────────
@@ -10490,6 +10829,13 @@ impl Render for AgentPaneView {
             window,
             cx,
         );
+        let agent_switch_pres = sample_presence(
+            ("agent-ov-switcher", pane_key),
+            self.overlay == ActiveOverlay::AgentSwitcher,
+            popover_transition(),
+            window,
+            cx,
+        );
         let sandbox_pres = sample_presence(
             ("agent-ov-sandbox", pane_key),
             self.overlay == ActiveOverlay::SandboxPopover,
@@ -10547,12 +10893,13 @@ impl Render for AgentPaneView {
                 .snapshot
                 .config_option("thought_level")
                 .or_else(|| self.snapshot.config_option("thinking"));
+            let (fallback_id, fallback_label) = self.agent_kind.default_model_placeholder();
             let model_raw_id = model_opt
                 .map(|o| o.current_value.clone())
-                .unwrap_or_else(|| "google-ai-ultra/gemini-4-neon".to_string());
+                .unwrap_or_else(|| fallback_id.to_string());
             let model_label = model_opt
                 .map(|o| shorten_model_label(o.current_label()))
-                .unwrap_or_else(|| "Gemini 4 Neon".to_string());
+                .unwrap_or_else(|| fallback_label.to_string());
             let (_, prov_name, _, _) = infer_provider_meta(&model_raw_id);
             self.render_model_and_provider_popover(
                 model_opt,
@@ -10587,6 +10934,14 @@ impl Render for AgentPaneView {
         });
         let ws_overlay = ws_pres.should_render().then(|| {
             self.render_workspace_popover(is_hero, &tokens, ws_pres.progress.clamp(0.0, 1.0), cx)
+        });
+        let agent_switch_overlay = agent_switch_pres.should_render().then(|| {
+            self.render_agent_switcher_popover(
+                is_hero,
+                &tokens,
+                agent_switch_pres.progress.clamp(0.0, 1.0),
+                cx,
+            )
         });
         let sandbox_overlay = sandbox_pres.should_render().then(|| {
             self.render_sandbox_popover(is_hero, &tokens, sandbox_pres.progress.clamp(0.0, 1.0), cx)
@@ -10730,26 +11085,26 @@ impl Render for AgentPaneView {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .child(render_agent_top_toolbar(self, is_hero, &tokens, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .opacity(stage_t)
-                            .pt(px((1.0 - stage_t) * 4.0))
-                            .child(stage_el),
-                    ),
+                    .opacity(stage_t)
+                    .pt(px((1.0 - stage_t) * 4.0))
+                    .child(stage_el),
             )
             .when_some(model_overlay, |el, ov| el.child(ov))
             .when_some(ctx_overlay, |el, ov| el.child(ov))
             .when_some(todo_overlay, |el, ov| el.child(ov))
             .when_some(mcp_overlay, |el, ov| el.child(ov))
             .when_some(ws_overlay, |el, ov| el.child(ov))
+            .when_some(agent_switch_overlay, |el, ov| el.child(ov))
             .when_some(sandbox_overlay, |el, ov| el.child(ov))
             .when_some(lightbox_overlay, |el, ov| el.child(ov))
+    }
+}
+
+fn content_top_clearance(settings: &term_core::AppSettings) -> f32 {
+    match settings.layout {
+        term_core::LayoutMode::Float => 52.0,
+        term_core::LayoutMode::Rail if settings.rail_side == term_core::RailSide::Right => 34.0,
+        _ => 14.0,
     }
 }
 
@@ -10765,7 +11120,11 @@ fn format_byte_size(bytes: usize) -> String {
 
 // ── Helpers & Pure Rendering Components ──────────────────────────────────────
 
-fn collect_effective_mcp_servers(cwd: &PathBuf, cx: &App) -> (Option<String>, Vec<McpServerEntry>) {
+fn collect_effective_mcp_servers(
+    agent_kind: AgentKind,
+    cwd: &PathBuf,
+    cx: &App,
+) -> (Option<String>, Vec<McpServerEntry>) {
     let s = &cx.global::<AppThemeState>().settings;
     let mut servers = discover_mcp_servers_with_enabled(
         Some(cwd.as_path()),
@@ -10798,7 +11157,10 @@ fn collect_effective_mcp_servers(cwd: &PathBuf, cx: &App) -> (Option<String>, Ve
             servers.push(entry);
         }
     }
-    (s.agent_omp_binary.clone(), servers)
+    (
+        s.agent_binary_override(agent_kind).map(str::to_string),
+        servers,
+    )
 }
 
 fn render_infra_status_row(
@@ -11207,6 +11569,8 @@ fn sandbox_mode_badge_icon(mode: AgentSandboxMode) -> Option<IconName> {
 enum LocalSlashAction {
     SwitchToCli,
     SetAcpDefault,
+    OpenAgentSwitcher,
+    SwitchAgent(AgentKind),
     OpenMcp,
     OpenLayerFs,
     OpenSandbox,
@@ -11218,12 +11582,18 @@ enum LocalSlashAction {
 }
 
 const LOCAL_SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("agent", "Switch coding agent (OMP, Claude Code, Antigravity, Codex, Pi)"),
+    ("claude", "Switch this pane to Claude Code"),
+    ("agy", "Switch this pane to Antigravity"),
+    ("codex", "Switch this pane to OpenAI Codex"),
+    ("pi", "Switch this pane to Pi"),
+    ("omp", "Switch this pane to OMP"),
     ("sandbox", "Configure Agent Permissions & Sandbox"),
     ("mcp", "Open MCP Servers drawer"),
     ("layerfs", "Open LayerFS & Ephemeral Sandbox controls"),
-    ("settings", "Open Agent & OMP settings"),
-    ("cli", "Switch this pane to OMP CLI Terminal"),
-    ("acp", "Set default Agent interface to Visual Agent (ACP)"),
+    ("settings", "Open Agent settings"),
+    ("cli", "Switch this pane to CLI Terminal"),
+    ("acp", "Set default Agent interface to Visual Agent"),
     ("new", "Start a fresh conversation"),
     ("model", "Open Model & Thinking Effort picker"),
     ("context", "Inspect Context Window breakdown"),
@@ -11235,6 +11605,12 @@ fn parse_local_slash_command(input: &str) -> Option<LocalSlashAction> {
     let rest = trimmed.strip_prefix('/')?;
     let cmd = rest.split_whitespace().next()?.to_ascii_lowercase();
     match cmd.as_str() {
+        "agent" | "agents" => Some(LocalSlashAction::OpenAgentSwitcher),
+        "omp" => Some(LocalSlashAction::SwitchAgent(AgentKind::Omp)),
+        "claude" => Some(LocalSlashAction::SwitchAgent(AgentKind::ClaudeCode)),
+        "agy" | "antigravity" => Some(LocalSlashAction::SwitchAgent(AgentKind::Antigravity)),
+        "codex" => Some(LocalSlashAction::SwitchAgent(AgentKind::Codex)),
+        "pi" => Some(LocalSlashAction::SwitchAgent(AgentKind::Pi)),
         "cli" => Some(LocalSlashAction::SwitchToCli),
         "acp" => Some(LocalSlashAction::SetAcpDefault),
         "mcp" => Some(LocalSlashAction::OpenMcp),
