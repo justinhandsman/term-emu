@@ -19,7 +19,8 @@ TermEmu Chat Rich Rendering:
   Multi-series: {\"type\":\"area\",\"title\":\"...\",\"labels\":[...],\"series\":[{\"name\":\"...\",\"values\":[...]}]}
   Sankey: {\"type\":\"sankey\",\"title\":\"...\",\"nodes\":[\"A\",\"B\"],\"links\":[{\"source\":\"A\",\"target\":\"B\",\"value\":10}]}
 - Interactive Diagrams: When explaining repo architecture, module dependencies, call flows, pipelines, or sequences, include a fenced ```mermaid block (`flowchart TD`/`LR` with subgraphs/labels, or `sequenceDiagram`). Nodes are clickable and highlighted in the active theme.
-- Reusable Scripts: Wrap reusable Python, Bash, JS, or TS scripts in tagged fences with a concise filename or title (e.g. ```python title=\"analyze_repo.py\"). TermEmu renders them in collapsible syntax-highlighted cards with Run, Terminal, Save, and Copy tools and live output underneath.";
+- Reusable Scripts: Wrap reusable Python, Bash, JS, or TS scripts in tagged fences with a concise filename or title (e.g. ```python title=\"analyze_repo.py\"). TermEmu renders them in collapsible syntax-highlighted cards with Run, Terminal, Save, and Copy tools and live output underneath.
+- Built-in Browser Tool: When asked to open, inspect, preview, or automate web pages/localhost apps, use the built-in `termemu-browser` MCP tools (`browser_open`, `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_eval`, `browser_scroll`, `browser_history`, `browser_set_mode`). Pass `mode: \"pane\"` for a split pane or `mode: \"pip\"` for a floating bottom-right overlay window.";
 
 /// Effective runtime permissions & filesystem/network sandboxing policy for an Agent session.
 #[derive(Debug, Clone, PartialEq, Eq)]

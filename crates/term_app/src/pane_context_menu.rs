@@ -450,6 +450,16 @@ pub fn render_pane_context_menu(
             .into_any_element(),
     );
 
+    items.push(row(
+        "pctx-pip",
+        IconName::PictureInPicture2,
+        tokens.accent,
+        "Float on top (PiP)",
+        Some("⌥⌘P"),
+        Box::new(move |this, window, cx| {
+            this.pop_out_pane_to_pip(pid, window, cx);
+        }),
+    ));
     if pane_count > 1 || is_maximized {
         items.push(row(
             "pctx-maximize",

@@ -98,6 +98,12 @@ pub enum PaneKind {
         #[serde(default)]
         session_id: Option<String>,
     },
+    Browser {
+        #[serde(default)]
+        url: String,
+    },
+    SecretsVault,
+    Memory,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +137,14 @@ impl PaneInfo {
                 }
                 return path.display().to_string();
             }
+            PaneKind::Browser { url } => {
+                if let Some(t) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    return t.to_string();
+                }
+                return crate::browser_ipc::display_label_for_url(url);
+            }
+            PaneKind::SecretsVault => return "Secrets Vault".to_string(),
+            PaneKind::Memory => return "Shared Memory".to_string(),
             PaneKind::Terminal => {}
         }
         if let Some(t) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -445,6 +459,109 @@ impl WorkspaceState {
             }
         }
         false
+    }
+
+    /// Opens a built-in Browser pane split beside the focused pane in the active tab.
+    pub fn open_browser_pane(&mut self, url: String, axis: SplitAxis) -> Option<PaneId> {
+        let tab = self.active_tab_mut()?;
+        let cwd = tab.focused_cwd();
+        let new_pane = PaneId::new();
+        if tab.root.split_pane(tab.focused_pane, axis, new_pane) {
+            tab.panes.insert(
+                new_pane,
+                PaneInfo {
+                    id: new_pane,
+                    cwd,
+                    title: None,
+                    kind: PaneKind::Browser { url },
+                },
+            );
+            tab.focused_pane = new_pane;
+            tab.maximized_pane = None;
+            Some(new_pane)
+        } else {
+            None
+        }
+    }
+
+    /// Updates a `Browser` pane's stored URL and optional page title.
+    pub fn update_browser_pane_meta(
+        &mut self,
+        pane_id: PaneId,
+        url: Option<String>,
+        title: Option<String>,
+    ) -> bool {
+        for tab in &mut self.tabs {
+            if let Some(info) = tab.panes.get_mut(&pane_id)
+                && let PaneKind::Browser { url: stored_url } = &mut info.kind
+            {
+                if let Some(u) = url {
+                    *stored_url = u;
+                }
+                if let Some(t) = title {
+                    let trimmed = t.trim();
+                    info.title = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Extracts an existing pane out of its split tree (for floating Picture-in-Picture).
+    /// If it was the only pane in its tab, replaces it with a fresh Terminal pane so the
+    /// tab stays alive, returning `(extracted_info, optional_replacement_terminal_id)`.
+    pub fn extract_pane_for_pip(&mut self, pane_id: PaneId) -> Option<(PaneInfo, Option<PaneId>)> {
+        let tab = self.tabs.iter_mut().find(|t| t.panes.contains_key(&pane_id))?;
+        if tab.root.pane_count() <= 1 {
+            let extracted = tab.panes.remove(&pane_id)?;
+            let fallback_id = PaneId::new();
+            tab.panes.insert(
+                fallback_id,
+                PaneInfo {
+                    id: fallback_id,
+                    cwd: extracted.cwd.clone(),
+                    title: None,
+                    kind: PaneKind::Terminal,
+                },
+            );
+            tab.root = SplitNode::leaf(fallback_id);
+            tab.focused_pane = fallback_id;
+            tab.maximized_pane = None;
+            return Some((extracted, Some(fallback_id)));
+        }
+
+        let extracted = tab.panes.remove(&pane_id)?;
+        let _ = tab.root.remove_pane(pane_id);
+        if tab.maximized_pane == Some(pane_id) {
+            tab.maximized_pane = None;
+        }
+        if tab.focused_pane == pane_id
+            && let Some(next_id) = tab.root.pane_ids().into_iter().next()
+        {
+            tab.focused_pane = next_id;
+        }
+        Some((extracted, None))
+    }
+
+    /// Docks a previously popped-out Picture-in-Picture pane back into the active tab's split tree.
+    pub fn dock_pip_pane(&mut self, info: PaneInfo, axis: SplitAxis) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        let pid = info.id;
+        if tab.panes.contains_key(&pid) {
+            tab.focused_pane = pid;
+            return true;
+        }
+        if tab.root.split_pane(tab.focused_pane, axis, pid) {
+            tab.panes.insert(pid, info);
+            tab.focused_pane = pid;
+            tab.maximized_pane = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns `(tab_id, pane_id)` of any open `PaneKind::Settings` pane across tabs.

@@ -3,14 +3,17 @@ mod agent_canvas;
 mod agent_pane;
 mod agent_rich_blocks;
 mod automations;
+mod browser_pane;
 mod command_palette;
 mod file_preview_pane;
 mod files_panel;
 mod mcp_marketplace;
+mod memory_pane;
 mod motion;
 mod notifications_view;
 mod pane_context_menu;
 mod provider_assets;
+mod secrets_pane;
 mod settings_view;
 mod shell;
 mod skills_marketplace;
@@ -28,11 +31,13 @@ use shell::ShellView;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use term_core::{
-    AppSettings, EventSource, IncomingHookPayload, NotificationKind, OscUrgency, ShellCommand,
-    classify_notification_kind, default_automations_path, default_notify_socket_path,
+    AppSettings, BrowserCommand, BrowserPlacement, EventSource, IncomingHookPayload,
+    NotificationKind, OscUrgency, ShellCommand, classify_notification_kind,
+    default_automations_path, default_browser_socket_path, default_notify_socket_path,
     default_settings_path, load_automations_store, load_settings, normalize_agent_label,
-    parse_agent_hook_payload, post_event_to_local_webhook, run_render_prompt_cli,
-    sample_webhook_payload, send_hook_notification, send_shell_command, truncate_chars,
+    parse_agent_hook_payload, post_event_to_local_webhook, run_browser_mcp_stdio,
+    run_memory_mcp_stdio, run_render_prompt_cli, sample_webhook_payload, send_browser_command,
+    send_hook_notification, send_shell_command, truncate_chars,
 };
 use theme::AppThemeState;
 
@@ -48,6 +53,31 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("--render-prompt") {
         print!("{}", run_render_prompt_cli(&args[2..]));
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("browser-mcp") {
+        let sock = default_browser_socket_path()
+            .unwrap_or_else(|| PathBuf::from("/tmp/termemu-browser.sock"));
+        run_browser_mcp_stdio(sock);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("memory-mcp") {
+        let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut i = 2;
+        while i < args.len() {
+            if args[i] == "--cwd"
+                && let Some(dir) = args.get(i + 1)
+            {
+                cwd = PathBuf::from(dir);
+                i += 1;
+            }
+            i += 1;
+        }
+        run_memory_mcp_stdio(cwd);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("browser") {
+        run_browser_cli(&args[2..]);
         return;
     }
     let initial_command = match args.get(1).map(String::as_str) {
@@ -92,6 +122,66 @@ fn main() {
         open_main_window(initial_command, cx);
         cx.activate(true);
     });
+}
+
+fn run_browser_cli(args: &[String]) {
+    let sock = match default_browser_socket_path() {
+        Some(p) => p,
+        None => {
+            eprintln!("Unable to resolve TermEmu browser socket path");
+            std::process::exit(1);
+        }
+    };
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let cmd = match sub {
+        "open" => BrowserCommand::Open {
+            url: args.get(1).cloned().unwrap_or_default(),
+            mode: if args.iter().any(|a| a == "--pip") {
+                BrowserPlacement::Pip
+            } else {
+                BrowserPlacement::Pane
+            },
+            pane_id: None,
+        },
+        "pip" => BrowserCommand::Open {
+            url: args.get(1).cloned().unwrap_or_default(),
+            mode: BrowserPlacement::Pip,
+            pane_id: None,
+        },
+        "navigate" | "goto" => BrowserCommand::Navigate {
+            url: args.get(1).cloned().unwrap_or_default(),
+            pane_id: None,
+        },
+        "snapshot" => BrowserCommand::Snapshot {
+            pane_id: None,
+            max_chars: None,
+        },
+        "eval" => BrowserCommand::Eval {
+            script: args[1..].join(" "),
+            pane_id: None,
+        },
+        "click" => BrowserCommand::Click {
+            selector: args.get(1).cloned(),
+            text: None,
+            pane_id: None,
+        },
+        "close" => BrowserCommand::Close { pane_id: None },
+        _ => BrowserCommand::List,
+    };
+    match send_browser_command(&sock, &cmd) {
+        Ok(resp) => {
+            if let Ok(json) = serde_json::to_string_pretty(&resp) {
+                println!("{json}");
+            }
+            if !resp.ok {
+                std::process::exit(1);
+            }
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    }
 }
 
 enum MarketplaceCliOutcome {

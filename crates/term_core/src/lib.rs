@@ -1,10 +1,12 @@
 pub mod agent;
 pub mod agent_backends;
 pub mod automations;
+pub mod browser_ipc;
 pub mod files;
 pub mod input;
 pub mod layerfs;
 pub mod mcp_marketplace;
+pub mod memory;
 pub mod notifications;
 pub mod omp_config;
 pub mod omp_providers;
@@ -13,6 +15,7 @@ pub mod osc;
 pub mod prompt_render;
 pub mod rich_content;
 pub mod sandbox;
+pub mod secrets;
 pub mod selection;
 pub mod settings;
 pub mod skills_marketplace;
@@ -56,6 +59,12 @@ pub use automations::{
     slack_url_verification_challenge, starter_workflows, topological_order, truncate_one_line,
     validate_workflow, verify_webhook_signature, would_create_cycle,
 };
+pub use browser_ipc::{
+    BROWSER_MCP_SERVER_NAME, BrowserCommand, BrowserIpcGuard, BrowserIpcRequest,
+    BrowserPaneSummary, BrowserPlacement, BrowserResponse, build_builtin_browser_mcp_server,
+    default_browser_socket_path, display_label_for_url, normalize_browser_url,
+    run_browser_mcp_stdio, send_browser_command, start_browser_ipc_server,
+};
 pub use files::{
     FileEntry, FileViewerContent, GitDiffLine, GitDiffLineKind, GitFileDiff, GitFileStatus,
     collect_git_modified_paths, collect_git_working_diffs, language_for_extension, list_directory,
@@ -82,6 +91,15 @@ pub use mcp_marketplace::{
     omp_project_mcp_config_path, parse_mcp_registry_json, scan_installed_mcp_in_files,
     scan_installed_omp_mcp_servers, search_mcp_registry, target_mcp_config_path,
     uninstall_mcp_server_from_file,
+};
+pub use memory::{
+    MEMORY_MCP_SERVER_NAME, MemoryDocument, MemoryDocumentKind, WorkspaceMemorySet,
+    append_memory_note_in_dir, append_shared_memory_note, build_builtin_memory_mcp_server,
+    build_shared_memory_prompt_block, build_shared_memory_prompt_from_set, delete_memory_document,
+    encode_omp_workspace_slug, list_omp_memory_workspaces, load_memories_from_dir,
+    load_workspace_memories, memory_mcp_tools_manifest, resolve_global_memory_path,
+    resolve_omp_memories_root, resolve_workspace_memory_dir, run_memory_mcp_stdio,
+    write_memory_document, write_memory_file_at,
 };
 pub use notifications::{
     AgentHookKind, AgentHookStatus, AgentNotification, DEFAULT_TOAST_DURATION_MS,
@@ -133,6 +151,11 @@ pub use sandbox::{
     AgentSandboxPolicy, MACOS_SANDBOX_EXEC_PATH, build_macos_seatbelt_profile,
     build_omp_config_overlay_yaml, build_omp_launch_command, is_os_sandbox_supported,
     resolve_git_worktree_dirs,
+};
+pub use secrets::{
+    SecretCategory, SecretEntry, SecretsVault, VaultKeySource, decrypt_vault_json,
+    default_vault_path, encrypt_vault_json, generate_strong_password, load_secrets_vault,
+    resolve_master_key, save_secrets_vault,
 };
 pub use selection::{auto_scroll_delta, pixel_to_grid_point};
 pub use skills_marketplace::{

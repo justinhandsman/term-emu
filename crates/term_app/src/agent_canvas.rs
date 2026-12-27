@@ -630,7 +630,26 @@ pub fn render_sailry_effort_track(
                     point(px(track_x), px(track_y)),
                     size(px(fill_w), px(track_h)),
                 );
-                let bar_a = (0.92 * fill_alpha).clamp(0.0, 1.0);
+
+                // Soft ambient colored bloom around the active fill
+                let bloom_a = (0.14 + ember_intensity * 0.12) * fill_alpha;
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(px(track_x - 2.0), px(track_y - 2.5)),
+                        size(px(fill_w + 4.0), px(track_h + 5.0)),
+                    ),
+                    Corners::all(px((track_h + 5.0) * 0.5)),
+                    linear_gradient(
+                        90.0,
+                        linear_color_stop(c0.opacity(bloom_a * 0.7), 0.0),
+                        linear_color_stop(c1.opacity(bloom_a), 1.0),
+                    ),
+                    Edges::default(),
+                    Hsla::transparent_black(),
+                    BorderStyle::Solid,
+                ));
+
+                let bar_a = (0.94 * fill_alpha).clamp(0.0, 1.0);
                 window.paint_quad(quad(
                     fill_bounds,
                     Corners::all(px(track_h * 0.5)),
@@ -656,23 +675,25 @@ pub fn render_sailry_effort_track(
                         size(px((fill_w - 6.0).max(4.0)), px(6.5)),
                     ),
                     Corners::all(px(3.25)),
-                    gloss_color.opacity((0.17 + ember_intensity * 0.11) * fill_alpha),
+                    gloss_color.opacity((0.18 + ember_intensity * 0.12) * fill_alpha),
                     Edges::default(),
                     Hsla::transparent_black(),
                     BorderStyle::Solid,
                 ));
 
-                // Unidirectional left-to-right feathered specular sweep on max effort (clipped to fill)
-                if ember_intensity > 0.02 && phase > 0.0 {
-                    let cycle = (phase * 0.36).rem_euclid(1.65);
+                // Unidirectional left-to-right feathered specular sweep across active effort
+                if fill_alpha > 0.15 && phase > 0.0 {
+                    let speed = 0.24 + ember_intensity * 0.16;
+                    let cycle = (phase * speed).rem_euclid(1.75);
                     if cycle <= 1.0 {
                         // Smooth ease-in-out sweep position with soft fade-in/out at ends
                         let eased = cycle * cycle * (3.0 - 2.0 * cycle);
-                        let end_fade = (cycle / 0.16).min((1.0 - cycle) / 0.16).clamp(0.0, 1.0);
-                        let sheen_w = (fill_w * 0.40).clamp(32.0, 96.0);
+                        let end_fade = (cycle / 0.18).min((1.0 - cycle) / 0.18).clamp(0.0, 1.0);
+                        let sheen_w = (fill_w * 0.42).clamp(32.0, 104.0);
                         let half_w = sheen_w * 0.5;
                         let sheen_x = track_x - sheen_w + eased * (fill_w + sheen_w);
-                        let peak_a = 0.26 * ember_intensity * end_fade;
+                        let peak_a = (0.14 + ember_intensity * 0.16) * fill_alpha * end_fade;
+                        let sheen_tint = mix_hsla(Hsla::white(), rgb_hex(0xFEF3C7), ember_intensity * 0.5);
                         window.with_content_mask(
                             Some(gpui_kit::ContentMask {
                                 bounds: fill_bounds,
@@ -687,8 +708,8 @@ pub fn render_sailry_effort_track(
                                     Corners::default(),
                                     linear_gradient(
                                         90.0,
-                                        linear_color_stop(Hsla::white().opacity(0.0), 0.0),
-                                        linear_color_stop(Hsla::white().opacity(peak_a), 1.0),
+                                        linear_color_stop(sheen_tint.opacity(0.0), 0.0),
+                                        linear_color_stop(sheen_tint.opacity(peak_a), 1.0),
                                     ),
                                     Edges::default(),
                                     Hsla::transparent_black(),
@@ -703,8 +724,8 @@ pub fn render_sailry_effort_track(
                                     Corners::default(),
                                     linear_gradient(
                                         90.0,
-                                        linear_color_stop(Hsla::white().opacity(peak_a), 0.0),
-                                        linear_color_stop(Hsla::white().opacity(0.0), 1.0),
+                                        linear_color_stop(sheen_tint.opacity(peak_a), 0.0),
+                                        linear_color_stop(sheen_tint.opacity(0.0), 1.0),
                                     ),
                                     Edges::default(),
                                     Hsla::transparent_black(),

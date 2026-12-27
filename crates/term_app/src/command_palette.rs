@@ -109,6 +109,11 @@ pub enum PaletteAction {
     SaveFile,
     OpenAgent,
     OpenAgentKind(AgentKind),
+    OpenBrowser,
+    OpenBrowserPip,
+    PopOutPaneToPip,
+    ToggleSecretsVault,
+    ToggleMemory,
     ToggleAgentInterface,
     ToggleAutomations,
     OpenSkillsMarketplace,
@@ -359,6 +364,9 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                     }
                     term_core::PaneKind::Automations => PaletteIcon::Glyph(IconName::Workflow),
                     term_core::PaneKind::Agent { .. } => PaletteIcon::Glyph(IconName::Sparkles),
+                    term_core::PaneKind::Browser { .. } => PaletteIcon::Glyph(IconName::Globe),
+                    term_core::PaneKind::SecretsVault => PaletteIcon::Glyph(IconName::ShieldCheck),
+                    term_core::PaneKind::Memory => PaletteIcon::Glyph(IconName::Brain),
                 })
                 .unwrap_or(PaletteIcon::Glyph(IconName::Terminal));
             push(PaletteItem {
@@ -453,6 +461,51 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
             });
         }
         actions.extend([
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Open Built-in Browser".into(),
+                detail: "native WebView pane controlled by you or coding agents".into(),
+                icon: PaletteIcon::Glyph(IconName::Globe),
+                shortcut: sc("open_browser"),
+                is_active: false,
+                action: PaletteAction::OpenBrowser,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Open Browser in Picture-in-Picture".into(),
+                detail: "floating bottom-right overlay browser window".into(),
+                icon: PaletteIcon::Glyph(IconName::PictureInPicture2),
+                shortcut: None,
+                is_active: false,
+                action: PaletteAction::OpenBrowserPip,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Float Pane on Top (Picture-in-Picture)".into(),
+                detail: "pop active pane into bottom-right overlay window".into(),
+                icon: PaletteIcon::Glyph(IconName::PictureInPicture2),
+                shortcut: sc("pop_out_pip"),
+                is_active: false,
+                action: PaletteAction::PopOutPaneToPip,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Secrets Vault".into(),
+                detail: "encrypted passwords, API keys & browser autofill".into(),
+                icon: PaletteIcon::Glyph(IconName::ShieldCheck),
+                shortcut: sc("secrets_vault"),
+                is_active: false,
+                action: PaletteAction::ToggleSecretsVault,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Shared OMP Memory".into(),
+                detail: "persistent workspace memory synced across OMP, Claude, Codex, Pi & Antigravity".into(),
+                icon: PaletteIcon::Glyph(IconName::Brain),
+                shortcut: sc("shared_memory"),
+                is_active: false,
+                action: PaletteAction::ToggleMemory,
+            },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Automations & Workflows".into(),

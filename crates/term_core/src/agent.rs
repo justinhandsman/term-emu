@@ -1784,10 +1784,26 @@ impl AgentTranscriptState {
         let idx = self
             .queued_messages
             .iter()
-            .position(|q| !q.is_steering && q.id == target_id)?;
+            .position(|q| q.id == target_id)?;
         let removed = self.queued_messages.remove(idx);
         self.bump();
         Some(removed.text)
+    }
+
+    /// Pops either a specific queued/steering message by ID, or the oldest steering message
+    /// (falling back to oldest pending queued message) so it can be moved immediately into
+    /// the live session as a user turn.
+    pub fn take_message_for_session(
+        &mut self,
+        target_id: Option<&str>,
+    ) -> Option<AgentQueuedMessage> {
+        let idx = target_id
+            .and_then(|tid| self.queued_messages.iter().position(|q| q.id == tid))
+            .or_else(|| self.queued_messages.iter().position(|q| q.is_steering))
+            .or_else(|| self.queued_messages.first().map(|_| 0))?;
+        let msg = self.queued_messages.remove(idx);
+        self.bump();
+        Some(msg)
     }
 
     /// Clears steering entries consumed by the completed turn and pops the next
@@ -2551,9 +2567,56 @@ impl AgentSession {
         true
     }
 
-    /// Removes a locally queued (`!is_steering`) message before it is sent.
+    /// Removes a queued or steering message by ID.
     pub fn remove_queued_message(&self, target_id: &str) -> Option<String> {
         self.state.lock().remove_pending_message(target_id)
+    }
+
+    /// Interrupts the active turn (if busy) and immediately moves a queued or steering
+    /// message into the live session as the next user turn, preserving any other queued items.
+    pub fn interrupt_and_send_queued(&self, target_id: Option<&str>) -> bool {
+        let (msg, was_busy, sid) = {
+            let mut st = self.state.lock();
+            let Some(msg) = st.take_message_for_session(target_id) else {
+                return false;
+            };
+            let was_busy = matches!(
+                st.status,
+                AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
+            );
+            let sid = st.session_id.clone();
+            if was_busy {
+                st.status = AgentRunStatus::Idle;
+                st.usage.turn_started_ms = None;
+                st.bump();
+            }
+            (msg, was_busy, sid)
+        };
+
+        if was_busy {
+            let mut guard = self.backend.lock();
+            if let Some(backend) = guard.as_mut() {
+                match backend {
+                    SessionBackend::Acp(wire) => {
+                        if let Some(sid) = sid {
+                            wire.send_cancel(&sid);
+                        }
+                    }
+                    SessionBackend::Claude(wire) => {
+                        let _ = wire.send_interrupt();
+                    }
+                    SessionBackend::Codex(wire) => {
+                        let _ = wire.send_turn_interrupt();
+                    }
+                    SessionBackend::Pi(wire) => {
+                        wire.send_abort();
+                    }
+                }
+            }
+        }
+
+        self.send_prompt_with_images(&msg.text, msg.images);
+        true
     }
 
     /// Sends a mid-turn steering (`is_steering = true`) or post-turn follow-up (`is_steering = false`)
@@ -6800,6 +6863,25 @@ mod tests {
         assert_eq!(next.as_ref().map(|q| q.text.as_str()), Some("first follow-up"));
         assert!(st.queued_messages.is_empty());
         assert_eq!(st.take_next_queued_after_turn(), None);
+    }
+
+    #[test]
+    fn steering_message_can_be_taken_into_session_or_removed() {
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), Vec::new());
+        let id1 = st.enqueue_pending_message("first steer");
+        let id2 = st.enqueue_pending_message("second queued");
+        assert!(st.promote_pending_message(Some(&id1)).is_some());
+        assert!(st.queued_messages.iter().any(|q| q.id == id1 && q.is_steering));
+
+        // Taking into session pops steering message first while preserving remaining queued items
+        let taken = st.take_message_for_session(None).expect("takes steering item");
+        assert_eq!(taken.id, id1);
+        assert_eq!(st.queued_messages.len(), 1);
+        assert_eq!(st.queued_messages[0].id, id2);
+
+        // Removing any item by id also works cleanly
+        assert_eq!(st.remove_pending_message(&id2).as_deref(), Some("second queued"));
+        assert!(st.queued_messages.is_empty());
     }
 
     #[test]

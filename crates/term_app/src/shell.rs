@@ -1,16 +1,20 @@
 use crate::actions::{
     ChangeFolder, CheckForUpdates, ClearTerminal, ClosePane, CloseTab, CycleLayout, FocusPaneDown,
     FocusPaneLeft, FocusPaneRight, FocusPaneUp, JumpToLatestNotification, MovePaneDown,
-    MovePaneLeft, MovePaneRight, MovePaneUp, NewTab, NextTab, OpenAgent, PrevTab, RebalancePanes,
-    RenameTab, ResetZoom, SHORTCUT_DEFS, SaveFile, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
-    SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight,
-    ToggleAgentInterface, ToggleAutomations, ToggleCommandPalette, ToggleDoNotDisturb,
-    ToggleFilesPanel, ToggleFind,     ToggleMaximizePane, ToggleMcpMarketplace, ToggleNotifications, ToggleSettings,
+    MovePaneLeft, MovePaneRight, MovePaneUp, NewTab, NextTab, OpenAgent, OpenBrowser,
+    PopOutPaneToPip, PrevTab, RebalancePanes, RenameTab, ResetZoom, SHORTCUT_DEFS, SaveFile,
+    SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7,
+    SelectTab8, SelectTab9, SplitDown, SplitRight, ToggleAgentInterface, ToggleAutomations,
+    ToggleCommandPalette, ToggleDoNotDisturb, ToggleFilesPanel, ToggleFind, ToggleMaximizePane,
+    ToggleMcpMarketplace, ToggleMemory, ToggleNotifications, ToggleSecretsVault, ToggleSettings,
     ToggleSkillsMarketplace, ToggleUsageInsights, ZoomIn, ZoomOut,
     format_keystroke_display, keystroke_to_binding_spec, register_keybindings_with_overrides,
 };
 use crate::agent_pane::{AgentPaneEvent, AgentPaneView};
 use crate::automations::{AutomationRuntime, AutomationsPaneEvent, AutomationsPaneView};
+use crate::browser_pane::{BrowserPaneEvent, BrowserPaneView};
+use crate::memory_pane::{MemoryPaneEvent, MemoryPaneView};
+use crate::secrets_pane::{SecretsVaultEvent, SecretsVaultView};
 use crate::command_palette::{
     CommandPaletteState, PaletteAction, PaletteFilter, build_palette_items,
     render_command_palette, visual_index_for_selection,
@@ -57,22 +61,23 @@ use gpui_kit::{
 };
 use term_core::{
     AgentHookKind, AgentHookStatus, AgentInterfaceMode, AgentKind, AgentOpenPlacement, AppSettings,
-    AppearanceMode, BellBehavior, CURRENT_VERSION, CloseOnExit, DEFAULT_TOAST_DURATION_MS,
-    Direction, IncomingHookPayload, IncomingSocketMessage, IsolationInfraStatus, LayoutMode,
-    MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, NotificationCenter, NotificationFilter, NotificationId,
-    NotificationKind, NotificationOrigin, NotifySocketGuard, OmpLiveConfig, OmpProviderCategory,
-    OmpProviderSnapshot, OmpValueType, OscUrgency, PaneDropZone, PaneId, PaneKind, RailSide,
-    ReleaseInfo, ShellCommand, SplitAxis, SplitId, SplitNode, TabId, TerminalTab, WorkspaceState,
-    build_agent_cli_command_with_mcp, check_for_update, classify_notification_kind,
-    default_automations_path, default_notify_socket_path, default_session_path,
+    AppearanceMode, BellBehavior, BrowserCommand, BrowserIpcGuard, BrowserIpcRequest,
+    BrowserPaneSummary, BrowserPlacement, BrowserResponse, CURRENT_VERSION, CloseOnExit,
+    DEFAULT_TOAST_DURATION_MS, Direction, IncomingHookPayload, IncomingSocketMessage,
+    IsolationInfraStatus, LayoutMode, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, NotificationCenter,
+    NotificationFilter, NotificationId, NotificationKind, NotificationOrigin, NotifySocketGuard,
+    OmpLiveConfig, OmpProviderCategory, OmpProviderSnapshot, OmpValueType, OscUrgency,
+    PaneDropZone, PaneId, PaneInfo, PaneKind, RailSide, ReleaseInfo, ShellCommand, SplitAxis,
+    SplitId, SplitNode, TabId, TerminalTab, WorkspaceState, build_agent_cli_command_with_mcp,
+    check_for_update, classify_notification_kind, default_automations_path,
+    default_browser_socket_path, default_notify_socket_path, default_session_path,
     default_settings_path, deliver_os_notification, detect_agent_name, detect_all_agent_hooks,
     detect_isolation_infra, detect_provider_snapshot, discover_mcp_servers_with_enabled,
     download_and_install_update, install_agent_hook, load_omp_live_config, load_session,
-    now_unix_ms, play_notification_sound, probe_omp_enum_options, reset_omp_config_value,
-    resolve_agent_binary, resolve_notify_binary_path, resolve_omp_binary, save_session,
-    save_settings,
-    schedule_relaunch, set_omp_config_value, start_ipc_listener, truncate_chars,
-    uninstall_agent_hook,
+    normalize_browser_url, now_unix_ms, play_notification_sound, probe_omp_enum_options,
+    reset_omp_config_value, resolve_agent_binary, resolve_notify_binary_path, resolve_omp_binary,
+    save_session, save_settings, schedule_relaunch, set_omp_config_value, start_browser_ipc_server,
+    start_ipc_listener, truncate_chars, uninstall_agent_hook,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -216,6 +221,54 @@ pub struct RecentlyClosedItem {
     pub is_file: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PipCorner {
+    #[default]
+    BottomRight,
+    BottomLeft,
+    TopLeft,
+    TopRight,
+}
+
+impl PipCorner {
+    fn next(self) -> Self {
+        match self {
+            Self::BottomRight => Self::BottomLeft,
+            Self::BottomLeft => Self::TopLeft,
+            Self::TopLeft => Self::TopRight,
+            Self::TopRight => Self::BottomRight,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::BottomRight => "Bottom-Right",
+            Self::BottomLeft => "Bottom-Left",
+            Self::TopLeft => "Top-Left",
+            Self::TopRight => "Top-Right",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PipPaneState {
+    pane_id: PaneId,
+    info: PaneInfo,
+    corner: PipCorner,
+    width: f32,
+    height: f32,
+    minimized: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActivePipResize {
+    start_x: f32,
+    start_y: f32,
+    start_w: f32,
+    start_h: f32,
+    corner: PipCorner,
+}
+
 #[derive(Debug, Clone)]
 pub enum UpdateState {
     Idle,
@@ -239,6 +292,16 @@ pub struct ShellView {
     usage_subs: HashMap<PaneId, Subscription>,
     automations_panes: HashMap<PaneId, Entity<AutomationsPaneView>>,
     automations_subs: HashMap<PaneId, Subscription>,
+    browser_panes: HashMap<PaneId, Entity<BrowserPaneView>>,
+    browser_subs: HashMap<PaneId, Subscription>,
+    secrets_panes: HashMap<PaneId, Entity<SecretsVaultView>>,
+    secrets_subs: HashMap<PaneId, Subscription>,
+    memory_panes: HashMap<PaneId, Entity<MemoryPaneView>>,
+    memory_subs: HashMap<PaneId, Subscription>,
+    pip_pane: Option<PipPaneState>,
+    resizing_pip: Option<ActivePipResize>,
+    _browser_ipc: Option<BrowserIpcGuard>,
+    _browser_ipc_task: Option<Task<()>>,
     pub automation_runtime: Arc<AutomationRuntime>,
     _automations_bg_task: Task<()>,
     pub files: FilesAndViewerState,
@@ -444,6 +507,32 @@ impl ShellView {
             }
         });
 
+        let (browser_ipc_guard, browser_ipc_task) = if is_driver {
+            (None, None)
+        } else if let Some(sock_path) = default_browser_socket_path() {
+            let (tx, rx) = smol::channel::unbounded::<BrowserIpcRequest>();
+            match start_browser_ipc_server(sock_path, move |req| {
+                let _ = tx.send_blocking(req);
+            }) {
+                Ok(guard) => {
+                    let task = cx.spawn_in(window, async move |this, cx| {
+                        while let Ok(req) = rx.recv().await {
+                            let res = this.update_in(cx, |view, window, cx| {
+                                view.handle_browser_ipc_request(req, window, cx);
+                            });
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    (Some(guard), Some(task))
+                }
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
         let mut view = Self {
             workspace,
             panes: HashMap::new(),
@@ -456,6 +545,16 @@ impl ShellView {
             usage_subs: HashMap::new(),
             automations_panes: HashMap::new(),
             automations_subs: HashMap::new(),
+            browser_panes: HashMap::new(),
+            browser_subs: HashMap::new(),
+            secrets_panes: HashMap::new(),
+            secrets_subs: HashMap::new(),
+            memory_panes: HashMap::new(),
+            memory_subs: HashMap::new(),
+            pip_pane: None,
+            resizing_pip: None,
+            _browser_ipc: browser_ipc_guard,
+            _browser_ipc_task: browser_ipc_task,
             automation_runtime,
             _automations_bg_task: automations_bg_task,
             files,
@@ -555,6 +654,16 @@ impl ShellView {
                     PaneKind::Automations => {
                         let cwd = view.pane_cwd(pid);
                         view.ensure_automations_spawned(pid, cwd, window, cx);
+                    }
+                    PaneKind::Browser { url } => {
+                        view.ensure_browser_spawned(pid, url, false, window, cx);
+                    }
+                    PaneKind::SecretsVault => {
+                        view.ensure_secrets_spawned(pid, window, cx);
+                    }
+                    PaneKind::Memory => {
+                        let cwd = view.pane_cwd(pid);
+                        view.ensure_memory_spawned(pid, cwd, window, cx);
                     }
                     PaneKind::Settings => {}
                 }
@@ -1049,11 +1158,1047 @@ impl ShellView {
                         cx,
                     );
                 }
+                AgentPaneEvent::OpenBrowser { url, pip } => {
+                    let target = url.clone().unwrap_or_default();
+                    let placement = if *pip {
+                        BrowserPlacement::Pip
+                    } else {
+                        BrowserPlacement::Pane
+                    };
+                    this.open_browser_pane(target, placement, window, cx);
+                }
+                AgentPaneEvent::OpenSecretsVault => {
+                    this.open_secrets_vault_pane(window, cx);
+                }
+                AgentPaneEvent::OpenMemory => {
+                    this.open_memory_pane(window, cx);
+                }
+                AgentPaneEvent::SpawnBtwThread {
+                    agent,
+                    cwd,
+                    title,
+                    forked_context,
+                    forked_turns,
+                    initial_prompt,
+                } => {
+                    this.spawn_btw_pip_thread(
+                        *agent,
+                        cwd.clone(),
+                        title.clone(),
+                        forked_context.clone(),
+                        *forked_turns,
+                        initial_prompt.clone(),
+                        window,
+                        cx,
+                    );
+                }
             }
         });
         self.agent_subs.insert(pane_id, sub);
         self.agent_panes.insert(pane_id, entity.clone());
         entity
+    }
+
+    // ── Built-in Browser, Secrets Vault, Shared Memory & Floating PiP Windows ──
+
+    fn ensure_browser_spawned(
+        &mut self,
+        pane_id: PaneId,
+        url: String,
+        is_pip: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<BrowserPaneView> {
+        if let Some(existing) = self.browser_panes.get(&pane_id) {
+            existing.update(cx, |v, cx| v.set_pip_mode(is_pip, cx));
+            return existing.clone();
+        }
+        let entity = cx.new(|cx| BrowserPaneView::new(pane_id, url, is_pip, window, cx));
+        let sub = cx.subscribe_in(&entity, window, |this, _, ev: &BrowserPaneEvent, window, cx| {
+            match ev {
+                BrowserPaneEvent::Focused(pid) => {
+                    if this.workspace.focus_pane(*pid) {
+                        cx.notify();
+                    }
+                }
+                BrowserPaneEvent::MetaChanged {
+                    pane_id,
+                    url,
+                    title,
+                } => {
+                    this.workspace.update_browser_pane_meta(
+                        *pane_id,
+                        Some(url.clone()),
+                        Some(title.clone()),
+                    );
+                    if let Some(pip) = &mut this.pip_pane
+                        && pip.pane_id == *pane_id
+                    {
+                        pip.info.title = Some(title.clone());
+                        pip.info.kind = PaneKind::Browser { url: url.clone() };
+                    }
+                    cx.notify();
+                }
+                BrowserPaneEvent::TogglePip(pid) => {
+                    if this.pip_pane.as_ref().is_some_and(|p| p.pane_id == *pid) {
+                        this.dock_pip_to_split(window, cx);
+                    } else {
+                        this.pop_out_pane_to_pip(*pid, window, cx);
+                    }
+                }
+            }
+        });
+        self.browser_subs.insert(pane_id, sub);
+        self.browser_panes.insert(pane_id, entity.clone());
+        entity
+    }
+
+    fn ensure_secrets_spawned(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SecretsVaultView> {
+        if let Some(existing) = self.secrets_panes.get(&pane_id) {
+            return existing.clone();
+        }
+        let entity = cx.new(|cx| SecretsVaultView::new(pane_id, window, cx));
+        let sub = cx.subscribe_in(&entity, window, |this, _, ev: &SecretsVaultEvent, window, cx| {
+            match ev {
+                SecretsVaultEvent::Focused(pid) => {
+                    if this.workspace.focus_pane(*pid) {
+                        cx.notify();
+                    }
+                }
+                SecretsVaultEvent::Toast(msg) => this.show_toast(msg.clone(), cx),
+                SecretsVaultEvent::OpenAndFillInBrowser {
+                    url,
+                    username,
+                    password,
+                } => {
+                    let bid = this.open_browser_pane(url.clone(), BrowserPlacement::Pip, window, cx);
+                    if let Some(b_ent) = this.browser_panes.get(&bid).cloned() {
+                        let u = username.clone();
+                        let p = password.clone();
+                        cx.spawn(async move |_, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(1200))
+                                .await;
+                            let _ = b_ent.update(cx, |v, cx| v.autofill_credentials(&u, &p, cx));
+                        })
+                        .detach();
+                    }
+                    this.show_toast("Opened in PiP Browser & autofilled".into(), cx);
+                }
+            }
+        });
+        self.secrets_subs.insert(pane_id, sub);
+        self.secrets_panes.insert(pane_id, entity.clone());
+        entity
+    }
+
+    fn ensure_memory_spawned(
+        &mut self,
+        pane_id: PaneId,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<MemoryPaneView> {
+        if let Some(existing) = self.memory_panes.get(&pane_id) {
+            return existing.clone();
+        }
+        let entity = cx.new(|cx| MemoryPaneView::new(pane_id, cwd, window, cx));
+        let sub = cx.subscribe_in(&entity, window, |this, _, ev: &MemoryPaneEvent, _, cx| {
+            match ev {
+                MemoryPaneEvent::Focused(pid) => {
+                    if this.workspace.focus_pane(*pid) {
+                        cx.notify();
+                    }
+                }
+                MemoryPaneEvent::Toast(msg) => this.show_toast(msg.clone(), cx),
+            }
+        });
+        self.memory_subs.insert(pane_id, sub);
+        self.memory_panes.insert(pane_id, entity.clone());
+        entity
+    }
+
+    pub fn open_browser_pane(
+        &mut self,
+        raw_url: String,
+        placement: BrowserPlacement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        self.dock_plus_menu_open = false;
+        self.pane_menu = None;
+        self.tab_menu = None;
+        self.overlay = ActiveOverlay::None;
+
+        let url = normalize_browser_url(&raw_url);
+        if placement == BrowserPlacement::Pip {
+            // Reuse existing PiP browser if already floating
+            if let Some(pip) = &mut self.pip_pane
+                && matches!(pip.info.kind, PaneKind::Browser { .. })
+            {
+                let pid = pip.pane_id;
+                pip.minimized = false;
+                pip.info.kind = PaneKind::Browser { url: url.clone() };
+                if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                    ent.update(cx, |v, cx| v.navigate(&url, window, cx));
+                }
+                cx.notify();
+                return pid;
+            }
+            if self.pip_pane.is_some() {
+                self.dock_pip_to_split(window, cx);
+            }
+            let pid = PaneId::new();
+            let cwd = self.workspace.focused_cwd();
+            self.ensure_browser_spawned(pid, url.clone(), true, window, cx);
+            self.pip_pane = Some(PipPaneState {
+                pane_id: pid,
+                info: PaneInfo {
+                    id: pid,
+                    cwd,
+                    title: None,
+                    kind: PaneKind::Browser { url },
+                },
+                corner: PipCorner::BottomRight,
+                width: 480.0,
+                height: 330.0,
+                minimized: false,
+            });
+            cx.notify();
+            return pid;
+        }
+
+        if let Some(pid) = self.workspace.open_browser_pane(url.clone(), SplitAxis::Horizontal) {
+            self.ensure_browser_spawned(pid, url, false, window, cx);
+            self.focus_active_pane(window, cx);
+            self.schedule_session_save(cx);
+            cx.notify();
+            pid
+        } else {
+            PaneId::new()
+        }
+    }
+
+    pub fn open_secrets_vault_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock_plus_menu_open = false;
+        self.pane_menu = None;
+        self.tab_menu = None;
+        self.overlay = ActiveOverlay::None;
+
+        for tab in &self.workspace.tabs {
+            if let Some((&pid, _)) = tab
+                .panes
+                .iter()
+                .find(|(_, info)| matches!(info.kind, PaneKind::SecretsVault))
+            {
+                let tid = tab.id;
+                self.workspace.select_tab(tid);
+                self.workspace.focus_pane(pid);
+                self.ensure_secrets_spawned(pid, window, cx);
+                self.focus_active_pane(window, cx);
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(tab) = self.workspace.active_tab_mut() {
+            let cwd = tab.focused_cwd();
+            let pid = PaneId::new();
+            if tab.root.split_pane(tab.focused_pane, SplitAxis::Horizontal, pid) {
+                tab.panes.insert(
+                    pid,
+                    PaneInfo {
+                        id: pid,
+                        cwd,
+                        title: Some("Secrets Vault".to_string()),
+                        kind: PaneKind::SecretsVault,
+                    },
+                );
+                tab.focused_pane = pid;
+                tab.maximized_pane = None;
+                self.ensure_secrets_spawned(pid, window, cx);
+                self.focus_active_pane(window, cx);
+                self.schedule_session_save(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn toggle_secrets_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pid) = self.workspace.active_tab().and_then(|t| {
+            t.panes
+                .iter()
+                .find(|(_, i)| matches!(i.kind, PaneKind::SecretsVault))
+                .map(|(&id, _)| id)
+        }) {
+            self.close_pane_by_id(pid, window, cx);
+        } else {
+            self.open_secrets_vault_pane(window, cx);
+        }
+    }
+
+    pub fn open_memory_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock_plus_menu_open = false;
+        self.pane_menu = None;
+        self.tab_menu = None;
+        self.overlay = ActiveOverlay::None;
+
+        for tab in &self.workspace.tabs {
+            if let Some((&pid, _)) = tab
+                .panes
+                .iter()
+                .find(|(_, info)| matches!(info.kind, PaneKind::Memory))
+            {
+                let tid = tab.id;
+                let cwd = self.pane_cwd(pid);
+                self.workspace.select_tab(tid);
+                self.workspace.focus_pane(pid);
+                let ent = self.ensure_memory_spawned(pid, cwd, window, cx);
+                ent.update(cx, |v, cx| v.reload(window, cx));
+                self.focus_active_pane(window, cx);
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(tab) = self.workspace.active_tab_mut() {
+            let cwd = tab.focused_cwd();
+            let pid = PaneId::new();
+            if tab.root.split_pane(tab.focused_pane, SplitAxis::Horizontal, pid) {
+                tab.panes.insert(
+                    pid,
+                    PaneInfo {
+                        id: pid,
+                        cwd: cwd.clone(),
+                        title: Some("Shared Memory".to_string()),
+                        kind: PaneKind::Memory,
+                    },
+                );
+                tab.focused_pane = pid;
+                tab.maximized_pane = None;
+                self.ensure_memory_spawned(pid, cwd, window, cx);
+                self.focus_active_pane(window, cx);
+                self.schedule_session_save(cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn toggle_memory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pid) = self.workspace.active_tab().and_then(|t| {
+            t.panes
+                .iter()
+                .find(|(_, i)| matches!(i.kind, PaneKind::Memory))
+                .map(|(&id, _)| id)
+        }) {
+            self.close_pane_by_id(pid, window, cx);
+        } else {
+            self.open_memory_pane(window, cx);
+        }
+    }
+
+    /// Pops any pane out of the split layout into a floating Picture-in-Picture overlay window
+    /// anchored in the bottom-right corner (YouTube miniplayer style).
+    pub fn pop_out_pane_to_pip(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pip_pane.as_ref().is_some_and(|p| p.pane_id == pane_id) {
+            if let Some(p) = &mut self.pip_pane {
+                p.minimized = false;
+            }
+            cx.notify();
+            return;
+        }
+        if self.pip_pane.is_some() {
+            self.dock_pip_to_split(window, cx);
+        }
+        let Some((info, replacement_term)) = self.workspace.extract_pane_for_pip(pane_id) else {
+            return;
+        };
+        if let Some(rep_id) = replacement_term {
+            self.ensure_pane_spawned(rep_id, window, cx);
+        }
+        if let Some(b_ent) = self.browser_panes.get(&pane_id) {
+            b_ent.update(cx, |v, cx| v.set_pip_mode(true, cx));
+        }
+        let (default_w, default_h) = match info.kind {
+            PaneKind::Agent { .. } => (460.0, 400.0),
+            PaneKind::Browser { .. } => (480.0, 330.0),
+            _ => (450.0, 310.0),
+        };
+        self.pip_pane = Some(PipPaneState {
+            pane_id,
+            info,
+            corner: PipCorner::BottomRight,
+            width: default_w,
+            height: default_h,
+            minimized: false,
+        });
+        self.schedule_session_save(cx);
+        cx.notify();
+    }
+
+    pub fn dock_pip_to_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pip) = self.pip_pane.take() else {
+            return;
+        };
+        if let Some(b_ent) = self.browser_panes.get(&pip.pane_id) {
+            b_ent.update(cx, |v, cx| v.set_pip_mode(false, cx));
+        }
+        let pid = pip.pane_id;
+        self.workspace.dock_pip_pane(pip.info, SplitAxis::Horizontal);
+        self.workspace.focus_pane(pid);
+        self.focus_active_pane(window, cx);
+        self.schedule_session_save(cx);
+        cx.notify();
+    }
+
+    pub fn close_pip_pane(&mut self, cx: &mut Context<Self>) {
+        let Some(pip) = self.pip_pane.take() else {
+            return;
+        };
+        let pid = pip.pane_id;
+        self.panes.remove(&pid);
+        self.pane_subs.remove(&pid);
+        self.preview_panes.remove(&pid);
+        self.preview_subs.remove(&pid);
+        self.agent_panes.remove(&pid);
+        self.agent_subs.remove(&pid);
+        self.usage_panes.remove(&pid);
+        self.usage_subs.remove(&pid);
+        self.automations_panes.remove(&pid);
+        self.automations_subs.remove(&pid);
+        self.browser_panes.remove(&pid);
+        self.browser_subs.remove(&pid);
+        self.secrets_panes.remove(&pid);
+        self.secrets_subs.remove(&pid);
+        self.memory_panes.remove(&pid);
+        self.memory_subs.remove(&pid);
+        cx.notify();
+    }
+
+    /// Starts a `/btw` forked-context floating Agent thread in a bottom-right PiP overlay window.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_btw_pip_thread(
+        &mut self,
+        agent: AgentKind,
+        cwd: PathBuf,
+        title: String,
+        forked_context: String,
+        forked_turns: usize,
+        initial_prompt: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pip_pane.is_some() {
+            self.dock_pip_to_split(window, cx);
+        }
+        let pid = PaneId::new();
+        let combined_initial = initial_prompt.map(|q| format!("{forked_context}\n\n{q}"));
+        let entity = self.ensure_agent_spawned(
+            pid,
+            agent,
+            cwd.clone(),
+            None,
+            false,
+            combined_initial.clone(),
+            window,
+            cx,
+        );
+        if combined_initial.is_none() {
+            entity.update(cx, |v, cx| v.set_forked_context(forked_context, forked_turns, cx));
+        }
+        let focus = entity.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+
+        self.pip_pane = Some(PipPaneState {
+            pane_id: pid,
+            info: PaneInfo {
+                id: pid,
+                cwd,
+                title: Some(title),
+                kind: PaneKind::Agent {
+                    agent,
+                    session_id: None,
+                },
+            },
+            corner: PipCorner::BottomRight,
+            width: 470.0,
+            height: 410.0,
+            minimized: false,
+        });
+        cx.notify();
+    }
+
+    fn resolve_target_browser_pane(&self, requested_id: Option<&str>) -> Option<PaneId> {
+        if let Some(raw) = requested_id
+            && let Ok(uuid) = uuid::Uuid::parse_str(raw.trim())
+        {
+            let pid = PaneId(uuid);
+            if self.browser_panes.contains_key(&pid) {
+                return Some(pid);
+            }
+        }
+        if let Some(pip) = &self.pip_pane
+            && self.browser_panes.contains_key(&pip.pane_id)
+        {
+            return Some(pip.pane_id);
+        }
+        if let Some(tab) = self.workspace.active_tab()
+            && let Some((&pid, _)) = tab
+                .panes
+                .iter()
+                .find(|(id, _)| self.browser_panes.contains_key(id))
+        {
+            return Some(pid);
+        }
+        self.browser_panes.keys().next().copied()
+    }
+
+    fn handle_browser_ipc_request(
+        &mut self,
+        req: BrowserIpcRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reply_tx = req.reply_tx;
+        match req.command {
+            BrowserCommand::Open { url, mode, pane_id } => {
+                if let Some(existing_pid) = self.resolve_target_browser_pane(pane_id.as_deref())
+                    && pane_id.is_some()
+                {
+                    if let Some(ent) = self.browser_panes.get(&existing_pid).cloned() {
+                        ent.update(cx, |v, cx| {
+                            v.mark_agent_action("Navigating", cx);
+                            v.navigate(&url, window, cx);
+                        });
+                        let summary = ent.read(cx).summary();
+                        let _ = reply_tx.send(BrowserResponse::ok(
+                            serde_json::to_value(summary).unwrap_or_default(),
+                        ));
+                        return;
+                    }
+                }
+                let pid = self.open_browser_pane(url, mode, window, cx);
+                if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                    ent.update(cx, |v, cx| v.mark_agent_action("Agent opened", cx));
+                    let summary = ent.read(cx).summary();
+                    let _ = reply_tx.send(BrowserResponse::ok(
+                        serde_json::to_value(summary).unwrap_or_default(),
+                    ));
+                } else {
+                    let _ = reply_tx.send(BrowserResponse::err("Failed to open browser pane"));
+                }
+            }
+            BrowserCommand::Navigate { url, pane_id } => {
+                let pid = self
+                    .resolve_target_browser_pane(pane_id.as_deref())
+                    .unwrap_or_else(|| {
+                        self.open_browser_pane(url.clone(), BrowserPlacement::Pane, window, cx)
+                    });
+                if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                    ent.update(cx, |v, cx| {
+                        v.mark_agent_action("Navigating", cx);
+                        v.navigate(&url, window, cx);
+                    });
+                    let summary = ent.read(cx).summary();
+                    let _ = reply_tx.send(BrowserResponse::ok(
+                        serde_json::to_value(summary).unwrap_or_default(),
+                    ));
+                } else {
+                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                }
+            }
+            BrowserCommand::Snapshot { pane_id, max_chars } => {
+                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
+                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
+                {
+                    ent.update(cx, |v, cx| {
+                        v.rpc_snapshot(max_chars.unwrap_or(4000), reply_tx, cx)
+                    });
+                } else {
+                    let _ = reply_tx.send(BrowserResponse::err(
+                        "No browser pane open. Call browser_open first.",
+                    ));
+                }
+            }
+            BrowserCommand::Click {
+                selector,
+                text,
+                pane_id,
+            } => {
+                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
+                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
+                {
+                    ent.update(cx, |v, cx| v.rpc_click(selector, text, reply_tx, cx));
+                } else {
+                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                }
+            }
+            BrowserCommand::Type {
+                selector,
+                text,
+                clear,
+                submit,
+                pane_id,
+            } => {
+                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
+                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
+                {
+                    ent.update(cx, |v, cx| {
+                        v.rpc_type(
+                            &selector,
+                            &text,
+                            clear.unwrap_or(true),
+                            submit.unwrap_or(false),
+                            reply_tx,
+                            cx,
+                        )
+                    });
+                } else {
+                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                }
+            }
+            BrowserCommand::Scroll {
+                dx,
+                dy,
+                selector,
+                pane_id,
+            } => {
+                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
+                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
+                {
+                    ent.update(cx, |v, cx| {
+                        v.rpc_scroll(
+                            dx.unwrap_or(0.0),
+                            dy.unwrap_or(400.0),
+                            selector,
+                            reply_tx,
+                            cx,
+                        )
+                    });
+                } else {
+                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                }
+            }
+            BrowserCommand::Eval { script, pane_id } => {
+                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
+                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
+                {
+                    ent.update(cx, |v, cx| v.rpc_eval(&script, reply_tx, cx));
+                } else {
+                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                }
+            }
+            BrowserCommand::Back { pane_id } => {
+                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
+                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
+                {
+                    ent.update(cx, |v, cx| {
+                        v.mark_agent_action("Back", cx);
+                        v.go_back(cx);
+                    });
+                    let _ = reply_tx.send(BrowserResponse::ok(serde_json::json!({"ok": true})));
+                } else {
+                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                }
+            }
+            BrowserCommand::Forward { pane_id } => {
+                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
+                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
+                {
+                    ent.update(cx, |v, cx| {
+                        v.mark_agent_action("Forward", cx);
+                        v.go_forward(cx);
+                    });
+                    let _ = reply_tx.send(BrowserResponse::ok(serde_json::json!({"ok": true})));
+                } else {
+                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                }
+            }
+            BrowserCommand::Reload { pane_id } => {
+                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
+                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
+                {
+                    ent.update(cx, |v, cx| {
+                        v.mark_agent_action("Reloading", cx);
+                        v.reload(cx);
+                    });
+                    let _ = reply_tx.send(BrowserResponse::ok(serde_json::json!({"ok": true})));
+                } else {
+                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                }
+            }
+            BrowserCommand::SetMode { mode, pane_id } => {
+                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref()) {
+                    if mode.eq_ignore_ascii_case("pip") {
+                        self.pop_out_pane_to_pip(pid, window, cx);
+                    } else if self.pip_pane.as_ref().is_some_and(|p| p.pane_id == pid) {
+                        self.dock_pip_to_split(window, cx);
+                    }
+                    let _ = reply_tx.send(BrowserResponse::ok(
+                        serde_json::json!({"pane_id": pid.0.to_string(), "mode": mode}),
+                    ));
+                } else {
+                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                }
+            }
+            BrowserCommand::Close { pane_id } => {
+                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref()) {
+                    if self.pip_pane.as_ref().is_some_and(|p| p.pane_id == pid) {
+                        self.close_pip_pane(cx);
+                    } else {
+                        self.close_pane_by_id(pid, window, cx);
+                    }
+                    let _ = reply_tx.send(BrowserResponse::ok(
+                        serde_json::json!({"closed": pid.0.to_string()}),
+                    ));
+                } else {
+                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                }
+            }
+            BrowserCommand::List => {
+                let panes: Vec<BrowserPaneSummary> = self
+                    .browser_panes
+                    .values()
+                    .map(|e| e.read(cx).summary())
+                    .collect();
+                let _ = reply_tx.send(BrowserResponse::ok(
+                    serde_json::json!({"panes": panes}),
+                ));
+            }
+        }
+    }
+
+    /// Ensures native WKWebView children are visible ONLY for active, non-minimized,
+    /// unoccluded browser panes so native NSViews never bleed over Command Palette,
+    /// Marketplaces, Context Menus, or inactive tabs.
+    fn sync_browser_webview_visibility(&self, cx: &App) {
+        let occluded = self.overlay != ActiveOverlay::None
+            || self.pane_menu.is_some()
+            || self.tab_menu.is_some()
+            || self.rename_tab.tab_id.is_some();
+
+        let mut visible_ids: HashSet<PaneId> = HashSet::new();
+        if !occluded {
+            if let Some(tab) = self.workspace.active_tab() {
+                if let Some(max_id) = tab.maximized_pane {
+                    visible_ids.insert(max_id);
+                } else {
+                    for pid in tab.root.pane_ids() {
+                        visible_ids.insert(pid);
+                    }
+                }
+            }
+            if let Some(pip) = &self.pip_pane
+                && !pip.minimized
+            {
+                visible_ids.insert(pip.pane_id);
+            }
+        }
+
+        for (pid, ent) in &self.browser_panes {
+            ent.read(cx).set_native_visible(visible_ids.contains(pid));
+        }
+    }
+
+    fn render_pip_overlay(
+        &mut self,
+        settings: &AppSettings,
+        tokens: &ThemeTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pip = self.pip_pane.clone()?;
+        let is_dark = tokens.is_dark;
+        let hover_bg = tokens.hover_bg;
+        let right_rail =
+            settings.layout == LayoutMode::Rail && settings.rail_side == RailSide::Right;
+        let left_rail =
+            settings.layout == LayoutMode::Rail && settings.rail_side == RailSide::Left;
+
+        let bottom_inset = match settings.layout {
+            LayoutMode::Dock => 60.0,
+            LayoutMode::Focus => 40.0,
+            _ => 16.0,
+        };
+        let top_inset = match settings.layout {
+            LayoutMode::Float => 58.0,
+            LayoutMode::Studio => 46.0,
+            _ => 16.0,
+        };
+        let right_inset = if right_rail { 236.0 } else { 16.0 };
+        let left_inset = if left_rail { 236.0 } else { 16.0 };
+
+        let title_str = pip.info.display_name();
+        let (ico, ico_col) = match &pip.info.kind {
+            PaneKind::Browser { .. } => (IconName::Globe, tokens.accent),
+            PaneKind::Agent { agent, .. } => (IconName::Sparkles, rgb_hex(agent.accent_hex())),
+            PaneKind::SecretsVault => (IconName::ShieldCheck, tokens.accent),
+            PaneKind::Memory => (IconName::Brain, tokens.accent),
+            PaneKind::FilePreview { path } => {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                language_icon_and_color(name, tokens)
+            }
+            _ => (IconName::Terminal, tokens.text_muted),
+        };
+        let agent_brand = match &pip.info.kind {
+            PaneKind::Agent { agent, .. } => Some(*agent),
+            _ => None,
+        };
+        let icon_el: AnyElement = if let Some(ag) = agent_brand {
+            render_provider_svg(ag.brand_icon_key(), 12.0, rgb_hex(ag.accent_hex()))
+                .into_any_element()
+        } else {
+            Icon::new(ico).size(px(12.0)).text_color(ico_col).into_any_element()
+        };
+
+        let anchor = |d: gpui_kit::Stateful<Div>| match pip.corner {
+            PipCorner::BottomRight => d.bottom(px(bottom_inset)).right(px(right_inset)),
+            PipCorner::BottomLeft => d.bottom(px(bottom_inset)).left(px(left_inset)),
+            PipCorner::TopRight => d.top(px(top_inset)).right(px(right_inset)),
+            PipCorner::TopLeft => d.top(px(top_inset)).left(px(left_inset)),
+        };
+
+        if pip.minimized {
+            let pill = anchor(div().id("pip-minimized-pill").absolute())
+                .h(px(34.0))
+                .max_w(px(320.0))
+                .px(px(10.0))
+                .rounded_full()
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(tokens.border_strong)
+                .shadow(floating_shadows())
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("pip-pill-expand")
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(p) = &mut this.pip_pane {
+                                p.minimized = false;
+                            }
+                            cx.notify();
+                        }))
+                        .child(icon_el)
+                        .child(
+                            div()
+                                .max_w(px(160.0))
+                                .truncate()
+                                .text_size(px(11.4))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text)
+                                .child(title_str),
+                        ),
+                )
+                .child(self.pane_hdr_btn(
+                    "pip-pill-dock".into(),
+                    IconName::PanelRightOpen,
+                    "Dock into split pane",
+                    hover_bg,
+                    tokens.text_muted,
+                    cx.listener(|this, _, w, cx| this.dock_pip_to_split(w, cx)),
+                ))
+                .child(self.pane_hdr_btn(
+                    "pip-pill-close".into(),
+                    IconName::X,
+                    "Close PiP window",
+                    hover_bg,
+                    tokens.text_muted,
+                    cx.listener(|this, _, _, cx| this.close_pip_pane(cx)),
+                ));
+            return Some(pill.into_any_element());
+        }
+
+        let body_el: AnyElement = match pip.info.kind.clone() {
+            PaneKind::Terminal => self
+                .ensure_pane_spawned(pip.pane_id, window, cx)
+                .into_any_element(),
+            PaneKind::FilePreview { path } => self
+                .ensure_preview_spawned(pip.pane_id, path, window, cx)
+                .into_any_element(),
+            PaneKind::Agent { agent, session_id } => self
+                .ensure_agent_spawned(
+                    pip.pane_id,
+                    agent,
+                    pip.info.cwd.clone(),
+                    session_id,
+                    false,
+                    None,
+                    window,
+                    cx,
+                )
+                .into_any_element(),
+            PaneKind::Browser { url } => self
+                .ensure_browser_spawned(pip.pane_id, url, true, window, cx)
+                .into_any_element(),
+            PaneKind::SecretsVault => self
+                .ensure_secrets_spawned(pip.pane_id, window, cx)
+                .into_any_element(),
+            PaneKind::Memory => self
+                .ensure_memory_spawned(pip.pane_id, pip.info.cwd.clone(), window, cx)
+                .into_any_element(),
+            PaneKind::UsageInsights => self
+                .ensure_usage_spawned(pip.pane_id, window, cx)
+                .into_any_element(),
+            PaneKind::Automations => self
+                .ensure_automations_spawned(pip.pane_id, pip.info.cwd.clone(), window, cx)
+                .into_any_element(),
+            PaneKind::Settings => render_settings_pane(self, pip.pane_id, false, window, cx),
+        };
+
+        let cur_corner = pip.corner;
+        let cur_w = pip.width;
+        let cur_h = pip.height;
+        let resize_handle = div()
+            .id("pip-resize-grip")
+            .w(px(16.0))
+            .h(px(16.0))
+            .rounded(px(4.0))
+            .cursor(CursorStyle::ResizeUpLeftDownRight)
+            .hover(move |s| s.bg(hover_bg))
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(|w, cx| Tooltip::new("Drag to resize floating window").build(w, cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                    this.resizing_pip = Some(ActivePipResize {
+                        start_x: f32::from(ev.position.x),
+                        start_y: f32::from(ev.position.y),
+                        start_w: cur_w,
+                        start_h: cur_h,
+                        corner: cur_corner,
+                    });
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded(px(1.5))
+                    .bg(if is_dark {
+                        gpui_kit::Hsla::white().opacity(0.28)
+                    } else {
+                        gpui_kit::Hsla::black().opacity(0.24)
+                    }),
+            );
+
+        let win = anchor(div().id("pip-floating-window").absolute())
+            .w(px(cur_w))
+            .h(px(cur_h))
+            .rounded(px(12.0))
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(tokens.border_strong)
+            .shadow(floating_shadows())
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Sleek PiP Title Bar
+            .child(
+                div()
+                    .h(px(30.0))
+                    .flex_none()
+                    .px(px(8.0))
+                    .bg(tokens.pane_header_bg)
+                    .border_b_1()
+                    .border_color(tokens.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(resize_handle)
+                            .child(icon_el)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.text)
+                                    .child(title_str),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(self.pane_hdr_btn(
+                                "pip-cycle-corner".into(),
+                                IconName::Pin,
+                                "Move corner (Bottom-Right → Left → Top)",
+                                hover_bg,
+                                tokens.text_muted,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(p) = &mut this.pip_pane {
+                                        p.corner = p.corner.next();
+                                        let lbl = p.corner.label();
+                                        this.show_toast(format!("PiP moved to {lbl}"), cx);
+                                    }
+                                }),
+                            ))
+                            .child(self.pane_hdr_btn(
+                                "pip-minimize".into(),
+                                IconName::Minimize2,
+                                "Minimize to corner pill",
+                                hover_bg,
+                                tokens.text_muted,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(p) = &mut this.pip_pane {
+                                        p.minimized = true;
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.pane_hdr_btn(
+                                "pip-dock".into(),
+                                IconName::PanelRightOpen,
+                                "Dock back into split pane",
+                                hover_bg,
+                                tokens.text_muted,
+                                cx.listener(|this, _, w, cx| this.dock_pip_to_split(w, cx)),
+                            ))
+                            .child(self.pane_hdr_btn(
+                                "pip-close".into(),
+                                IconName::X,
+                                "Close floating pane",
+                                hover_bg,
+                                tokens.text_muted,
+                                cx.listener(|this, _, _, cx| this.close_pip_pane(cx)),
+                            )),
+                    ),
+            )
+            // Live Pane Content
+            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(body_el));
+
+        Some(win.into_any_element())
     }
 
     pub fn open_omp_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2869,6 +4014,15 @@ impl ShellView {
             } else if let Some(auto) = self.automations_panes.get(&pid) {
                 let handle = auto.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
+            } else if let Some(browser) = self.browser_panes.get(&pid) {
+                let handle = browser.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            } else if let Some(vault) = self.secrets_panes.get(&pid) {
+                let handle = vault.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            } else if let Some(mem) = self.memory_panes.get(&pid) {
+                let handle = mem.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
             } else if matches!(self.pane_kind(pid), PaneKind::Settings) {
                 window.focus(&self.focus_handle, cx);
             }
@@ -3614,6 +4768,9 @@ impl ShellView {
             PaneKind::Settings
             | PaneKind::UsageInsights
             | PaneKind::Automations
+            | PaneKind::Browser { .. }
+            | PaneKind::SecretsVault
+            | PaneKind::Memory
             | PaneKind::Agent { .. } => return,
         };
         let item = RecentlyClosedItem {
@@ -3657,6 +4814,12 @@ impl ShellView {
             self.usage_subs.remove(&pid);
             self.automations_panes.remove(&pid);
             self.automations_subs.remove(&pid);
+            self.browser_panes.remove(&pid);
+            self.browser_subs.remove(&pid);
+            self.secrets_panes.remove(&pid);
+            self.secrets_subs.remove(&pid);
+            self.memory_panes.remove(&pid);
+            self.memory_subs.remove(&pid);
         }
         if let Some(pid) = spawned {
             self.ensure_pane_spawned(pid, window, cx);
@@ -3691,6 +4854,12 @@ impl ShellView {
             self.usage_subs.remove(&pid);
             self.automations_panes.remove(&pid);
             self.automations_subs.remove(&pid);
+            self.browser_panes.remove(&pid);
+            self.browser_subs.remove(&pid);
+            self.secrets_panes.remove(&pid);
+            self.secrets_subs.remove(&pid);
+            self.memory_panes.remove(&pid);
+            self.memory_subs.remove(&pid);
         }
         self.collapsed_pane_groups.remove(&tab_id);
         if let Some(pid) = spawned {
@@ -3804,6 +4973,24 @@ impl ShellView {
             return;
         }
 
+        if let Some(drag) = self.resizing_pip {
+            let zoom = app_zoom().max(0.5);
+            let dx = (f32::from(ev.position.x) - drag.start_x) / zoom;
+            let dy = (f32::from(ev.position.y) - drag.start_y) / zoom;
+            let (dw, dh) = match drag.corner {
+                PipCorner::BottomRight => (-dx, -dy),
+                PipCorner::BottomLeft => (dx, -dy),
+                PipCorner::TopRight => (-dx, dy),
+                PipCorner::TopLeft => (dx, dy),
+            };
+            if let Some(pip) = &mut self.pip_pane {
+                pip.width = (drag.start_w + dw).clamp(300.0, 960.0);
+                pip.height = (drag.start_h + dh).clamp(210.0, 740.0);
+                cx.notify();
+            }
+            return;
+        }
+
         if let Some(drag) = self.resizing_side_panel {
             let dx = (f32::from(ev.position.x) - drag.start_x) / app_zoom().max(0.5);
             match drag.target {
@@ -3836,6 +5023,9 @@ impl ShellView {
             dirty = true;
         }
         if self.settings_thinking_drag_ratio.take().is_some() {
+            dirty = true;
+        }
+        if self.resizing_pip.take().is_some() {
             dirty = true;
         }
         if dirty {
@@ -3933,6 +5123,19 @@ impl ShellView {
             }
             PaletteAction::OpenAgent => self.open_omp_agent(window, cx),
             PaletteAction::OpenAgentKind(kind) => self.open_agent_kind(kind, window, cx),
+            PaletteAction::OpenBrowser => {
+                self.open_browser_pane(String::new(), BrowserPlacement::Pane, window, cx);
+            }
+            PaletteAction::OpenBrowserPip => {
+                self.open_browser_pane(String::new(), BrowserPlacement::Pip, window, cx);
+            }
+            PaletteAction::PopOutPaneToPip => {
+                if let Some(pid) = self.workspace.focused_pane_id() {
+                    self.pop_out_pane_to_pip(pid, window, cx);
+                }
+            }
+            PaletteAction::ToggleSecretsVault => self.toggle_secrets_vault(window, cx),
+            PaletteAction::ToggleMemory => self.toggle_memory(window, cx),
             PaletteAction::ToggleAgentInterface => self.toggle_agent_interface(window, cx),
             PaletteAction::OpenSkillsMarketplace => {
                 self.open_skills_marketplace(None, None, None, window, cx);
@@ -4247,6 +5450,9 @@ impl ShellView {
             PaneKind::UsageInsights => (IconName::ChartSpline, tokens.accent, None),
             PaneKind::Automations => (IconName::Workflow, tokens.accent, None),
             PaneKind::Agent { .. } => (IconName::Sparkles, tokens.accent, None),
+            PaneKind::Browser { .. } => (IconName::Globe, tokens.accent, None),
+            PaneKind::SecretsVault => (IconName::ShieldCheck, tokens.accent, None),
+            PaneKind::Memory => (IconName::Brain, tokens.accent, None),
         };
         let hdr_agent_kind = match self.pane_kind(pane_id) {
             PaneKind::Agent { agent, .. } => Some(agent),
@@ -4431,6 +5637,16 @@ impl ShellView {
                         }),
                     ))
                     .child(self.pane_hdr_btn(
+                        SharedString::from(format!("ph-pip-{}", pane_id.0)),
+                        IconName::PictureInPicture2,
+                        "Float on top (PiP · ⌥⌘P)",
+                        hover_bg,
+                        tokens.text_muted,
+                        cx.listener(move |this, _, window, cx| {
+                            this.pop_out_pane_to_pip(pane_id, window, cx);
+                        }),
+                    ))
+                    .child(self.pane_hdr_btn(
                         SharedString::from(format!("ph-mx-{}", pane_id.0)),
                         if is_maximized {
                             IconName::Minimize2
@@ -4537,6 +5753,9 @@ impl ShellView {
                     PaneKind::Settings => "settings",
                     PaneKind::UsageInsights => "usage",
                     PaneKind::Automations => "automations",
+                    PaneKind::Browser { .. } => "browser",
+                    PaneKind::SecretsVault => "secrets",
+                    PaneKind::Memory => "memory",
                 };
                 let kind_t = sample_enter(
                     SharedString::from(format!("pane-kind-{}-{kind_tag}", pane_id.0)),
@@ -4576,6 +5795,17 @@ impl ShellView {
                     PaneKind::Automations => {
                         let cwd = self.pane_cwd(pane_id);
                         self.ensure_automations_spawned(pane_id, cwd, window, cx)
+                            .into_any_element()
+                    }
+                    PaneKind::Browser { url } => self
+                        .ensure_browser_spawned(pane_id, url, false, window, cx)
+                        .into_any_element(),
+                    PaneKind::SecretsVault => self
+                        .ensure_secrets_spawned(pane_id, window, cx)
+                        .into_any_element(),
+                    PaneKind::Memory => {
+                        let cwd = self.pane_cwd(pane_id);
+                        self.ensure_memory_spawned(pane_id, cwd, window, cx)
                             .into_any_element()
                     }
                 };
@@ -5162,6 +6392,9 @@ impl ShellView {
                 PaneKind::UsageInsights => (IconName::ChartSpline, tokens.accent),
                 PaneKind::Automations => (IconName::Workflow, tokens.accent),
                 PaneKind::Agent { .. } => (IconName::Sparkles, tokens.accent),
+                PaneKind::Browser { .. } => (IconName::Globe, tokens.accent),
+                PaneKind::SecretsVault => (IconName::ShieldCheck, tokens.accent),
+                PaneKind::Memory => (IconName::Brain, tokens.accent),
             })
             .unwrap_or((IconName::Terminal, fallback_color));
         Icon::new(ico)
@@ -7344,6 +8577,8 @@ impl Render for ShellView {
             LayoutMode::Dock => self.render_dock_layout(window, cx),
             LayoutMode::Focus => self.render_focus_layout(window, cx),
         };
+        let pip_overlay = self.render_pip_overlay(&settings, &tokens, window, cx);
+        self.sync_browser_webview_visibility(cx);
         let right_rail =
             settings.layout == LayoutMode::Rail && settings.rail_side == RailSide::Right;
 
@@ -7519,6 +8754,20 @@ impl Render for ShellView {
                 cx.listener(|this, _: &ToggleCommandPalette, w, cx| this.toggle_palette(w, cx)),
             )
             .on_action(cx.listener(|this, _: &OpenAgent, w, cx| this.open_omp_agent(w, cx)))
+            .on_action(cx.listener(|this, _: &OpenBrowser, w, cx| {
+                this.open_browser_pane(String::new(), BrowserPlacement::Pane, w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PopOutPaneToPip, w, cx| {
+                if let Some(pid) = this.workspace.focused_pane_id() {
+                    this.pop_out_pane_to_pip(pid, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSecretsVault, w, cx| {
+                this.toggle_secrets_vault(w, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMemory, w, cx| {
+                this.toggle_memory(w, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleAgentInterface, w, cx| {
                     this.toggle_agent_interface(w, cx)
@@ -7585,16 +8834,34 @@ impl Render for ShellView {
                 }
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, w, cx| {
+                if let Some(pid) = this.workspace.focused_pane_id()
+                    && let Some(br) = this.browser_panes.get(&pid).cloned()
+                {
+                    br.update(cx, |v, cx| v.adjust_zoom(0.1, cx));
+                    return;
+                }
                 this.mutate_settings(|s| s.font_size += 1.0, cx);
                 let next = cx.global::<AppThemeState>().settings.clone();
                 this.settings_controls.sync_from_settings(&next, w, cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, w, cx| {
+                if let Some(pid) = this.workspace.focused_pane_id()
+                    && let Some(br) = this.browser_panes.get(&pid).cloned()
+                {
+                    br.update(cx, |v, cx| v.adjust_zoom(-0.1, cx));
+                    return;
+                }
                 this.mutate_settings(|s| s.font_size -= 1.0, cx);
                 let next = cx.global::<AppThemeState>().settings.clone();
                 this.settings_controls.sync_from_settings(&next, w, cx);
             }))
             .on_action(cx.listener(|this, _: &ResetZoom, w, cx| {
+                if let Some(pid) = this.workspace.focused_pane_id()
+                    && let Some(br) = this.browser_panes.get(&pid).cloned()
+                {
+                    br.update(cx, |v, cx| v.reset_zoom(cx));
+                    return;
+                }
                 this.mutate_settings(|s| s.font_size = 13.0, cx);
                 let next = cx.global::<AppThemeState>().settings.clone();
                 this.settings_controls.sync_from_settings(&next, w, cx);
@@ -7692,6 +8959,7 @@ impl Render for ShellView {
                         .child(msg),
                 )
             })
+            .when_some(pip_overlay, |d, el| d.child(el))
             .when_some(palette_overlay, |d, el| d.child(el))
             .when_some(skills_marketplace_overlay, |d, el| d.child(el))
             .when_some(mcp_marketplace_overlay, |d, el| d.child(el))

@@ -618,9 +618,12 @@ pub(crate) fn spawn_claude_process(
         "stdio",
         "--permission-mode",
         perm_mode,
-        "--append-system-prompt",
-        TERMEMU_VISUAL_CHAT_PROMPT,
     ]);
+    let combined_prompt = match crate::memory::build_shared_memory_prompt_block(cwd, 2400) {
+        Some(mem) => format!("{TERMEMU_VISUAL_CHAT_PROMPT}\n\n{mem}"),
+        None => TERMEMU_VISUAL_CHAT_PROMPT.to_string(),
+    };
+    cmd.args(["--append-system-prompt", &combined_prompt]);
 
     let chosen_sid = if let Some(sid) = resume_session_id.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--resume", sid]);
@@ -3401,12 +3404,11 @@ pub(crate) fn spawn_pi_process(
     state: Arc<Mutex<AgentTranscriptState>>,
 ) -> Result<(Child, PiWire)> {
     let mut cmd = Command::new(bin);
-    cmd.args([
-        "--mode",
-        "rpc",
-        "--append-system-prompt",
-        TERMEMU_VISUAL_CHAT_PROMPT,
-    ]);
+    let pi_prompt = match crate::memory::build_shared_memory_prompt_block(cwd, 2400) {
+        Some(mem) => format!("{TERMEMU_VISUAL_CHAT_PROMPT}\n\n{mem}"),
+        None => TERMEMU_VISUAL_CHAT_PROMPT.to_string(),
+    };
+    cmd.args(["--mode", "rpc", "--append-system-prompt", &pi_prompt]);
     if matches!(
         policy.permission_mode,
         AgentPermissionMode::FullAccess | AgentPermissionMode::Auto

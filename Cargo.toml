@@ -3,7 +3,7 @@ members = ["crates/term_core", "crates/term_app"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.73"
+version = "0.1.74"
 edition = "2024"
 license = "MIT"
 
@@ -22,6 +22,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 smol = "2"
 regex = "1"
 tempfile = "3"
+raw-window-handle = "0.6"
 
 # Optimize dependencies (GPUI, Bezel, Alacritty) even in dev builds for smooth 120Hz frames.
 [profile.dev.package."*"]
