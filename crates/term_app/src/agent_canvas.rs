@@ -1,7 +1,7 @@
 use crate::theme::{ThemeTokens, mix_hsla, px as zpx, rgb_hex};
 use gpui_kit::{
-    AnyElement, BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, IntoElement, ParentElement,
-    PathBuilder, Pixels, Styled, canvas, div, fill, linear_color_stop, linear_gradient, point, px,
+    AnyElement, BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, IntoElement, PathBuilder,
+    Pixels, Styled, canvas, fill, linear_color_stop, linear_gradient, point, px,
     quad, size,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -943,43 +943,118 @@ pub fn thinking_effort_colors(level: &str) -> (Hsla, Hsla) {
     }
 }
 
-/// Compact pill progress bar used inside the Subagent Worker Inspector.
-pub fn render_mini_telemetry_bar(ratio: f32, is_dark: bool) -> AnyElement {
-    let clamped = ratio.clamp(0.0, 1.0);
-    let fill_pct = (clamped * 100.0).max(if clamped > 0.0 { 6.0 } else { 0.0 });
-    let track = if is_dark {
-        Hsla::white().opacity(0.10)
-    } else {
-        Hsla::black().opacity(0.10)
-    };
-    let bar_bg = if clamped >= 0.85 {
-        linear_gradient(
-            90.0,
-            linear_color_stop(rgb_hex(0xF59E0B), 0.0),
-            linear_color_stop(rgb_hex(0xEF4444), 1.0),
-        )
-    } else {
-        linear_gradient(
-            90.0,
-            linear_color_stop(rgb_hex(0x60A5FA), 0.0),
-            linear_color_stop(rgb_hex(0x8AC5BD), 1.0),
-        )
-    };
+/// GPU-painted animated hairline progress bar for Task / Subagent cards and the Worker Inspector.
+/// - While running with indeterminate progress: feathered comet glides smoothly left-to-right.
+/// - While running with a known `ratio`: filled accent bar with soft leading specular pulse.
+/// - When completed/failed: clean solid subtle status fill.
+pub fn render_task_card_progress_bar(
+    phase: f32,
+    ratio: Option<f32>,
+    color: Hsla,
+    is_running: bool,
+    is_dark: bool,
+    reduce_motion: bool,
+) -> AnyElement {
+    let clamped_ratio = ratio.map(|r| r.clamp(0.04, 1.0));
+    canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds: Bounds<Pixels>, (), window, _cx| {
+            let w: f32 = bounds.size.width.into();
+            let h: f32 = bounds.size.height.into();
+            if w <= 2.0 || h <= 0.5 {
+                return;
+            }
+            let x0: f32 = bounds.origin.x.into();
+            let y0: f32 = bounds.origin.y.into();
+            let rad = (h * 0.5).max(1.0);
 
-    div()
-        .w(zpx(64.0))
-        .h(zpx(4.0))
-        .rounded_full()
-        .bg(track)
-        .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .w(gpui_kit::relative(fill_pct / 100.0))
-                .rounded_full()
-                .bg(bar_bg),
-        )
-        .into_any_element()
+            // Subtle track
+            let track_col = if is_dark {
+                Hsla::white().opacity(0.08)
+            } else {
+                Hsla::black().opacity(0.08)
+            };
+            window.paint_quad(gpui_kit::fill(bounds, track_col).corner_radii(px(rad)));
+
+            if !is_running {
+                let fill_w = clamped_ratio.map(|r| w * r).unwrap_or(w);
+                let fill_bounds = Bounds {
+                    origin: point(px(x0), px(y0)),
+                    size: gpui_kit::size(px(fill_w.max(2.0)), px(h)),
+                };
+                window.paint_quad(
+                    gpui_kit::fill(fill_bounds, color.opacity(0.76)).corner_radii(px(rad)),
+                );
+                return;
+            }
+
+            if let Some(r) = clamped_ratio {
+                let fill_w = (w * r).max(4.0);
+                let fill_bounds = Bounds {
+                    origin: point(px(x0), px(y0)),
+                    size: gpui_kit::size(px(fill_w), px(h)),
+                };
+                window.paint_quad(
+                    gpui_kit::fill(fill_bounds, color.opacity(0.84)).corner_radii(px(rad)),
+                );
+                if !reduce_motion && fill_w > 12.0 {
+                    let sweep_t = (phase * 0.48).rem_euclid(1.0);
+                    let comet_w = (fill_w * 0.36).clamp(12.0, 56.0);
+                    let cx_pos = x0 + sweep_t * (fill_w + comet_w) - comet_w * 0.5;
+                    let slices = 10usize;
+                    let slice_w = comet_w / slices as f32;
+                    for i in 0..slices {
+                        let sx = cx_pos - comet_w * 0.5 + i as f32 * slice_w;
+                        let sx_clamped = sx.max(x0);
+                        let ex_clamped = (sx + slice_w + 0.5).min(x0 + fill_w);
+                        if ex_clamped <= sx_clamped {
+                            continue;
+                        }
+                        let u = (i as f32 + 0.5) / slices as f32;
+                        let env = (u * std::f32::consts::PI).sin().powi(2);
+                        let glow = Bounds {
+                            origin: point(px(sx_clamped), px(y0)),
+                            size: gpui_kit::size(px(ex_clamped - sx_clamped), px(h)),
+                        };
+                        window.paint_quad(gpui_kit::fill(
+                            glow,
+                            Hsla::white().opacity(0.45 * env),
+                        ));
+                    }
+                }
+            } else {
+                // Indeterminate feathered comet sweep
+                let sweep_t = if reduce_motion {
+                    0.5
+                } else {
+                    (phase * 0.38).rem_euclid(1.0)
+                };
+                let comet_w = (w * 0.42).clamp(28.0, 120.0);
+                let travel = w + comet_w;
+                let center_x = x0 - comet_w * 0.5 + sweep_t * travel;
+                let slices = 16usize;
+                let slice_w = comet_w / slices as f32;
+                for i in 0..slices {
+                    let sx = center_x - comet_w * 0.5 + i as f32 * slice_w;
+                    let sx_clamped = sx.max(x0);
+                    let ex_clamped = (sx + slice_w + 0.5).min(x0 + w);
+                    if ex_clamped <= sx_clamped {
+                        continue;
+                    }
+                    let u = (i as f32 + 0.5) / slices as f32;
+                    let env = (u * std::f32::consts::PI).sin().powi(2);
+                    let seg = Bounds {
+                        origin: point(px(sx_clamped), px(y0)),
+                        size: gpui_kit::size(px(ex_clamped - sx_clamped), px(h)),
+                    };
+                    window.paint_quad(gpui_kit::fill(seg, color.opacity(0.92 * env)));
+                }
+            }
+        },
+    )
+    .w_full()
+    .h(zpx(2.5))
+    .into_any_element()
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 use crate::agent_canvas::{
     effort_index_for_ratio, effort_slider_ratio_from_x, render_ambient_agent_backdrop,
-    render_dot_matrix_wordmark, render_mini_telemetry_bar, render_progress_ring,
-    render_sailry_effort_track, render_streaming_shimmer_bar, render_working_ring,
+    render_dot_matrix_wordmark, render_progress_ring, render_sailry_effort_track,
+    render_streaming_shimmer_bar, render_task_card_progress_bar, render_working_ring,
     thinking_effort_colors,
 };
 use crate::agent_rich_blocks::{
@@ -31,7 +31,7 @@ use gpui_kit::{
     FontWeight, Hsla, Image as GpuiImage, ImageFormat, InteractiveElement, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement, PathPromptOptions, Render,
     ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage as _, Subscription, Task, Window, canvas, div, img, relative,
+    StyledImage as _, Subscription, Task, Window, canvas, div, img, point, relative,
 };
 use serde_json::{Map, Value, json};
 use std::cell::Cell;
@@ -195,6 +195,20 @@ impl NewMcpTransportKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TasksDockFilter {
+    #[default]
+    All,
+    Running,
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DockTaskRef {
+    Worker(String),
+    BgJob(String),
+}
+
 /// Native TermEmu Agent Frontend pane powered by `omp --mode acp`, MCP,
 /// **LayerFS** (`Ephemeral-AI-Lab/layerfs`), and **Ephemeral Sandbox**.
 ///
@@ -235,6 +249,8 @@ pub struct AgentPaneView {
     history_cursor: Option<usize>,
     transcript_scroll: ScrollHandle,
     worker_scroll: ScrollHandle,
+    workers_hscroll: ScrollHandle,
+    workers_pills_hscroll: ScrollHandle,
     overlay: ActiveOverlay,
     local_thinking_override: Option<String>,
     thinking_slider_bounds: Rc<Cell<(f32, f32)>>,
@@ -247,6 +263,9 @@ pub struct AgentPaneView {
     mcp_target_input: Entity<InputState>,
     mcp_new_transport: NewMcpTransportKind,
     workers_dock_expanded: bool,
+    workers_filter: TasksDockFilter,
+    workers_seen_count: usize,
+    worker_prompt_expanded: bool,
     queue_expanded: bool,
     last_queued_msg: Option<(String, Instant)>,
     pending_forked_context: Option<(String, usize)>,
@@ -587,6 +606,8 @@ impl AgentPaneView {
             history_cursor: None,
             transcript_scroll: ScrollHandle::new(),
             worker_scroll: ScrollHandle::new(),
+            workers_hscroll: ScrollHandle::new(),
+            workers_pills_hscroll: ScrollHandle::new(),
             overlay: ActiveOverlay::None,
             local_thinking_override: None,
             thinking_slider_bounds: Rc::new(Cell::new((0.0, 0.0))),
@@ -599,6 +620,9 @@ impl AgentPaneView {
             mcp_target_input,
             mcp_new_transport: NewMcpTransportKind::Stdio,
             workers_dock_expanded: false,
+            workers_filter: TasksDockFilter::All,
+            workers_seen_count: 0,
+            worker_prompt_expanded: false,
             queue_expanded: false,
             last_queued_msg: None,
             pending_forked_context: None,
@@ -945,6 +969,22 @@ impl AgentPaneView {
                 if self.force_scroll_to_bottom || (content_grew && self.auto_follow) {
                     self.transcript_scroll.scroll_to_bottom();
                     self.force_scroll_to_bottom = false;
+                }
+                // Auto-expand the fused Tasks shelf smoothly when a new subagent or background
+                // job spawns, without fighting manual collapse for already-seen threads.
+                let total_tasks =
+                    self.snapshot.subagents.len() + self.running_background_jobs_count();
+                if total_tasks == 0 {
+                    self.workers_seen_count = 0;
+                    self.workers_filter = TasksDockFilter::All;
+                } else if total_tasks > self.workers_seen_count {
+                    let had_running = self.snapshot.active_subagent_count() > 0
+                        || self.running_background_jobs_count() > 0;
+                    self.workers_seen_count = total_tasks;
+                    if had_running {
+                        self.workers_dock_expanded = true;
+                        self.workers_hscroll.scroll_to_item(total_tasks.saturating_sub(1));
+                    }
                 }
                 changed = true;
             }
@@ -1929,6 +1969,19 @@ impl AgentPaneView {
             return;
         }
         if !self.composer.read(cx).focus_handle(cx).is_focused(window) {
+            if self.inspecting_worker_id.is_some() || self.inspecting_bg_job_id.is_some() {
+                let k = ev.keystroke.key.as_str();
+                if k == "[" || (k == "left" && ev.keystroke.modifiers.alt) {
+                    self.step_inspected_task(-1, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if k == "]" || (k == "right" && ev.keystroke.modifiers.alt) {
+                    self.step_inspected_task(1, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             if ev.keystroke.key == "v"
                 && ev.keystroke.modifiers.platform
                 && !ev.keystroke.modifiers.control
@@ -6117,28 +6170,100 @@ impl AgentPaneView {
         &self,
         worker: &AgentSubagentWorker,
         tokens: &ThemeTokens,
+        stage_t: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (dot_color, role_bg) = subagent_role_colors(&worker.agent_role, worker.status);
-        let pct = worker.completion_percent.unwrap_or(0) as f32 / 100.0;
+        let is_running = worker.status == AgentToolStatus::Running;
+        let is_failed = worker.status == AgentToolStatus::Failed;
         let is_dark = tokens.is_dark;
+        let reduce_motion = cx.reduce_motion();
         let card_bg = if is_dark {
-            rgb_hex(0x131416).opacity(0.84)
+            rgb_hex(0x131518).opacity(0.86)
         } else {
-            Hsla::black().opacity(0.04)
+            cx.theme().popover
         };
-        let border_c = if is_dark {
-            Hsla::white().opacity(0.09)
+        let border_c = tokens.border_subtle;
+        let hover_bg = tokens.hover_bg;
+        let status_col = if is_failed {
+            rgb_hex(0xF27983)
+        } else if is_running {
+            rgb_hex(0xE8B968)
         } else {
-            Hsla::black().opacity(0.10)
+            rgb_hex(0x5EB878)
         };
+        let status_label = if is_failed {
+            "Failed"
+        } else if is_running {
+            "Running"
+        } else {
+            "Completed"
+        };
+        let smooth_pct = worker.completion_percent.map(|p| {
+            spring_f32(
+                SharedString::from(format!("worker-insp-pct-{}", worker.id)),
+                p as f32 / 100.0,
+                progress_spring(),
+                window,
+                cx,
+            )
+            .clamp(0.0, 1.0)
+        });
+        let prompt_reveal = (!worker.task_prompt.trim().is_empty())
+            .then(|| {
+                let prompt_text = worker.task_prompt.clone();
+                let text_muted = tokens.text_muted;
+                let inner_bg = if is_dark {
+                    Hsla::white().opacity(0.03)
+                } else {
+                    Hsla::black().opacity(0.03)
+                };
+                smooth_reveal(
+                    SharedString::from(format!("worker-prompt-rev-{}", worker.id)),
+                    self.worker_prompt_expanded,
+                    window,
+                    cx,
+                    move |_w, _cx| {
+                        div()
+                            .mt(px(6.0))
+                            .p(px(10.0))
+                            .rounded(px(7.0))
+                            .bg(inner_bg)
+                            .text_size(px(12.0))
+                            .line_height(px(18.0))
+                            .text_color(text_muted)
+                            .child(prompt_text)
+                            .into_any_element()
+                    },
+                )
+            })
+            .flatten();
+
+        let output_text = worker.final_output.clone().or_else(|| {
+            (!worker.recent_output.is_empty()).then(|| worker.recent_output.join("\n"))
+        });
+        let copy_key = format!("worker-out-{}", worker.id);
+        let is_copied = self.is_copied(&copy_key);
 
         let top_pad_px = content_top_clearance(&cx.global::<AppThemeState>().settings);
+        let settle_px = if reduce_motion {
+            0.0
+        } else {
+            (1.0 - stage_t) * 6.0
+        };
+        let stage_opacity = if reduce_motion {
+            1.0
+        } else {
+            0.25 + 0.75 * stage_t
+        };
+
         div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
+            .opacity(stage_opacity)
             .child(
                 div()
                     .id("agent-worker-inspector")
@@ -6146,8 +6271,8 @@ impl AgentPaneView {
                     .overflow_y_scroll()
                     .track_scroll(&self.worker_scroll)
                     .px(px(24.0))
-                    .pt(px(top_pad_px))
-                    .pb(px(14.0))
+                    .pt(px(top_pad_px + settle_px))
+                    .pb(px(16.0))
                     .child(
                         div()
                             .w_full()
@@ -6155,91 +6280,205 @@ impl AgentPaneView {
                             .mx_auto()
                             .flex()
                             .flex_col()
-                            .gap(px(12.0))
+                            .gap(px(10.0))
+                            // Header & telemetry card
                             .child(
                                 div()
-                                    .p(px(14.0))
                                     .rounded(px(11.0))
                                     .bg(card_bg)
                                     .border_1()
-                                    .border_color(rgb_hex(0xC99E57).opacity(0.42))
+                                    .border_color(if is_running {
+                                        status_col.opacity(0.38)
+                                    } else {
+                                        border_c
+                                    })
+                                    .overflow_hidden()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(8.0))
                                     .child(
                                         div()
+                                            .p(px(14.0))
                                             .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(10.0))
+                                            .flex_col()
+                                            .gap(px(8.0))
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(8.0))
+                                                    .justify_between()
+                                                    .gap(px(10.0))
                                                     .child(
-                                                        Icon::new(subagent_role_icon(&worker.agent_role))
-                                                            .size(px(14.0))
-                                                            .text_color(dot_color),
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .child(if is_running {
+                                                                render_working_ring(self.anim_phase, 13.0)
+                                                            } else {
+                                                                Icon::new(if is_failed {
+                                                                    IconName::CircleX
+                                                                } else {
+                                                                    IconName::Check
+                                                                })
+                                                                .size(px(13.5))
+                                                                .text_color(status_col)
+                                                                .into_any_element()
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .px(px(6.5))
+                                                                    .py(px(1.5))
+                                                                    .rounded(px(5.0))
+                                                                    .bg(role_bg)
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(4.0))
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(tokens.text)
+                                                                    .child(
+                                                                        Icon::new(subagent_role_icon(
+                                                                            &worker.agent_role,
+                                                                        ))
+                                                                        .size(px(11.0))
+                                                                        .text_color(dot_color),
+                                                                    )
+                                                                    .child(worker.agent_role.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_size(px(13.5))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(tokens.text)
+                                                                    .child(worker.description.clone()),
+                                                            ),
                                                     )
                                                     .child(
                                                         div()
+                                                            .flex_shrink_0()
                                                             .px(px(7.0))
-                                                            .py(px(1.5))
-                                                            .rounded(px(5.0))
-                                                            .bg(role_bg)
+                                                            .py(px(2.0))
+                                                            .rounded_full()
+                                                            .bg(status_col.opacity(0.14))
                                                             .text_size(px(10.5))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(tokens.text)
-                                                            .child(worker.agent_role.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.5))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(tokens.text)
-                                                            .child(worker.description.clone()),
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(status_col)
+                                                            .child(status_label),
                                                     ),
                                             )
                                             .child(
-                                                Button::new("worker-insp-back")
-                                                    .icon(IconName::ArrowLeft)
-                                                    .label("Back to Main (Esc)")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.inspecting_worker_id = None;
-                                                        cx.notify();
-                                                    })),
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .font_family(tokens.ui_mono.clone())
+                                                    .text_size(px(10.8))
+                                                    .text_color(tokens.text_muted)
+                                                    .when_some(worker.resolved_model.clone(), |el, m| {
+                                                        el.child(shorten_model_label(&m))
+                                                    })
+                                                    .when_some(worker.resolved_thinking.clone(), |el, t| {
+                                                        el.child(format!("effort:{}", short_effort_label(&t)))
+                                                    })
+                                                    .child(format!("{} tools", worker.tool_count))
+                                                    .when(worker.tokens > 0, |el| {
+                                                        el.child(format!("{} tok", format_tokens(worker.tokens)))
+                                                    })
+                                                    .when(worker.cost_usd > 0.0, |el| {
+                                                        el.child(format!("${:.4}", worker.cost_usd))
+                                                    })
+                                                    .when(worker.duration_ms > 0, |el| {
+                                                        el.child(format_duration_ms(worker.duration_ms))
+                                                    }),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(12.0))
-                                            .text_size(px(11.0))
-                                            .text_color(tokens.text_muted)
-                                            .when_some(worker.resolved_model.clone(), |el, m| {
-                                                el.child(format!("Model: {m}"))
-                                            })
-                                            .when_some(worker.resolved_thinking.clone(), |el, t| {
-                                                el.child(format!("Effort: {t}"))
-                                            })
-                                            .child(format!("Tools: {}", worker.tool_count))
-                                            .child(format!("Tokens: {}", format_tokens(worker.tokens)))
-                                            .when(worker.cost_usd > 0.0, |el| {
-                                                el.child(format!("${:.4}", worker.cost_usd))
-                                            })
-                                            .when(worker.duration_ms > 0, |el| {
-                                                el.child(format_duration_ms(worker.duration_ms))
-                                            }),
-                                    )
-                                    .when(worker.completion_percent.is_some(), |el| {
-                                        el.child(render_mini_telemetry_bar(pct, is_dark))
-                                    }),
+                                    .child(render_task_card_progress_bar(
+                                        self.anim_phase,
+                                        smooth_pct,
+                                        status_col,
+                                        is_running,
+                                        is_dark,
+                                        reduce_motion,
+                                    )),
                             )
+                            // Collapsible Task Prompt card
+                            .when(!worker.task_prompt.trim().is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded(px(9.0))
+                                        .bg(card_bg)
+                                        .border_1()
+                                        .border_color(border_c)
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .id("worker-prompt-toggle")
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .rounded(px(5.0))
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.worker_prompt_expanded =
+                                                        !this.worker_prompt_expanded;
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            Icon::new(if self.worker_prompt_expanded {
+                                                                IconName::ChevronDown
+                                                            } else {
+                                                                IconName::ChevronRight
+                                                            })
+                                                            .size(px(11.0))
+                                                            .text_color(tokens.text_faint),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(tokens.text_muted)
+                                                                .child("Task Prompt"),
+                                                        )
+                                                        .when(!self.worker_prompt_expanded, |r| {
+                                                            r.child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(tokens.text_faint)
+                                                                    .child(
+                                                                        worker
+                                                                            .task_prompt
+                                                                            .lines()
+                                                                            .find(|l| !l.trim().is_empty())
+                                                                            .unwrap_or("")
+                                                                            .to_string(),
+                                                                    ),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .when_some(prompt_reveal, |p, body| p.child(body)),
+                                )
+                            })
+                            // Live tool activity card
                             .when(
                                 worker.current_tool.is_some() || !worker.recent_tools.is_empty(),
                                 |el| {
@@ -6253,34 +6492,49 @@ impl AgentPaneView {
                                             .flex()
                                             .flex_col()
                                             .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(tokens.text_faint)
+                                                    .child("Tool Activity"),
+                                            )
                                             .when_some(worker.current_tool.clone(), |el2, ct| {
-                                                let args =
-                                                    worker.current_tool_args.clone().unwrap_or_default();
+                                                let args = worker
+                                                    .current_tool_args
+                                                    .clone()
+                                                    .unwrap_or_default();
                                                 el2.child(
                                                     div()
+                                                        .px(px(8.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(rgb_hex(0xE8B968).opacity(0.09))
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(7.0))
                                                         .font_family(tokens.ui_mono.clone())
-                                                        .text_size(px(11.5))
+                                                        .text_size(px(11.2))
                                                         .text_color(rgb_hex(0xE8B968))
-                                                        .child(
-                                                            Icon::new(IconName::Play)
-                                                                .size(px(10.5))
-                                                                .text_color(rgb_hex(0xE8B968)),
-                                                        )
+                                                        .child(render_working_ring(
+                                                            self.anim_phase,
+                                                            10.5,
+                                                        ))
                                                         .child(ct)
                                                         .child(
                                                             div()
+                                                                .flex_1()
+                                                                .min_w_0()
                                                                 .truncate()
                                                                 .text_color(tokens.text_muted)
                                                                 .child(args),
                                                         ),
                                                 )
                                             })
-                                            .children(worker.recent_tools.iter().rev().take(16).map(
+                                            .children(worker.recent_tools.iter().rev().take(18).map(
                                                 |rt| {
                                                     div()
+                                                        .px(px(4.0))
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(7.0))
@@ -6289,12 +6543,14 @@ impl AgentPaneView {
                                                         .text_color(tokens.text_muted)
                                                         .child(
                                                             Icon::new(IconName::Check)
-                                                                .size(px(10.5))
+                                                                .size(px(10.0))
                                                                 .text_color(rgb_hex(0x5EB878)),
                                                         )
                                                         .child(rt.tool.clone())
                                                         .child(
                                                             div()
+                                                                .flex_1()
+                                                                .min_w_0()
                                                                 .truncate()
                                                                 .text_color(tokens.text_faint)
                                                                 .child(rt.args.clone()),
@@ -6304,32 +6560,69 @@ impl AgentPaneView {
                                     )
                                 },
                             )
-                            .when_some(
-                                worker.final_output.clone().or_else(|| {
-                                    (!worker.recent_output.is_empty())
-                                        .then(|| worker.recent_output.join("\n"))
-                                }),
-                                |el, out| {
-                                    el.child(
-                                        div()
-                                            .p(px(14.0))
-                                            .rounded(px(10.0))
-                                            .bg(card_bg)
-                                            .border_1()
-                                            .border_color(border_c)
-                                            .text_size(px(13.0))
-                                            .line_height(px(20.0))
-                                            .text_color(tokens.text)
-                                            .child(
-                                                TextView::markdown(
-                                                    SharedString::from(format!("worker-md-{}", worker.id)),
-                                                    out,
+                            // Output card
+                            .when_some(output_text, |el, out| {
+                                let out_copy = out.clone();
+                                let key_copy = copy_key.clone();
+                                el.child(
+                                    div()
+                                        .p(px(14.0))
+                                        .rounded(px(10.0))
+                                        .bg(card_bg)
+                                        .border_1()
+                                        .border_color(border_c)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(tokens.text_faint)
+                                                        .child("Output"),
                                                 )
-                                                .selectable(true),
-                                            ),
-                                    )
-                                },
-                            )
+                                                .child(
+                                                    Button::new("worker-copy-output")
+                                                        .icon(if is_copied {
+                                                            IconName::Check
+                                                        } else {
+                                                            IconName::Copy
+                                                        })
+                                                        .label(if is_copied { "Copied" } else { "Copy" })
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.copy_text_with_feedback(
+                                                                key_copy.clone(),
+                                                                out_copy.clone(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .line_height(px(20.0))
+                                                .text_color(tokens.text)
+                                                .child(
+                                                    TextView::markdown(
+                                                        SharedString::from(format!(
+                                                            "worker-md-{}",
+                                                            worker.id
+                                                        )),
+                                                        out,
+                                                    )
+                                                    .selectable(true),
+                                                ),
+                                        ),
+                                )
+                            })
                             .when_some(worker.error.clone(), |el, err| {
                                 el.child(self.render_notice_pill("worker-err", &err, true, tokens))
                             }),
@@ -6343,20 +6636,30 @@ impl AgentPaneView {
         &self,
         job: &AgentToolCall,
         tokens: &ThemeTokens,
+        stage_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
+        let is_running = job.status == AgentToolStatus::Running;
+        let reduce_motion = cx.reduce_motion();
         let card_bg = if is_dark {
-            rgb_hex(0x131416).opacity(0.84)
+            rgb_hex(0x131518).opacity(0.86)
         } else {
-            Hsla::black().opacity(0.04)
+            cx.theme().popover
         };
-        let border_c = if is_dark {
-            Hsla::white().opacity(0.09)
-        } else {
-            Hsla::black().opacity(0.10)
-        };
+        let border_c = tokens.border_subtle;
         let top_pad_px = content_top_clearance(&cx.global::<AppThemeState>().settings);
+        let settle_px = if reduce_motion {
+            0.0
+        } else {
+            (1.0 - stage_t) * 6.0
+        };
+        let stage_opacity = if reduce_motion {
+            1.0
+        } else {
+            0.25 + 0.75 * stage_t
+        };
+        let status_col = tool_status_color(job.status);
         let cmd_preview = extract_command_preview(&job.input_json, &job.title);
         let output_body = if !job.terminal_output.trim().is_empty() {
             job.terminal_output.clone()
@@ -6371,6 +6674,7 @@ impl AgentPaneView {
             .flex_1()
             .min_h_0()
             .w_full()
+            .opacity(stage_opacity)
             .child(
                 div()
                     .id("agent-bg-job-inspector")
@@ -6378,8 +6682,8 @@ impl AgentPaneView {
                     .overflow_y_scroll()
                     .track_scroll(&self.worker_scroll)
                     .px(px(24.0))
-                    .pt(px(top_pad_px))
-                    .pb(px(14.0))
+                    .pt(px(top_pad_px + settle_px))
+                    .pb(px(16.0))
                     .child(
                         div()
                             .w_full()
@@ -6390,74 +6694,101 @@ impl AgentPaneView {
                             .gap(px(10.0))
                             .child(
                                 div()
-                                    .p(px(12.0))
-                                    .rounded(px(10.0))
+                                    .rounded(px(11.0))
                                     .bg(card_bg)
                                     .border_1()
-                                    .border_color(border_c)
+                                    .border_color(if is_running {
+                                        status_col.opacity(0.38)
+                                    } else {
+                                        border_c
+                                    })
+                                    .overflow_hidden()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(6.0))
                                     .child(
                                         div()
+                                            .p(px(13.0))
                                             .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
+                                            .flex_col()
+                                            .gap(px(7.0))
                                             .child(
                                                 div()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(7.0))
-                                                    .child(if job.status == AgentToolStatus::Running {
-                                                        render_working_ring(self.anim_phase, 12.0)
-                                                    } else {
-                                                        Icon::new(if job.status == AgentToolStatus::Failed {
-                                                            IconName::CircleX
-                                                        } else {
-                                                            IconName::Check
-                                                        })
-                                                        .size(px(12.5))
-                                                        .text_color(tool_status_color(job.status))
-                                                        .into_any_element()
-                                                    })
+                                                    .justify_between()
+                                                    .gap(px(8.0))
                                                     .child(
                                                         div()
-                                                            .text_size(px(13.0))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(tokens.text)
-                                                            .child(job.title.clone()),
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(7.0))
+                                                            .child(if is_running {
+                                                                render_working_ring(self.anim_phase, 12.5)
+                                                            } else {
+                                                                Icon::new(if job.status == AgentToolStatus::Failed {
+                                                                    IconName::CircleX
+                                                                } else {
+                                                                    IconName::Check
+                                                                })
+                                                                .size(px(12.5))
+                                                                .text_color(status_col)
+                                                                .into_any_element()
+                                                            })
+                                                            .child(
+                                                                Icon::new(IconName::SquareTerminal)
+                                                                    .size(px(12.5))
+                                                                    .text_color(tokens.text_muted),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(tokens.text)
+                                                                    .child(job.title.clone()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .font_family(tokens.ui_mono.clone())
+                                                            .text_size(px(10.5))
+                                                            .text_color(tokens.text_faint)
+                                                            .child(job.category.badge_label()),
                                                     ),
                                             )
-                                            .child(
-                                                div()
-                                                    .font_family(tokens.ui_mono.clone())
-                                                    .text_size(px(10.5))
-                                                    .text_color(tokens.text_faint)
-                                                    .child(job.category.badge_label()),
-                                            ),
+                                            .when(!cmd_preview.is_empty() && cmd_preview != job.title, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(8.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(if is_dark {
+                                                            Hsla::white().opacity(0.04)
+                                                        } else {
+                                                            Hsla::black().opacity(0.04)
+                                                        })
+                                                        .font_family(tokens.ui_mono.clone())
+                                                        .text_size(px(11.0))
+                                                        .text_color(tokens.text_muted)
+                                                        .child(cmd_preview),
+                                                )
+                                            }),
                                     )
-                                    .when(!cmd_preview.is_empty() && cmd_preview != job.title, |el| {
-                                        el.child(
-                                            div()
-                                                .px(px(8.0))
-                                                .py(px(5.0))
-                                                .rounded(px(6.0))
-                                                .bg(if is_dark {
-                                                    Hsla::white().opacity(0.04)
-                                                } else {
-                                                    Hsla::black().opacity(0.04)
-                                                })
-                                                .font_family(tokens.ui_mono.clone())
-                                                .text_size(px(11.0))
-                                                .text_color(tokens.text_muted)
-                                                .child(cmd_preview),
-                                        )
-                                    }),
+                                    .child(render_task_card_progress_bar(
+                                        self.anim_phase,
+                                        None,
+                                        status_col,
+                                        is_running,
+                                        is_dark,
+                                        reduce_motion,
+                                    )),
                             )
                             .child(
                                 div()
-                                    .p(px(12.0))
+                                    .p(px(13.0))
                                     .rounded(px(10.0))
                                     .bg(card_bg)
                                     .border_1()
@@ -6729,31 +7060,12 @@ impl AgentPaneView {
         let bg_jobs_running = self.running_background_jobs_count();
         let has_workers =
             show_workers && (!self.snapshot.subagents.is_empty() || bg_jobs_running > 0);
-        let workers_done = self
-            .snapshot
-            .subagents
-            .iter()
-            .filter(|w| w.status == AgentToolStatus::Completed)
-            .count();
-        let workers_total = self.snapshot.subagents.len() + bg_jobs_running;
         let total_pending_approvals = pending_perms + pending_asks;
         let oldest_pending_approval = self.snapshot.items.iter().find(|it| match it {
             AgentTranscriptItem::Permission(p) => p.resolved.is_none(),
             AgentTranscriptItem::Elicitation(e) => e.resolved.is_none(),
             _ => false,
         });
-
-        let workers_dock_reveal = if has_workers {
-            smooth_reveal(
-                ("agent-workers-dock-reveal", pane_key),
-                self.workers_dock_expanded,
-                window,
-                cx,
-                |window, cx| self.render_subagent_dock_above_composer(tokens, window, cx),
-            )
-        } else {
-            None
-        };
         let queue_reveal = if !self.snapshot.queued_messages.is_empty() {
             let queued_snapshot = self.snapshot.queued_messages.clone();
             let hover_bg_q = hover_bg;
@@ -6954,23 +7266,15 @@ impl AgentPaneView {
 
         let is_inspecting_sub =
             self.inspecting_worker_id.is_some() || self.inspecting_bg_job_id.is_some();
-        let workers_running_count = self
-            .snapshot
-            .subagents
-            .iter()
-            .filter(|w| w.status == AgentToolStatus::Running)
-            .count()
-            + bg_jobs_running;
         let show_status_row = !hero_mode
             && (is_streaming
                 || pending_perms > 0
                 || pending_asks > 0
                 || self.snapshot.compaction.is_some()
                 || self.snapshot.retry.is_some()
-                || todo_trigger_el.is_some()
-                || (has_workers && !self.workers_dock_expanded && !is_inspecting_sub));
+                || todo_trigger_el.is_some());
 
-        // Build upper accessories (quiet status row, hairline context bar, subagent dock, approvals, queue)
+        // Build upper accessories (quiet status row, hairline context bar, approvals, queue)
         let upper_accessories = div()
             .w_full()
             .when(full_bleed_dock, |d| d.px(px(22.0)))
@@ -6983,7 +7287,7 @@ impl AgentPaneView {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-            // 1. Quiet status row (collapsed worker chip on left matching reference, live status/todo)
+            // 1. Quiet status row (live working status, pending approvals, todo)
             .when(show_status_row, |el| {
                 el.child(
                     div()
@@ -6999,49 +7303,6 @@ impl AgentPaneView {
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(7.0))
-                                .when(has_workers && !self.workers_dock_expanded && !is_inspecting_sub, |r| {
-                                    let all_done = workers_running_count == 0 && workers_total > 0;
-                                    let chip_lbl = if all_done {
-                                        format!("{workers_total}")
-                                    } else {
-                                        format!("{workers_done}/{workers_total}")
-                                    };
-                                    r.child(
-                                        div()
-                                            .id("workers-expand-pill")
-                                            .h(px(20.0))
-                                            .px(px(6.0))
-                                            .rounded(px(5.0))
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .font_family(tokens.ui_mono.clone())
-                                            .text_size(px(10.5))
-                                            .text_color(if all_done {
-                                                tokens.text_muted
-                                            } else {
-                                                rgb_hex(0xE8B968)
-                                            })
-                                            .tooltip(|w, cx| {
-                                                Tooltip::new("Show subagents & background jobs")
-                                                    .build(w, cx)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.workers_dock_expanded = true;
-                                                cx.notify();
-                                            }))
-                                            .child(if all_done {
-                                                Icon::new(IconName::Check)
-                                                    .size(px(11.0))
-                                                    .text_color(rgb_hex(0x5EB878))
-                                                    .into_any_element()
-                                            } else {
-                                                render_working_ring(self.anim_phase, 10.5)
-                                            })
-                                            .child(chip_lbl),
-                                    )
-                                })
                                 .when(is_streaming, |r| {
                                     r.child(
                                         div()
@@ -7251,15 +7512,6 @@ impl AgentPaneView {
                             ),
                     )
                 },
-            )
-            // 3. Subagents & Background Jobs Dock tucked directly above composer
-            .when_some(
-                if has_workers && is_inspecting_sub && !self.workers_dock_expanded {
-                    Some(self.render_subagent_dock_above_composer(tokens, window, cx))
-                } else {
-                    workers_dock_reveal
-                },
-                |el, dock| el.child(dock),
             )
             // 3b. OLDEST-FIRST PENDING APPROVAL / QUESTION QUEUE (`docs/emu-acp-audit.md`)
             //     Shows exactly ONE request at a time with `1 of N pending` badge so approvals
@@ -8355,124 +8607,101 @@ impl AgentPaneView {
             (None, Some(footer_strip))
         };
 
-        // 5. MAIN COMPOSER BOX (honors FloatingCard, FullExtended w/ top drop shadow, ChatBubble, DockedFlat)
-        let composer_box = div()
-            .relative()
-            .w_full()
-            .bg(composer_bg)
-            .drag_over::<ExternalPaths>(|style, _, _, _| {
-                style.border_color(rgb_hex(0x8AC5BD).opacity(0.85))
-            })
-            .when(full_bleed_dock, |d| {
-                d.border_t_1()
-                    .border_color(border_c)
-                    .shadow(top_dock_shadows(is_dark))
-                    .px(px(22.0))
-                    .pt(px(12.0))
-                    .pb(px(10.0))
-            })
-            .when(!full_bleed_dock, |d| {
-                let (radius, pad_x, pad_t, pad_b) = match composer_shape {
-                    AgentComposerShape::FloatingCard => (15.0, 13.0, 10.0, 9.0),
-                    AgentComposerShape::FullExtended => (10.0, 15.0, 11.0, 10.0),
-                    AgentComposerShape::ChatBubble => {
-                        if is_bubble_layout {
-                            (24.0, 16.0, 8.5, 8.5)
-                        } else {
-                            (22.0, 16.0, 10.5, 9.5)
-                        }
+        // 5. UNIFIED COMPOSER + FUSED TASKS CHASSIS
+        // When subagent threads or background jobs exist in the chat history, the Tasks shelf
+        // fuses seamlessly onto the top of the chatbar inside ONE continuous outer silhouette.
+        let show_fused_tasks = has_workers && !hero_mode;
+        let fused_tasks_shelf = show_fused_tasks.then(|| {
+            self.render_fused_tasks_shelf(tokens, full_bleed_dock, col_max_w, composer_bg, window, cx)
+        });
+
+        let (chassis_radius, pad_x, pad_t, pad_b) = match composer_shape {
+            AgentComposerShape::FloatingCard => (15.0, 13.0, 10.0, 9.0),
+            AgentComposerShape::FullExtended => (10.0, 15.0, 11.0, 10.0),
+            AgentComposerShape::ChatBubble => {
+                if show_fused_tasks {
+                    (18.0, 15.0, 9.5, 9.0)
+                } else if is_bubble_layout {
+                    (24.0, 16.0, 8.5, 8.5)
+                } else {
+                    (22.0, 16.0, 10.5, 9.5)
+                }
+            }
+            AgentComposerShape::DockedFlat => (8.0, 13.0, 10.0, 9.0),
+        };
+
+        let bottom_slot: AnyElement = if is_inspecting_sub {
+            let all_tasks = self.all_dock_tasks();
+            let current_idx = self.inspected_task_index(&all_tasks);
+            let total_tasks = all_tasks.len();
+
+            let (role_icon, role_col, subject_title, status_badge_label, status_col, is_live_task) =
+                if let Some(wid) = self.inspecting_worker_id.as_deref() {
+                    if let Some(w) = self.snapshot.subagents.iter().find(|w| w.id == wid) {
+                        let (r_col, _) = subagent_role_colors(&w.agent_role, w.status);
+                        let (s_lbl, s_col, live) = match w.status {
+                            AgentToolStatus::Running => ("Live", rgb_hex(0xE8B968), true),
+                            AgentToolStatus::Completed => ("Done", rgb_hex(0x5EB878), false),
+                            AgentToolStatus::Failed => ("Failed", rgb_hex(0xF27983), false),
+                        };
+                        (
+                            subagent_role_icon(&w.agent_role),
+                            r_col,
+                            w.description.clone(),
+                            s_lbl,
+                            s_col,
+                            live,
+                        )
+                    } else {
+                        (
+                            IconName::Cpu,
+                            tokens.accent,
+                            "Subagent".to_string(),
+                            "Done",
+                            rgb_hex(0x5EB878),
+                            false,
+                        )
                     }
-                    AgentComposerShape::DockedFlat => (8.0, 13.0, 10.0, 9.0),
-                };
-                d.rounded(px(radius))
-                    .border_1()
-                    .border_color(border_c)
-                    .when(composer_shape == AgentComposerShape::FloatingCard, |el| {
-                        el.shadow(floating_shadows())
-                    })
-                    .when(composer_shape == AgentComposerShape::FullExtended, |el| {
-                        el.shadow(top_dock_shadows(is_dark))
-                    })
-                    .when(composer_shape == AgentComposerShape::ChatBubble, |el| {
-                        el.shadow(bubble_composer_shadows(is_dark))
-                    })
-                    .px(px(pad_x))
-                    .pt(px(pad_t))
-                    .pb(px(pad_b))
-            })
-            // Left-to-right theme-matched loading shimmer along the top of the chat bar while working
-            .when(is_working, |d| {
-                d.child(build_top_shimmer(composer_shape, full_bleed_dock))
-            })
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .when(full_bleed_dock, |d| {
-                        d.when_some(col_max_w, |el, mw| el.max_w(px(mw))).mx_auto()
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(if full_bleed_dock { 6.0 } else { 0.0 }))
-                    .child(composer_body)
-                    .when_some(box_footer, |d, f| d.child(f))
-                    // Anchored `/` Slash Command Completion Popover aligned directly with textarea
-                    .when(full_bleed_dock && !slash_matches.is_empty(), |el| {
-                        el.child(self.render_slash_popover(
-                            &slash_matches,
-                            hero_mode,
-                            tokens,
-                            slash_t,
-                            cx,
-                        ))
-                    }),
-            );
-
-        if is_inspecting_sub {
-            let (kind_label, subject_title) = if let Some(wid) = self.inspecting_worker_id.as_deref()
-            {
-                let title = self
-                    .snapshot
-                    .subagents
-                    .iter()
-                    .find(|w| w.id == wid)
-                    .map(|w| w.description.clone())
-                    .unwrap_or_else(|| "Subagent".to_string());
-                ("Task", title)
-            } else if let Some(jid) = self.inspecting_bg_job_id.as_deref() {
-                let title = self
-                    .snapshot
-                    .items
-                    .iter()
-                    .find_map(|it| match it {
-                        AgentTranscriptItem::Tool(tc) if tc.call_id == jid => {
-                            Some(tc.title.clone())
-                        }
+                } else if let Some(jid) = self.inspecting_bg_job_id.as_deref() {
+                    if let Some(tc) = self.snapshot.items.iter().find_map(|it| match it {
+                        AgentTranscriptItem::Tool(tc) if tc.call_id == jid => Some(tc),
                         _ => None,
-                    })
-                    .unwrap_or_else(|| "Background Job".to_string());
-                ("Job", title)
-            } else {
-                ("Task", "Worker".to_string())
-            };
+                    }) {
+                        let live = tc.status == AgentToolStatus::Running;
+                        (
+                            IconName::SquareTerminal,
+                            tokens.accent,
+                            tc.title.clone(),
+                            if live { "Live" } else { "Done" },
+                            tool_status_color(tc.status),
+                            live,
+                        )
+                    } else {
+                        (
+                            IconName::SquareTerminal,
+                            tokens.accent,
+                            "Background Job".to_string(),
+                            "Live",
+                            rgb_hex(0xE8B968),
+                            true,
+                        )
+                    }
+                } else {
+                    (
+                        IconName::Cpu,
+                        tokens.accent,
+                        "Task".to_string(),
+                        "Done",
+                        rgb_hex(0x5EB878),
+                        false,
+                    )
+                };
 
-            let readonly_bar = div()
+            div()
                 .w_full()
-                .when(full_bleed_dock, |d| {
-                    d.border_t_1()
-                        .border_color(border_c)
-                        .bg(composer_bg)
-                        .px(px(22.0))
-                        .py(px(10.0))
-                })
-                .when(!full_bleed_dock, |d| {
-                    d.rounded(px(13.0))
-                        .bg(composer_bg)
-                        .border_1()
-                        .border_color(border_c)
-                        .px(px(14.0))
-                        .py(px(10.0))
-                })
+                .bg(composer_bg)
+                .px(px(if full_bleed_dock { 22.0 } else { 12.0 }))
+                .py(px(9.0))
                 .child(
                     div()
                         .w_full()
@@ -8490,89 +8719,233 @@ impl AgentPaneView {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(
-                                    Icon::new(IconName::Eye)
-                                        .size(px(13.5))
-                                        .text_color(rgb_hex(0xE8B968)),
-                                )
+                                // Prominent Return-to-Main button
                                 .child(
                                     div()
-                                        .text_size(px(11.5))
-                                        .text_color(tokens.text_muted)
-                                        .child(kind_label),
-                                )
-                                .child(
-                                    div()
-                                        .max_w(px(260.0))
-                                        .truncate()
+                                        .id("inspector-back-main")
+                                        .h(px(26.0))
                                         .px(px(9.0))
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .bg(rgb_hex(0xC99E57).opacity(0.14))
+                                        .rounded(px(7.0))
+                                        .bg(tokens.accent.opacity(if is_dark { 0.14 } else { 0.12 }))
                                         .border_1()
-                                        .border_color(rgb_hex(0xC99E57).opacity(0.45))
-                                        .text_size(px(11.2))
+                                        .border_color(tokens.accent.opacity(0.36))
+                                        .hover(move |s| {
+                                            s.bg(tokens.accent.opacity(if is_dark { 0.22 } else { 0.18 }))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new("Return to Main Agent (Esc)").build(w, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.inspecting_worker_id = None;
+                                            this.inspecting_bg_job_id = None;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::ArrowLeft)
+                                                .size(px(11.5))
+                                                .text_color(tokens.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(tokens.text)
+                                                .child("Main"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(4.5))
+                                                .py(px(0.5))
+                                                .rounded(px(3.5))
+                                                .bg(if is_dark {
+                                                    Hsla::white().opacity(0.08)
+                                                } else {
+                                                    Hsla::black().opacity(0.07)
+                                                })
+                                                .font_family(tokens.ui_mono.clone())
+                                                .text_size(px(9.5))
+                                                .text_color(tokens.text_muted)
+                                                .child("esc"),
+                                        ),
+                                )
+                                .child(div().w(px(1.0)).h(px(14.0)).bg(tokens.border_subtle))
+                                .child(if is_live_task {
+                                    render_working_ring(self.anim_phase, 11.5)
+                                } else {
+                                    Icon::new(role_icon)
+                                        .size(px(12.5))
+                                        .text_color(role_col)
+                                        .into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb_hex(0xE8C87A))
+                                        .text_color(tokens.text)
                                         .child(subject_title),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
-                                        .text_color(tokens.text_faint)
-                                        .child("read-only"),
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(status_col.opacity(0.14))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(status_col)
+                                        .child(status_badge_label),
                                 ),
                         )
-                        .child(
-                            div()
-                                .id("inspector-back-main")
-                                .h(px(24.0))
-                                .px(px(7.0))
-                                .rounded(px(6.0))
-                                .hover(move |s| s.bg(hover_bg))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.inspecting_worker_id = None;
-                                    this.inspecting_bg_job_id = None;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(if is_dark {
-                                            Hsla::white().opacity(0.08)
-                                        } else {
-                                            Hsla::black().opacity(0.07)
-                                        })
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(10.0))
-                                        .text_color(tokens.text_muted)
-                                        .child("esc"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(tokens.text_muted)
-                                        .child("Back"),
-                                ),
-                        ),
-                );
-
-            return div()
+                        // Right-side Prev / Counter / Next thread stepper
+                        .when(total_tasks > 1, |el| {
+                            let idx_display = current_idx.map(|i| i + 1).unwrap_or(1);
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("inspector-prev-task")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("Previous thread ([ or ⌥←)").build(w, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.step_inspected_task(-1, cx);
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::ChevronLeft)
+                                                    .size(px(12.5))
+                                                    .text_color(tokens.text_muted),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(4.0))
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(tokens.text_faint)
+                                            .child(format!("{idx_display}/{total_tasks}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("inspector-next-task")
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.0))
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("Next thread (] or ⌥→)").build(w, cx)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.step_inspected_task(1, cx);
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::ChevronRight)
+                                                    .size(px(12.5))
+                                                    .text_color(tokens.text_muted),
+                                            ),
+                                    ),
+                            )
+                        }),
+                )
+                .into_any_element()
+        } else {
+            div()
                 .relative()
                 .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(0.0))
-                .child(upper_accessories)
-                .child(readonly_bar)
-                .into_any_element();
-        }
+                .bg(composer_bg)
+                .when(full_bleed_dock, |d| {
+                    d.px(px(22.0)).pt(px(12.0)).pb(px(10.0))
+                })
+                .when(!full_bleed_dock, |d| {
+                    d.px(px(pad_x)).pt(px(pad_t)).pb(px(pad_b))
+                })
+                // Left-to-right theme-matched loading shimmer along the top of the chat bar while working
+                .when(is_working && !show_fused_tasks, |d| {
+                    d.child(build_top_shimmer(composer_shape, full_bleed_dock))
+                })
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .when(full_bleed_dock, |d| {
+                            d.when_some(col_max_w, |el, mw| el.max_w(px(mw))).mx_auto()
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(if full_bleed_dock { 6.0 } else { 0.0 }))
+                        .child(composer_body)
+                        .when_some(box_footer, |d, f| d.child(f))
+                        // Anchored `/` Slash Command Completion Popover aligned directly with textarea
+                        .when(full_bleed_dock && !slash_matches.is_empty(), |el| {
+                            el.child(self.render_slash_popover(
+                                &slash_matches,
+                                hero_mode,
+                                tokens,
+                                slash_t,
+                                cx,
+                            ))
+                        }),
+                )
+                .into_any_element()
+        };
+
+        let unified_chassis = div()
+            .relative()
+            .w_full()
+            .bg(composer_bg)
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style.border_color(rgb_hex(0x8AC5BD).opacity(0.85))
+            })
+            .when(full_bleed_dock, |d| {
+                d.border_t_1()
+                    .border_color(border_c)
+                    .shadow(top_dock_shadows(is_dark))
+            })
+            .when(!full_bleed_dock, |d| {
+                d.rounded(px(chassis_radius))
+                    .border_1()
+                    .border_color(border_c)
+                    .overflow_hidden()
+                    .when(composer_shape == AgentComposerShape::FloatingCard, |el| {
+                        el.shadow(floating_shadows())
+                    })
+                    .when(composer_shape == AgentComposerShape::FullExtended, |el| {
+                        el.shadow(top_dock_shadows(is_dark))
+                    })
+                    .when(composer_shape == AgentComposerShape::ChatBubble, |el| {
+                        el.shadow(bubble_composer_shadows(is_dark))
+                    })
+            })
+            .flex()
+            .flex_col()
+            // Shimmer along the very top of the unified chassis when working with fused tasks
+            .when(is_working && show_fused_tasks, |d| {
+                d.child(build_top_shimmer(composer_shape, full_bleed_dock))
+            })
+            .when_some(fused_tasks_shelf, |d, shelf| {
+                d.child(shelf)
+                    .child(div().w_full().h(px(1.0)).bg(tokens.border_subtle))
+            })
+            .child(bottom_slot);
 
         div()
             .relative()
@@ -8581,17 +8954,18 @@ impl AgentPaneView {
             .flex_col()
             .gap(px(4.0))
             .child(upper_accessories)
-            .child(composer_box)
-            .when_some(outer_footer, |d, f| d.child(f))
-            // Anchored `/` Slash Command Completion Popover (paints cleanly over hero or above chat composer)
-            .when(!full_bleed_dock && !slash_matches.is_empty(), |el| {
+            .child(unified_chassis)
+            .when(!is_inspecting_sub, |d| {
+                d.when_some(outer_footer, |el, f| el.child(f))
+            })
+            // Anchored `/` Slash Command Completion Popover (outside overflow_hidden chassis so it never clips)
+            .when(!is_inspecting_sub && !full_bleed_dock && !slash_matches.is_empty(), |el| {
                 el.child(self.render_slash_popover(&slash_matches, hero_mode, tokens, slash_t, cx))
             })
             .into_any_element()
     }
 
-    /// Reference Screenshot 11.19.21 PM Subagents & Background Jobs Dock fused above the composer!
-    /// Clicking any worker card navigates directly into that subagent's live Worker Inspector.
+    /// Active background job count (shell / eval / wait tools still running).
     fn running_background_jobs_count(&self) -> usize {
         self.snapshot
             .items
@@ -8600,13 +8974,121 @@ impl AgentPaneView {
             .count()
     }
 
-    fn render_subagent_dock_above_composer(
+    fn all_dock_tasks(&self) -> Vec<DockTaskRef> {
+        let mut out: Vec<DockTaskRef> = self
+            .snapshot
+            .subagents
+            .iter()
+            .map(|w| DockTaskRef::Worker(w.id.clone()))
+            .collect();
+        for it in &self.snapshot.items {
+            if let AgentTranscriptItem::Tool(tc) = it
+                && is_background_job_tool(tc)
+            {
+                out.push(DockTaskRef::BgJob(tc.call_id.clone()));
+            }
+        }
+        out
+    }
+
+    fn inspected_task_index(&self, tasks: &[DockTaskRef]) -> Option<usize> {
+        if let Some(wid) = self.inspecting_worker_id.as_deref() {
+            tasks
+                .iter()
+                .position(|t| matches!(t, DockTaskRef::Worker(id) if id == wid))
+        } else if let Some(jid) = self.inspecting_bg_job_id.as_deref() {
+            tasks
+                .iter()
+                .position(|t| matches!(t, DockTaskRef::BgJob(id) if id == jid))
+        } else {
+            None
+        }
+    }
+
+    fn select_dock_task(
+        &mut self,
+        target: DockTaskRef,
+        scroll_idx: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.worker_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.worker_prompt_expanded = false;
+        match target {
+            DockTaskRef::Worker(wid) => {
+                if self.inspecting_worker_id.as_deref() == Some(wid.as_str()) {
+                    self.inspecting_worker_id = None;
+                } else {
+                    self.inspecting_worker_id = Some(wid);
+                    self.inspecting_bg_job_id = None;
+                }
+            }
+            DockTaskRef::BgJob(jid) => {
+                if self.inspecting_bg_job_id.as_deref() == Some(jid.as_str()) {
+                    self.inspecting_bg_job_id = None;
+                } else {
+                    self.inspecting_bg_job_id = Some(jid);
+                    self.inspecting_worker_id = None;
+                }
+            }
+        }
+        if let Some(idx) = scroll_idx {
+            self.workers_hscroll.scroll_to_item(idx);
+        }
+        cx.notify();
+    }
+
+    fn step_inspected_task(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let tasks = self.all_dock_tasks();
+        if tasks.is_empty() {
+            return;
+        }
+        let cur = self.inspected_task_index(&tasks).unwrap_or(0) as isize;
+        let len = tasks.len() as isize;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        self.worker_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.worker_prompt_expanded = false;
+        match &tasks[next] {
+            DockTaskRef::Worker(wid) => {
+                self.inspecting_worker_id = Some(wid.clone());
+                self.inspecting_bg_job_id = None;
+            }
+            DockTaskRef::BgJob(jid) => {
+                self.inspecting_bg_job_id = Some(jid.clone());
+                self.inspecting_worker_id = None;
+            }
+        }
+        self.workers_filter = TasksDockFilter::All;
+        self.workers_hscroll.scroll_to_item(next);
+        cx.notify();
+    }
+
+    fn scroll_workers_rail_by(&mut self, delta_x: f32, cx: &mut Context<Self>) {
+        let cur = self.workers_hscroll.offset();
+        let max_x = f32::from(self.workers_hscroll.max_offset().x).abs();
+        let next_x = (f32::from(cur.x) + delta_x).clamp(-max_x, 0.0);
+        self.workers_hscroll.set_offset(point(px(next_x), cur.y));
+        cx.notify();
+    }
+
+    /// Connected Tasks & Subagents Shelf fused directly onto the top of the chatbar.
+    /// Features:
+    /// - Persistent fused header strip with interactive `Main` anchor, live status, filter chips,
+    ///   sideways scroll controls, and inline quick-jump pills when collapsed.
+    /// - Spring-animated expandable horizontal card carousel (`workers_hscroll`) supporting
+    ///   unlimited historical threads in the chat, vertical-wheel-to-horizontal scroll, GPU
+    ///   animated progress shimmers, and clickable segmented history scrubber.
+    fn render_fused_tasks_shelf(
         &self,
         tokens: &ThemeTokens,
-        _window: &mut Window,
+        full_bleed_dock: bool,
+        col_max_w: Option<f32>,
+        composer_bg: Hsla,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
+        let reduce_motion = cx.reduce_motion();
+        let pane_key = self.pane_id.0.as_u128() as u64;
         let workers = &self.snapshot.subagents;
         let bg_jobs: Vec<&AgentToolCall> = self
             .snapshot
@@ -8617,418 +9099,1075 @@ impl AgentPaneView {
                 _ => None,
             })
             .collect();
+
         let total = workers.len() + bg_jobs.len();
-        let done = workers
+        let done_count = workers
             .iter()
             .filter(|w| w.status == AgentToolStatus::Completed)
             .count();
-        let running = workers
+        let failed_count = workers
+            .iter()
+            .filter(|w| w.status == AgentToolStatus::Failed)
+            .count();
+        let running_count = workers
             .iter()
             .filter(|w| w.status == AgentToolStatus::Running)
             .count()
             + bg_jobs.len();
+
         let is_inspecting =
             self.inspecting_worker_id.is_some() || self.inspecting_bg_job_id.is_some();
+        let effective_expanded = self.workers_dock_expanded;
+
         let hover_bg = tokens.hover_bg;
         let border_c = tokens.border_subtle;
-        let dock_bg = if is_dark {
-            rgb_hex(0x111214).opacity(0.94)
+        let shelf_bg = if is_dark {
+            mix_hsla(composer_bg, rgb_hex(0x0B0C0F), 0.45)
         } else {
-            cx.theme().popover
+            mix_hsla(composer_bg, Hsla::black(), 0.025)
         };
-        let equal_width = total <= 3;
+        let card_idle_bg = if is_dark {
+            Hsla::white().opacity(0.032)
+        } else {
+            Hsla::white().opacity(0.76)
+        };
+        let card_hover_bg = if is_dark {
+            Hsla::white().opacity(0.062)
+        } else {
+            Hsla::white().opacity(0.96)
+        };
 
-        let mut cards: Vec<AnyElement> = Vec::with_capacity(total);
-        let mut seg_statuses: Vec<(AgentToolStatus, bool)> = Vec::with_capacity(total);
+        // Effective filter (auto-fallback to All if the active filter matches nothing)
+        let active_filter = match self.workers_filter {
+            TasksDockFilter::Running if running_count == 0 => TasksDockFilter::All,
+            TasksDockFilter::Done if done_count + failed_count == 0 => TasksDockFilter::All,
+            other => other,
+        };
+        let show_filters = effective_expanded && running_count > 0 && (done_count + failed_count) > 0;
 
-        for (idx, w) in workers.iter().enumerate() {
-            let wid = w.id.clone();
-            let inspected = self.inspecting_worker_id.as_deref() == Some(w.id.as_str());
-            let is_running = w.status == AgentToolStatus::Running;
-            let is_failed = w.status == AgentToolStatus::Failed;
-            seg_statuses.push((w.status, inspected));
-
-            let summary_line = w
-                .current_tool
-                .as_ref()
-                .map(|ct| {
-                    let args = w.current_tool_args.as_deref().unwrap_or("");
-                    format!("{ct} {args}").trim().to_string()
-                })
-                .or_else(|| w.last_intent.clone())
-                .or_else(|| {
-                    w.final_output
-                        .as_deref()
-                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
-                        .map(str::to_string)
-                })
-                .or_else(|| w.recent_output.last().cloned())
-                .unwrap_or_else(|| w.task_prompt.clone());
-
-            let meta_right = if w.duration_ms > 0 {
-                format!("{}/{}", format_duration_ms(w.duration_ms), w.tool_count)
-            } else {
-                format!("{}", w.tool_count)
-            };
-
-            let card = div()
-                .id(SharedString::from(format!("dock-subagent-{}", w.id)))
-                .when(equal_width, |d| d.flex_1().min_w(px(160.0)))
-                .when(!equal_width, |d| d.w(px(230.0)).flex_shrink_0())
-                .px(px(10.0))
-                .py(px(8.0))
-                .when(inspected, |d| {
-                    d.bg(rgb_hex(0xC99E57).opacity(if is_dark { 0.09 } else { 0.10 }))
-                        .border_1()
-                        .border_color(rgb_hex(0xC99E57).opacity(0.68))
-                        .rounded(px(6.0))
-                })
-                .when(!inspected, |d| {
-                    d.when(idx > 0, |e| e.border_l_1().border_color(border_c))
-                        .hover(move |s| s.bg(hover_bg))
-                })
-                .flex()
-                .flex_col()
-                .gap(px(3.5))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.inspecting_worker_id.as_deref() == Some(&wid) {
-                        this.inspecting_worker_id = None;
-                    } else {
-                        this.inspecting_worker_id = Some(wid.clone());
-                        this.inspecting_bg_job_id = None;
-                    }
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(if is_running {
-                                    render_working_ring(self.anim_phase, 11.0)
-                                } else {
-                                    Icon::new(if is_failed {
-                                        IconName::CircleX
-                                    } else {
-                                        IconName::Check
-                                    })
-                                    .size(px(11.5))
-                                    .text_color(if is_failed {
-                                        rgb_hex(0xF27983)
-                                    } else {
-                                        rgb_hex(0x5EB878)
-                                    })
-                                    .into_any_element()
-                                })
-                                .when(inspected, |el| {
-                                    el.child(
-                                        Icon::new(IconName::Eye)
-                                            .size(px(11.5))
-                                            .text_color(rgb_hex(0xE8B968)),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(tokens.text)
-                                        .child(w.description.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.5))
-                                .font_family(tokens.ui_mono.clone())
-                                .text_size(px(10.5))
-                                .text_color(tokens.text_faint)
-                                .child(meta_right)
-                                .child(
-                                    Icon::new(IconName::Settings)
-                                        .size(px(10.0))
-                                        .text_color(tokens.text_faint),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(11.0))
-                        .text_color(tokens.text_muted)
-                        .child(summary_line),
-                )
-                .into_any_element();
-            cards.push(card);
+        // Build unified filtered entries list so both cards and scrubber share exact indices
+        enum EntryItem<'a> {
+            Worker(&'a AgentSubagentWorker),
+            BgJob(&'a AgentToolCall),
+        }
+        let mut all_entries: Vec<EntryItem<'_>> = Vec::with_capacity(total);
+        for w in workers {
+            all_entries.push(EntryItem::Worker(w));
+        }
+        for tc in &bg_jobs {
+            all_entries.push(EntryItem::BgJob(tc));
         }
 
-        for (j_idx, tc) in bg_jobs.iter().enumerate() {
-            let call_id = tc.call_id.clone();
-            let inspected = self.inspecting_bg_job_id.as_deref() == Some(tc.call_id.as_str());
-            seg_statuses.push((tc.status, inspected));
-            let detail = tc
-                .intent
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    tc.terminal_output
-                        .lines()
-                        .rev()
-                        .find(|l| !l.trim().is_empty())
-                })
-                .or_else(|| {
-                    tc.output_text
-                        .lines()
-                        .rev()
-                        .find(|l| !l.trim().is_empty())
-                })
-                .unwrap_or("Running in background…")
-                .to_string();
-            let has_prev = !workers.is_empty() || j_idx > 0;
+        let filtered_entries: Vec<(usize, &EntryItem<'_>)> = all_entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| match active_filter {
+                TasksDockFilter::All => true,
+                TasksDockFilter::Running => match entry {
+                    EntryItem::Worker(w) => w.status == AgentToolStatus::Running,
+                    EntryItem::BgJob(tc) => tc.status == AgentToolStatus::Running,
+                },
+                TasksDockFilter::Done => match entry {
+                    EntryItem::Worker(w) => w.status != AgentToolStatus::Running,
+                    EntryItem::BgJob(tc) => tc.status != AgentToolStatus::Running,
+                },
+            })
+            .collect();
 
-            cards.push(
-                div()
-                    .id(SharedString::from(format!("dock-bgjob-{}", tc.call_id)))
-                    .when(equal_width, |d| d.flex_1().min_w(px(160.0)))
-                    .when(!equal_width, |d| d.w(px(230.0)).flex_shrink_0())
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .when(inspected, |d| {
-                        d.bg(rgb_hex(0xC99E57).opacity(if is_dark { 0.09 } else { 0.10 }))
-                            .border_1()
-                            .border_color(rgb_hex(0xC99E57).opacity(0.68))
-                            .rounded(px(6.0))
-                    })
-                    .when(!inspected, |d| {
-                        d.when(has_prev, |e| e.border_l_1().border_color(border_c))
-                            .hover(move |s| s.bg(hover_bg))
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.5))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.inspecting_bg_job_id.as_deref() == Some(&call_id) {
-                            this.inspecting_bg_job_id = None;
+        let filtered_len = filtered_entries.len();
+        let scrollable_cards = filtered_len > 3;
+
+        // Smooth spring for `Main` button emphasis when inspecting a subagent/job
+        let main_btn_emphasis = spring_f32(
+            ("tasks-main-btn-emph", pane_key),
+            if is_inspecting { 1.0 } else { 0.0 },
+            nav_spring(),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+
+        let status_summary = if running_count > 0 && done_count > 0 {
+            format!("{running_count} live · {done_count} done")
+        } else if running_count > 0 {
+            format!("{running_count} running")
+        } else if failed_count > 0 {
+            format!("{done_count} done · {failed_count} failed")
+        } else if total == 1 {
+            "1 task".to_string()
+        } else {
+            format!("{total} tasks")
+        };
+
+        // Compact inline thread pills shown in the header bar when collapsed so you can
+        // scan and jump straight into any thread even without expanding the card shelf.
+        let collapsed_pills: Vec<AnyElement> = if !effective_expanded {
+            all_entries
+                .iter()
+                .enumerate()
+                .map(|(idx, entry)| {
+                    let (id_str, title, st, target, is_sel) = match entry {
+                        EntryItem::Worker(w) => (
+                            format!("task-mini-w-{}", w.id),
+                            w.description.clone(),
+                            w.status,
+                            DockTaskRef::Worker(w.id.clone()),
+                            self.inspecting_worker_id.as_deref() == Some(w.id.as_str()),
+                        ),
+                        EntryItem::BgJob(tc) => (
+                            format!("task-mini-j-{}", tc.call_id),
+                            tc.title.clone(),
+                            tc.status,
+                            DockTaskRef::BgJob(tc.call_id.clone()),
+                            self.inspecting_bg_job_id.as_deref() == Some(tc.call_id.as_str()),
+                        ),
+                    };
+                    let dot_col = match st {
+                        AgentToolStatus::Running => rgb_hex(0xE8B968),
+                        AgentToolStatus::Completed => rgb_hex(0x5EB878),
+                        AgentToolStatus::Failed => rgb_hex(0xF27983),
+                    };
+                    let tip_title = title.clone();
+                    div()
+                        .id(SharedString::from(id_str))
+                        .flex_shrink_0()
+                        .h(px(21.0))
+                        .max_w(px(152.0))
+                        .px(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(if is_sel {
+                            tokens.accent.opacity(if is_dark { 0.18 } else { 0.14 })
                         } else {
-                            this.inspecting_bg_job_id = Some(call_id.clone());
-                            this.inspecting_worker_id = None;
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
+                            card_idle_bg
+                        })
+                        .border_1()
+                        .border_color(if is_sel {
+                            tokens.accent.opacity(0.55)
+                        } else {
+                            border_c
+                        })
+                        .hover(move |s| s.bg(card_hover_bg))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .tooltip(move |w, cx| Tooltip::new(tip_title.clone()).build(w, cx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_dock_task(target.clone(), Some(idx), cx);
+                        }))
+                        .child(if st == AgentToolStatus::Running {
+                            render_working_ring(self.anim_phase, 9.5)
+                        } else {
+                            div()
+                                .w(px(5.5))
+                                .h(px(5.5))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(dot_col)
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(10.8))
+                                .font_weight(if is_sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_sel {
+                                    tokens.text
+                                } else {
+                                    tokens.text_muted
+                                })
+                                .child(title),
+                        )
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Expandable horizontal card rail + interactive history scrubber driven by `smooth_reveal`
+        let cards_reveal = smooth_reveal(
+            ("agent-workers-dock-reveal", pane_key),
+            effective_expanded,
+            window,
+            cx,
+            |window, cx| {
+                let mut cards: Vec<AnyElement> = Vec::with_capacity(filtered_len);
+
+                for (vis_idx, (orig_idx, entry)) in filtered_entries.iter().enumerate() {
+                    let orig_idx = *orig_idx;
+                    match entry {
+                        EntryItem::Worker(w) => {
+                            let inspected =
+                                self.inspecting_worker_id.as_deref() == Some(w.id.as_str());
+                            let is_running = w.status == AgentToolStatus::Running;
+                            let is_failed = w.status == AgentToolStatus::Failed;
+                            let (role_col, role_bg) =
+                                subagent_role_colors(&w.agent_role, w.status);
+                            let status_col = if is_failed {
+                                rgb_hex(0xF27983)
+                            } else if is_running {
+                                rgb_hex(0xE8B968)
+                            } else {
+                                rgb_hex(0x5EB878)
+                            };
+
+                            let sel_t = spring_f32(
+                                SharedString::from(format!("task-sel-w-{}", w.id)),
+                                if inspected { 1.0 } else { 0.0 },
+                                nav_spring(),
+                                window,
+                                cx,
+                            )
+                            .clamp(0.0, 1.0);
+                            let enter_t = sample_enter(
+                                SharedString::from(format!("task-in-w-{}", w.id)),
+                                190,
+                                window,
+                                cx,
+                            )
+                            .clamp(0.0, 1.0);
+                            let smooth_pct = w.completion_percent.map(|p| {
+                                spring_f32(
+                                    SharedString::from(format!("task-pct-w-{}", w.id)),
+                                    p as f32 / 100.0,
+                                    progress_spring(),
+                                    window,
+                                    cx,
+                                )
+                                .clamp(0.0, 1.0)
+                            });
+
+                            let is_live_tool = w.current_tool.is_some();
+                            let summary_line = w
+                                .current_tool
+                                .as_ref()
+                                .map(|ct| {
+                                    let args = w.current_tool_args.as_deref().unwrap_or("");
+                                    format!("▸ {ct} {args}").trim().to_string()
+                                })
+                                .or_else(|| w.last_intent.clone())
+                                .or_else(|| {
+                                    w.final_output
+                                        .as_deref()
+                                        .and_then(|s| s.lines().find(|l| !l.trim().is_empty()))
+                                        .map(str::to_string)
+                                })
+                                .or_else(|| w.recent_output.last().cloned())
+                                .unwrap_or_else(|| w.task_prompt.clone());
+
+                            let meta_right = if w.duration_ms > 0 {
+                                format!("{} · {}", format_duration_ms(w.duration_ms), w.tool_count)
+                            } else if w.tool_count > 0 {
+                                format!("{}t", w.tool_count)
+                            } else if is_running {
+                                "live".to_string()
+                            } else {
+                                String::new()
+                            };
+
+                            let card_bg = mix_hsla(
+                                card_idle_bg,
+                                tokens.accent.opacity(if is_dark { 0.16 } else { 0.12 }),
+                                sel_t,
+                            );
+                            let card_border = mix_hsla(
+                                if is_running {
+                                    status_col.opacity(0.28)
+                                } else {
+                                    border_c
+                                },
+                                tokens.accent.opacity(0.70),
+                                sel_t,
+                            );
+                            let target = DockTaskRef::Worker(w.id.clone());
+
+                            cards.push(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(render_working_ring(self.anim_phase, 11.0))
-                                    .when(inspected, |el| {
-                                        el.child(
-                                            Icon::new(IconName::Eye)
-                                                .size(px(11.5))
-                                                .text_color(rgb_hex(0xE8B968)),
-                                        )
+                                    .id(SharedString::from(format!("dock-subagent-{}", w.id)))
+                                    .when(!scrollable_cards, |d| d.flex_1().min_w(px(172.0)))
+                                    .when(scrollable_cards, |d| d.w(px(232.0)).flex_shrink_0())
+                                    .opacity(if reduce_motion {
+                                        1.0
+                                    } else {
+                                        0.25 + 0.75 * enter_t
                                     })
+                                    .rounded(px(8.0))
+                                    .bg(card_bg)
+                                    .border_1()
+                                    .border_color(card_border)
+                                    .overflow_hidden()
+                                    .when(!inspected, |d| {
+                                        d.hover(move |s| {
+                                            s.bg(card_hover_bg)
+                                                .border_color(tokens.border_strong)
+                                        })
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_dock_task(target.clone(), Some(vis_idx), cx);
+                                    }))
                                     .child(
                                         div()
-                                            .truncate()
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(tokens.text)
-                                            .child(tc.title.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(tokens.ui_mono.clone())
-                                    .text_size(px(10.0))
-                                    .text_color(tokens.text_faint)
-                                    .child(tc.category.badge_label()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .font_family(tokens.ui_mono.clone())
-                            .text_size(px(10.5))
-                            .text_color(tokens.text_muted)
-                            .child(detail),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        let all_done = running == 0 && total > 0;
-        let collapse_lbl = if all_done {
-            format!("{total}")
-        } else {
-            format!("{done}/{total}")
-        };
-
-        div()
-            .rounded(px(10.0))
-            .bg(dock_bg)
-            .border_1()
-            .border_color(border_c)
-            .overflow_hidden()
-            .flex()
-            .flex_row()
-            // Left `Main` return rail whenever inspecting a subagent or background job
-            .when(is_inspecting, |el| {
-                el.child(
-                    div()
-                        .id("dock-return-main")
-                        .w(px(50.0))
-                        .flex_shrink_0()
-                        .border_r_1()
-                        .border_color(border_c)
-                        .bg(if is_dark {
-                            Hsla::white().opacity(0.025)
-                        } else {
-                            Hsla::black().opacity(0.025)
-                        })
-                        .hover(move |s| s.bg(hover_bg))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(3.0))
-                        .tooltip(|w, cx| Tooltip::new("Back to Main Agent (Esc)").build(w, cx))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.inspecting_worker_id = None;
-                            this.inspecting_bg_job_id = None;
-                            cx.notify();
-                        }))
-                        .child(
-                            Icon::new(IconName::ArrowLeft)
-                                .size(px(11.0))
-                                .text_color(tokens.text_muted),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.text_muted)
-                                .child("Main"),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    // Card tray
-                    .child(
-                        div()
-                            .id(("dock-hscroll", self.pane_id.0.as_u128() as u64))
-                            .w_full()
-                            .when(!equal_width, |d| d.overflow_x_scroll())
-                            .p(px(4.0))
-                            .flex()
-                            .flex_nowrap()
-                            .items_stretch()
-                            .children(cards),
-                    )
-                    // Segmented timeline bar + right-aligned collapse count (`✓ 2`)
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .pb(px(6.0))
-                            .pt(px(2.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .children(seg_statuses.into_iter().map(|(st, selected)| {
-                                        let seg_col = match st {
-                                            AgentToolStatus::Completed => rgb_hex(0x5EB878),
-                                            AgentToolStatus::Running => rgb_hex(0xE8B968),
-                                            AgentToolStatus::Failed => rgb_hex(0xF27983),
-                                        };
-                                        div()
-                                            .flex_1()
+                                            .px(px(9.5))
+                                            .pt(px(7.5))
+                                            .pb(px(6.5))
                                             .flex()
                                             .flex_col()
-                                            .items_center()
-                                            .gap(px(2.0))
+                                            .gap(px(4.0))
+                                            // Row 1: status + role icon + title + telemetry
                                             .child(
                                                 div()
-                                                    .w(px(4.0))
-                                                    .h(px(4.0))
-                                                    .rounded_full()
-                                                    .when(selected, |d| d.bg(rgb_hex(0xE8B968))),
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .child(if is_running {
+                                                                render_working_ring(
+                                                                    self.anim_phase,
+                                                                    11.0,
+                                                                )
+                                                            } else {
+                                                                Icon::new(if is_failed {
+                                                                    IconName::CircleX
+                                                                } else {
+                                                                    IconName::Check
+                                                                })
+                                                                .size(px(11.0))
+                                                                .text_color(status_col)
+                                                                .into_any_element()
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .w(px(16.0))
+                                                                    .h(px(16.0))
+                                                                    .rounded(px(4.5))
+                                                                    .flex_shrink_0()
+                                                                    .bg(role_bg)
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .child(
+                                                                        Icon::new(
+                                                                            subagent_role_icon(
+                                                                                &w.agent_role,
+                                                                            ),
+                                                                        )
+                                                                        .size(px(10.0))
+                                                                        .text_color(role_col),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_size(px(11.8))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(tokens.text)
+                                                                    .child(w.description.clone()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .when(inspected, |el| {
+                                                                el.child(
+                                                                    Icon::new(IconName::Eye)
+                                                                        .size(px(10.5))
+                                                                        .text_color(tokens.accent),
+                                                                )
+                                                            })
+                                                            .when(!meta_right.is_empty(), |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .font_family(
+                                                                            tokens.ui_mono.clone(),
+                                                                        )
+                                                                        .text_size(px(10.0))
+                                                                        .text_color(
+                                                                            tokens.text_faint,
+                                                                        )
+                                                                        .child(meta_right),
+                                                                )
+                                                            }),
+                                                    ),
                                             )
+                                            // Row 2: live tool activity or outcome snippet
                                             .child(
                                                 div()
-                                                    .w_full()
-                                                    .h(px(2.5))
-                                                    .rounded_full()
-                                                    .bg(seg_col.opacity(if selected {
-                                                        1.0
-                                                    } else {
-                                                        0.72
-                                                    })),
-                                            )
-                                    })),
+                                                    .truncate()
+                                                    .when(is_live_tool, |d| {
+                                                        d.font_family(tokens.ui_mono.clone())
+                                                            .text_size(px(10.3))
+                                                    })
+                                                    .when(!is_live_tool, |d| d.text_size(px(10.8)))
+                                                    .text_color(tokens.text_muted)
+                                                    .child(summary_line),
+                                            ),
+                                    )
+                                    // Row 3: GPU-painted animated hairline progress bar
+                                    .child(render_task_card_progress_bar(
+                                        self.anim_phase,
+                                        smooth_pct,
+                                        status_col,
+                                        is_running,
+                                        is_dark,
+                                        reduce_motion,
+                                    ))
+                                    .into_any_element(),
+                            );
+                        }
+                        EntryItem::BgJob(tc) => {
+                            let inspected =
+                                self.inspecting_bg_job_id.as_deref() == Some(tc.call_id.as_str());
+                            let is_running = tc.status == AgentToolStatus::Running;
+                            let status_col = tool_status_color(tc.status);
+                            let sel_t = spring_f32(
+                                SharedString::from(format!("task-sel-j-{}", tc.call_id)),
+                                if inspected { 1.0 } else { 0.0 },
+                                nav_spring(),
+                                window,
+                                cx,
                             )
+                            .clamp(0.0, 1.0);
+                            let enter_t = sample_enter(
+                                SharedString::from(format!("task-in-j-{}", tc.call_id)),
+                                190,
+                                window,
+                                cx,
+                            )
+                            .clamp(0.0, 1.0);
+
+                            let detail = tc
+                                .intent
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    tc.terminal_output
+                                        .lines()
+                                        .rev()
+                                        .find(|l| !l.trim().is_empty())
+                                })
+                                .or_else(|| {
+                                    tc.output_text
+                                        .lines()
+                                        .rev()
+                                        .find(|l| !l.trim().is_empty())
+                                })
+                                .unwrap_or("Running in background…")
+                                .to_string();
+
+                            let card_bg = mix_hsla(
+                                card_idle_bg,
+                                tokens.accent.opacity(if is_dark { 0.16 } else { 0.12 }),
+                                sel_t,
+                            );
+                            let card_border = mix_hsla(
+                                status_col.opacity(0.28),
+                                tokens.accent.opacity(0.70),
+                                sel_t,
+                            );
+                            let target = DockTaskRef::BgJob(tc.call_id.clone());
+
+                            cards.push(
+                                div()
+                                    .id(SharedString::from(format!("dock-bgjob-{}", tc.call_id)))
+                                    .when(!scrollable_cards, |d| d.flex_1().min_w(px(172.0)))
+                                    .when(scrollable_cards, |d| d.w(px(232.0)).flex_shrink_0())
+                                    .opacity(if reduce_motion {
+                                        1.0
+                                    } else {
+                                        0.25 + 0.75 * enter_t
+                                    })
+                                    .rounded(px(8.0))
+                                    .bg(card_bg)
+                                    .border_1()
+                                    .border_color(card_border)
+                                    .overflow_hidden()
+                                    .when(!inspected, |d| {
+                                        d.hover(move |s| {
+                                            s.bg(card_hover_bg)
+                                                .border_color(tokens.border_strong)
+                                        })
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_dock_task(target.clone(), Some(vis_idx), cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .px(px(9.5))
+                                            .pt(px(7.5))
+                                            .pb(px(6.5))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .child(render_working_ring(
+                                                                self.anim_phase,
+                                                                11.0,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .w(px(16.0))
+                                                                    .h(px(16.0))
+                                                                    .rounded(px(4.5))
+                                                                    .flex_shrink_0()
+                                                                    .bg(tokens.accent.opacity(0.14))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .child(
+                                                                        Icon::new(
+                                                                            IconName::SquareTerminal,
+                                                                        )
+                                                                        .size(px(10.0))
+                                                                        .text_color(tokens.accent),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_size(px(11.8))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(tokens.text)
+                                                                    .child(tc.title.clone()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .when(inspected, |el| {
+                                                                el.child(
+                                                                    Icon::new(IconName::Eye)
+                                                                        .size(px(10.5))
+                                                                        .text_color(tokens.accent),
+                                                                )
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .font_family(
+                                                                        tokens.ui_mono.clone(),
+                                                                    )
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(tokens.text_faint)
+                                                                    .child(tc.category.badge_label()),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_family(tokens.ui_mono.clone())
+                                                    .text_size(px(10.3))
+                                                    .text_color(tokens.text_muted)
+                                                    .child(detail),
+                                            ),
+                                    )
+                                    .child(render_task_card_progress_bar(
+                                        self.anim_phase,
+                                        None,
+                                        status_col,
+                                        is_running,
+                                        is_dark,
+                                        reduce_motion,
+                                    ))
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                    let _ = orig_idx;
+                }
+
+                // Interactive segmented thread scrubber across ALL filtered threads
+                let scrubber = (filtered_len > 1).then(|| {
+                    let pulse = 0.65 + 0.35 * (self.anim_phase * 2.6).sin().abs();
+                    div()
+                        .px(px(10.0))
+                        .pb(px(6.0))
+                        .pt(px(1.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .children(filtered_entries.iter().enumerate().map(|(vis_idx, (_, entry))| {
+                            let (seg_id, st, is_sel, tip, target) = match entry {
+                                EntryItem::Worker(w) => {
+                                    let dur = if w.duration_ms > 0 {
+                                        format!(" · {}", format_duration_ms(w.duration_ms))
+                                    } else {
+                                        String::new()
+                                    };
+                                    (
+                                        format!("task-scrub-w-{}", w.id),
+                                        w.status,
+                                        self.inspecting_worker_id.as_deref() == Some(w.id.as_str()),
+                                        format!("{} ({}){dur}", w.description, w.agent_role),
+                                        DockTaskRef::Worker(w.id.clone()),
+                                    )
+                                }
+                                EntryItem::BgJob(tc) => (
+                                    format!("task-scrub-j-{}", tc.call_id),
+                                    tc.status,
+                                    self.inspecting_bg_job_id.as_deref()
+                                        == Some(tc.call_id.as_str()),
+                                    format!("{} (Background)", tc.title),
+                                    DockTaskRef::BgJob(tc.call_id.clone()),
+                                ),
+                            };
+                            let seg_col = match st {
+                                AgentToolStatus::Completed => rgb_hex(0x5EB878),
+                                AgentToolStatus::Running => rgb_hex(0xE8B968),
+                                AgentToolStatus::Failed => rgb_hex(0xF27983),
+                            };
+                            let seg_alpha = if is_sel {
+                                1.0
+                            } else if st == AgentToolStatus::Running {
+                                pulse
+                            } else {
+                                0.55
+                            };
+                            div()
+                                .id(SharedString::from(seg_id))
+                                .flex_1()
+                                .min_w(px(8.0))
+                                .py(px(3.0))
+                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_dock_task(target.clone(), Some(vis_idx), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(if is_sel { 3.5 } else { 2.5 }))
+                                        .rounded_full()
+                                        .bg(if is_sel {
+                                            tokens.accent
+                                        } else {
+                                            seg_col.opacity(seg_alpha)
+                                        }),
+                                )
+                        }))
+                        .into_any_element()
+                });
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id(("dock-hscroll", pane_key))
+                            .w_full()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.workers_hscroll)
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                let (dx, dy) = match ev.delta {
+                                    ScrollDelta::Lines(d) => (d.x * 28.0, d.y * 28.0),
+                                    ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y)),
+                                };
+                                // Map vertical mouse wheel to sideways pan when hovering the task rail
+                                if dx.abs() < 0.5 && dy.abs() > 0.5 {
+                                    this.scroll_workers_rail_by(dy, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .px(px(8.0))
+                            .pt(px(5.0))
+                            .pb(px(5.0))
+                            .flex()
+                            .flex_row()
+                            .flex_nowrap()
+                            .items_stretch()
+                            .gap(px(6.0))
+                            .children(cards),
+                    )
+                    .when_some(scrubber, |el, s| el.child(s))
+                    .into_any_element()
+            },
+        );
+
+        let filter_pill = |id: &'static str,
+                           label: &'static str,
+                           val: TasksDockFilter,
+                           active: TasksDockFilter,
+                           cx: &mut Context<Self>| {
+            let is_act = active == val;
+            div()
+                .id(id)
+                .h(px(19.0))
+                .px(px(6.0))
+                .rounded(px(4.5))
+                .bg(if is_act {
+                    if is_dark {
+                        Hsla::white().opacity(0.11)
+                    } else {
+                        Hsla::white()
+                    }
+                } else {
+                    Hsla::transparent_black()
+                })
+                .when(!is_act, |d| d.hover(move |s| s.bg(hover_bg)))
+                .flex()
+                .items_center()
+                .text_size(px(10.0))
+                .font_weight(if is_act {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_act {
+                    tokens.text
+                } else {
+                    tokens.text_faint
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workers_filter = val;
+                    this.workers_hscroll.set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        let header_bar = div()
+            .w_full()
+            .h(px(32.0))
+            .px(px(9.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            // Left: `Main` anchor pill + divider + live task summary
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .child(
+                        div()
+                            .id("dock-return-main")
+                            .h(px(21.0))
+                            .px(px(7.0))
+                            .rounded(px(6.0))
+                            .bg(mix_hsla(
+                                if is_dark {
+                                    Hsla::white().opacity(0.06)
+                                } else {
+                                    Hsla::black().opacity(0.05)
+                                },
+                                tokens.accent.opacity(if is_dark { 0.18 } else { 0.14 }),
+                                main_btn_emphasis,
+                            ))
+                            .border_1()
+                            .border_color(mix_hsla(
+                                Hsla::transparent_black(),
+                                tokens.accent.opacity(0.45),
+                                main_btn_emphasis,
+                            ))
+                            .hover(move |s| s.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .tooltip(move |w, cx| {
+                                Tooltip::new(if is_inspecting {
+                                    "Back to Main Agent (Esc)"
+                                } else {
+                                    "Viewing Main Agent"
+                                })
+                                .build(w, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.inspecting_worker_id.is_some()
+                                    || this.inspecting_bg_job_id.is_some()
+                                {
+                                    this.inspecting_worker_id = None;
+                                    this.inspecting_bg_job_id = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .when(is_inspecting, |el| {
+                                el.child(
+                                    Icon::new(IconName::ArrowLeft)
+                                        .size(px(10.5))
+                                        .text_color(tokens.accent),
+                                )
+                            })
+                            .when(!is_inspecting, |el| {
+                                el.child(
+                                    div()
+                                        .w(px(5.5))
+                                        .h(px(5.5))
+                                        .rounded_full()
+                                        .bg(tokens.accent),
+                                )
+                            })
                             .child(
                                 div()
-                                    .id("dock-subagent-collapse")
-                                    .h(px(18.0))
-                                    .px(px(5.0))
-                                    .rounded(px(4.0))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.0))
+                                    .text_size(px(10.8))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_inspecting {
+                                        tokens.accent
+                                    } else {
+                                        tokens.text
+                                    })
+                                    .child("Main"),
+                            ),
+                    )
+                    .child(div().w(px(1.0)).h(px(12.0)).bg(border_c))
+                    .child(
+                        div()
+                            .id("tasks-header-summary")
+                            .h(px(21.0))
+                            .px(px(5.0))
+                            .rounded(px(5.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workers_dock_expanded = !this.workers_dock_expanded;
+                                cx.notify();
+                            }))
+                            .child(if running_count > 0 {
+                                render_working_ring(self.anim_phase, 10.5)
+                            } else {
+                                Icon::new(if failed_count > 0 && done_count == 0 {
+                                    IconName::CircleX
+                                } else {
+                                    IconName::Check
+                                })
+                                .size(px(10.5))
+                                .text_color(if failed_count > 0 && done_count == 0 {
+                                    rgb_hex(0xF27983)
+                                } else {
+                                    rgb_hex(0x5EB878)
+                                })
+                                .into_any_element()
+                            })
+                            .child(
+                                div()
                                     .font_family(tokens.ui_mono.clone())
                                     .text_size(px(10.5))
-                                    .text_color(if all_done {
-                                        rgb_hex(0x5EB878)
+                                    .text_color(if running_count > 0 {
+                                        tokens.text
                                     } else {
-                                        rgb_hex(0xE8B968)
+                                        tokens.text_muted
                                     })
-                                    .tooltip(|w, cx| Tooltip::new("Collapse tray").build(w, cx))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workers_dock_expanded = false;
-                                        cx.notify();
-                                    }))
-                                    .child(if all_done {
-                                        Icon::new(IconName::Check)
-                                            .size(px(10.5))
-                                            .text_color(rgb_hex(0x5EB878))
-                                            .into_any_element()
-                                    } else {
-                                        render_working_ring(self.anim_phase, 10.0)
-                                    })
-                                    .child(collapse_lbl),
+                                    .child(status_summary),
                             ),
                     ),
+            )
+            // Center: Horizontally scrollable mini-pills when collapsed
+            .when(!collapsed_pills.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id(("tasks-collapsed-pills", pane_key))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&self.workers_pills_hscroll)
+                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                            let (dx, dy) = match ev.delta {
+                                ScrollDelta::Lines(d) => (d.x * 28.0, d.y * 28.0),
+                                ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y)),
+                            };
+                            if dx.abs() < 0.5 && dy.abs() > 0.5 {
+                                let cur = this.workers_pills_hscroll.offset();
+                                let max_x =
+                                    f32::from(this.workers_pills_hscroll.max_offset().x).abs();
+                                let next_x = (f32::from(cur.x) + dy).clamp(-max_x, 0.0);
+                                this.workers_pills_hscroll
+                                    .set_offset(point(px(next_x), cur.y));
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .flex()
+                        .flex_row()
+                        .flex_nowrap()
+                        .items_center()
+                        .gap(px(4.0))
+                        .children(collapsed_pills),
+                )
+            })
+            // Right: Filter segments + sideways scroll buttons + expand/collapse chevron
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .when(show_filters, |r| {
+                        r.child(
+                            div()
+                                .p(px(1.5))
+                                .rounded(px(6.0))
+                                .bg(if is_dark {
+                                    Hsla::white().opacity(0.04)
+                                } else {
+                                    Hsla::black().opacity(0.04)
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(1.5))
+                                .child(filter_pill(
+                                    "tasks-flt-all",
+                                    "All",
+                                    TasksDockFilter::All,
+                                    active_filter,
+                                    cx,
+                                ))
+                                .child(filter_pill(
+                                    "tasks-flt-live",
+                                    "Live",
+                                    TasksDockFilter::Running,
+                                    active_filter,
+                                    cx,
+                                ))
+                                .child(filter_pill(
+                                    "tasks-flt-done",
+                                    "Done",
+                                    TasksDockFilter::Done,
+                                    active_filter,
+                                    cx,
+                                )),
+                        )
+                    })
+                    .when(effective_expanded && scrollable_cards, |r| {
+                        r.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .id("tasks-scroll-left")
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(5.0))
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new("Scroll threads left").build(w, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.scroll_workers_rail_by(240.0, cx);
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::ChevronLeft)
+                                                .size(px(11.5))
+                                                .text_color(tokens.text_muted),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("tasks-scroll-right")
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .rounded(px(5.0))
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new("Scroll threads right").build(w, cx)
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.scroll_workers_rail_by(-240.0, cx);
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::ChevronRight)
+                                                .size(px(11.5))
+                                                .text_color(tokens.text_muted),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("dock-subagent-toggle")
+                            .w(px(21.0))
+                            .h(px(21.0))
+                            .rounded(px(5.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(move |w, cx| {
+                                Tooltip::new(if effective_expanded {
+                                    "Collapse tasks"
+                                } else {
+                                    "Expand tasks"
+                                })
+                                .build(w, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.workers_dock_expanded = !this.workers_dock_expanded;
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(if effective_expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronUp
+                                })
+                                .size(px(12.0))
+                                .text_color(tokens.text_muted),
+                            ),
+                    ),
+            );
+
+        div()
+            .w_full()
+            .bg(shelf_bg)
+            .when(full_bleed_dock, |d| d.px(px(22.0)))
+            .child(
+                div()
+                    .w_full()
+                    .when(full_bleed_dock, |d| {
+                        d.when_some(col_max_w, |el, mw| el.max_w(px(mw))).mx_auto()
+                    })
+                    .flex()
+                    .flex_col()
+                    .child(header_bar)
+                    .when_some(cards_reveal, |el, body| el.child(body)),
             )
             .into_any_element()
     }
@@ -12575,7 +13714,8 @@ impl Render for AgentPaneView {
             && self.inspecting_worker_id.is_none()
             && self.inspecting_bg_job_id.is_none();
         let is_streaming = self.snapshot.status.is_busy();
-        let has_running_workers = self.snapshot.active_subagent_count() > 0;
+        let has_running_workers =
+            self.snapshot.active_subagent_count() > 0 || self.running_background_jobs_count() > 0;
         let now = Instant::now();
         let dt = now
             .saturating_duration_since(self.last_anim_frame)
@@ -12712,9 +13852,9 @@ impl Render for AgentPaneView {
                 .flex()
                 .flex_col()
                 .child(if let Some(worker) = inspected_worker.as_ref() {
-                    self.render_worker_inspector(worker, &tokens, cx)
+                    self.render_worker_inspector(worker, &tokens, stage_t, window, cx)
                 } else if let Some(job) = inspected_bg_job.as_ref() {
-                    self.render_bg_job_inspector(job, &tokens, cx)
+                    self.render_bg_job_inspector(job, &tokens, stage_t, cx)
                 } else {
                     self.render_transcript(&tokens, window, cx)
                 })
