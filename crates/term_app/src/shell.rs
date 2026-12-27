@@ -4,11 +4,13 @@ use crate::actions::{
     MovePaneLeft, MovePaneRight, MovePaneUp, NewTab, NextTab, OpenAgent, PrevTab, RebalancePanes,
     RenameTab, ResetZoom, SHORTCUT_DEFS, SaveFile, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
     SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight,
-    ToggleAgentInterface, ToggleCommandPalette, ToggleDoNotDisturb, ToggleFilesPanel, ToggleFind,
-    ToggleMaximizePane, ToggleNotifications, ToggleSettings, ZoomIn, ZoomOut,
+    ToggleAgentInterface, ToggleAutomations, ToggleCommandPalette, ToggleDoNotDisturb,
+    ToggleFilesPanel, ToggleFind,     ToggleMaximizePane, ToggleMcpMarketplace, ToggleNotifications, ToggleSettings,
+    ToggleSkillsMarketplace, ToggleUsageInsights, ZoomIn, ZoomOut,
     format_keystroke_display, keystroke_to_binding_spec, register_keybindings_with_overrides,
 };
 use crate::agent_pane::{AgentPaneEvent, AgentPaneView};
+use crate::automations::{AutomationRuntime, AutomationsPaneEvent, AutomationsPaneView};
 use crate::command_palette::{
     CommandPaletteState, PaletteAction, PaletteFilter, build_palette_items,
     render_command_palette, visual_index_for_selection,
@@ -22,7 +24,7 @@ use crate::motion::{
     tray_spring,
 };
 use crate::notifications_view::{
-    kind_color, kind_icon, render_notification_center, render_notification_toasts,
+    kind_color, render_notification_center, render_notification_toasts,
 };
 use crate::pane_context_menu::{
     PaneContextMenu, RenameTabState, TabContextMenu, TabModalMode, render_pane_context_menu,
@@ -31,12 +33,15 @@ use crate::pane_context_menu::{
 use crate::settings_view::{
     AgentSettingsTab, SettingsCategory, SettingsControls, ThemeFilter, render_settings_pane,
 };
+use crate::mcp_marketplace::{McpMarketplaceState, render_mcp_marketplace};
+use crate::skills_marketplace::{SkillsMarketplaceState, render_skills_marketplace};
 use crate::terminal_element::set_defer_pty_resize;
 use crate::terminal_pane::{TerminalPaneEvent, TerminalPaneView};
 use crate::theme::{
     AppThemeState, DESIGN_SCHEMAS, ThemeTokens, app_zoom, floating_shadows, px, rail_card_shadows,
     sync_kit_theme, theme_pack_by_id, window_background_for_material,
 };
+use crate::usage_insights_view::{UsageInsightsEvent, UsageInsightsView};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
@@ -53,21 +58,25 @@ use term_core::{
     AgentHookKind, AgentHookStatus, AgentInterfaceMode, AgentOpenPlacement, AppSettings,
     AppearanceMode, BellBehavior,
     CURRENT_VERSION, CloseOnExit, DEFAULT_TOAST_DURATION_MS, Direction, IncomingHookPayload,
-    IsolationInfraStatus, LayoutMode, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, NotificationCenter,
-    NotificationFilter, NotificationId, NotificationKind, NotificationOrigin, NotifySocketGuard,
-    OmpLiveConfig, OscUrgency, PaneDropZone, PaneId, PaneKind, ReleaseInfo, SplitAxis, SplitId,
-    SplitNode, TabId, TerminalTab, WorkspaceState, build_omp_cli_command, check_for_update,
-    classify_notification_kind, default_notify_socket_path, default_session_path,
-    default_settings_path, deliver_os_notification, detect_agent_name, detect_all_agent_hooks,
-    detect_isolation_infra, download_and_install_update, format_relative_time, install_agent_hook,
-    load_omp_live_config, load_session, now_unix_ms, play_notification_sound,
-    resolve_notify_binary_path, resolve_omp_binary, save_session, save_settings, schedule_relaunch,
-    set_omp_config_value, start_notify_listener, truncate_chars, uninstall_agent_hook,
+    IncomingSocketMessage, IsolationInfraStatus, LayoutMode, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO,
+    NotificationCenter, NotificationFilter, NotificationId, NotificationKind, NotificationOrigin,
+    NotifySocketGuard, OmpLiveConfig, OmpProviderCategory, OmpProviderSnapshot, OmpValueType,
+    OscUrgency, PaneDropZone, PaneId, PaneKind, RailSide, ReleaseInfo, ShellCommand, SplitAxis,
+    SplitId, SplitNode, TabId, TerminalTab, WorkspaceState,     build_omp_cli_command_with_mcp, discover_mcp_servers_with_enabled,
+    check_for_update, classify_notification_kind, default_automations_path,
+    default_notify_socket_path, default_session_path, default_settings_path,
+    deliver_os_notification, detect_agent_name, detect_all_agent_hooks,
+    detect_isolation_infra, detect_provider_snapshot, download_and_install_update,
+    install_agent_hook, load_omp_live_config, load_session, now_unix_ms, play_notification_sound,
+    probe_omp_enum_options, reset_omp_config_value, resolve_notify_binary_path, resolve_omp_binary,
+    save_session, save_settings, schedule_relaunch, set_omp_config_value, start_ipc_listener,
+    truncate_chars, uninstall_agent_hook,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 trait FlexGrowExt: Styled {
@@ -89,6 +98,8 @@ enum ActiveOverlay {
     None,
     CommandPalette,
     Notifications,
+    SkillsMarketplace,
+    McpMarketplace,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -222,6 +233,12 @@ pub struct ShellView {
     preview_subs: HashMap<PaneId, Subscription>,
     agent_panes: HashMap<PaneId, Entity<AgentPaneView>>,
     agent_subs: HashMap<PaneId, Subscription>,
+    usage_panes: HashMap<PaneId, Entity<UsageInsightsView>>,
+    usage_subs: HashMap<PaneId, Subscription>,
+    automations_panes: HashMap<PaneId, Entity<AutomationsPaneView>>,
+    automations_subs: HashMap<PaneId, Subscription>,
+    pub automation_runtime: Arc<AutomationRuntime>,
+    _automations_bg_task: Task<()>,
     pub files: FilesAndViewerState,
     pub files_open: bool,
     live_files_width: Option<f32>,
@@ -239,16 +256,11 @@ pub struct ShellView {
     dock_plus_hovering_btn: bool,
     dock_plus_hovering_tray: bool,
     _dock_plus_task: Option<Task<()>>,
-    /// Zen top-edge hover-reveal ribbon state.
-    pub zen_bar_open: bool,
-    zen_hovering_trigger: bool,
-    zen_hovering_bar: bool,
-    _zen_bar_task: Option<Task<()>>,
-    /// Deck zoomed workspace tile (`None` = show live bento grid of all workspaces).
-    deck_zoomed_tab: Option<TabId>,
     layout_toast: Option<(String, Instant)>,
     overlay: ActiveOverlay,
     pub command_palette: CommandPaletteState,
+    pub skills_marketplace: SkillsMarketplaceState,
+    pub mcp_marketplace: McpMarketplaceState,
     pub pane_menu: Option<PaneContextMenu>,
     pub tab_menu: Option<TabContextMenu>,
     pub rename_tab: RenameTabState,
@@ -262,6 +274,22 @@ pub struct ShellView {
     pub omp_config_loading: bool,
     pub omp_config_status: Option<(String, bool)>,
     omp_config_write_seq: u64,
+    // Dynamic "All OMP" 727-setting browser state
+    pub omp_all_search_query: String,
+    pub omp_all_only_modified: bool,
+    pub omp_all_type_filter: Option<OmpValueType>,
+    pub omp_all_expanded_groups: HashSet<String>,
+    pub omp_all_editing_key: Option<String>,
+    pub omp_all_edit_error: Option<String>,
+    pub omp_enum_options_cache: HashMap<String, Vec<String>>,
+    pub omp_enum_loading_keys: HashSet<String>,
+    // Provider onboarding state
+    pub omp_provider_snapshot: OmpProviderSnapshot,
+    pub omp_providers_loading: bool,
+    pub omp_provider_category: Option<OmpProviderCategory>,
+    pub omp_provider_only_connected: bool,
+    pub omp_provider_expanded_id: Option<&'static str>,
+    pub omp_provider_search_query: String,
     pub settings_thinking_slider_bounds: Rc<Cell<(f32, f32)>>,
     pub settings_thinking_drag_ratio: Option<f32>,
     pub isolation_infra: IsolationInfraStatus,
@@ -290,7 +318,17 @@ impl Focusable for ShellView {
 }
 
 impl ShellView {
+    #[allow(dead_code)]
     pub fn new(initial_cwd: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_command(initial_cwd, None, window, cx)
+    }
+
+    pub fn new_with_command(
+        initial_cwd: PathBuf,
+        initial_command: Option<ShellCommand>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let settings = cx.global::<AppThemeState>().settings.clone();
         let is_driver = std::env::var_os("GPUI_KIT_DRIVER").is_some();
         let workspace = if settings.restore_session_on_launch && !is_driver {
@@ -304,19 +342,21 @@ impl ShellView {
         let files = FilesAndViewerState::new(files_root, settings.show_hidden_files);
         let settings_controls = SettingsControls::new(&settings, window, cx);
         let command_palette = CommandPaletteState::new(window, cx);
+        let skills_marketplace = SkillsMarketplaceState::new(window, cx);
+        let mcp_marketplace = McpMarketplaceState::new(window, cx);
         let rename_tab = RenameTabState::new(window, cx);
         let focus_handle = cx.focus_handle();
         let agent_hook_statuses = detect_all_agent_hooks();
 
-        let (hook_tx, hook_rx) = smol::channel::unbounded::<IncomingHookPayload>();
+        let (ipc_tx, ipc_rx) = smol::channel::unbounded::<IncomingSocketMessage>();
         let notify_socket = default_notify_socket_path().and_then(|sock_path| {
-            let tx = hook_tx.clone();
-            match start_notify_listener(sock_path, move |payload| {
-                let _ = tx.try_send(payload);
+            let tx = ipc_tx.clone();
+            match start_ipc_listener(sock_path, move |msg| {
+                let _ = tx.try_send(msg);
             }) {
                 Ok(guard) => Some(guard),
                 Err(err) => {
-                    tracing::warn!("Could not start agent notify socket: {err}");
+                    tracing::warn!("Could not start agent notify/IPC socket: {err}");
                     None
                 }
             }
@@ -324,9 +364,14 @@ impl ShellView {
         let notify_socket_path = notify_socket.as_ref().map(|g| g.path().to_path_buf());
         let notify_listener_task = if notify_socket.is_some() {
             Some(cx.spawn_in(window, async move |this, cx| {
-                while let Ok(payload) = hook_rx.recv().await {
-                    let res = this.update_in(cx, |view, window, cx| {
-                        view.handle_incoming_hook_payload(payload, window, cx);
+                while let Ok(msg) = ipc_rx.recv().await {
+                    let res = this.update_in(cx, |view, window, cx| match msg {
+                        IncomingSocketMessage::Notification(payload) => {
+                            view.handle_incoming_hook_payload(payload, window, cx);
+                        }
+                        IncomingSocketMessage::Command(cmd) => {
+                            view.handle_incoming_shell_command(cmd, window, cx);
+                        }
                     });
                     if res.is_err() {
                         break;
@@ -337,6 +382,66 @@ impl ShellView {
             None
         };
 
+        let automation_runtime = AutomationRuntime::new(
+            if is_driver {
+                None
+            } else {
+                default_automations_path()
+            },
+            workspace.focused_cwd(),
+            settings.agent_omp_binary.clone(),
+            !is_driver,
+        );
+        let rt_bg = Arc::clone(&automation_runtime);
+        let automations_bg_task = cx.spawn_in(window, async move |this, cx| {
+            let mut ticks: u64 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(750))
+                    .await;
+                ticks = ticks.wrapping_add(1);
+                let notes = rt_bg.drain_pending_notifications();
+                let should_tick_sched = !is_driver && ticks.is_multiple_of(20);
+                if should_tick_sched {
+                    let rt_sched = Arc::clone(&rt_bg);
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = rt_sched.tick_scheduler();
+                        })
+                        .detach();
+                }
+                if !notes.is_empty() || should_tick_sched {
+                    let res = this.update_in(cx, |view, window, cx| {
+                        let cwd = view.workspace.focused_cwd();
+                        let omp_bin = cx
+                            .global::<AppThemeState>()
+                            .settings
+                            .agent_omp_binary
+                            .clone();
+                        view.automation_runtime.set_environment(cwd, omp_bin);
+                        for note in notes {
+                            view.ingest_notification(
+                                None,
+                                Some(view.workspace.active_tab_id),
+                                Some(format!("Workflow · {}", note.workflow_name)),
+                                note.kind,
+                                NotificationOrigin::AgentHook,
+                                note.title,
+                                note.body,
+                                Some(note.cwd),
+                                false,
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
         let mut view = Self {
             workspace,
             panes: HashMap::new(),
@@ -345,6 +450,12 @@ impl ShellView {
             preview_subs: HashMap::new(),
             agent_panes: HashMap::new(),
             agent_subs: HashMap::new(),
+            usage_panes: HashMap::new(),
+            usage_subs: HashMap::new(),
+            automations_panes: HashMap::new(),
+            automations_subs: HashMap::new(),
+            automation_runtime,
+            _automations_bg_task: automations_bg_task,
             files,
             files_open: false,
             live_files_width: None,
@@ -361,14 +472,11 @@ impl ShellView {
             dock_plus_hovering_btn: false,
             dock_plus_hovering_tray: false,
             _dock_plus_task: None,
-            zen_bar_open: false,
-            zen_hovering_trigger: false,
-            zen_hovering_bar: false,
-            _zen_bar_task: None,
-            deck_zoomed_tab: None,
             layout_toast: None,
             overlay: ActiveOverlay::None,
             command_palette,
+            skills_marketplace,
+            mcp_marketplace,
             pane_menu: None,
             tab_menu: None,
             rename_tab,
@@ -382,6 +490,20 @@ impl ShellView {
             omp_config_loading: false,
             omp_config_status: None,
             omp_config_write_seq: 0,
+            omp_all_search_query: String::new(),
+            omp_all_only_modified: false,
+            omp_all_type_filter: None,
+            omp_all_expanded_groups: HashSet::new(),
+            omp_all_editing_key: None,
+            omp_all_edit_error: None,
+            omp_enum_options_cache: HashMap::new(),
+            omp_enum_loading_keys: HashSet::new(),
+            omp_provider_snapshot: OmpProviderSnapshot::default(),
+            omp_providers_loading: false,
+            omp_provider_category: None,
+            omp_provider_only_connected: false,
+            omp_provider_expanded_id: None,
+            omp_provider_search_query: String::new(),
             settings_thinking_slider_bounds: Rc::new(Cell::new((0.0, 1.0))),
             settings_thinking_drag_ratio: None,
             isolation_infra: IsolationInfraStatus::default(),
@@ -416,6 +538,13 @@ impl ShellView {
                         let cwd = view.pane_cwd(pid);
                         view.ensure_agent_spawned(pid, cwd, session_id, None, window, cx);
                     }
+                    PaneKind::UsageInsights => {
+                        view.ensure_usage_spawned(pid, window, cx);
+                    }
+                    PaneKind::Automations => {
+                        let cwd = view.pane_cwd(pid);
+                        view.ensure_automations_spawned(pid, cwd, window, cx);
+                    }
                     PaneKind::Settings => {}
                 }
             }
@@ -423,6 +552,9 @@ impl ShellView {
         }
         if settings.auto_check_updates && !is_driver {
             view.schedule_startup_update_check(cx);
+        }
+        if let Some(cmd) = initial_command {
+            view.handle_incoming_shell_command(cmd, window, cx);
         }
         view
     }
@@ -623,6 +755,94 @@ impl ShellView {
         entity
     }
 
+    fn ensure_usage_spawned(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<UsageInsightsView> {
+        if let Some(existing) = self.usage_panes.get(&pane_id) {
+            return existing.clone();
+        }
+        let entity = cx.new(UsageInsightsView::new);
+        let sub = cx.subscribe_in(
+            &entity,
+            window,
+            move |this, _, ev: &UsageInsightsEvent, window, cx| match ev {
+                UsageInsightsEvent::Close => {
+                    this.close_pane_by_id(pane_id, window, cx);
+                }
+                UsageInsightsEvent::OpenOmpAgent => {
+                    this.open_omp_agent(window, cx);
+                }
+            },
+        );
+        self.usage_subs.insert(pane_id, sub);
+        self.usage_panes.insert(pane_id, entity.clone());
+        entity
+    }
+
+    fn ensure_automations_spawned(
+        &mut self,
+        pane_id: PaneId,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<AutomationsPaneView> {
+        if let Some(existing) = self.automations_panes.get(&pane_id) {
+            return existing.clone();
+        }
+        let runtime = Arc::clone(&self.automation_runtime);
+        let entity = cx.new(|cx| AutomationsPaneView::new(pane_id, cwd, runtime, window, cx));
+        let sub = cx.subscribe_in(
+            &entity,
+            window,
+            move |this, _, ev: &AutomationsPaneEvent, window, cx| match ev {
+                AutomationsPaneEvent::Focused(pid) => {
+                    if this.workspace.focus_pane(*pid) {
+                        cx.notify();
+                    }
+                }
+                AutomationsPaneEvent::Close => {
+                    this.close_pane_by_id(pane_id, window, cx);
+                }
+                AutomationsPaneEvent::OpenOmpSession { session_id, cwd } => {
+                    this.open_agent_acp_pane_in_dir(Some(session_id.clone()), cwd.clone(), window, cx);
+                }
+                AutomationsPaneEvent::Toast(msg) => {
+                    this.show_toast(msg.clone(), cx);
+                }
+            },
+        );
+        self.automations_subs.insert(pane_id, sub);
+        self.automations_panes.insert(pane_id, entity.clone());
+        entity
+    }
+
+    fn open_agent_acp_pane_in_dir(
+        &mut self,
+        session_id: Option<String>,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_cwd = if cwd.is_dir() {
+            cwd
+        } else {
+            self.workspace.focused_cwd()
+        };
+        let (_tid, new_id) = self.workspace.create_tab(target_cwd.clone());
+        if let Some((converted, agent_cwd)) = self
+            .workspace
+            .convert_pane_to_agent(new_id, session_id.clone())
+        {
+            self.ensure_agent_spawned(converted, agent_cwd, session_id, None, window, cx);
+            self.focus_active_pane(window, cx);
+            self.schedule_session_save(cx);
+            cx.notify();
+        }
+    }
+
     fn ensure_agent_spawned(
         &mut self,
         pane_id: PaneId,
@@ -653,6 +873,11 @@ impl ShellView {
                     session_id,
                 } => {
                     this.switch_agent_pane_to_cli(*pane_id, session_id.clone(), window, cx);
+                }
+                AgentPaneEvent::SetAgentInterface(mode) => {
+                    let m = *mode;
+                    this.mutate_settings(|s| s.agent_interface_mode = m, cx);
+                    this.show_toast(format!("Agent interface: {}", m.label()), cx);
                 }
                 AgentPaneEvent::SessionIdChanged {
                     pane_id,
@@ -707,7 +932,11 @@ impl ShellView {
                             }
                             s.agent_disabled_mcp_servers
                                 .retain(|d| d.trim().to_ascii_lowercase() != key);
-                            if !enabled_v {
+                            s.agent_enabled_mcp_servers
+                                .retain(|e| e.trim().to_ascii_lowercase() != key);
+                            if enabled_v {
+                                s.agent_enabled_mcp_servers.push(key);
+                            } else {
                                 s.agent_disabled_mcp_servers.push(key);
                             }
                         },
@@ -755,6 +984,23 @@ impl ShellView {
                         ap.update(cx, |v, cx| v.sync_mcp_servers_from_settings(true, cx));
                     }
                     this.show_toast(format!("Removed MCP server {name}"), cx);
+                }
+                AgentPaneEvent::UpdateSandboxPolicy {
+                    permission_mode,
+                    sandbox_mode,
+                    network_access,
+                } => {
+                    let perm = *permission_mode;
+                    let sb = *sandbox_mode;
+                    let net = *network_access;
+                    this.mutate_settings(
+                        move |s| {
+                            s.agent_permission_mode = perm;
+                            s.agent_sandbox_mode = sb;
+                            s.agent_sandbox_network_access = net;
+                        },
+                        cx,
+                    );
                 }
             }
         });
@@ -847,7 +1093,22 @@ impl ShellView {
     ) {
         let settings = cx.global::<AppThemeState>().settings.clone();
         let omp_bin = resolve_omp_binary(settings.agent_omp_binary.as_deref());
-        let cmd = build_omp_cli_command(omp_bin.as_deref(), session_id.as_deref());
+        let focus_cwd = self.workspace.focused_cwd();
+        let enabled_mcp: Vec<String> = discover_mcp_servers_with_enabled(
+            Some(&focus_cwd),
+            &settings.agent_custom_mcp_servers,
+            &settings.agent_disabled_mcp_servers,
+            &settings.agent_enabled_mcp_servers,
+        )
+        .into_iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.name)
+        .collect();
+        let cmd = build_omp_cli_command_with_mcp(
+            omp_bin.as_deref(),
+            session_id.as_deref(),
+            Some(&enabled_mcp),
+        );
         let placement = settings.agent_open_placement;
 
         let target_pid = if placement == AgentOpenPlacement::NewTab {
@@ -920,13 +1181,24 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let omp_override = cx
-            .global::<AppThemeState>()
-            .settings
-            .agent_omp_binary
-            .clone();
-        let omp_bin = resolve_omp_binary(omp_override.as_deref());
-        let cmd = build_omp_cli_command(omp_bin.as_deref(), session_id.as_deref());
+        let settings = cx.global::<AppThemeState>().settings.clone();
+        let omp_bin = resolve_omp_binary(settings.agent_omp_binary.as_deref());
+        let focus_cwd = self.pane_cwd(pane_id);
+        let enabled_mcp: Vec<String> = discover_mcp_servers_with_enabled(
+            Some(&focus_cwd),
+            &settings.agent_custom_mcp_servers,
+            &settings.agent_disabled_mcp_servers,
+            &settings.agent_enabled_mcp_servers,
+        )
+        .into_iter()
+        .filter(|m| m.enabled)
+        .map(|m| m.name)
+        .collect();
+        let cmd = build_omp_cli_command_with_mcp(
+            omp_bin.as_deref(),
+            session_id.as_deref(),
+            Some(&enabled_mcp),
+        );
 
         if let Some((new_pid, _cwd)) = self.workspace.convert_pane_to_terminal(pane_id) {
             self.agent_panes.remove(&pane_id);
@@ -1322,6 +1594,64 @@ impl ShellView {
         );
     }
 
+    fn handle_incoming_shell_command(
+        &mut self,
+        cmd: ShellCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            ShellCommand::OpenSkillsMarketplace { query, source, cwd } => {
+                cx.activate(true);
+                let cwd_path = cwd.map(PathBuf::from);
+                self.open_skills_marketplace(query, source, cwd_path, window, cx);
+            }
+            ShellCommand::OpenMcpMarketplace {
+                query,
+                category,
+                cwd,
+            } => {
+                cx.activate(true);
+                let cwd_path = cwd.map(PathBuf::from);
+                self.open_mcp_marketplace(query, category, cwd_path, window, cx);
+            }
+        }
+    }
+
+    pub fn open_skills_overlay_flag(&mut self) {
+        self.dock_plus_menu_open = false;
+        self.overlay = ActiveOverlay::SkillsMarketplace;
+    }
+
+    pub fn open_mcp_overlay_flag(&mut self) {
+        self.dock_plus_menu_open = false;
+        self.overlay = ActiveOverlay::McpMarketplace;
+    }
+
+    pub fn is_skills_marketplace_open(&self) -> bool {
+        self.overlay == ActiveOverlay::SkillsMarketplace
+    }
+
+    pub fn is_mcp_marketplace_open(&self) -> bool {
+        self.overlay == ActiveOverlay::McpMarketplace
+    }
+
+    pub fn toggle_skills_marketplace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == ActiveOverlay::SkillsMarketplace {
+            self.close_overlays(window, cx);
+        } else {
+            self.open_skills_marketplace(None, None, None, window, cx);
+        }
+    }
+
+    pub fn toggle_mcp_marketplace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay == ActiveOverlay::McpMarketplace {
+            self.close_overlays(window, cx);
+        } else {
+            self.open_mcp_marketplace(None, None, None, window, cx);
+        }
+    }
+
     fn handle_incoming_hook_payload(
         &mut self,
         payload: IncomingHookPayload,
@@ -1504,11 +1834,11 @@ impl ShellView {
 
     pub fn open_agent_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_category = SettingsCategory::Agent;
-        self.refresh_agent_config_async(cx);
+        self.refresh_agent_config_async(window, cx);
         self.open_settings_pane(window, cx);
     }
 
-    pub fn refresh_agent_config_async(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_agent_config_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.omp_config_loading {
             return;
         }
@@ -1517,9 +1847,11 @@ impl ShellView {
             .settings
             .agent_omp_binary
             .clone();
+        let omp_override_prov = omp_override.clone();
         self.omp_config_loading = true;
+        self.omp_providers_loading = true;
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let (cfg, infra) = cx
                 .background_executor()
                 .spawn(async move {
@@ -1529,7 +1861,9 @@ impl ShellView {
                     )
                 })
                 .await;
-            let _ = this.update(cx, |view, cx| {
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.settings_controls
+                    .sync_omp_from_config(&cfg, window, cx);
                 view.omp_live_config = cfg;
                 view.isolation_infra = infra;
                 view.omp_config_loading = false;
@@ -1537,6 +1871,319 @@ impl ShellView {
             });
         })
         .detach();
+        self.refresh_provider_snapshot_with_override(omp_override_prov, cx);
+    }
+
+    pub fn refresh_provider_snapshot_async(&mut self, cx: &mut Context<Self>) {
+        let omp_override = cx
+            .global::<AppThemeState>()
+            .settings
+            .agent_omp_binary
+            .clone();
+        self.omp_providers_loading = true;
+        cx.notify();
+        self.refresh_provider_snapshot_with_override(omp_override, cx);
+    }
+
+    fn refresh_provider_snapshot_with_override(
+        &mut self,
+        omp_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { detect_provider_snapshot(omp_override.as_deref()) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.omp_provider_snapshot = snap;
+                view.omp_providers_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn probe_omp_enum_async(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.omp_enum_options_cache.contains_key(&key)
+            || self.omp_enum_loading_keys.contains(&key)
+        {
+            return;
+        }
+        let omp_override = cx
+            .global::<AppThemeState>()
+            .settings
+            .agent_omp_binary
+            .clone();
+        self.omp_enum_loading_keys.insert(key.clone());
+        cx.notify();
+        let key_bg = key.clone();
+        cx.spawn(async move |this, cx| {
+            let opts = cx
+                .background_executor()
+                .spawn(async move { probe_omp_enum_options(omp_override.as_deref(), &key_bg) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.omp_enum_loading_keys.remove(&key);
+                view.omp_enum_options_cache.insert(key, opts);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_omp_dynamic_setting(
+        &mut self,
+        key: String,
+        value: String,
+        cx: &mut Context<Self>,
+    ) {
+        let omp_override = cx
+            .global::<AppThemeState>()
+            .settings
+            .agent_omp_binary
+            .clone();
+        self.omp_config_write_seq = self.omp_config_write_seq.wrapping_add(1);
+        let write_seq = self.omp_config_write_seq;
+        // Optimistic update on both curated fields and the dynamic catalog entry.
+        self.apply_omp_optimistic_str(&key, &value);
+        if let Some(entry) = self.omp_live_config.entries.iter_mut().find(|e| e.key == key) {
+            entry.is_overridden = true;
+            entry.value = match entry.value_type {
+                OmpValueType::Boolean => serde_json::Value::Bool(value.eq_ignore_ascii_case("true")),
+                OmpValueType::Number => serde_json::from_str::<serde_json::Value>(&value)
+                    .unwrap_or_else(|_| serde_json::Value::String(value.clone())),
+                OmpValueType::Array | OmpValueType::Record => {
+                    serde_json::from_str::<serde_json::Value>(&value)
+                        .unwrap_or_else(|_| serde_json::Value::String(value.clone()))
+                }
+                OmpValueType::Enum | OmpValueType::String => {
+                    serde_json::Value::String(value.clone())
+                }
+            };
+        }
+        self.omp_all_edit_error = None;
+        self.omp_config_loading = true;
+        self.omp_config_status = Some((format!("Saving {key}…"), false));
+        cx.notify();
+
+        let key_bg = key.clone();
+        let val_bg = value.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = set_omp_config_value(omp_override.as_deref(), &key_bg, &val_bg);
+                    let fresh = load_omp_live_config(omp_override.as_deref());
+                    (res, fresh)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.omp_config_write_seq != write_seq {
+                    return;
+                }
+                let (res, fresh) = result;
+                view.omp_live_config = fresh;
+                view.omp_config_loading = false;
+                match res {
+                    Ok(()) => {
+                        view.omp_all_edit_error = None;
+                        if view.omp_all_editing_key.as_deref() == Some(key.as_str()) {
+                            view.omp_all_editing_key = None;
+                        }
+                        view.omp_config_status = Some((format!("Saved {key} = {value}"), false));
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        view.omp_all_edit_error = Some(msg.clone());
+                        view.omp_config_status = Some((msg, true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn reset_omp_dynamic_setting(&mut self, key: String, cx: &mut Context<Self>) {
+        let omp_override = cx
+            .global::<AppThemeState>()
+            .settings
+            .agent_omp_binary
+            .clone();
+        self.omp_config_write_seq = self.omp_config_write_seq.wrapping_add(1);
+        let write_seq = self.omp_config_write_seq;
+        self.omp_all_edit_error = None;
+        self.omp_config_loading = true;
+        self.omp_config_status = Some((format!("Resetting {key}…"), false));
+        cx.notify();
+
+        let key_bg = key.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = reset_omp_config_value(omp_override.as_deref(), &key_bg);
+                    let fresh = load_omp_live_config(omp_override.as_deref());
+                    (res, fresh)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.omp_config_write_seq != write_seq {
+                    return;
+                }
+                let (res, fresh) = result;
+                view.omp_live_config = fresh;
+                view.omp_config_loading = false;
+                match res {
+                    Ok(()) => {
+                        if view.omp_all_editing_key.as_deref() == Some(key.as_str()) {
+                            view.omp_all_editing_key = None;
+                        }
+                        view.omp_config_status = Some((format!("Reset {key} to default"), false));
+                    }
+                    Err(err) => {
+                        view.omp_config_status = Some((err.to_string(), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn launch_omp_provider_login(
+        &mut self,
+        login_id: Option<&'static str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let omp_override = cx
+            .global::<AppThemeState>()
+            .settings
+            .agent_omp_binary
+            .clone();
+        let bin = resolve_omp_binary(omp_override.as_deref())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "omp".to_string());
+        let cmd = match login_id {
+            Some(id) => format!("{bin} login {id}"),
+            None => format!("{bin} login"),
+        };
+        self.run_command_in_terminal(cmd, window, cx);
+    }
+
+    pub fn toggle_omp_disabled_provider(
+        &mut self,
+        provider_id: &'static str,
+        enable: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut disabled = self.omp_live_config.disabled_providers.clone();
+        if enable {
+            disabled.retain(|p| !p.eq_ignore_ascii_case(provider_id));
+        } else if !disabled.iter().any(|p| p.eq_ignore_ascii_case(provider_id)) {
+            disabled.push(provider_id.to_string());
+        }
+        let json = serde_json::to_string(&disabled).unwrap_or_else(|_| "[]".to_string());
+        self.set_omp_dynamic_setting("disabledProviders".to_string(), json, cx);
+    }
+
+    pub fn apply_omp_optimistic(&mut self, key: &'static str, value: &str) {
+        self.apply_omp_optimistic_str(key, value);
+    }
+
+    fn apply_omp_optimistic_str(&mut self, key: &str, value: &str) {
+        let cfg = &mut self.omp_live_config;
+        let parse_bool = |v: &str| v.eq_ignore_ascii_case("true");
+        match key {
+            "defaultThinkingLevel" => cfg.default_thinking_level = value.to_string(),
+            "providers.autoThinkingMaxEffort" => {
+                cfg.providers_auto_thinking_max_effort = value.to_string()
+            }
+            "tools.approvalMode" => cfg.approval_mode = value.to_string(),
+            "steeringMode" => cfg.steering_mode = value.to_string(),
+            "followUpMode" => cfg.follow_up_mode = value.to_string(),
+            "edit.mode" => cfg.edit_mode = value.to_string(),
+            "prewalk.enabled" => cfg.prewalk_enabled = parse_bool(value),
+            "tier.google" => cfg.tier_google = value.to_string(),
+            "tier.anthropic" => cfg.tier_anthropic = value.to_string(),
+            "tier.openai" => cfg.tier_openai = value.to_string(),
+            "providers.fireworksTier" => cfg.providers_fireworks_tier = value.to_string(),
+            "providers.cacheRetention" => cfg.providers_cache_retention = value.to_string(),
+            "providers.anthropic.cacheKeepalive" => {
+                cfg.providers_anthropic_cache_keepalive = parse_bool(value)
+            }
+            "providers.openaiWebsockets" => cfg.providers_openai_websockets = value.to_string(),
+            "providers.deltaTunnel" => cfg.providers_delta_tunnel = parse_bool(value),
+            "compaction.enabled" => cfg.compaction_enabled = parse_bool(value),
+            "compaction.thresholdPercent" => {
+                if let Ok(n) = value.parse::<u32>() {
+                    cfg.compaction_threshold_percent = n.clamp(15, 95);
+                }
+            }
+            "compaction.reserveTokens" => {
+                if let Ok(n) = value.parse::<u32>() {
+                    cfg.compaction_reserve_tokens = n.clamp(2_048, 131_072);
+                }
+            }
+            "compaction.keepRecentTokens" => {
+                if let Ok(n) = value.parse::<u32>() {
+                    cfg.compaction_keep_recent_tokens = n.clamp(2_048, 131_072);
+                }
+            }
+            "compaction.midTurnEnabled" => cfg.compaction_mid_turn_enabled = parse_bool(value),
+            "compaction.autoContinue" => cfg.compaction_auto_continue = parse_bool(value),
+            "compaction.supersedeReads" => cfg.compaction_supersede_reads = parse_bool(value),
+            "compaction.dropUseless" => cfg.compaction_drop_useless = parse_bool(value),
+            "extendedContext" => cfg.extended_context = parse_bool(value),
+            "retry.enabled" => cfg.retry_enabled = parse_bool(value),
+            "retry.maxRetries" => {
+                if let Ok(n) = value.parse::<u32>() {
+                    cfg.retry_max_retries = n.clamp(0, 12);
+                }
+            }
+            "retry.baseDelayMs" => {
+                if let Ok(n) = value.parse::<u32>() {
+                    cfg.retry_base_delay_ms = n.clamp(250, 30_000);
+                }
+            }
+            "lsp.enabled" => cfg.lsp_enabled = parse_bool(value),
+            "lsp.diagnosticsOnWrite" => cfg.lsp_diagnostics_on_write = parse_bool(value),
+            "plan.enabled" => cfg.plan_enabled = parse_bool(value),
+            "todo.enabled" => cfg.todo_enabled = parse_bool(value),
+            "todo.reminders" => cfg.todo_reminders = parse_bool(value),
+            "web_search.enabled" => cfg.web_search_enabled = parse_bool(value),
+            "astEdit.enabled" => cfg.ast_edit_enabled = parse_bool(value),
+            "browser.enabled" => cfg.browser_enabled = parse_bool(value),
+            "checkpoint.enabled" => cfg.checkpoint_enabled = parse_bool(value),
+            "memory.backend" => cfg.memory_backend = value.to_string(),
+            "task.maxConcurrency" => {
+                if let Ok(n) = value.parse::<u32>() {
+                    cfg.task_max_concurrency = n.clamp(1, 64);
+                }
+            }
+            "task.isolation.enabled" => cfg.task_isolation_enabled = parse_bool(value),
+            "disabledProviders" => {
+                if let Ok(arr) = serde_json::from_str::<Vec<String>>(value) {
+                    cfg.disabled_providers = arr;
+                }
+            }
+            _ => {}
+        }
+        if let Some(entry) = cfg.entries.iter_mut().find(|e| e.key == key) {
+            entry.is_overridden = true;
+            entry.value = match entry.value_type {
+                OmpValueType::Boolean => serde_json::Value::Bool(parse_bool(value)),
+                OmpValueType::Number | OmpValueType::Array | OmpValueType::Record => {
+                    serde_json::from_str::<serde_json::Value>(value)
+                        .unwrap_or_else(|_| serde_json::Value::String(value.to_string()))
+                }
+                OmpValueType::Enum | OmpValueType::String => {
+                    serde_json::Value::String(value.to_string())
+                }
+            };
+        }
     }
 
     pub fn set_omp_setting(
@@ -1554,9 +2201,7 @@ impl ShellView {
         self.omp_config_write_seq = self.omp_config_write_seq.wrapping_add(1);
         let write_seq = self.omp_config_write_seq;
         // Optimistic immediate UI sync for smooth dragging & click feedback
-        if key == "defaultThinkingLevel" {
-            self.omp_live_config.default_thinking_level = value.clone();
-        }
+        self.apply_omp_optimistic(key, &value);
         self.omp_config_loading = true;
         self.omp_config_status = Some((format!("Saving {label}…"), false));
         cx.notify();
@@ -2103,6 +2748,12 @@ impl ShellView {
             } else if let Some(agent) = self.agent_panes.get(&pid) {
                 let handle = agent.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
+            } else if let Some(usage) = self.usage_panes.get(&pid) {
+                let handle = usage.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            } else if let Some(auto) = self.automations_panes.get(&pid) {
+                let handle = auto.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
             } else if matches!(self.pane_kind(pid), PaneKind::Settings) {
                 window.focus(&self.focus_handle, cx);
             }
@@ -2216,6 +2867,13 @@ impl ShellView {
             }
             self.close_overlays(window, cx);
             self.open_file_in_viewer(path, window, cx);
+        }
+    }
+
+    pub(crate) fn sync_agent_sandbox_policies(&mut self, cx: &mut Context<Self>) {
+        let live: Vec<Entity<AgentPaneView>> = self.agent_panes.values().cloned().collect();
+        for ap in live {
+            ap.update(cx, |v, cx| v.sync_sandbox_policy_from_settings(cx));
         }
     }
 
@@ -2368,8 +3026,6 @@ impl ShellView {
 
     pub fn set_layout_mode(&mut self, mode: LayoutMode, cx: &mut Context<Self>) {
         self.dock_plus_menu_open = false;
-        self.zen_bar_open = false;
-        self.deck_zoomed_tab = None;
         self.mutate_settings(
             |s| {
                 s.layout = mode;
@@ -2378,6 +3034,23 @@ impl ShellView {
             cx,
         );
         self.show_toast(format!("Layout · {}", mode.label()), cx);
+    }
+
+    pub fn set_rail_side(&mut self, side: RailSide, cx: &mut Context<Self>) {
+        self.mutate_settings(
+            |s| {
+                s.layout = LayoutMode::Rail;
+                s.rail_side = side;
+                s.design_schema_id.clear();
+            },
+            cx,
+        );
+        self.show_toast(format!("Rail · {}", side.label()), cx);
+    }
+
+    pub fn toggle_rail_side(&mut self, cx: &mut Context<Self>) {
+        let next = cx.global::<AppThemeState>().settings.rail_side.toggled();
+        self.set_rail_side(next, cx);
     }
 
     pub fn apply_design_schema(
@@ -2457,7 +3130,7 @@ impl ShellView {
         self.overlay = ActiveOverlay::None;
         self.agent_hook_statuses = detect_all_agent_hooks();
         if !self.omp_live_config.loaded || self.settings_category == SettingsCategory::Agent {
-            self.refresh_agent_config_async(cx);
+            self.refresh_agent_config_async(window, cx);
         }
 
         if let Some((tab_id, existing_id)) = self.workspace.find_settings_pane() {
@@ -2520,6 +3193,178 @@ impl ShellView {
             self.close_pane_by_id(pid, window, cx);
         } else {
             self.open_settings_pane(window, cx);
+        }
+    }
+
+    pub fn active_tab_usage_insights_pane(&self) -> Option<PaneId> {
+        self.workspace.active_tab().and_then(|tab| {
+            tab.panes
+                .iter()
+                .find(|(_, info)| matches!(info.kind, PaneKind::UsageInsights))
+                .map(|(&pid, _)| pid)
+        })
+    }
+
+    pub fn is_usage_insights_open(&self) -> bool {
+        self.active_tab_usage_insights_pane().is_some()
+    }
+
+    pub fn open_usage_insights_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock_plus_menu_open = false;
+        self.pane_menu = None;
+        self.tab_menu = None;
+        self.overlay = ActiveOverlay::None;
+
+        if let Some((tab_id, existing_id)) = self.workspace.find_usage_insights_pane() {
+            self.workspace.select_tab(tab_id);
+            self.workspace.focus_pane(existing_id);
+            let entity = self.ensure_usage_spawned(existing_id, window, cx);
+            entity.update(cx, |v, cx| v.refresh_async(cx));
+            let handle = entity.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            cx.notify();
+            return;
+        }
+
+        let single_empty_terminal = self.workspace.active_tab().is_some_and(|tab| {
+            if tab.root.pane_count() != 1 {
+                return false;
+            }
+            let Some(pid) = tab.root.pane_ids().into_iter().next() else {
+                return false;
+            };
+            let is_term = tab
+                .panes
+                .get(&pid)
+                .is_some_and(|info| matches!(info.kind, PaneKind::Terminal));
+            is_term
+                && self
+                    .panes
+                    .get(&pid)
+                    .is_none_or(|p| !p.read(cx).engine.has_user_input())
+        });
+
+        if single_empty_terminal
+            && let Some((old_id, new_id)) = self.workspace.replace_single_pane_with_usage_insights()
+        {
+            self.panes.remove(&old_id);
+            self.pane_subs.remove(&old_id);
+            let entity = self.ensure_usage_spawned(new_id, window, cx);
+            let handle = entity.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            self.schedule_session_save(cx);
+            cx.notify();
+            return;
+        }
+
+        if let Some((new_id, _)) = self
+            .workspace
+            .open_usage_insights_pane(SplitAxis::Horizontal)
+        {
+            let entity = self.ensure_usage_spawned(new_id, window, cx);
+            let handle = entity.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            self.schedule_session_save(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_usage_insights(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock_plus_menu_open = false;
+        if let Some(pid) = self.active_tab_usage_insights_pane() {
+            self.close_pane_by_id(pid, window, cx);
+        } else {
+            self.open_usage_insights_pane(window, cx);
+        }
+    }
+
+    pub fn active_tab_automations_pane(&self) -> Option<PaneId> {
+        self.workspace.active_tab().and_then(|tab| {
+            tab.panes
+                .iter()
+                .find(|(_, info)| matches!(info.kind, PaneKind::Automations))
+                .map(|(&pid, _)| pid)
+        })
+    }
+
+    pub fn is_automations_open(&self) -> bool {
+        self.active_tab_automations_pane().is_some()
+    }
+
+    pub fn open_automations_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock_plus_menu_open = false;
+        self.pane_menu = None;
+        self.tab_menu = None;
+        self.overlay = ActiveOverlay::None;
+
+        let cwd = self.workspace.focused_cwd();
+        let omp_bin = cx
+            .global::<AppThemeState>()
+            .settings
+            .agent_omp_binary
+            .clone();
+        self.automation_runtime.set_environment(cwd.clone(), omp_bin);
+
+        if let Some((tab_id, existing_id)) = self.workspace.find_automations_pane() {
+            self.workspace.select_tab(tab_id);
+            self.workspace.focus_pane(existing_id);
+            let pane_cwd = self.pane_cwd(existing_id);
+            let entity = self.ensure_automations_spawned(existing_id, pane_cwd, window, cx);
+            let handle = entity.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            cx.notify();
+            return;
+        }
+
+        let single_empty_terminal = self.workspace.active_tab().is_some_and(|tab| {
+            if tab.root.pane_count() != 1 {
+                return false;
+            }
+            let Some(pid) = tab.root.pane_ids().into_iter().next() else {
+                return false;
+            };
+            let is_term = tab
+                .panes
+                .get(&pid)
+                .is_some_and(|info| matches!(info.kind, PaneKind::Terminal));
+            is_term
+                && self
+                    .panes
+                    .get(&pid)
+                    .is_none_or(|p| !p.read(cx).engine.has_user_input())
+        });
+
+        if single_empty_terminal
+            && let Some((old_id, new_id)) = self.workspace.replace_single_pane_with_automations()
+        {
+            self.panes.remove(&old_id);
+            self.pane_subs.remove(&old_id);
+            let entity = self.ensure_automations_spawned(new_id, cwd, window, cx);
+            let handle = entity.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            self.schedule_session_save(cx);
+            cx.notify();
+            return;
+        }
+
+        if let Some((new_id, _)) = self
+            .workspace
+            .open_automations_pane(SplitAxis::Horizontal)
+        {
+            let entity = self.ensure_automations_spawned(new_id, cwd, window, cx);
+            let handle = entity.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            self.schedule_session_save(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_automations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock_plus_menu_open = false;
+        if let Some(pid) = self.active_tab_automations_pane() {
+            self.close_pane_by_id(pid, window, cx);
+        } else {
+            self.open_automations_pane(window, cx);
         }
     }
 
@@ -2651,7 +3496,10 @@ impl ShellView {
         let (path, is_file) = match &info.kind {
             PaneKind::FilePreview { path } => (path.clone(), true),
             PaneKind::Terminal => (info.cwd.clone(), false),
-            PaneKind::Settings | PaneKind::Agent { .. } => return,
+            PaneKind::Settings
+            | PaneKind::UsageInsights
+            | PaneKind::Automations
+            | PaneKind::Agent { .. } => return,
         };
         let item = RecentlyClosedItem {
             title: info.display_name(),
@@ -2690,6 +3538,10 @@ impl ShellView {
             self.preview_subs.remove(&pid);
             self.agent_panes.remove(&pid);
             self.agent_subs.remove(&pid);
+            self.usage_panes.remove(&pid);
+            self.usage_subs.remove(&pid);
+            self.automations_panes.remove(&pid);
+            self.automations_subs.remove(&pid);
         }
         if let Some(pid) = spawned {
             self.ensure_pane_spawned(pid, window, cx);
@@ -2702,9 +3554,6 @@ impl ShellView {
     fn close_tab_by_id(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if self.hovered_dock_tab == Some(tab_id) {
             self.hovered_dock_tab = None;
-        }
-        if self.deck_zoomed_tab == Some(tab_id) {
-            self.deck_zoomed_tab = None;
         }
         if let Some(focused) = self
             .workspace
@@ -2723,6 +3572,10 @@ impl ShellView {
             self.preview_subs.remove(&pid);
             self.agent_panes.remove(&pid);
             self.agent_subs.remove(&pid);
+            self.usage_panes.remove(&pid);
+            self.usage_subs.remove(&pid);
+            self.automations_panes.remove(&pid);
+            self.automations_subs.remove(&pid);
         }
         self.collapsed_pane_groups.remove(&tab_id);
         if let Some(pid) = spawned {
@@ -2760,7 +3613,7 @@ impl ShellView {
             .content_scroll
             .set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)));
         if cat == SettingsCategory::Agent {
-            self.refresh_agent_config_async(cx);
+            self.refresh_agent_config_async(window, cx);
         }
         cx.notify();
     }
@@ -2867,6 +3720,9 @@ impl ShellView {
             self.pane_drop_target = None;
             dirty = true;
         }
+        if self.settings_thinking_drag_ratio.take().is_some() {
+            dirty = true;
+        }
         if dirty {
             cx.notify();
         }
@@ -2949,6 +3805,7 @@ impl ShellView {
         self.close_overlays(window, cx);
         match action {
             PaletteAction::SetLayout(mode) => self.set_layout_mode(mode, cx),
+            PaletteAction::ToggleRailSide => self.toggle_rail_side(cx),
             PaletteAction::ApplyDesignSchema(id) => self.apply_design_schema(id, window, cx),
             PaletteAction::ApplyTheme(id) => self.apply_theme_pack(id, cx),
             PaletteAction::OpenFile(path) => self.open_file_in_viewer(path, window, cx),
@@ -2961,6 +3818,14 @@ impl ShellView {
             }
             PaletteAction::OpenAgent => self.open_omp_agent(window, cx),
             PaletteAction::ToggleAgentInterface => self.toggle_agent_interface(window, cx),
+            PaletteAction::OpenSkillsMarketplace => {
+                self.open_skills_marketplace(None, None, None, window, cx);
+            }
+            PaletteAction::OpenMcpMarketplace => {
+                self.open_mcp_marketplace(None, None, None, window, cx);
+            }
+            PaletteAction::ToggleAutomations => self.toggle_automations(window, cx),
+            PaletteAction::ToggleUsageInsights => self.toggle_usage_insights(window, cx),
             PaletteAction::SetEditorKeymap(km) => {
                 self.mutate_settings(|s| s.editor_keymap = km, cx);
                 self.show_toast(format!("Editor bindings: {}", km.label()), cx);
@@ -3088,6 +3953,29 @@ impl ShellView {
                 return;
             }
         }
+        if self.overlay == ActiveOverlay::SkillsMarketplace {
+            if self.handle_skills_marketplace_key(
+                ks.key.as_str(),
+                ks.modifiers.shift,
+                ks.modifiers.platform,
+                window,
+                cx,
+            ) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if self.overlay == ActiveOverlay::McpMarketplace {
+            if self.handle_mcp_marketplace_key(
+                ks.key.as_str(),
+                ks.modifiers.platform,
+                window,
+                cx,
+            ) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         if self.overlay != ActiveOverlay::CommandPalette {
             return;
         }
@@ -3140,11 +4028,6 @@ impl ShellView {
         let ks = &event.keystroke;
         if self.dock_plus_menu_open && ks.key == "escape" {
             self.dismiss_dock_plus_menu(cx);
-            cx.stop_propagation();
-            return;
-        }
-        if self.zen_bar_open && ks.key == "escape" {
-            self.dismiss_zen_bar(cx);
             cx.stop_propagation();
             return;
         }
@@ -3245,6 +4128,8 @@ impl ShellView {
                 None,
             ),
             PaneKind::Settings => (IconName::Settings, tokens.accent, None),
+            PaneKind::UsageInsights => (IconName::ChartSpline, tokens.accent, None),
+            PaneKind::Automations => (IconName::Workflow, tokens.accent, None),
             PaneKind::Agent { .. } => (IconName::Sparkles, tokens.accent, None),
         };
 
@@ -3516,11 +4401,15 @@ impl ShellView {
                 let kind = self.pane_kind(pane_id);
                 let is_file_preview = matches!(kind, PaneKind::FilePreview { .. });
                 let is_settings_pane = matches!(kind, PaneKind::Settings);
+                let is_usage_pane = matches!(kind, PaneKind::UsageInsights);
+                let is_automations_pane = matches!(kind, PaneKind::Automations);
                 let kind_tag = match &kind {
                     PaneKind::Terminal => "term",
                     PaneKind::FilePreview { .. } => "file",
                     PaneKind::Agent { .. } => "agent",
                     PaneKind::Settings => "settings",
+                    PaneKind::UsageInsights => "usage",
+                    PaneKind::Automations => "automations",
                 };
                 let kind_t = sample_enter(
                     SharedString::from(format!("pane-kind-{}-{kind_tag}", pane_id.0)),
@@ -3541,9 +4430,17 @@ impl ShellView {
                         self.ensure_agent_spawned(pane_id, cwd, session_id, None, window, cx)
                             .into_any_element()
                     }
+                    PaneKind::UsageInsights => self
+                        .ensure_usage_spawned(pane_id, window, cx)
+                        .into_any_element(),
                     PaneKind::Settings => {
                         let full_page = pane_count == 1 || is_maximized;
                         render_settings_pane(self, pane_id, full_page, window, cx)
+                    }
+                    PaneKind::Automations => {
+                        let cwd = self.pane_cwd(pane_id);
+                        self.ensure_automations_spawned(pane_id, cwd, window, cx)
+                            .into_any_element()
                     }
                 };
                 let is_focused = focused_pane == Some(pane_id);
@@ -3559,8 +4456,10 @@ impl ShellView {
                     cx,
                 )
                 .clamp(0.0, 1.0);
-                let show_hdr =
-                    !is_settings_pane && (pane_count > 1 || is_maximized || is_file_preview);
+                let show_hdr = !is_settings_pane
+                    && !is_usage_pane
+                    && !is_automations_pane
+                    && (pane_count > 1 || is_maximized || is_file_preview);
                 let drop_zone = self
                     .pane_drop_target
                     .filter(|(tid, _)| *tid == pane_id)
@@ -3879,7 +4778,10 @@ impl ShellView {
             return false;
         };
         if let Some(max_id) = tab.maximized_pane {
-            return !matches!(tab.panes.get(&max_id).map(|p| &p.kind), Some(PaneKind::Settings));
+            return !matches!(
+                tab.panes.get(&max_id).map(|p| &p.kind),
+                Some(PaneKind::Settings | PaneKind::UsageInsights | PaneKind::Automations)
+            );
         }
         if tab.root.pane_count() > 1 {
             return true;
@@ -4097,14 +4999,20 @@ impl ShellView {
             gpui_kit::Hsla::black().opacity(0.08)
         };
 
+        let settings = cx.global::<AppThemeState>().settings.clone();
+        let is_right = settings.rail_side == RailSide::Right;
         let rail_w = spring_f32(
             "rail-sidebar-w",
-            if self.files_open { 52.0 } else { 220.0 },
+            if !is_right && self.files_open {
+                52.0
+            } else {
+                220.0
+            },
             panel_spring(false),
             window,
             cx,
         );
-        let compact_rail = rail_w < 130.0;
+        let compact_rail = !is_right && rail_w < 130.0;
 
         let kt = cx.theme().clone();
         let accent = tokens.accent;
@@ -4756,6 +5664,20 @@ impl ShellView {
                             cx,
                         ))
                         .child(rail_header_btn(
+                            "rail-top-automations-btn",
+                            IconName::Workflow,
+                            "Automations & Workflows (⌥⌘A)",
+                            self.is_automations_open(),
+                            Box::new(|this, w, cx| this.toggle_automations(w, cx)),
+                        ))
+                        .child(rail_header_btn(
+                            "rail-top-usage-btn",
+                            IconName::ChartSpline,
+                            "Usage Insights (⇧⌘U)",
+                            self.is_usage_insights_open(),
+                            Box::new(|this, w, cx| this.toggle_usage_insights(w, cx)),
+                        ))
+                        .child(rail_header_btn(
                             "rail-top-settings-btn",
                             IconName::Settings,
                             "Settings (⌘,)",
@@ -4766,6 +5688,11 @@ impl ShellView {
                 .into_any_element()
         };
 
+        let rail_border = if is_dark {
+            gpui_kit::Hsla::white().opacity(0.08)
+        } else {
+            gpui_kit::Hsla::black().opacity(0.09)
+        };
         let rail = div()
             .relative()
             .w(px(rail_w))
@@ -4773,12 +5700,9 @@ impl ShellView {
             .flex_none()
             .overflow_hidden()
             .bg(tokens.rail_bg)
-            .border_r_1()
-            .border_color(if is_dark {
-                gpui_kit::Hsla::white().opacity(0.08)
-            } else {
-                gpui_kit::Hsla::black().opacity(0.09)
-            })
+            .when(!is_right, |d| d.border_r_1())
+            .when(is_right, |d| d.border_l_1())
+            .border_color(rail_border)
             .flex()
             .flex_col()
             .child(rail_header)
@@ -4817,6 +5741,20 @@ impl ShellView {
                         Box::new(|this, _, cx| this.toggle_files_panel(cx)),
                     ))
                     .child(self.notif_trigger_btn("rail-ico-notif-btn", 32.0, 8.0, &tokens, cx))
+                    .child(compact_icon_btn(
+                        "rail-ico-automations-btn",
+                        IconName::Workflow,
+                        "Automations & Workflows (⌥⌘A)",
+                        self.is_automations_open(),
+                        Box::new(|this, w, cx| this.toggle_automations(w, cx)),
+                    ))
+                    .child(compact_icon_btn(
+                        "rail-ico-usage-btn",
+                        IconName::ChartSpline,
+                        "Usage Insights (⇧⌘U)",
+                        self.is_usage_insights_open(),
+                        Box::new(|this, w, cx| this.toggle_usage_insights(w, cx)),
+                    ))
                     .child(compact_icon_btn(
                         "rail-ico-settings-btn",
                         IconName::Settings,
@@ -4904,46 +5842,94 @@ impl ShellView {
                     .into_any_element()
             });
 
-        let rounded_panes = cx.global::<AppThemeState>().settings.rounded_panes;
+        let rounded_panes = settings.rounded_panes;
+        let has_headers = self.active_tab_has_pane_headers();
+        let right_header_traffic_lights = is_right && !self.files_open && has_headers;
+        let needs_top_drag = is_right && !self.files_open && !has_headers;
         let files_sidebar = self.render_files_sidebar(38.0, rounded_panes, window, cx);
-        let stage = self.render_terminal_stage(true, false, window, cx);
+        let stage =
+            self.render_terminal_stage(true, right_header_traffic_lights, window, cx);
 
-        div()
-            .size_full()
+        let stage_container = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .when(rounded_panes, |d| d.p(tokens.pane_margin))
             .flex()
             .flex_row()
-            .child(rail)
+            .when_some(files_sidebar, |d, el| d.child(el))
             .child(
                 div()
                     .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .when(rounded_panes, |d| d.p(tokens.pane_margin))
-                    .flex()
-                    .flex_row()
-                    .when_some(files_sidebar, |d, el| d.child(el))
-                    .child(div().flex_1().min_w_0().h_full().child(stage))
-                    // Soft right-edge-only seam shadow onto the stage (never bleeds behind translucent Rail).
-                    .when(!rounded_panes, |d| {
+                    .child(stage)
+                    .when(needs_top_drag, |d| {
                         d.child(
-                            div()
+                            self.window_drag_zone("rail-stage-top-drag")
                                 .absolute()
                                 .top_0()
-                                .bottom_0()
                                 .left_0()
-                                .w(px(14.0))
-                                .flex()
-                                .flex_row()
-                                .child(div().w(px(1.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.18)))
-                                .child(div().w(px(2.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.11)))
-                                .child(div().w(px(3.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.06)))
-                                .child(div().w(px(4.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.03)))
-                                .child(div().w(px(4.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.01))),
+                                .right_0()
+                                .h(px(32.0)),
                         )
                     }),
             )
-            .into_any_element()
+            // Soft edge seam shadow onto the stage (never bleeds behind translucent Rail).
+            .when(!rounded_panes && !is_right, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(14.0))
+                        .flex()
+                        .flex_row()
+                        .child(div().w(px(1.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.18)))
+                        .child(div().w(px(2.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.11)))
+                        .child(div().w(px(3.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.06)))
+                        .child(div().w(px(4.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.03)))
+                        .child(div().w(px(4.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.01))),
+                )
+            })
+            .when(!rounded_panes && is_right, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(14.0))
+                        .flex()
+                        .flex_row()
+                        .child(div().w(px(4.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.01)))
+                        .child(div().w(px(4.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.03)))
+                        .child(div().w(px(3.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.06)))
+                        .child(div().w(px(2.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.11)))
+                        .child(div().w(px(1.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.18))),
+                )
+            });
+
+        if is_right {
+            div()
+                .size_full()
+                .flex()
+                .flex_row()
+                .child(stage_container)
+                .child(rail)
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .flex_row()
+                .child(rail)
+                .child(stage_container)
+                .into_any_element()
+        }
     }
 
     // ── Layout 2: Float (floating top macOS glass island pill) ───────────
@@ -5103,6 +6089,22 @@ impl ShellView {
                         cx.listener(|this, _, _, cx| this.toggle_files_panel(cx)),
                     ))
                     .child(self.notif_trigger_btn("studio-notif-btn", 24.0, 6.0, &tokens, cx))
+                    .child(self.icon_pill_btn(
+                        "studio-automations-btn",
+                        IconName::Workflow,
+                        "Automations & Workflows (⌥⌘A)",
+                        self.is_automations_open(),
+                        &tokens,
+                        cx.listener(|this, _, window, cx| this.toggle_automations(window, cx)),
+                    ))
+                    .child(self.icon_pill_btn(
+                        "studio-usage-btn",
+                        IconName::ChartSpline,
+                        "Usage Insights (⇧⌘U)",
+                        self.is_usage_insights_open(),
+                        &tokens,
+                        cx.listener(|this, _, window, cx| this.toggle_usage_insights(window, cx)),
+                    ))
                     .child(self.icon_pill_btn(
                         "studio-settings-btn",
                         IconName::Settings,
@@ -5267,6 +6269,8 @@ impl ShellView {
                             },
                         ),
                         PaneKind::Settings => (IconName::Settings, tokens.accent),
+                        PaneKind::UsageInsights => (IconName::ChartSpline, tokens.accent),
+                        PaneKind::Automations => (IconName::Workflow, tokens.accent),
                         PaneKind::Agent { .. } => (IconName::Sparkles, tokens.accent),
                     })
                     .unwrap_or((IconName::Terminal, tokens.text_muted));
@@ -5569,6 +6573,20 @@ impl ShellView {
                     ))
                     .child(self.notif_trigger_btn("taskbar-notif-btn", 32.0, 7.0, &tokens, cx))
                     .child(tray_icon_btn(
+                        "taskbar-automations-btn",
+                        IconName::Workflow,
+                        "Automations & Workflows (⌥⌘A)",
+                        self.is_automations_open(),
+                        Box::new(|this, w, cx| this.toggle_automations(w, cx)),
+                    ))
+                    .child(tray_icon_btn(
+                        "taskbar-usage-btn",
+                        IconName::ChartSpline,
+                        "Usage Insights (⇧⌘U)",
+                        self.is_usage_insights_open(),
+                        Box::new(|this, w, cx| this.toggle_usage_insights(w, cx)),
+                    ))
+                    .child(tray_icon_btn(
                         "taskbar-settings-btn",
                         IconName::Settings,
                         "Settings (⌘,)",
@@ -5760,10 +6778,10 @@ impl ShellView {
             )
             .when_some(inline_actions, |d, strip| d.child(strip));
 
-        // Fixed, non-movable floating glass pill at the top.
+        // True floating glass island pill hovering over a full-bleed canvas.
         let pill_bar = div()
             .id("float-fixed-bar")
-            .h(px(40.0))
+            .h(px(38.0))
             .px(px(6.0))
             .rounded_full()
             .bg(tokens.pill_bg)
@@ -5777,16 +6795,6 @@ impl ShellView {
             .child(div().w(px(1.0)).h(px(16.0)).mx(px(3.0)).bg(tokens.border_subtle))
             .child(plus_button)
             .child(self.icon_pill_btn(
-                "float-agent-btn",
-                IconName::Sparkles,
-                "Open OMP Agent (⇧⌘A · ACP/CLI)",
-                self.workspace
-                    .focused_pane_id()
-                    .is_some_and(|p| matches!(self.pane_kind(p), PaneKind::Agent { .. })),
-                &tokens,
-                cx.listener(|this, _, window, cx| this.open_omp_agent(window, cx)),
-            ))
-            .child(self.icon_pill_btn(
                 "float-files-btn",
                 IconName::PanelLeft,
                 "Toggle Files & viewer (⌃⌘E)",
@@ -5795,6 +6803,22 @@ impl ShellView {
                 cx.listener(|this, _, _, cx| this.toggle_files_panel(cx)),
             ))
             .child(self.notif_trigger_btn("float-notif-btn", 24.0, 12.0, &tokens, cx))
+            .child(self.icon_pill_btn(
+                "float-automations-btn",
+                IconName::Workflow,
+                "Automations & Workflows (⌥⌘A)",
+                self.is_automations_open(),
+                &tokens,
+                cx.listener(|this, _, window, cx| this.toggle_automations(window, cx)),
+            ))
+            .child(self.icon_pill_btn(
+                "float-usage-btn",
+                IconName::ChartSpline,
+                "Usage Insights (⇧⌘U)",
+                self.is_usage_insights_open(),
+                &tokens,
+                cx.listener(|this, _, window, cx| this.toggle_usage_insights(window, cx)),
+            ))
             .child(self.icon_pill_btn(
                 "float-settings-btn",
                 IconName::Settings,
@@ -5805,7 +6829,9 @@ impl ShellView {
             ));
 
         let has_headers = self.active_tab_has_pane_headers();
-        let stage_top_pad = 54.0;
+        // Full-bleed canvas behind the floating island! Only offset top-row split/file pane headers
+        // so single-pane Terminal, Agent pixel canvas, and Settings extend cleanly to y = 0.
+        let stage_top_pad = if has_headers { 54.0 } else { 0.0 };
         let explorer_top = if has_headers { 54.0 } else { 38.0 };
         let files_sidebar = self.render_files_sidebar(explorer_top, false, window, cx);
         let stage = self.render_terminal_stage(false, false, window, cx);
@@ -5843,673 +6869,6 @@ impl ShellView {
                     .justify_center()
                     .child(pill_bar),
             )
-            .into_any_element()
-    }
-
-    // ── Zen Top-Edge Hover Ribbon State ──────────────────────────────────
-
-    fn set_zen_trigger_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        self.zen_hovering_trigger = hovered;
-        if hovered {
-            self._zen_bar_task = None;
-            if !self.zen_bar_open {
-                self.zen_bar_open = true;
-                cx.notify();
-            }
-        } else {
-            self.schedule_zen_bar_close(cx);
-        }
-    }
-
-    fn set_zen_bar_hover(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        self.zen_hovering_bar = hovered;
-        if hovered {
-            self._zen_bar_task = None;
-        } else {
-            self.schedule_zen_bar_close(cx);
-        }
-    }
-
-    fn schedule_zen_bar_close(&mut self, cx: &mut Context<Self>) {
-        self._zen_bar_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(200))
-                .await;
-            let _ = this.update(cx, |v, cx| {
-                if !v.zen_hovering_trigger && !v.zen_hovering_bar && v.zen_bar_open {
-                    v.zen_bar_open = false;
-                    cx.notify();
-                }
-            });
-        }));
-    }
-
-    fn dismiss_zen_bar(&mut self, cx: &mut Context<Self>) {
-        self.zen_bar_open = false;
-        self.zen_hovering_trigger = false;
-        self.zen_hovering_bar = false;
-        self._zen_bar_task = None;
-        cx.notify();
-    }
-
-    // ── Layout 5: Zen (Zero-chrome pure canvas + spring top-edge ribbon) ─
-
-    fn render_zen_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let tokens = cx.global::<AppThemeState>().tokens.clone();
-        let kt = cx.theme().clone();
-        let active_tab_id = self.workspace.active_tab_id;
-        let hover_bg = tokens.hover_bg;
-        let active_bg = tokens.active_bg;
-        let total_unread = self.notifications.unread_count();
-        let unread_color = self
-            .notifications
-            .highest_unread_kind()
-            .map(|k| kind_color(k, &kt, &tokens))
-            .unwrap_or(tokens.accent);
-
-        let ribbon_t = spring_f32(
-            "zen-ribbon-t",
-            if self.zen_bar_open { 1.0 } else { 0.0 },
-            tray_spring(),
-            window,
-            cx,
-        )
-        .clamp(0.0, 1.0);
-        let show_ribbon = self.zen_bar_open || ribbon_t > 0.02;
-
-        let tab_chips: Vec<AnyElement> = self
-            .workspace
-            .tabs
-            .iter()
-            .map(|tab| {
-                let tid = tab.id;
-                let selected = tid == active_tab_id;
-                let pane_ids = tab.root.pane_ids();
-                let (tab_unread, tab_unread_kind) =
-                    self.notifications.unread_for_tab(tid, &pane_ids);
-                div()
-                    .id(SharedString::from(format!("zen-tab-{}", tid.0)))
-                    .h(px(26.0))
-                    .px(px(10.0))
-                    .rounded_full()
-                    .when(selected, |d| d.bg(active_bg))
-                    .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                            this.open_tab_context_menu(tid, ev.position, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_tab(tid, window, cx);
-                    }))
-                    .when_some(tab.color_tag, |d, tag| {
-                        d.child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(tab_color_hsla(tag)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .max_w(px(140.0))
-                            .truncate()
-                            .text_size(px(12.0))
-                            .font_weight(if selected {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if selected {
-                                tokens.text
-                            } else {
-                                tokens.text_muted
-                            })
-                            .child(tab.display_title()),
-                    )
-                    .when(tab_unread > 0, |d| {
-                        let c = kind_color(
-                            tab_unread_kind.unwrap_or(NotificationKind::Info),
-                            &kt,
-                            &tokens,
-                        );
-                        d.child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(c),
-                        )
-                    })
-                    .into_any_element()
-            })
-            .collect();
-
-        let has_headers = self.active_tab_has_pane_headers();
-        let header_traffic_lights = !self.files_open && has_headers;
-        let stage_top_pad = if self.files_open || has_headers {
-            0.0
-        } else {
-            32.0
-        };
-        let files_sidebar = self.render_files_sidebar(38.0, false, window, cx);
-        let stage = self.render_terminal_stage(false, header_traffic_lights, window, cx);
-
-        div()
-            .relative()
-            .size_full()
-            .flex()
-            .flex_row()
-            .when_some(files_sidebar, |d, el| d.child(el))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .bg(tokens.pane_bg)
-                    .child(div().size_full().pt(px(stage_top_pad)).child(stage)),
-            )
-            // Transparent top titlebar drag zone + invisible 18px hover band that springs the ribbon down
-            .child(
-                self.window_drag_zone("zen-top-drag")
-                    .absolute()
-                    .top_0()
-                    .left(px(76.0))
-                    .right_0()
-                    .h(px(18.0))
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        this.set_zen_trigger_hover(*hovered, cx);
-                    })),
-            )
-            // Whisper corner status indicator when ribbon is hidden (shows unread dot or subtle peek pill)
-            .when(!show_ribbon && total_unread > 0, |d| {
-                d.child(
-                    div()
-                        .id("zen-whisper-alert")
-                        .absolute()
-                        .top(px(10.0))
-                        .right(px(12.0))
-                        .h(px(22.0))
-                        .px(px(8.0))
-                        .rounded_full()
-                        .bg(tokens.pill_bg)
-                        .border_1()
-                        .border_color(unread_color.opacity(0.45))
-                        .shadow(floating_shadows())
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .tooltip(|w, cx| Tooltip::new("Unread agent alerts (⇧⌘N)").build(w, cx))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_notifications(window, cx);
-                        }))
-                        .child(
-                            div()
-                                .w(px(6.5))
-                                .h(px(6.5))
-                                .rounded_full()
-                                .bg(unread_color),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(unread_color)
-                                .child(format!("{total_unread}")),
-                        ),
-                )
-            })
-            // Spring-animated floating glass ribbon on top-edge hover
-            .when(show_ribbon, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .top(px(-44.0 + ribbon_t * 52.0))
-                        .left_0()
-                        .right_0()
-                        .opacity(ribbon_t)
-                        .flex()
-                        .justify_center()
-                        .child(
-                            div()
-                                .id("zen-hover-ribbon")
-                                .h(px(36.0))
-                                .px(px(6.0))
-                                .rounded_full()
-                                .bg(tokens.pill_bg)
-                                .border_1()
-                                .border_color(tokens.pill_border)
-                                .shadow(floating_shadows())
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    this.set_zen_bar_hover(*hovered, cx);
-                                }))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .children(tab_chips)
-                                .child(self.icon_pill_btn(
-                                    "zen-new-tab-btn",
-                                    IconName::Plus,
-                                    "New tab (⌘T)",
-                                    false,
-                                    &tokens,
-                                    cx.listener(|this, _, window, cx| this.new_tab(window, cx)),
-                                ))
-                                .child(
-                                    div()
-                                        .w(px(1.0))
-                                        .h(px(15.0))
-                                        .mx(px(3.0))
-                                        .bg(tokens.border_subtle),
-                                )
-                                .child(self.icon_pill_btn(
-                                    "zen-files-btn",
-                                    IconName::PanelLeft,
-                                    "Toggle Files (⌃⌘E)",
-                                    self.files_open,
-                                    &tokens,
-                                    cx.listener(|this, _, _, cx| this.toggle_files_panel(cx)),
-                                ))
-                                .child(self.notif_trigger_btn(
-                                    "zen-notif-btn",
-                                    24.0,
-                                    12.0,
-                                    &tokens,
-                                    cx,
-                                ))
-                                .child(self.icon_pill_btn(
-                                    "zen-settings-btn",
-                                    IconName::Settings,
-                                    "Settings (⌘,)",
-                                    self.is_settings_open(),
-                                    &tokens,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.toggle_settings(window, cx)
-                                    }),
-                                )),
-                        ),
-                )
-            })
-            .into_any_element()
-    }
-
-    // ── Layout 6: Deck (Live multi-workspace bento grid for agents) ──────
-
-    fn render_deck_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let tokens = cx.global::<AppThemeState>().tokens.clone();
-        let kt = cx.theme().clone();
-        let active_tab_id = self.workspace.active_tab_id;
-        let hover_bg = tokens.hover_bg;
-        let tabs_snapshot = self.workspace.tabs.clone();
-        let tab_count = tabs_snapshot.len();
-
-        let zoomed_tab = self
-            .deck_zoomed_tab
-            .and_then(|zid| tabs_snapshot.iter().find(|t| t.id == zid).cloned());
-        let is_zoomed = zoomed_tab.is_some();
-
-        let top_bar = div()
-            .h(px(36.0))
-            .pl(px(78.0))
-            .pr(px(10.0))
-            .flex_none()
-            .bg(tokens.rail_bg)
-            .border_b_1()
-            .border_color(tokens.border_subtle)
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(if let Some(zt) = &zoomed_tab {
-                let ztitle = zt.display_title();
-                div()
-                    .id("deck-unzoom-btn")
-                    .h(px(24.0))
-                    .px(px(9.0))
-                    .rounded(px(6.0))
-                    .bg(tokens.active_bg)
-                    .border_1()
-                    .border_color(tokens.border_subtle)
-                    .hover(move |s| s.bg(hover_bg))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.deck_zoomed_tab = None;
-                        cx.notify();
-                    }))
-                    .child(
-                        Icon::new(IconName::LayoutGrid)
-                            .size(px(12.0))
-                            .text_color(tokens.accent),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.text)
-                            .child(format!("Back to Deck · {ztitle}")),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        Icon::new(IconName::LayoutGrid)
-                            .size(px(13.0))
-                            .text_color(tokens.text_muted),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.text)
-                            .child("Deck"),
-                    )
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .h(px(18.0))
-                            .rounded_full()
-                            .bg(tokens.hover_bg)
-                            .flex()
-                            .items_center()
-                            .text_size(px(10.5))
-                            .text_color(tokens.text_muted)
-                            .child(format!(
-                                "{tab_count} {}",
-                                if tab_count == 1 { "workspace" } else { "workspaces" }
-                            )),
-                    )
-                    .into_any_element()
-            })
-            .child(self.icon_pill_btn(
-                "deck-new-tab-btn",
-                IconName::Plus,
-                "New workspace tile (⌘T)",
-                false,
-                &tokens,
-                cx.listener(|this, _, window, cx| {
-                    this.deck_zoomed_tab = None;
-                    this.new_tab(window, cx);
-                }),
-            ))
-            .child(self.window_drag_zone("deck-bar-drag").flex_1().h_full())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(3.0))
-                    .child(self.icon_pill_btn(
-                        "deck-files-btn",
-                        IconName::PanelLeft,
-                        "Toggle Files & viewer (⌃⌘E)",
-                        self.files_open,
-                        &tokens,
-                        cx.listener(|this, _, _, cx| this.toggle_files_panel(cx)),
-                    ))
-                    .child(self.notif_trigger_btn("deck-notif-btn", 24.0, 6.0, &tokens, cx))
-                    .child(self.icon_pill_btn(
-                        "deck-settings-btn",
-                        IconName::Settings,
-                        "Settings (⌘,)",
-                        self.is_settings_open(),
-                        &tokens,
-                        cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
-                    )),
-            );
-
-        let deck_body: AnyElement = if let Some(zt) = zoomed_tab {
-            let is_active = zt.id == active_tab_id;
-            self.render_tab_stage(&zt, is_active, true, false, window, cx)
-        } else if tab_count <= 1 {
-            self.render_terminal_stage(true, false, window, cx)
-        } else {
-            let cols = if tab_count <= 4 { 2 } else { 3 };
-            let scrollable = tab_count > 6;
-            let mut rows: Vec<AnyElement> = Vec::new();
-            for (row_idx, chunk) in tabs_snapshot.chunks(cols).enumerate() {
-                let mut tile_els: Vec<AnyElement> = Vec::new();
-                for tab in chunk {
-                    let tid = tab.id;
-                    let is_active = tid == active_tab_id;
-                    let pane_ids = tab.root.pane_ids();
-                    let (tab_unread, tab_unread_kind) =
-                        self.notifications.unread_for_tab(tid, &pane_ids);
-                    let title: SharedString = tab.display_title().into();
-                    let subtitle: SharedString = tab.subtitle().into();
-                    let is_agent = tab
-                        .panes
-                        .get(&tab.focused_pane)
-                        .and_then(|p| p.title.as_deref())
-                        .and_then(|t| detect_agent_name(t, None))
-                        .is_some();
-                    let inner_stage = self.render_tab_stage(tab, is_active, false, false, window, cx);
-
-                    let tile_header = div()
-                        .id(SharedString::from(format!("deck-tile-hdr-{}", tid.0)))
-                        .h(px(30.0))
-                        .px(px(10.0))
-                        .flex_none()
-                        .bg(tokens.pane_header_bg)
-                        .border_b_1()
-                        .border_color(tokens.border_subtle)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                                this.open_tab_context_menu(tid, ev.position, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .on_click(cx.listener(move |this, click: &gpui_kit::ClickEvent, window, cx| {
-                            this.select_tab(tid, window, cx);
-                            if click.click_count() == 2 {
-                                this.deck_zoomed_tab = Some(tid);
-                                cx.notify();
-                            }
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .when_some(tab.color_tag, |d, tag| {
-                                    d.child(
-                                        div()
-                                            .w(px(6.5))
-                                            .h(px(6.5))
-                                            .flex_none()
-                                            .rounded_full()
-                                            .bg(tab_color_hsla(tag)),
-                                    )
-                                })
-                                .child(
-                                    Icon::new(if is_agent {
-                                        IconName::Bot
-                                    } else {
-                                        IconName::Terminal
-                                    })
-                                    .size(px(12.5))
-                                    .flex_none()
-                                    .text_color(if is_active {
-                                        tokens.accent
-                                    } else {
-                                        tokens.text_muted
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(if is_active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if is_active {
-                                            tokens.text
-                                        } else {
-                                            tokens.text_muted
-                                        })
-                                        .truncate()
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(tokens.text_faint)
-                                        .truncate()
-                                        .child(subtitle),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .flex_none()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .when(tab_unread > 0, |d| {
-                                    let c = kind_color(
-                                        tab_unread_kind.unwrap_or(NotificationKind::Info),
-                                        &kt,
-                                        &tokens,
-                                    );
-                                    d.child(
-                                        div()
-                                            .px(px(5.5))
-                                            .h(px(16.0))
-                                            .rounded_full()
-                                            .bg(c.opacity(0.18))
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c)
-                                            .child(format!("{tab_unread}")),
-                                    )
-                                })
-                                .child(self.pane_hdr_btn(
-                                    SharedString::from(format!("deck-zoom-{}", tid.0)),
-                                    IconName::Maximize2,
-                                    "Zoom workspace (⌘⇧↵)",
-                                    hover_bg,
-                                    tokens.text_muted,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.select_tab(tid, window, cx);
-                                        this.deck_zoomed_tab = Some(tid);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(self.pane_hdr_btn(
-                                    SharedString::from(format!("deck-cls-{}", tid.0)),
-                                    IconName::X,
-                                    "Close workspace (⌘⇧W)",
-                                    hover_bg,
-                                    tokens.text_muted,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.close_tab_by_id(tid, window, cx);
-                                    }),
-                                )),
-                        );
-
-                    let border_col = if is_active {
-                        tokens.accent.opacity(0.65)
-                    } else if tab_unread > 0 {
-                        kind_color(
-                            tab_unread_kind.unwrap_or(NotificationKind::Info),
-                            &kt,
-                            &tokens,
-                        )
-                        .opacity(0.55)
-                    } else {
-                        tokens.border_subtle
-                    };
-
-                    tile_els.push(
-                        div()
-                            .id(SharedString::from(format!("deck-tile-{}", tid.0)))
-                            .style_flex_grow(1.0)
-                            .min_w_0()
-                            .h_full()
-                            .when(scrollable, |d| d.min_h(px(250.0)))
-                            .rounded(px(10.0))
-                            .overflow_hidden()
-                            .bg(tokens.pane_bg)
-                            .border_1()
-                            .border_color(border_col)
-                            .flex()
-                            .flex_col()
-                            .child(tile_header)
-                            .child(div().flex_1().min_h_0().w_full().child(inner_stage))
-                            .into_any_element(),
-                    );
-                }
-
-                rows.push(
-                    div()
-                        .id(SharedString::from(format!("deck-row-{row_idx}")))
-                        .w_full()
-                        .when(!scrollable, |d| d.style_flex_grow(1.0).min_h_0())
-                        .when(scrollable, |d| d.h(px(270.0)).flex_none())
-                        .flex()
-                        .flex_row()
-                        .gap(px(8.0))
-                        .children(tile_els)
-                        .into_any_element(),
-                );
-            }
-
-            let grid = div()
-                .id("deck-bento-grid")
-                .size_full()
-                .p(px(8.0))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .children(rows);
-            if scrollable {
-                grid.overflow_y_scrollbar().into_any_element()
-            } else {
-                grid.into_any_element()
-            }
-        };
-
-        let files_sidebar = self.render_files_sidebar(0.0, false, window, cx);
-
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(top_bar)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .when_some(files_sidebar, |d, el| d.child(el))
-                    .child(div().flex_1().min_w_0().h_full().child(deck_body)),
-            )
-            .when(is_zoomed, |d| d)
             .into_any_element()
     }
 
@@ -6790,6 +7149,18 @@ impl ShellView {
                         Box::new(|this, _, cx| this.toggle_files_panel(cx)),
                     ))
                     .child(status_btn(
+                        "focus-automations-btn",
+                        "auto",
+                        self.is_automations_open(),
+                        Box::new(|this, w, cx| this.toggle_automations(w, cx)),
+                    ))
+                    .child(status_btn(
+                        "focus-usage-btn",
+                        "usage",
+                        self.is_usage_insights_open(),
+                        Box::new(|this, w, cx| this.toggle_usage_insights(w, cx)),
+                    ))
+                    .child(status_btn(
                         "focus-settings-btn",
                         "⌘,",
                         self.is_settings_open(),
@@ -6845,543 +7216,6 @@ impl ShellView {
             .into_any_element()
     }
 
-    // ── Layout 8: Edge (Right-anchored workspace & live-alerts sidebar) ──
-
-    fn render_edge_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let settings = cx.global::<AppThemeState>().settings.clone();
-        let tokens = cx.global::<AppThemeState>().tokens.clone();
-        let kt = cx.theme().clone();
-        let is_dark = matches!(settings.appearance_mode, term_core::AppearanceMode::Dark);
-        let active_tab_id = self.workspace.active_tab_id;
-        let hover_bg = tokens.hover_bg;
-        let active_bg = tokens.active_bg;
-        let card_fill = if is_dark {
-            gpui_kit::Hsla::white().opacity(0.085)
-        } else {
-            gpui_kit::Hsla::white().opacity(0.76)
-        };
-        let card_rim = if is_dark {
-            gpui_kit::Hsla::white().opacity(0.11)
-        } else {
-            gpui_kit::Hsla::black().opacity(0.08)
-        };
-        let badge_bg = if is_dark {
-            gpui_kit::Hsla::white().opacity(0.07)
-        } else {
-            gpui_kit::Hsla::black().opacity(0.055)
-        };
-
-        let tab_rows: Vec<AnyElement> = self
-            .workspace
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(tab_idx, tab)| {
-                let tid = tab.id;
-                let selected = tid == active_tab_id;
-                let pane_ids = tab.root.pane_ids();
-                let (tab_unread, tab_unread_kind) =
-                    self.notifications.unread_for_tab(tid, &pane_ids);
-                let drag_label: SharedString = tab.display_title().into();
-                let subtitle = tab.subtitle();
-                let shortcut_hint = (tab_idx < 9).then(|| format!("⌘{}", tab_idx + 1));
-
-                div()
-                    .id(SharedString::from(format!("edge-tab-{}", tid.0)))
-                    .w_full()
-                    .h(px(if selected { 46.0 } else { 40.0 }))
-                    .px(px(10.0))
-                    .rounded(px(9.0))
-                    .when(selected, |d| {
-                        d.bg(card_fill)
-                            .border_1()
-                            .border_color(card_rim)
-                            .shadow(rail_card_shadows())
-                    })
-                    .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .on_drag(DraggedTab { tab_id: tid }, move |_, _, _, cx| {
-                        cx.new(|_| DraggedTabGhost {
-                            label: drag_label.clone(),
-                        })
-                    })
-                    .on_drop::<DraggedTab>(cx.listener(
-                        move |this, dragged: &DraggedTab, _, cx| {
-                            if dragged.tab_id != tid {
-                                this.workspace.reorder_tab(dragged.tab_id, tid);
-                                this.schedule_session_save(cx);
-                                cx.notify();
-                            }
-                        },
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                            this.open_tab_context_menu(tid, ev.position, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_tab(tid, window, cx);
-                    }))
-                    .when_some(tab.color_tag, |d, tag| {
-                        d.child(
-                            div()
-                                .w(px(6.5))
-                                .h(px(6.5))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(tab_color_hsla(tag)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .flex_none()
-                                    .rounded(px(6.5))
-                                    .bg(badge_bg)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(IconName::Terminal)
-                                            .size(px(12.5))
-                                            .text_color(if selected {
-                                                tokens.text
-                                            } else {
-                                                tokens.text_muted
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .font_weight(if selected {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if selected {
-                                                tokens.text
-                                            } else {
-                                                tokens.text_muted
-                                            })
-                                            .truncate()
-                                            .child(tab.display_title()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(tokens.text_faint)
-                                            .truncate()
-                                            .child(subtitle),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .flex_none()
-                            .when(tab_unread > 0, |d| {
-                                let c = kind_color(
-                                    tab_unread_kind.unwrap_or(NotificationKind::Info),
-                                    &kt,
-                                    &tokens,
-                                );
-                                d.child(
-                                    div()
-                                        .px(px(5.5))
-                                        .h(px(16.0))
-                                        .rounded_full()
-                                        .bg(c.opacity(0.18))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(c)
-                                        .child(format!("{tab_unread}")),
-                                )
-                            })
-                            .when_some(shortcut_hint, |d, sc| {
-                                d.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(tokens.text_faint.opacity(0.75))
-                                        .child(sc),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("edge-cls-{}", tid.0)))
-                                    .w(px(18.0))
-                                    .h(px(18.0))
-                                    .rounded(px(5.0))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.close_tab_by_id(tid, window, cx);
-                                        cx.stop_propagation();
-                                    }))
-                                    .child(
-                                        Icon::new(IconName::X)
-                                            .size(px(10.0))
-                                            .text_color(tokens.text_faint),
-                                    ),
-                            ),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        // Pinned live Agent Alerts mini-feed at the bottom of the Edge sidebar
-        let total_unread = self.notifications.unread_count();
-        let dnd = settings.notifications.do_not_disturb;
-        let now = now_unix_ms();
-        let recent_alerts: Vec<AnyElement> = self
-            .notifications
-            .items()
-            .iter()
-            .take(3)
-            .map(|n| {
-                let nid = n.id;
-                let c = kind_color(n.kind, &kt, &tokens);
-                let ico = kind_icon(n.kind, n.agent.is_some());
-                let unread = !n.read;
-                let title: SharedString = n.title.clone().into();
-                let rel: SharedString = format_relative_time(n.created_at_ms, now).into();
-                div()
-                    .id(SharedString::from(format!("edge-alert-{}", nid.0)))
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(6.5))
-                    .rounded(px(7.5))
-                    .when(unread, |d| d.bg(c.opacity(if is_dark { 0.12 } else { 0.09 })))
-                    .hover(move |s| s.bg(hover_bg))
-                    .flex()
-                    .items_start()
-                    .gap(px(7.0))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_notification(nid, window, cx);
-                    }))
-                    .child(
-                        Icon::new(ico)
-                            .size(px(12.5))
-                            .flex_none()
-                            .mt(px(1.5))
-                            .text_color(c),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(if unread {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(tokens.text)
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .when(!n.body.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .text_color(tokens.text_muted)
-                                        .truncate()
-                                        .child(n.body.clone()),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .flex_none()
-                            .text_color(tokens.text_faint)
-                            .child(rel),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        let edge_sidebar = div()
-            .id("edge-right-sidebar")
-            .w(px(228.0))
-            .h_full()
-            .flex_none()
-            .bg(tokens.rail_bg)
-            .border_l_1()
-            .border_color(if is_dark {
-                gpui_kit::Hsla::white().opacity(0.08)
-            } else {
-                gpui_kit::Hsla::black().opacity(0.09)
-            })
-            .flex()
-            .flex_col()
-            // Top utility bar (traffic lights are on the left, so right sidebar starts cleanly at top)
-            .child(
-                div()
-                    .h(px(38.0))
-                    .px(px(10.0))
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(tokens.border_subtle)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(tokens.text_muted)
-                            .child("Workspaces"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(self.icon_pill_btn(
-                                "edge-new-tab-btn",
-                                IconName::Plus,
-                                "New tab (⌘T)",
-                                false,
-                                &tokens,
-                                cx.listener(|this, _, window, cx| this.new_tab(window, cx)),
-                            ))
-                            .child(self.icon_pill_btn(
-                                "edge-files-btn",
-                                IconName::PanelLeft,
-                                "Toggle Files (⌃⌘E)",
-                                self.files_open,
-                                &tokens,
-                                cx.listener(|this, _, _, cx| this.toggle_files_panel(cx)),
-                            ))
-                            .child(self.icon_pill_btn(
-                                "edge-settings-btn",
-                                IconName::Settings,
-                                "Settings (⌘,)",
-                                self.is_settings_open(),
-                                &tokens,
-                                cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
-                            )),
-                    ),
-            )
-            // Scrollable workspace tab list
-            .child(
-                div()
-                    .id("edge-tabs-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .p(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .children(tab_rows),
-            )
-            // Pinned bottom Agent Alerts mini-panel
-            .child(
-                div()
-                    .id("edge-alerts-panel")
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(tokens.border_subtle)
-                    .p(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .px(px(4.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .id("edge-alerts-hdr")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_notifications(window, cx);
-                                    }))
-                                    .child(
-                                        Icon::new(if dnd {
-                                            IconName::BellOff
-                                        } else if total_unread > 0 {
-                                            IconName::BellDot
-                                        } else {
-                                            IconName::Bell
-                                        })
-                                        .size(px(12.0))
-                                        .text_color(if total_unread > 0 && !dnd {
-                                            self.notifications
-                                                .highest_unread_kind()
-                                                .map(|k| kind_color(k, &kt, &tokens))
-                                                .unwrap_or(tokens.accent)
-                                        } else {
-                                            tokens.text_muted
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(tokens.text_muted)
-                                            .child(if total_unread > 0 {
-                                                format!("Agent Alerts ({total_unread})")
-                                            } else {
-                                                "Agent Alerts".to_string()
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .id("edge-dnd-btn")
-                                            .w(px(20.0))
-                                            .h(px(20.0))
-                                            .rounded(px(5.0))
-                                            .when(dnd, |d| d.bg(active_bg))
-                                            .when(!dnd, |d| d.hover(move |s| s.bg(hover_bg)))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .tooltip(move |w, cx| {
-                                                Tooltip::new(if dnd {
-                                                    "Unmute alerts"
-                                                } else {
-                                                    "Mute alerts (DND)"
-                                                })
-                                                .build(w, cx)
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_do_not_disturb(cx);
-                                            }))
-                                            .child(
-                                                Icon::new(if dnd {
-                                                    IconName::BellOff
-                                                } else {
-                                                    IconName::Bell
-                                                })
-                                                .size(px(11.0))
-                                                .text_color(if dnd {
-                                                    kt.warning
-                                                } else {
-                                                    tokens.text_faint
-                                                }),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("edge-open-inbox-btn")
-                                            .px(px(5.0))
-                                            .h(px(20.0))
-                                            .rounded(px(5.0))
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(10.0))
-                                            .text_color(tokens.text_faint)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.toggle_notifications(window, cx);
-                                            }))
-                                            .child("All"),
-                                    ),
-                            ),
-                    )
-                    .when(recent_alerts.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(4.0))
-                                .text_size(px(10.5))
-                                .text_color(tokens.text_faint)
-                                .child("No active alerts · OSC & hooks ready"),
-                        )
-                    })
-                    .when(!recent_alerts.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.0))
-                                .children(recent_alerts),
-                        )
-                    }),
-            );
-
-        let has_headers = self.active_tab_has_pane_headers();
-        let header_traffic_lights = !self.files_open && has_headers;
-        let stage_top_pad = if self.files_open || has_headers {
-            0.0
-        } else {
-            32.0
-        };
-        let rounded_panes = cx.global::<AppThemeState>().settings.rounded_panes;
-        let files_sidebar = self.render_files_sidebar(38.0, rounded_panes, window, cx);
-        let stage = self.render_terminal_stage(rounded_panes, header_traffic_lights, window, cx);
-
-        div()
-            .size_full()
-            .flex()
-            .flex_row()
-            .when_some(files_sidebar, |d, el| d.child(el))
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .bg(tokens.pane_bg)
-                    .child(div().size_full().pt(px(stage_top_pad)).child(stage))
-                    .when(!has_headers, |d| {
-                        d.child(
-                            self.window_drag_zone("edge-top-drag")
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .h(px(32.0)),
-                        )
-                    }),
-            )
-            .child(edge_sidebar)
-            .into_any_element()
-    }
 }
 
 impl Render for ShellView {
@@ -7400,14 +7234,25 @@ impl Render for ShellView {
             LayoutMode::Float => self.render_float_layout(window, cx),
             LayoutMode::Studio => self.render_studio_layout(window, cx),
             LayoutMode::Dock => self.render_dock_layout(window, cx),
-            LayoutMode::Zen => self.render_zen_layout(window, cx),
-            LayoutMode::Deck => self.render_deck_layout(window, cx),
             LayoutMode::Focus => self.render_focus_layout(window, cx),
-            LayoutMode::Edge => self.render_edge_layout(window, cx),
         };
+        let right_rail =
+            settings.layout == LayoutMode::Rail && settings.rail_side == RailSide::Right;
 
         let palette_overlay =
             render_command_palette(self, self.overlay == ActiveOverlay::CommandPalette, window, cx);
+        let skills_marketplace_overlay = render_skills_marketplace(
+            self,
+            self.overlay == ActiveOverlay::SkillsMarketplace,
+            window,
+            cx,
+        );
+        let mcp_marketplace_overlay = render_mcp_marketplace(
+            self,
+            self.overlay == ActiveOverlay::McpMarketplace,
+            window,
+            cx,
+        );
         let notif_center_overlay = render_notification_center(
             self,
             self.overlay == ActiveOverlay::Notifications,
@@ -7416,7 +7261,10 @@ impl Render for ShellView {
         );
         let notif_toasts = if matches!(
             self.overlay,
-            ActiveOverlay::Notifications | ActiveOverlay::CommandPalette
+            ActiveOverlay::Notifications
+                | ActiveOverlay::CommandPalette
+                | ActiveOverlay::SkillsMarketplace
+                | ActiveOverlay::McpMarketplace
         ) {
             None
         } else {
@@ -7482,21 +7330,7 @@ impl Render for ShellView {
                 }),
             )
             .on_action(cx.listener(|this, _: &ToggleMaximizePane, _, cx| {
-                let in_deck = cx.global::<AppThemeState>().settings.layout == LayoutMode::Deck;
-                let single_pane = this
-                    .workspace
-                    .active_tab()
-                    .is_some_and(|t| t.root.pane_count() <= 1);
-                if in_deck && single_pane && this.workspace.tabs.len() > 1 {
-                    let tid = this.workspace.active_tab_id;
-                    this.deck_zoomed_tab = if this.deck_zoomed_tab == Some(tid) {
-                        None
-                    } else {
-                        Some(tid)
-                    };
-                } else {
-                    this.workspace.toggle_maximize_focused();
-                }
+                this.workspace.toggle_maximize_focused();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusPaneLeft, w, cx| {
@@ -7580,6 +7414,26 @@ impl Render for ShellView {
             .on_action(
                 cx.listener(|this, _: &ToggleAgentInterface, w, cx| {
                     this.toggle_agent_interface(w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleSkillsMarketplace, w, cx| {
+                    this.toggle_skills_marketplace(w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleMcpMarketplace, w, cx| {
+                    this.toggle_mcp_marketplace(w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleAutomations, w, cx| {
+                    this.toggle_automations(w, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleUsageInsights, w, cx| {
+                    this.toggle_usage_insights(w, cx)
                 }),
             )
             .on_action(
@@ -7671,11 +7525,7 @@ impl Render for ShellView {
                                 LayoutMode::Focus => 38.0,
                                 _ => 16.0,
                             }))
-                            .right(px(if settings.layout == LayoutMode::Edge {
-                                244.0
-                            } else {
-                                16.0
-                            }))
+                            .right(px(if right_rail { 236.0 } else { 16.0 }))
                             .px(px(12.0))
                             .h(px(30.0))
                             .rounded_full()
@@ -7717,11 +7567,7 @@ impl Render for ShellView {
                     div()
                         .absolute()
                         .bottom(px(base_bottom - (1.0 - t) * 8.0))
-                        .right(px(if settings.layout == LayoutMode::Edge {
-                            244.0
-                        } else {
-                            16.0
-                        }))
+                        .right(px(if right_rail { 236.0 } else { 16.0 }))
                         .opacity(t)
                         .px(px(11.0))
                         .h(px(28.0))
@@ -7739,6 +7585,8 @@ impl Render for ShellView {
                 )
             })
             .when_some(palette_overlay, |d, el| d.child(el))
+            .when_some(skills_marketplace_overlay, |d, el| d.child(el))
+            .when_some(mcp_marketplace_overlay, |d, el| d.child(el))
             .when_some(notif_center_overlay, |d, el| d.child(el))
             .when_some(notif_toasts, |d, el| d.child(el))
             .when_some(pane_menu_overlay, |d, el| d.child(el))

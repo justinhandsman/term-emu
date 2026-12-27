@@ -64,6 +64,7 @@ pub struct TerminalOverlayProps {
     pub scrollbar_visibility: ScrollbarVisibility,
     pub scrollbar_hovered: bool,
     pub dragging_scrollbar: bool,
+    pub top_clearance_px: f32,
 }
 
 struct TerminalInputHandler {
@@ -277,9 +278,15 @@ impl Element for TerminalElement {
 
         let pad_x = self.theme.pane_padding;
         let pad_y = self.theme.pane_padding_y;
-        let content_origin = point(bounds.origin.x + pad_x, bounds.origin.y + pad_y);
+        let clear = px(self.overlay.top_clearance_px);
+        let top_pad = if self.overlay.top_clearance_px > 0.0 && bounds.origin.y < clear {
+            pad_y.max(clear - bounds.origin.y)
+        } else {
+            pad_y
+        };
+        let content_origin = point(bounds.origin.x + pad_x, bounds.origin.y + top_pad);
         let content_w = (bounds.size.width - pad_x * 2.0).max(cell_width * 2.0);
-        let content_h = (bounds.size.height - pad_y * 2.0).max(line_height);
+        let content_h = (bounds.size.height - top_pad - pad_y).max(line_height);
         let cols = ((f32::from(content_w) / f32::from(cell_width)).floor() as usize).max(2);
         let rows = ((f32::from(content_h) / f32::from(line_height)).floor() as usize).max(1);
 

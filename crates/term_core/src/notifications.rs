@@ -908,11 +908,43 @@ impl Drop for NotifySocketGuard {
     }
 }
 
+/// Control command delivered by CLI invocations (e.g. `term-emu skills [query]`)
+/// to a running TermEmu instance over the local Unix socket.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum ShellCommand {
+    OpenSkillsMarketplace {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        source: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    OpenMcpMarketplace {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        category: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+}
+
+/// Unified message envelope received on the TermEmu local Unix socket.
+/// `Command` is tried first because it carries an explicit `"cmd"` tag.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum IncomingSocketMessage {
+    Command(ShellCommand),
+    Notification(IncomingHookPayload),
+}
+
 /// Starts a background Unix domain socket listener that receives newline-delimited
-/// `IncomingHookPayload` JSON lines from `term-emu notify` and agent hooks.
-pub fn start_notify_listener<F>(socket_path: PathBuf, on_payload: F) -> Result<NotifySocketGuard>
+/// `IncomingSocketMessage` JSON lines (both agent hook notifications and CLI commands).
+pub fn start_ipc_listener<F>(socket_path: PathBuf, on_message: F) -> Result<NotifySocketGuard>
 where
-    F: Fn(IncomingHookPayload) + Send + Sync + 'static,
+    F: Fn(IncomingSocketMessage) + Send + Sync + 'static,
 {
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)
@@ -925,7 +957,7 @@ where
         .with_context(|| format!("failed to bind notify socket {}", socket_path.display()))?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
-    let callback = Arc::new(on_payload);
+    let callback = Arc::new(on_message);
 
     thread::Builder::new()
         .name("termemu-notify-sock".to_string())
@@ -944,8 +976,8 @@ where
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if let Ok(payload) = serde_json::from_str::<IncomingHookPayload>(trimmed) {
-                        callback(payload);
+                    if let Ok(msg) = serde_json::from_str::<IncomingSocketMessage>(trimmed) {
+                        callback(msg);
                     }
                 }
             }
@@ -958,12 +990,37 @@ where
     })
 }
 
+/// Starts a background Unix domain socket listener that receives newline-delimited
+/// `IncomingHookPayload` JSON lines from `term-emu notify` and agent hooks.
+pub fn start_notify_listener<F>(socket_path: PathBuf, on_payload: F) -> Result<NotifySocketGuard>
+where
+    F: Fn(IncomingHookPayload) + Send + Sync + 'static,
+{
+    start_ipc_listener(socket_path, move |msg| {
+        if let IncomingSocketMessage::Notification(payload) = msg {
+            on_payload(payload);
+        }
+    })
+}
+
 /// Sends a hook notification payload to a running TermEmu instance over the Unix socket.
 pub fn send_hook_notification(socket_path: &Path, payload: &IncomingHookPayload) -> Result<()> {
     let mut stream = UnixStream::connect(socket_path)
         .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
     let line = serde_json::to_string(payload)?;
+    stream.write_all(line.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Sends a CLI control command to a running TermEmu instance over the Unix socket.
+pub fn send_shell_command(socket_path: &Path, command: &ShellCommand) -> Result<()> {
+    let mut stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let line = serde_json::to_string(command)?;
     stream.write_all(line.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;
@@ -1525,6 +1582,51 @@ mod tests {
         assert_eq!(recv.body, "Approve migration?");
         assert_eq!(recv.kind, Some(NotificationKind::NeedsInput));
     }
+
+    #[test]
+    fn unix_socket_bridge_roundtrips_shell_command_and_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("ipc.sock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _guard = start_ipc_listener(sock.clone(), move |msg| {
+            let _ = tx.send(msg);
+        })
+        .unwrap();
+
+        let cmd = ShellCommand::OpenSkillsMarketplace {
+            query: Some("react".into()),
+            source: Some("vercel-labs/agent-skills".into()),
+            cwd: Some("/tmp/demo".into()),
+        };
+        send_shell_command(&sock, &cmd).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            IncomingSocketMessage::Command(received) => assert_eq!(received, cmd),
+            IncomingSocketMessage::Notification(_) => panic!("expected ShellCommand"),
+        }
+
+        let mcp_cmd = ShellCommand::OpenMcpMarketplace {
+            query: Some("linear".into()),
+            category: Some("issues-docs".into()),
+            cwd: Some("/tmp/demo".into()),
+        };
+        send_shell_command(&sock, &mcp_cmd).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            IncomingSocketMessage::Command(received) => assert_eq!(received, mcp_cmd),
+            IncomingSocketMessage::Notification(_) => panic!("expected ShellCommand"),
+        }
+
+
+        let notif = IncomingHookPayload {
+            title: "Build done".into(),
+            ..Default::default()
+        };
+        send_hook_notification(&sock, &notif).unwrap();
+        match rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+            IncomingSocketMessage::Notification(p) => assert_eq!(p.title, "Build done"),
+            IncomingSocketMessage::Command(_) => panic!("expected Notification"),
+        }
+    }
+
 
     #[test]
     fn installs_and_uninstalls_all_agent_hooks_cleanly() {

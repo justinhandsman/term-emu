@@ -1,14 +1,21 @@
 use crate::agent_canvas::{
     effort_index_for_ratio, effort_slider_ratio_from_x, render_ambient_agent_backdrop,
     render_dot_matrix_wordmark, render_mini_telemetry_bar, render_progress_ring,
-    render_sailry_effort_track, render_working_ring, thinking_effort_colors,
+    render_sailry_effort_track, render_streaming_shimmer_bar, render_working_ring,
+    thinking_effort_colors,
+};
+use crate::agent_rich_blocks::{
+    RichBlockUiState, render_agent_top_toolbar, render_rich_markdown_body, render_tool_script_card,
 };
 use crate::motion::{
     nav_spring, popover_transition, progress_spring, sample_enter, sample_presence, slider_spring,
     smooth_reveal, spring_f32,
 };
 use crate::provider_assets::render_provider_svg;
-use crate::theme::{AppThemeState, ThemeTokens, floating_shadows, popover_shadows, px, rgb_hex};
+use crate::theme::{
+    AppThemeState, ThemeTokens, bubble_composer_shadows, floating_shadows, mix_hsla,
+    popover_shadows, px, rgb_hex, top_dock_shadows,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -19,32 +26,53 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, CursorStyle, DragMoveEvent,
-    EmptyView, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, ScrollDelta,
-    ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Task, Window, canvas, div, relative,
+    AnyElement, App, AppContext as _, ClipboardEntry, ClipboardItem, Context, CursorStyle,
+    DragMoveEvent, EmptyView, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, Hsla, Image as GpuiImage, ImageFormat, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement, PathPromptOptions, Render,
+    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    StyledImage as _, Subscription, Task, Window, canvas, div, img, relative,
 };
 use serde_json::{Map, Value, json};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use term_core::{
-    AcpAgentSession, AgentChatStyle, AgentComposerShape, AgentConfigOption, AgentDiffViewStyle,
-    AgentElicitationPrompt, AgentHeroStyle, AgentInlineDiff, AgentIsolationMode,
-    AgentPendingAlert, AgentPermissionPrompt, AgentRunStatus, AgentSlashCommand,
-    AgentSubagentWorker, AgentToolCall, AgentToolCategory, AgentToolDisplay, AgentToolStatus,
-    AgentTranscriptItem, AgentTranscriptState, AgentUserBubbleStyle, ContextSliceRole,
-    CustomMcpServer, EPHEMERAL_SANDBOX_INSTALL_CMD, IsolationInfraStatus, LAYERFS_INSTALL_CMD,
-    LayerFsWorkspaceInfo, McpServerEntry, PaneId, build_isolation_mcp_servers,
-    collect_git_modified_paths, compute_context_breakdown, compute_word_diff,
-    default_notify_socket_path, detect_git_context, detect_isolation_infra, discover_mcp_servers,
-    ensure_ephemeral_sandbox_gateway, ensure_layerfs_home_ready, isolation_env_vars,
-    layerfs_branch_publish, layerfs_mount_isolated_workspace, layerfs_workspace_commit,
-    layerfs_workspace_status, layerfs_workspace_unmount, load_omp_live_config, now_unix_ms,
+    AcpAgentSession, AgentChatStyle, AgentComposerLayout, AgentComposerShape, AgentConfigOption,
+    AgentDiffViewStyle,
+    AgentElicitationPrompt, AgentHeroStyle, AgentImageAttachment, AgentInlineDiff,
+    AgentInterfaceMode, AgentIsolationMode, AgentPendingAlert, AgentPermissionMode,
+    AgentPermissionPrompt, AgentPlanReviewMeta, AgentRunStatus, AgentSandboxMode,
+    AgentSandboxPolicy, AgentSlashCommand, AgentSubagentWorker, AgentToolCall, AgentToolCategory,
+    AgentToolDisplay, AgentToolStatus, AgentTranscriptItem, AgentTranscriptState,
+    AgentUserBubbleStyle, ContextSliceRole, CustomMcpServer, EPHEMERAL_SANDBOX_INSTALL_CMD,
+    IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo, McpServerEntry, PaneId,
+    build_isolation_mcp_servers, collect_git_modified_paths, compute_context_breakdown,
+    compute_word_diff, default_notify_socket_path, default_plan_save_path, detect_git_context,
+    detect_isolation_infra, discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
+    ensure_layerfs_home_ready, image_attachment_from_bytes, is_os_sandbox_supported,
+    isolation_env_vars, layerfs_branch_publish, layerfs_mount_isolated_workspace,
+    layerfs_workspace_commit, layerfs_workspace_status, layerfs_workspace_unmount,
+    load_image_attachment_from_path, load_omp_live_config, now_unix_ms, resolve_plan_disk_path,
+    save_plan_markdown,
 };
+
+#[derive(Clone)]
+struct ComposerAttachment {
+    data: AgentImageAttachment,
+    preview: Arc<GpuiImage>,
+}
+
+impl ComposerAttachment {
+    fn from_core(data: AgentImageAttachment) -> Self {
+        let fmt = ImageFormat::from_mime_type(&data.mime_type).unwrap_or(ImageFormat::Png);
+        let preview = Arc::new(GpuiImage::from_bytes(fmt, data.bytes.clone()));
+        Self { data, preview }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ThinkingSliderDrag {
@@ -61,6 +89,7 @@ pub enum AgentPaneEvent {
         pane_id: PaneId,
         session_id: Option<String>,
     },
+    SetAgentInterface(AgentInterfaceMode),
     SessionIdChanged {
         pane_id: PaneId,
         session_id: Option<String>,
@@ -84,6 +113,11 @@ pub enum AgentPaneEvent {
     RemoveCustomMcpServer {
         name: String,
     },
+    UpdateSandboxPolicy {
+        permission_mode: AgentPermissionMode,
+        sandbox_mode: AgentSandboxMode,
+        network_access: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +128,16 @@ enum ActiveOverlay {
     TodoPane,
     McpDrawer,
     WorkspacePopover,
+    SandboxPopover,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PlanCardMode {
+    #[default]
+    Preview,
+    Edit,
+    Revise,
+    Save,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -153,6 +197,10 @@ pub struct AgentPaneView {
     last_emitted_sid: Option<String>,
     composer: Entity<TextareaState>,
     composer_focused: bool,
+    pending_attachments: Vec<ComposerAttachment>,
+    attachment_notice: Option<(String, Instant)>,
+    transcript_image_cache: HashMap<String, Arc<GpuiImage>>,
+    lightbox_image: Option<(String, Arc<GpuiImage>)>,
     prompt_history: Vec<String>,
     history_cursor: Option<usize>,
     transcript_scroll: ScrollHandle,
@@ -170,6 +218,7 @@ pub struct AgentPaneView {
     mcp_new_transport: NewMcpTransportKind,
     workers_dock_expanded: bool,
     queue_expanded: bool,
+    last_queued_msg: Option<(String, Instant)>,
     inspecting_worker_id: Option<String>,
     expanded_read_groups: HashSet<String>,
     expanded_work_groups: HashSet<String>,
@@ -179,6 +228,19 @@ pub struct AgentPaneView {
     copied_item: Option<(String, u64)>,
     diff_style_override: Option<AgentDiffViewStyle>,
     elicitation_answers: HashMap<String, HashMap<String, String>>,
+    plan_active_id: Option<String>,
+    plan_card_mode: PlanCardMode,
+    plan_edit_input: Entity<TextareaState>,
+    plan_revise_input: Entity<InputState>,
+    plan_save_path_input: Entity<InputState>,
+    plan_edit_dirty: bool,
+    plan_edit_seeding: bool,
+    plan_saved_notice: Option<(String, bool)>,
+    plan_last_saved_path: Option<PathBuf>,
+    permission_mode: AgentPermissionMode,
+    sandbox_mode: AgentSandboxMode,
+    sandbox_network_access: bool,
+    pending_policy_restart: bool,
     isolation_infra: IsolationInfraStatus,
     layerfs_workspace: Option<LayerFsWorkspaceInfo>,
     layerfs_busy: bool,
@@ -187,6 +249,7 @@ pub struct AgentPaneView {
     anim_tick: u64,
     last_anim_frame: Instant,
     stream_reveal_bytes: HashMap<String, f32>,
+    rich_ui: RichBlockUiState,
     _poll_task: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -224,6 +287,19 @@ impl AgentPaneView {
             InputState::new(window, cx)
                 .placeholder("npx -y @modelcontextprotocol/server-filesystem .")
         });
+        let plan_edit_input = cx.new(|cx| {
+            let mut st = TextareaState::new(window, cx)
+                .placeholder("Edit plan markdown…")
+                .soft_wrap(true);
+            st.set_auto_grow(6, 14, cx);
+            st
+        });
+        let plan_revise_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Describe changes before running…")
+        });
+        let plan_save_path_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(".omp/plans/PLAN.md")
+        });
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {
@@ -253,18 +329,47 @@ impl AgentPaneView {
                 cx.notify();
             }
         }));
+        subs.push(cx.subscribe(&plan_edit_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) && !this.plan_edit_seeding {
+                this.plan_edit_dirty = true;
+                cx.notify();
+            }
+        }));
+        subs.push(cx.subscribe_in(
+            &plan_revise_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_active_plan_revise(window, cx);
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &plan_save_path_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_active_plan_save(window, cx);
+                }
+            },
+        ));
 
         let git_ctx = detect_git_context(&cwd);
         let git_branch = git_ctx.as_ref().and_then(|g| g.branch.clone());
         let git_dirty_count = collect_git_modified_paths(&cwd).len();
         let (omp_override, mcp_servers) = collect_effective_mcp_servers(&cwd, cx);
         let isolation_infra = detect_isolation_infra();
-        let isolation_mode = cx.global::<AppThemeState>().settings.agent_isolation_mode;
-        let layerfs_store = cx
-            .global::<AppThemeState>()
-            .settings
-            .agent_layerfs_store
-            .clone();
+        let (isolation_mode, layerfs_store, sandbox_policy) = {
+            let s = &cx.global::<AppThemeState>().settings;
+            (
+                s.agent_isolation_mode,
+                s.agent_layerfs_store.clone(),
+                AgentSandboxPolicy::from_settings(s),
+            )
+        };
+        let permission_mode = sandbox_policy.permission_mode;
+        let sandbox_mode = sandbox_policy.sandbox_mode;
+        let sandbox_network_access = sandbox_policy.network_access;
 
         let mut env_extra = vec![("TERMEMU_PANE_ID".to_string(), pane_id.0.to_string())];
         if let Some(sock) = default_notify_socket_path() {
@@ -281,6 +386,7 @@ impl AgentPaneView {
             omp_override.as_deref(),
             mcp_servers.clone(),
             env_extra,
+            sandbox_policy,
         ) {
             Ok(sess) => {
                 if let Some(prompt) = initial_prompt
@@ -425,6 +531,10 @@ impl AgentPaneView {
             last_emitted_sid: None,
             composer,
             composer_focused: true,
+            pending_attachments: Vec::new(),
+            attachment_notice: None,
+            transcript_image_cache: HashMap::new(),
+            lightbox_image: None,
             prompt_history: Vec::new(),
             history_cursor: None,
             transcript_scroll: ScrollHandle::new(),
@@ -442,6 +552,7 @@ impl AgentPaneView {
             mcp_new_transport: NewMcpTransportKind::Stdio,
             workers_dock_expanded: true,
             queue_expanded: false,
+            last_queued_msg: None,
             inspecting_worker_id: None,
             expanded_read_groups: HashSet::new(),
             expanded_work_groups: HashSet::new(),
@@ -451,6 +562,19 @@ impl AgentPaneView {
             copied_item: None,
             diff_style_override: None,
             elicitation_answers: HashMap::new(),
+            plan_active_id: None,
+            plan_card_mode: PlanCardMode::Preview,
+            plan_edit_input,
+            plan_revise_input,
+            plan_save_path_input,
+            plan_edit_dirty: false,
+            plan_edit_seeding: false,
+            plan_saved_notice: None,
+            plan_last_saved_path: None,
+            permission_mode,
+            sandbox_mode,
+            sandbox_network_access,
+            pending_policy_restart: false,
             isolation_infra,
             layerfs_workspace: None,
             layerfs_busy: false,
@@ -459,9 +583,88 @@ impl AgentPaneView {
             anim_tick: 0,
             last_anim_frame: Instant::now(),
             stream_reveal_bytes: initial_stream_bytes,
+            rich_ui: RichBlockUiState::default(),
             _poll_task: poll_task,
             _subs: subs,
         }
+    }
+
+    pub(crate) fn rich_ui_ref(&self) -> &RichBlockUiState {
+        &self.rich_ui
+    }
+
+    pub(crate) fn rich_ui_mut(&mut self) -> &mut RichBlockUiState {
+        &mut self.rich_ui
+    }
+
+    pub(crate) fn snapshot_ref(&self) -> &AgentTranscriptState {
+        &self.snapshot
+    }
+
+    pub(crate) fn git_branch_ref(&self) -> Option<&str> {
+        self.git_branch.as_deref()
+    }
+
+    pub(crate) fn anim_phase_val(&self) -> f32 {
+        self.anim_phase
+    }
+
+    pub(crate) fn is_copied_key(&self, key: &str) -> bool {
+        self.is_copied(key)
+    }
+
+    pub(crate) fn copy_text_with_feedback_pub(
+        &mut self,
+        key: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.copy_text_with_feedback(key, text, cx);
+    }
+
+    pub(crate) fn prefill_composer_prompt(
+        &mut self,
+        prompt: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.composer.update(cx, |st, cx| {
+            st.set_value(prompt.to_string(), window, cx);
+        });
+        let fh = self.composer.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_all_rich_scripts(&mut self, cx: &mut Context<Self>) {
+        self.rich_ui.toggle_all_scripts();
+        cx.notify();
+    }
+
+    pub(crate) fn is_mcp_overlay_open(&self) -> bool {
+        self.overlay == ActiveOverlay::McpDrawer
+    }
+
+    pub(crate) fn toggle_mcp_overlay(&mut self, cx: &mut Context<Self>) {
+        self.overlay = if self.overlay == ActiveOverlay::McpDrawer {
+            ActiveOverlay::None
+        } else {
+            ActiveOverlay::McpDrawer
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn is_workspace_overlay_open(&self) -> bool {
+        self.overlay == ActiveOverlay::WorkspacePopover
+    }
+
+    pub(crate) fn toggle_workspace_overlay(&mut self, cx: &mut Context<Self>) {
+        self.overlay = if self.overlay == ActiveOverlay::WorkspacePopover {
+            ActiveOverlay::None
+        } else {
+            ActiveOverlay::WorkspacePopover
+        };
+        cx.notify();
     }
 
     pub fn session_id(&self) -> Option<String> {
@@ -479,6 +682,117 @@ impl AgentPaneView {
             self.poll_session(cx);
         }
         cx.notify();
+    }
+
+    pub fn sync_sandbox_policy_from_settings(&mut self, cx: &mut Context<Self>) {
+        let (perm, sb, net) = {
+            let s = &cx.global::<AppThemeState>().settings;
+            (
+                s.agent_permission_mode,
+                s.agent_sandbox_mode,
+                s.agent_sandbox_network_access,
+            )
+        };
+        if self.permission_mode == perm
+            && self.sandbox_mode == sb
+            && self.sandbox_network_access == net
+        {
+            return;
+        }
+        self.permission_mode = perm;
+        self.sandbox_mode = sb;
+        self.sandbox_network_access = net;
+        if self.snapshot.status.is_busy() {
+            self.pending_policy_restart = true;
+        } else {
+            self.respawn_session_with_policy(true, cx);
+        }
+        cx.notify();
+    }
+
+    fn current_sandbox_policy(&self, cx: &App) -> AgentSandboxPolicy {
+        let mut policy = AgentSandboxPolicy::from_settings(&cx.global::<AppThemeState>().settings);
+        policy.permission_mode = self.permission_mode;
+        policy.sandbox_mode = self.sandbox_mode;
+        policy.network_access = self.sandbox_network_access;
+        policy
+    }
+
+    fn apply_sandbox_policy(
+        &mut self,
+        permission_mode: AgentPermissionMode,
+        sandbox_mode: AgentSandboxMode,
+        network_access: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.permission_mode == permission_mode
+            && self.sandbox_mode == sandbox_mode
+            && self.sandbox_network_access == network_access
+        {
+            return;
+        }
+        self.permission_mode = permission_mode;
+        self.sandbox_mode = sandbox_mode;
+        self.sandbox_network_access = network_access;
+        cx.emit(AgentPaneEvent::UpdateSandboxPolicy {
+            permission_mode,
+            sandbox_mode,
+            network_access,
+        });
+        if self.snapshot.status.is_busy() {
+            self.pending_policy_restart = true;
+        } else {
+            self.respawn_session_with_policy(true, cx);
+        }
+        cx.notify();
+    }
+
+    fn respawn_session_with_policy(&mut self, resume_existing: bool, cx: &mut Context<Self>) {
+        let (omp_override, servers) = collect_effective_mcp_servers(&self.cwd, cx);
+        let policy = self.current_sandbox_policy(cx);
+        let resume_sid = if resume_existing && self.has_conversation() {
+            self.session_id()
+        } else {
+            None
+        };
+        let mut env_extra = vec![("TERMEMU_PANE_ID".to_string(), self.pane_id.0.to_string())];
+        if let Some(sock) = default_notify_socket_path() {
+            env_extra.push((
+                "TERMEMU_NOTIFY_SOCK".to_string(),
+                sock.to_string_lossy().into_owned(),
+            ));
+        }
+        env_extra.extend(isolation_env_vars());
+        self.pending_policy_restart = false;
+
+        // Drop the old session first so the previous process exits cleanly before respawning.
+        self.session = None;
+        match AcpAgentSession::start(
+            self.cwd.clone(),
+            resume_sid,
+            omp_override.as_deref(),
+            servers.clone(),
+            env_extra,
+            policy,
+        ) {
+            Ok(sess) => {
+                self.start_error = None;
+                let next_snap = sess.snapshot();
+                self.last_revision = next_snap.revision;
+                // Keep existing visible transcript while `session/load` reconnects cleanly.
+                if !resume_existing || !self.has_conversation() {
+                    self.snapshot = next_snap;
+                    self.stream_reveal_bytes.clear();
+                }
+                self.session = Some(sess);
+            }
+            Err(err) => {
+                self.start_error = Some(err.to_string());
+                let mut snap = AgentTranscriptState::new(self.cwd.clone(), servers);
+                snap.status = AgentRunStatus::Error(err.to_string());
+                self.snapshot = snap;
+            }
+        }
     }
 
     fn is_transcript_near_bottom(&self) -> bool {
@@ -534,6 +848,9 @@ impl AgentPaneView {
     }
 
     fn apply_thinking_level(&mut self, think_id: &str, value: &str, cx: &mut Context<Self>) {
+        if self.local_thinking_override.as_deref() == Some(value) {
+            return;
+        }
         self.local_thinking_override = Some(value.to_string());
         if let Some(sess) = &self.session {
             sess.set_config_option(think_id, value);
@@ -593,6 +910,10 @@ impl AgentPaneView {
                 }
                 changed = true;
             }
+        }
+        if self.pending_policy_restart && !self.snapshot.status.is_busy() {
+            self.respawn_session_with_policy(true, cx);
+            changed = true;
         }
         changed
     }
@@ -675,34 +996,284 @@ impl AgentPaneView {
         })
     }
 
-    fn submit_composer(&mut self, follow_up: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.composer.read(cx).value().trim().to_string();
-        if text.is_empty() {
+    fn open_attach_image_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach Images".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && !paths.is_empty()
+            {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    view.attach_paths(paths, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn attach_paths(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if paths.is_empty() {
             return;
         }
-        if self.prompt_history.last().map(String::as_str) != Some(text.as_str()) {
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded: Vec<Result<AgentImageAttachment, String>> = cx
+                .background_executor()
+                .spawn(async move {
+                    paths
+                        .into_iter()
+                        .map(|p| load_image_attachment_from_path(&p).map_err(|e| e.to_string()))
+                        .collect()
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                let mut added = 0usize;
+                let mut first_err: Option<String> = None;
+                for res in loaded {
+                    match res {
+                        Ok(att) => {
+                            view.pending_attachments.push(ComposerAttachment::from_core(att));
+                            added += 1;
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    view.attachment_notice = Some((err, Instant::now()));
+                } else if added > 0 {
+                    view.attachment_notice = None;
+                }
+                if added > 0 {
+                    view.composer_focused = true;
+                    view.composer.read(cx).focus_handle(cx).focus(window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_composer_paste(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut added = 0usize;
+        let mut first_err: Option<String> = None;
+        let mut saw_image_attempt = false;
+
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(img_data) => {
+                    saw_image_attempt = true;
+                    let ext = img_data.format.extension();
+                    let idx = self.pending_attachments.len() + 1;
+                    let name = format!("pasted-image-{idx}.{ext}");
+                    match image_attachment_from_bytes(
+                        name,
+                        Some(img_data.format.mime_type()),
+                        img_data.bytes.clone(),
+                    ) {
+                        Ok(att) => {
+                            self.pending_attachments
+                                .push(ComposerAttachment::from_core(att));
+                            added += 1;
+                        }
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+                ClipboardEntry::ExternalPaths(ext_paths) => {
+                    let image_candidates: Vec<&PathBuf> = ext_paths
+                        .paths()
+                        .iter()
+                        .filter(|p| {
+                            p.is_file()
+                                && p.extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| {
+                                        matches!(
+                                            e.to_ascii_lowercase().as_str(),
+                                            "png"
+                                                | "jpg"
+                                                | "jpeg"
+                                                | "webp"
+                                                | "gif"
+                                                | "bmp"
+                                                | "tif"
+                                                | "tiff"
+                                                | "heic"
+                                                | "heif"
+                                        )
+                                    })
+                                    .unwrap_or(false)
+                        })
+                        .collect();
+                    if !image_candidates.is_empty() {
+                        saw_image_attempt = true;
+                        for path in image_candidates {
+                            match load_image_attachment_from_path(path) {
+                                Ok(att) => {
+                                    self.pending_attachments
+                                        .push(ComposerAttachment::from_core(att));
+                                    added += 1;
+                                }
+                                Err(err) => {
+                                    if first_err.is_none() {
+                                        first_err = Some(err.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+
+        if !saw_image_attempt {
+            return false;
+        }
+        if let Some(err) = first_err {
+            self.attachment_notice = Some((err, Instant::now()));
+        } else if added > 0 {
+            self.attachment_notice = None;
+        }
+        if added > 0 {
+            self.composer_focused = true;
+            if !self.composer.read(cx).focus_handle(cx).is_focused(window) {
+                self.composer.read(cx).focus_handle(cx).focus(window, cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    fn remove_pending_attachment(&mut self, id: &str, cx: &mut Context<Self>) {
+        let before = self.pending_attachments.len();
+        self.pending_attachments.retain(|att| att.data.id != id);
+        if self.pending_attachments.len() != before {
+            if self.pending_attachments.is_empty() {
+                self.attachment_notice = None;
+            }
+            cx.notify();
+        }
+    }
+
+    fn sync_transcript_image_cache(&mut self) {
+        for item in &self.snapshot.items {
+            if let AgentTranscriptItem::User { images, .. } = item {
+                for att in images {
+                    self.transcript_image_cache
+                        .entry(att.id.clone())
+                        .or_insert_with(|| {
+                            let fmt = ImageFormat::from_mime_type(&att.mime_type)
+                                .unwrap_or(ImageFormat::Png);
+                            Arc::new(GpuiImage::from_bytes(fmt, att.bytes.clone()))
+                        });
+                }
+            }
+        }
+    }
+
+    fn submit_composer(
+        &mut self,
+        send_immediately: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.composer.read(cx).value().trim().to_string();
+        let has_images = !self.pending_attachments.is_empty();
+        let is_busy = matches!(
+            self.snapshot.status,
+            AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
+        );
+
+        // Second Enter on an empty composer while busy promotes the queued message right away:
+        // if pressed shortly after queuing (<= 1.5s), promotes that exact message; otherwise FIFO.
+        if text.is_empty() && !has_images {
+            if is_busy && self.snapshot.pending_queued_count() > 0 {
+                let target_id = self.last_queued_msg.take().and_then(|(id, at)| {
+                    (at.elapsed() <= Duration::from_millis(1500)).then_some(id)
+                });
+                if let Some(sess) = &self.session {
+                    sess.promote_queued_message(target_id.as_deref());
+                    self.poll_session(cx);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        if !text.is_empty()
+            && self.prompt_history.last().map(String::as_str) != Some(text.as_str())
+        {
             self.prompt_history.push(text.clone());
             if self.prompt_history.len() > 64 {
                 self.prompt_history.remove(0);
             }
         }
         self.history_cursor = None;
+        self.attachment_notice = None;
         self.composer.update(cx, |st, cx| {
             st.set_value("", window, cx);
         });
-        if follow_up && matches!(self.snapshot.status, AgentRunStatus::Streaming) {
+        if !has_images
+            && let Some(action) = parse_local_slash_command(&text)
+        {
+            self.execute_local_slash_action(action, cx);
+            return;
+        }
+        let images: Vec<AgentImageAttachment> = self
+            .pending_attachments
+            .drain(..)
+            .map(|att| {
+                self.transcript_image_cache
+                    .entry(att.data.id.clone())
+                    .or_insert(att.preview);
+                att.data
+            })
+            .collect();
+        if is_busy {
             if let Some(sess) = &self.session {
                 self.overlay = ActiveOverlay::None;
-                sess.send_steering(&text, false);
+                if send_immediately {
+                    self.last_queued_msg = None;
+                    sess.send_steering_with_images(&text, images, true);
+                } else if let Some(queued_id) = sess.queue_message_with_images(&text, images) {
+                    self.last_queued_msg = Some((queued_id, Instant::now()));
+                    self.queue_expanded = true;
+                }
                 self.poll_session(cx);
                 cx.notify();
             }
         } else {
-            self.send_prompt_text(&text, cx);
+            self.last_queued_msg = None;
+            self.send_prompt_with_images(&text, images, cx);
         }
     }
 
     fn send_prompt_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.send_prompt_with_images(text, Vec::new(), cx);
+    }
+
+    fn send_prompt_with_images(
+        &mut self,
+        text: &str,
+        images: Vec<AgentImageAttachment>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(sess) = &self.session {
             self.overlay = ActiveOverlay::None;
             self.thinking_drag_ratio = None;
@@ -711,25 +1282,102 @@ impl AgentPaneView {
             self.pinned_start_turn = None;
             self.active_rail_turn = None;
             self.force_scroll_to_bottom = true;
-            sess.send_prompt(text);
+            sess.send_prompt_with_images(text, images);
             self.poll_session(cx);
             self.transcript_scroll.scroll_to_bottom();
             cx.notify();
         }
     }
 
+    fn execute_local_slash_action(&mut self, action: LocalSlashAction, cx: &mut Context<Self>) {
+        match action {
+            LocalSlashAction::SwitchToCli => {
+                self.overlay = ActiveOverlay::None;
+                cx.emit(AgentPaneEvent::SwitchToCli {
+                    pane_id: self.pane_id,
+                    session_id: self.session_id(),
+                });
+            }
+            LocalSlashAction::SetAcpDefault => {
+                self.overlay = ActiveOverlay::None;
+                cx.emit(AgentPaneEvent::SetAgentInterface(
+                    AgentInterfaceMode::AcpFrontend,
+                ));
+            }
+            LocalSlashAction::OpenMcp => {
+                self.overlay = if self.overlay == ActiveOverlay::McpDrawer {
+                    ActiveOverlay::None
+                } else {
+                    ActiveOverlay::McpDrawer
+                };
+            }
+            LocalSlashAction::OpenLayerFs => {
+                self.overlay = if self.overlay == ActiveOverlay::WorkspacePopover {
+                    ActiveOverlay::None
+                } else {
+                    self.isolation_infra = detect_isolation_infra();
+                    ActiveOverlay::WorkspacePopover
+                };
+            }
+            LocalSlashAction::OpenSandbox => {
+                self.overlay = if self.overlay == ActiveOverlay::SandboxPopover {
+                    ActiveOverlay::None
+                } else {
+                    ActiveOverlay::SandboxPopover
+                };
+            }
+            LocalSlashAction::OpenSettings => {
+                self.overlay = ActiveOverlay::None;
+                cx.emit(AgentPaneEvent::OpenAgentSettings);
+            }
+            LocalSlashAction::NewConversation => {
+                self.restart_session(cx);
+                return;
+            }
+            LocalSlashAction::OpenModel => {
+                self.overlay = if self.overlay == ActiveOverlay::ModelAndProvider {
+                    ActiveOverlay::None
+                } else {
+                    ActiveOverlay::ModelAndProvider
+                };
+            }
+            LocalSlashAction::OpenContext => {
+                self.overlay = if self.overlay == ActiveOverlay::ContextBreakdown {
+                    ActiveOverlay::None
+                } else {
+                    ActiveOverlay::ContextBreakdown
+                };
+            }
+            LocalSlashAction::ToggleTasks => {
+                if !self.snapshot.plan.is_empty() {
+                    self.overlay = if self.overlay == ActiveOverlay::TodoPane {
+                        ActiveOverlay::None
+                    } else {
+                        ActiveOverlay::TodoPane
+                    };
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn restart_session(&mut self, cx: &mut Context<Self>) {
         let (omp_override, servers) = collect_effective_mcp_servers(&self.cwd, cx);
+        let policy = self.current_sandbox_policy(cx);
         self.inspecting_worker_id = None;
         self.overlay = ActiveOverlay::None;
+        self.pending_policy_restart = false;
         self.stream_reveal_bytes.clear();
-        if let Some(sess) = &self.session {
+        if let Some(sess) = &self.session
+            && sess.sandbox_policy() == &policy
+        {
             sess.reset_with_workspace(self.cwd.clone(), servers);
             self.poll_session(cx);
             cx.notify();
             return;
         }
 
+        self.session = None;
         let mut env_extra = vec![("TERMEMU_PANE_ID".to_string(), self.pane_id.0.to_string())];
         if let Some(sock) = default_notify_socket_path() {
             env_extra.push((
@@ -737,12 +1385,14 @@ impl AgentPaneView {
                 sock.to_string_lossy().into_owned(),
             ));
         }
+        env_extra.extend(isolation_env_vars());
         match AcpAgentSession::start(
             self.cwd.clone(),
             None,
             omp_override.as_deref(),
             servers.clone(),
             env_extra,
+            policy,
         ) {
             Ok(sess) => {
                 self.start_error = None;
@@ -1022,6 +1672,12 @@ impl AgentPaneView {
             return;
         }
         if ev.keystroke.key == "escape" {
+            if self.lightbox_image.is_some() {
+                self.lightbox_image = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.overlay != ActiveOverlay::None {
                 self.overlay = ActiveOverlay::None;
                 self.thinking_drag_ratio = None;
@@ -1031,6 +1687,14 @@ impl AgentPaneView {
             }
             if self.inspecting_worker_id.is_some() {
                 self.inspecting_worker_id = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.plan_card_mode != PlanCardMode::Preview
+                && self.active_pending_plan_review().is_some()
+            {
+                self.plan_card_mode = PlanCardMode::Preview;
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -1045,6 +1709,15 @@ impl AgentPaneView {
             return;
         }
         if !self.composer.read(cx).focus_handle(cx).is_focused(window) {
+            if ev.keystroke.key == "v"
+                && ev.keystroke.modifiers.platform
+                && !ev.keystroke.modifiers.control
+                && !ev.keystroke.modifiers.alt
+                && let Some(item) = cx.read_from_clipboard()
+                && self.handle_composer_paste(&item, window, cx)
+            {
+                cx.stop_propagation();
+            }
             return;
         }
         if ev.keystroke.key == "up"
@@ -1070,319 +1743,34 @@ impl AgentPaneView {
                 }
             }
         }
-        if ev.keystroke.key == "enter"
+        if ev.keystroke.key == "tab"
             && !ev.keystroke.modifiers.shift
             && !ev.keystroke.modifiers.control
             && !ev.keystroke.modifiers.platform
         {
-            let follow_up = ev.keystroke.modifiers.alt;
-            self.submit_composer(follow_up, window, cx);
+            let cur_val = self.composer.read(cx).value().to_string();
+            let matches = matching_slash_commands(&cur_val, &self.snapshot.slash_commands);
+            if let Some(first) = matches.first() {
+                let filled = format!("/{}", first.name);
+                self.composer.update(cx, |st, cx| {
+                    st.set_value(filled, window, cx);
+                });
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if ev.keystroke.key == "enter"
+            && !ev.keystroke.modifiers.shift
+            && !ev.keystroke.modifiers.control
+        {
+            // Plain Enter queues while busy (second Enter promotes immediately);
+            // Cmd+Enter / Opt+Enter sends straight away as mid-turn steering.
+            let send_immediately =
+                ev.keystroke.modifiers.platform || ev.keystroke.modifiers.alt;
+            self.submit_composer(send_immediately, window, cx);
             cx.stop_propagation();
         }
-    }
-
-    // ── Slim Sailry-style Top Bar (36px, whisper hairline, zero clutter) ────
-
-    fn render_header(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
-        let is_dark = tokens.is_dark;
-        let border_c = if is_dark {
-            Hsla::white().opacity(0.07)
-        } else {
-            Hsla::black().opacity(0.08)
-        };
-        let hover_bg = if is_dark {
-            Hsla::white().opacity(0.07)
-        } else {
-            Hsla::black().opacity(0.06)
-        };
-
-        let title_text = if let Some(wid) = &self.inspecting_worker_id {
-            self.snapshot
-                .subagents
-                .iter()
-                .find(|w| &w.id == wid)
-                .map(|w| w.description.clone())
-                .unwrap_or_else(|| "Subagent Worker".to_string())
-        } else {
-            self.snapshot
-                .session_title
-                .clone()
-                .unwrap_or_else(|| "New conversation".to_string())
-        };
-
-        let mcp_count = self.snapshot.enabled_mcp_count();
-        let mcp_has_warn = !self.snapshot.startup_warnings.is_empty();
-        let layerfs_active = self.layerfs_workspace.is_some();
-
-        div()
-            .id(("agent-header", self.pane_id.0.as_u128() as usize))
-            .h(px(36.0))
-            .flex_shrink_0()
-            .px(px(14.0))
-            .border_b_1()
-            .border_color(border_c)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .child(
-                // Left: optional `[← Main]` button + subtle title + OMP version dot
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .when(self.inspecting_worker_id.is_some(), |el| {
-                        el.child(
-                            div()
-                                .id("agent-back-to-main")
-                                .cursor_pointer()
-                                .h(px(23.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .bg(rgb_hex(0xC99E57).opacity(0.18))
-                                .border_1()
-                                .border_color(rgb_hex(0xC99E57).opacity(0.45))
-                                .hover(|s| s.bg(rgb_hex(0xC99E57).opacity(0.28)))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.text)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.inspecting_worker_id = None;
-                                    cx.notify();
-                                }))
-                                .child(Icon::new(IconName::ArrowLeft).size(px(11.0)))
-                                .child("Main"),
-                        )
-                    })
-                    .child(
-                        Icon::new(IconName::Cpu)
-                            .size(px(13.0))
-                            .text_color(rgb_hex(0x8AC5BD)),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.text)
-                            .child(title_text),
-                    )
-                    .when_some(self.snapshot.agent_version.clone(), |el, ver| {
-                        el.child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(tokens.text_faint)
-                                .child(format!("omp v{ver}")),
-                        )
-                    }),
-            )
-            .child(
-                // Right: subtle Sailry-style icon cluster + LayerFS / MCP + New + Settings + ACP|CLI
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    // Multi-agent indicator dots when subagents exist
-                    .when(!self.snapshot.subagents.is_empty(), |el| {
-                        let running = self.snapshot.active_subagent_count();
-                        let total = self.snapshot.subagents.len();
-                        el.child(
-                            div()
-                                .id("hdr-agents-cluster")
-                                .cursor_pointer()
-                                .h(px(23.0))
-                                .px(px(7.0))
-                                .rounded(px(6.0))
-                                .hover(move |s| s.bg(hover_bg))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.workers_dock_expanded = !this.workers_dock_expanded;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    Icon::new(IconName::Workflow)
-                                        .size(px(11.5))
-                                        .text_color(if running > 0 {
-                                            rgb_hex(0xE8B968)
-                                        } else {
-                                            rgb_hex(0x5EB878)
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(tokens.text_muted)
-                                        .child(if running > 0 {
-                                            format!("{running}/{total} Agents")
-                                        } else {
-                                            format!("{total} Agents")
-                                        }),
-                                ),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("agent-workspace-pill")
-                            .cursor_pointer()
-                            .h(px(23.0))
-                            .px(px(7.5))
-                            .rounded(px(6.0))
-                            .bg(if self.overlay == ActiveOverlay::WorkspacePopover || layerfs_active
-                            {
-                                rgb_hex(0x4C847E).opacity(0.22)
-                            } else {
-                                Hsla::transparent_black()
-                            })
-                            .hover(move |s| s.bg(hover_bg))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.5))
-                            .text_size(px(11.0))
-                            .text_color(if layerfs_active {
-                                rgb_hex(0x8AC5BD)
-                            } else {
-                                tokens.text_muted
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.overlay = if this.overlay == ActiveOverlay::WorkspacePopover {
-                                    ActiveOverlay::None
-                                } else {
-                                    this.isolation_infra = detect_isolation_infra();
-                                    ActiveOverlay::WorkspacePopover
-                                };
-                                cx.notify();
-                            }))
-                            .child(Icon::new(IconName::Layers).size(px(11.5)))
-                            .child(if let Some(ws) = &self.layerfs_workspace {
-                                format!("LayerFS · {}", ws.branch)
-                            } else {
-                                "LayerFS".to_string()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("agent-mcp-pill")
-                            .cursor_pointer()
-                            .h(px(23.0))
-                            .px(px(7.5))
-                            .rounded(px(6.0))
-                            .bg(if self.overlay == ActiveOverlay::McpDrawer {
-                                hover_bg
-                            } else {
-                                Hsla::transparent_black()
-                            })
-                            .hover(move |s| s.bg(hover_bg))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.5))
-                            .text_size(px(11.0))
-                            .text_color(tokens.text_muted)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.overlay = if this.overlay == ActiveOverlay::McpDrawer {
-                                    ActiveOverlay::None
-                                } else {
-                                    ActiveOverlay::McpDrawer
-                                };
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(IconName::Blocks)
-                                    .size(px(11.5))
-                                    .text_color(if mcp_has_warn {
-                                        rgb_hex(0xF59E0B)
-                                    } else {
-                                        rgb_hex(0x8AC5BD)
-                                    }),
-                            )
-                            .child(format!("MCP · {mcp_count}")),
-                    )
-                    .child(
-                        Button::new("agent-new-session")
-                            .icon(IconName::Plus)
-                            .ghost()
-                            .xsmall()
-                            .tooltip("New conversation")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.restart_session(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("agent-open-settings")
-                            .icon(IconName::Settings)
-                            .ghost()
-                            .xsmall()
-                            .tooltip("Agent & OMP settings (⌘3)")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(AgentPaneEvent::OpenAgentSettings);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .ml(px(3.0))
-                            .h(px(22.0))
-                            .p(px(2.0))
-                            .rounded(px(6.0))
-                            .bg(if is_dark {
-                                Hsla::white().opacity(0.06)
-                            } else {
-                                Hsla::black().opacity(0.06)
-                            })
-                            .flex()
-                            .items_center()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .h(px(18.0))
-                                    .px(px(6.5))
-                                    .rounded(px(4.5))
-                                    .bg(if is_dark {
-                                        Hsla::white().opacity(0.14)
-                                    } else {
-                                        Hsla::white()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(tokens.text)
-                                    .child("ACP"),
-                            )
-                            .child(
-                                div()
-                                    .id("agent-switch-cli")
-                                    .cursor_pointer()
-                                    .h(px(18.0))
-                                    .px(px(6.5))
-                                    .rounded(px(4.5))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(px(10.0))
-                                    .text_color(tokens.text_muted)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.emit(AgentPaneEvent::SwitchToCli {
-                                            pane_id: this.pane_id,
-                                            session_id: this.session_id(),
-                                        });
-                                    }))
-                                    .child("CLI"),
-                            ),
-                    ),
-            )
-            .into_any_element()
     }
 
     // ── Clean Dot-Matrix Welcome Hero Floating Over the Animated Pixel Field ──
@@ -1550,6 +1938,7 @@ impl AgentPaneView {
         self.last_scroll_max_y = cur_max;
 
         let show_jump = self.show_jump_to_latest();
+        self.sync_transcript_image_cache();
 
         let items = &self.snapshot.items;
 
@@ -1558,8 +1947,17 @@ impl AgentPaneView {
         // 2. Space each `-` dash in the right sidebar POSITIONALLY where each chat lives!
         let mut user_turns: Vec<(usize, String)> = Vec::new();
         for (i, item) in items.iter().enumerate() {
-            if let AgentTranscriptItem::User { text, .. } = item {
-                user_turns.push((i, text.clone()));
+            if let AgentTranscriptItem::User { text, images, .. } = item {
+                let label = if !text.trim().is_empty() {
+                    text.clone()
+                } else if images.len() == 1 {
+                    format!("[Image: {}]", images[0].name)
+                } else if !images.is_empty() {
+                    format!("[{} images]", images.len())
+                } else {
+                    String::new()
+                };
+                user_turns.push((i, label));
             }
         }
         let total_turns = user_turns.len();
@@ -1845,8 +2243,10 @@ impl AgentPaneView {
             }
 
             match &items[idx] {
-                AgentTranscriptItem::User { id, text, .. } => {
-                    let el = self.render_user_bubble(id, text, tokens, cx);
+                AgentTranscriptItem::User {
+                    id, text, images, ..
+                } => {
+                    let el = self.render_user_bubble(id, text, images, tokens, cx);
                     let b_idx = push_centered_block(
                         &mut blocks,
                         wrap_for_chat_style(el, tokens.accent, true),
@@ -1894,6 +2294,21 @@ impl AgentPaneView {
                             wrap_for_chat_style(el, rgb_hex(0x60A5FA), false),
                         );
                     }
+                }
+                AgentTranscriptItem::Compaction {
+                    id,
+                    tokens_before,
+                    tokens_after,
+                    error,
+                } => {
+                    let el = self.render_compaction_divider(
+                        id,
+                        *tokens_before,
+                        *tokens_after,
+                        error.as_deref(),
+                        tokens,
+                    );
+                    push_centered_block(&mut blocks, el);
                 }
                 AgentTranscriptItem::Notice { id, text, is_error } => {
                     let el = self.render_notice_pill(id, text, *is_error, tokens);
@@ -1963,6 +2378,7 @@ impl AgentPaneView {
             Vec::new()
         };
 
+        let top_pad_px = 10.0;
         div()
             .relative()
             .flex_1()
@@ -1975,7 +2391,7 @@ impl AgentPaneView {
                     .overflow_y_scroll()
                     .track_scroll(&self.transcript_scroll)
                     .on_scroll(cx.listener(Self::handle_transcript_scroll))
-                    .pt(px(14.0))
+                    .pt(px(top_pad_px))
                     .flex()
                     .flex_col()
                     .children(blocks),
@@ -2725,6 +3141,7 @@ impl AgentPaneView {
         &self,
         id: &str,
         text: &str,
+        images: &[AgentImageAttachment],
         tokens: &ThemeTokens,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -2742,6 +3159,48 @@ impl AgentPaneView {
         } else {
             Hsla::black().opacity(0.10)
         };
+        let has_text = !text.trim().is_empty();
+
+        let images_strip = (!images.is_empty()).then(|| {
+            let align_end = style == AgentUserBubbleStyle::RightPill;
+            div()
+                .flex()
+                .flex_wrap()
+                .when(align_end, |d| d.justify_end())
+                .gap(px(6.0))
+                .children(images.iter().filter_map(|att| {
+                    let preview = self.transcript_image_cache.get(&att.id).cloned()?;
+                    let name = att.name.clone();
+                    let tip = format!("{} · {}", att.name, format_byte_size(att.byte_len()));
+                    let preview_click = preview.clone();
+                    let name_click = name.clone();
+                    Some(
+                        div()
+                            .id(SharedString::from(format!("u-img-{}", att.id)))
+                            .cursor_pointer()
+                            .w(px(112.0))
+                            .h(px(80.0))
+                            .rounded(px(8.0))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(border)
+                            .bg(bg)
+                            .hover(|s| s.border_color(rgb_hex(0x8AC5BD).opacity(0.65)))
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.lightbox_image =
+                                    Some((name_click.clone(), preview_click.clone()));
+                                cx.notify();
+                            }))
+                            .child(
+                                img(preview)
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover),
+                            ),
+                    )
+                }))
+        });
 
         match style {
             AgentUserBubbleStyle::RightPill => div()
@@ -2760,10 +3219,14 @@ impl AgentPaneView {
                         .bg(bg)
                         .border_1()
                         .border_color(border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.0))
                         .text_size(px(font_sz))
                         .line_height(px(line_h))
                         .text_color(tokens.text)
-                        .child(text.to_string()),
+                        .when_some(images_strip, |d, strip| d.child(strip))
+                        .when(has_text, |d| d.child(text.to_string())),
                 )
                 .into_any_element(),
             AgentUserBubbleStyle::EditorialLeft => div()
@@ -2776,11 +3239,15 @@ impl AgentPaneView {
                 .bg(bg)
                 .border_l_2()
                 .border_color(rgb_hex(0x8AC5BD))
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
                 .text_size(px(font_sz))
                 .line_height(px(line_h))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(tokens.text)
-                .child(text.to_string())
+                .when_some(images_strip, |d, strip| d.child(strip))
+                .when(has_text, |d| d.child(text.to_string()))
                 .into_any_element(),
             AgentUserBubbleStyle::MinimalText => div()
                 .id(SharedString::from(format!("u-{id}")))
@@ -2799,7 +3266,16 @@ impl AgentPaneView {
                         .mt(px(4.0))
                         .text_color(rgb_hex(0x8AC5BD)),
                 )
-                .child(div().flex_1().min_w_0().child(text.to_string()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.0))
+                        .when_some(images_strip, |d, strip| d.child(strip))
+                        .when(has_text, |d| d.child(text.to_string())),
+                )
                 .into_any_element(),
         }
     }
@@ -2930,42 +3406,22 @@ impl AgentPaneView {
         let text_for_copy = text.to_string();
         let (visible_text, is_catching_up) = self.visible_stream_text(id, text);
         let use_stream_fade = self.snapshot.status.is_busy() || is_catching_up;
-        let weak_self = cx.entity().downgrade();
-        let cwd_for_links = self.cwd.clone();
 
         div()
             .id(SharedString::from(format!("asst-{id}")))
             .py(px(2.0))
             .flex()
             .flex_col()
-            .gap(px(4.0))
-            .child(
-                div()
-                    .text_size(px(font_sz))
-                    .line_height(px(font_sz * 1.56))
-                    .text_color(tokens.text)
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("md-{id}")),
-                            visible_text.to_string(),
-                        )
-                        .selectable(true)
-                        .stream_fade(use_stream_fade)
-                        .on_link_click(move |url, _ev, _window, cx| {
-                            let raw = url.as_ref().trim();
-                            if raw.starts_with("http://") || raw.starts_with("https://") {
-                                cx.open_url(raw);
-                                return;
-                            }
-                            let resolved = resolve_agent_path(&cwd_for_links, raw);
-                            if resolved.is_file() || resolved.is_dir() {
-                                let _ = weak_self.update(cx, |_, cx| {
-                                    cx.emit(AgentPaneEvent::OpenFile { path: resolved });
-                                });
-                            }
-                        }),
-                    ),
-            )
+            .gap(px(6.0))
+            .child(render_rich_markdown_body(
+                self,
+                id,
+                visible_text,
+                use_stream_fade,
+                font_sz,
+                tokens,
+                cx,
+            ))
             .when(text.trim().len() >= 12, |el| {
                 el.child(
                     div()
@@ -3182,14 +3638,21 @@ impl AgentPaneView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_dark = tokens.is_dark;
         let detailed_cards =
             cx.global::<AppThemeState>().settings.agent_tool_display == AgentToolDisplay::DetailedCards;
+        let command_preview = extract_command_preview(&tc.input_json, &tc.title);
+        let is_script_tool = matches!(
+            tc.language.as_deref(),
+            Some("python") | Some("javascript") | Some("typescript")
+        ) || matches!(
+            tc.name.to_ascii_lowercase().as_str(),
+            "python" | "python3" | "eval"
+        ) || command_preview.lines().count() >= 3;
         let show_card = tc.status == AgentToolStatus::Running
             || tc.status == AgentToolStatus::Failed
             || tc.expanded
-            || detailed_cards;
-        let command_preview = extract_command_preview(&tc.input_json, &tc.title);
+            || detailed_cards
+            || is_script_tool;
         let summary = tc
             .intent
             .clone()
@@ -3253,256 +3716,7 @@ impl AgentPaneView {
                 .into_any_element();
         }
 
-        let card_bg = if is_dark {
-            rgb_hex(0x131416).opacity(0.84)
-        } else {
-            Hsla::black().opacity(0.045)
-        };
-        let border_c = if tc.status == AgentToolStatus::Failed {
-            rgb_hex(0xEF6A70).opacity(0.45)
-        } else if is_dark {
-            Hsla::white().opacity(0.09)
-        } else {
-            Hsla::black().opacity(0.10)
-        };
-        let cmd_color = if is_dark {
-            rgb_hex(0xC9C67F)
-        } else {
-            rgb_hex(0x5B5823)
-        };
-
-        let combined_out = if !tc.terminal_output.is_empty() {
-            strip_ansi_basic(&tc.terminal_output)
-        } else {
-            strip_ansi_basic(&tc.output_text)
-        };
-        let lines: Vec<&str> = combined_out.lines().collect();
-        let total_lines = lines.len();
-        let max_lines = if tc.expanded { 80 } else { 10 };
-        let display_out = if total_lines > max_lines {
-            lines[total_lines.saturating_sub(max_lines)..].join("\n")
-        } else {
-            combined_out.clone()
-        };
-        let id2 = tc.call_id.clone();
-        let copy_key = format!("sh-{}", tc.call_id);
-        let copied = self.is_copied(&copy_key);
-        let copy_payload = if combined_out.trim().is_empty() {
-            command_preview.clone()
-        } else {
-            format!("$ {command_preview}\n{combined_out}")
-        };
-
-        div()
-            .id(SharedString::from(format!("sh-card-{}", tc.call_id)))
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            // Header row directly above the card (matching Screenshot 11.18.57 PM!)
-            .child(
-                div()
-                    .id(SharedString::from(format!("sh-hdr-{}", tc.call_id)))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .text_size(px(12.2))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(sess) = &this.session {
-                            sess.toggle_item_expanded(&call_id);
-                            this.poll_session(cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(
-                                Icon::new(IconName::SquareTerminal)
-                                    .size(px(12.5))
-                                    .text_color(if tc.status == AgentToolStatus::Running {
-                                        rgb_hex(0xE8B968)
-                                    } else if tc.status == AgentToolStatus::Failed {
-                                        rgb_hex(0xF27983)
-                                    } else {
-                                        rgb_hex(0x8AC5BD)
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(tokens.text)
-                                    .child("Bash"),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(tokens.text_muted)
-                                    .child(summary),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .when_some(tc.duration_ms, |el, d| {
-                                el.child(
-                                    div()
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(10.5))
-                                        .text_color(tokens.text_faint)
-                                        .child(format_duration_ms(d)),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("sh-copy-{}", tc.call_id)))
-                                    .cursor_pointer()
-                                    .px(px(5.0))
-                                    .py(px(1.5))
-                                    .rounded(px(4.5))
-                                    .hover(|s| {
-                                        s.bg(if is_dark {
-                                            Hsla::white().opacity(0.08)
-                                        } else {
-                                            Hsla::black().opacity(0.06)
-                                        })
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.5))
-                                    .text_size(px(10.0))
-                                    .text_color(if copied {
-                                        rgb_hex(0x5EB878)
-                                    } else {
-                                        tokens.text_faint
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.copy_text_with_feedback(
-                                            copy_key.clone(),
-                                            copy_payload.clone(),
-                                            cx,
-                                        );
-                                        cx.stop_propagation();
-                                    }))
-                                    .child(
-                                        Icon::new(if copied {
-                                            IconName::Check
-                                        } else {
-                                            IconName::Copy
-                                        })
-                                        .size(px(10.0)),
-                                    )
-                                    .child(if copied { "Copied" } else { "Copy" }),
-                            ),
-                    ),
-            )
-            // Rounded dark code/output frame
-            .child(
-                div()
-                    .rounded(px(10.0))
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(border_c)
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(px(13.0))
-                            .py(px(10.0))
-                            .font_family(tokens.ui_mono.clone())
-                            .text_size(px(11.5))
-                            .line_height(px(17.0))
-                            .text_color(cmd_color)
-                            .child(command_preview),
-                    )
-                    .when(!display_out.trim().is_empty(), |el| {
-                        el.child(
-                            div()
-                                .relative()
-                                .border_t_1()
-                                .border_color(border_c.opacity(0.65))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .pt(px(4.0))
-                                        .flex()
-                                        .justify_center()
-                                        .child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "sh-exp-{}",
-                                                    tc.call_id
-                                                )))
-                                                .cursor_pointer()
-                                                .px(px(8.0))
-                                                .py(px(2.0))
-                                                .rounded(px(5.0))
-                                                .bg(if is_dark {
-                                                    Hsla::white().opacity(0.06)
-                                                } else {
-                                                    Hsla::black().opacity(0.05)
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .text_size(px(10.5))
-                                                .text_color(tokens.text_muted)
-                                                .hover(|s| s.text_color(tokens.text))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(sess) = &this.session {
-                                                        sess.toggle_item_expanded(&id2);
-                                                        this.poll_session(cx);
-                                                    }
-                                                }))
-                                                .child(if tc.expanded {
-                                                    "Collapse"
-                                                } else {
-                                                    "Expand"
-                                                })
-                                                .child(
-                                                    Icon::new(if tc.expanded {
-                                                        IconName::ChevronUp
-                                                    } else {
-                                                        IconName::ChevronDown
-                                                    })
-                                                    .size(px(10.5)),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("sh-out-{}", tc.call_id)))
-                                        .max_h(px(if tc.expanded { 320.0 } else { 180.0 }))
-                                        .overflow_y_scrollbar()
-                                        .px(px(13.0))
-                                        .pb(px(10.0))
-                                        .pt(px(4.0))
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(11.2))
-                                        .line_height(px(16.5))
-                                        .text_color(tokens.text_muted)
-                                        .child(display_out),
-                                ),
-                        )
-                    }),
-            )
-            .into_any_element()
+        render_tool_script_card(self, tc, &command_preview, tokens, cx)
     }
 
     fn render_diff_card(
@@ -4375,12 +4589,1052 @@ impl AgentPaneView {
             .into_any_element()
     }
 
+    fn active_pending_plan_review(&self) -> Option<(String, AgentPlanReviewMeta)> {
+        self.snapshot.items.iter().find_map(|item| {
+            let AgentTranscriptItem::Elicitation(e) = item else {
+                return None;
+            };
+            if e.resolved.is_some() {
+                return None;
+            }
+            let meta = e.plan_review.clone()?;
+            Some((e.id.clone(), meta))
+        })
+    }
+
+    fn default_plan_display_path(&self, title: &str) -> String {
+        let abs = default_plan_save_path(&self.cwd, title);
+        abs.strip_prefix(&self.cwd)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| abs.display().to_string())
+    }
+
+    fn ensure_plan_card_seeded(
+        &mut self,
+        prompt_id: &str,
+        meta: &AgentPlanReviewMeta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plan_active_id.as_deref() == Some(prompt_id) {
+            return;
+        }
+        self.plan_active_id = Some(prompt_id.to_string());
+        self.plan_card_mode = PlanCardMode::Preview;
+        self.plan_edit_dirty = false;
+        self.plan_saved_notice = None;
+        self.plan_last_saved_path = None;
+        self.plan_edit_seeding = true;
+        let content = meta.content.clone();
+        self.plan_edit_input.update(cx, |st, cx| {
+            st.set_value(content, window, cx);
+        });
+        self.plan_edit_seeding = false;
+        self.plan_revise_input.update(cx, |st, cx| {
+            st.set_value("", window, cx);
+        });
+        let suggested = meta
+            .plan_path
+            .as_deref()
+            .and_then(|raw| resolve_plan_disk_path(&self.cwd, raw))
+            .map(|abs| {
+                abs.strip_prefix(&self.cwd)
+                    .map(|rel| rel.display().to_string())
+                    .unwrap_or_else(|_| abs.display().to_string())
+            })
+            .unwrap_or_else(|| self.default_plan_display_path(&meta.title));
+        self.plan_save_path_input.update(cx, |st, cx| {
+            st.set_value(suggested, window, cx);
+        });
+    }
+
+    fn reset_plan_card_after_resolve(&mut self) {
+        self.plan_active_id = None;
+        self.plan_card_mode = PlanCardMode::Preview;
+        self.plan_edit_dirty = false;
+        self.plan_saved_notice = None;
+        self.plan_last_saved_path = None;
+    }
+
+    fn submit_active_plan_revise(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((prompt_id, meta)) = self.active_pending_plan_review() else {
+            return;
+        };
+        let note = self.plan_revise_input.read(cx).value().trim().to_string();
+        let has_edits =
+            self.plan_active_id.as_deref() == Some(prompt_id.as_str()) && self.plan_edit_dirty;
+        let edited_content = has_edits.then(|| self.plan_edit_input.read(cx).value().to_string());
+
+        let follow_up = if let Some(edited) = edited_content {
+            let save_target = meta
+                .plan_path
+                .as_deref()
+                .and_then(|raw| resolve_plan_disk_path(&self.cwd, raw));
+            let saved_res = save_plan_markdown(
+                &self.cwd,
+                &meta.title,
+                &edited,
+                save_target.as_ref().and_then(|p| p.to_str()),
+            );
+            let target_hint = match saved_res {
+                Ok(path) => format!("Updated plan saved at `{}`.", path.display()),
+                Err(_) => "Updated plan content follows.".to_string(),
+            };
+            if note.is_empty() {
+                format!(
+                    "{target_hint} Please update the active plan to match these edits and request approval again:\n\n{edited}"
+                )
+            } else {
+                format!(
+                    "{target_hint} Please apply the requested revisions to the edited plan and request approval again.\n\nRevision notes:\n{note}\n\nEdited plan:\n{edited}"
+                )
+            }
+        } else if !note.is_empty() {
+            format!(
+                "Please revise the plan before implementing and request approval again:\n\n{note}"
+            )
+        } else {
+            String::new()
+        };
+
+        let label = match (has_edits, !note.is_empty()) {
+            (true, true) => "Edited & revised",
+            (true, false) => "Edited · re-proposing",
+            (false, true) => "Revision requested",
+            (false, false) => "Refine plan",
+        };
+        if let Some(sess) = &self.session {
+            sess.respond_plan_review(
+                &prompt_id,
+                &meta.field_key,
+                &meta.refine_option,
+                label,
+                (!follow_up.is_empty()).then_some(follow_up.as_str()),
+            );
+            self.reset_plan_card_after_resolve();
+            self.plan_revise_input
+                .update(cx, |st, cx| st.set_value("", window, cx));
+            self.poll_session(cx);
+        }
+        cx.notify();
+    }
+
+    fn submit_active_plan_apply_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((prompt_id, meta)) = self.active_pending_plan_review() else {
+            return;
+        };
+        let edited = self.plan_edit_input.read(cx).value().to_string();
+        let save_target = meta
+            .plan_path
+            .as_deref()
+            .and_then(|raw| resolve_plan_disk_path(&self.cwd, raw));
+        let target_hint = match save_plan_markdown(
+            &self.cwd,
+            &meta.title,
+            &edited,
+            save_target.as_ref().and_then(|p| p.to_str()),
+        ) {
+            Ok(path) => format!(
+                "I edited the plan (saved to `{}`).",
+                path.strip_prefix(&self.cwd)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| path.display().to_string())
+            ),
+            Err(err) => {
+                self.plan_saved_notice = Some((format!("Could not write plan: {err}"), true));
+                cx.notify();
+                return;
+            }
+        };
+        let follow_up = format!(
+            "{target_hint} Please update the active plan file to match this exact markdown and re-submit for approval before executing:\n\n{edited}"
+        );
+        if let Some(sess) = &self.session {
+            sess.respond_plan_review(
+                &prompt_id,
+                &meta.field_key,
+                &meta.refine_option,
+                "Edited · re-proposing",
+                Some(&follow_up),
+            );
+            self.reset_plan_card_after_resolve();
+            self.poll_session(cx);
+        }
+        cx.notify();
+    }
+
+    fn submit_active_plan_save(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some((prompt_id, meta)) = self.active_pending_plan_review() else {
+            return;
+        };
+        let custom_path = self.plan_save_path_input.read(cx).value().trim().to_string();
+        let content = if self.plan_active_id.as_deref() == Some(prompt_id.as_str())
+            && self.plan_edit_dirty
+        {
+            self.plan_edit_input.read(cx).value().to_string()
+        } else {
+            meta.content.clone()
+        };
+        match save_plan_markdown(
+            &self.cwd,
+            &meta.title,
+            &content,
+            (!custom_path.is_empty()).then_some(custom_path.as_str()),
+        ) {
+            Ok(saved) => {
+                let display = saved
+                    .strip_prefix(&self.cwd)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| saved.display().to_string());
+                self.plan_saved_notice = Some((format!("Saved to {display}"), false));
+                self.plan_last_saved_path = Some(saved);
+            }
+            Err(err) => {
+                self.plan_saved_notice = Some((format!("Save failed: {err}"), true));
+                self.plan_last_saved_path = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_plan_review_card(
+        &self,
+        e: &AgentElicitationPrompt,
+        meta: &AgentPlanReviewMeta,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dark = tokens.is_dark;
+        let resolved_disk = meta
+            .plan_path
+            .as_deref()
+            .and_then(|raw| resolve_plan_disk_path(&self.cwd, raw))
+            .filter(|p| p.is_file());
+        let path_label = meta.plan_path.as_deref().map(|raw| {
+            resolve_plan_disk_path(&self.cwd, raw)
+                .and_then(|abs| abs.strip_prefix(&self.cwd).ok().map(|r| r.display().to_string()))
+                .unwrap_or_else(|| raw.to_string())
+        });
+
+        let accent_bg = tokens.accent.opacity(if is_dark { 0.16 } else { 0.12 });
+        let chip_bg = if is_dark {
+            Hsla::white().opacity(0.06)
+        } else {
+            Hsla::black().opacity(0.05)
+        };
+        let border_subtle = if is_dark {
+            Hsla::white().opacity(0.09)
+        } else {
+            Hsla::black().opacity(0.10)
+        };
+        let ok_col = if is_dark {
+            rgb_hex(0x67DF9F)
+        } else {
+            rgb_hex(0x16A34A)
+        };
+        let err_col = if is_dark {
+            rgb_hex(0xF87171)
+        } else {
+            rgb_hex(0xDC2626)
+        };
+
+        // Compact resolved card inside the scrollable transcript.
+        if let Some(res_label) = &e.resolved {
+            let open_path = resolved_disk.clone();
+            return div()
+                .id(SharedString::from(format!("plan-resolved-{}", e.id)))
+                .py(px(5.0))
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap(px(7.0))
+                .text_size(px(12.2))
+                .child(Icon::new(IconName::FileText).size(px(13.0)).text_color(tokens.accent))
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(accent_bg)
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.accent)
+                        .child("PLAN"),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text)
+                        .child(meta.title.clone()),
+                )
+                .when_some(path_label, |el, lbl| {
+                    if let Some(path) = open_path {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("plan-open-res-{}", e.id)))
+                                .cursor_pointer()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(chip_bg)
+                                .hover(|s| s.opacity(0.85))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.5))
+                                .text_color(tokens.text_muted)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(AgentPaneEvent::OpenFile { path: path.clone() });
+                                }))
+                                .child(lbl)
+                                .child(Icon::new(IconName::ExternalLink).size(px(9.5))),
+                        )
+                    } else {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(chip_bg)
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.5))
+                                .text_color(tokens.text_faint)
+                                .child(lbl),
+                        )
+                    }
+                })
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(ok_col)
+                        .child(format!("· {res_label}")),
+                )
+                .into_any_element();
+        }
+
+        // Unresolved interactive Plan Review Card in the composer-docked approval queue.
+        let is_seeded = self.plan_active_id.as_deref() == Some(e.id.as_str());
+        let mode = if is_seeded {
+            self.plan_card_mode
+        } else {
+            PlanCardMode::Preview
+        };
+        let is_dirty = is_seeded && self.plan_edit_dirty;
+        let preview_markdown = if is_dirty {
+            self.plan_edit_input.read(cx).value().to_string()
+        } else {
+            meta.content.clone()
+        };
+        let saved_notice = is_seeded.then(|| self.plan_saved_notice.clone()).flatten();
+        let saved_path = is_seeded.then(|| self.plan_last_saved_path.clone()).flatten();
+
+        let prompt_id = e.id.clone();
+        let meta_for_approve = meta.clone();
+        let meta_for_edit = meta.clone();
+        let meta_for_revise = meta.clone();
+        let meta_for_save = meta.clone();
+        let meta_for_discard = meta.clone();
+        let weak_self = cx.entity().downgrade();
+        let cwd_for_links = self.cwd.clone();
+        let open_disk_path = resolved_disk.clone();
+        let font_sz = (cx.global::<AppThemeState>().settings.agent_font_size - 0.5).max(11.5);
+
+        let body_el: AnyElement = match mode {
+            PlanCardMode::Preview => div()
+                .id(SharedString::from(format!("plan-preview-scroll-{}", e.id)))
+                .w_full()
+                .max_h(px(260.0))
+                .overflow_y_scrollbar()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .bg(if is_dark {
+                    Hsla::black().opacity(0.22)
+                } else {
+                    Hsla::black().opacity(0.03)
+                })
+                .border_1()
+                .border_color(border_subtle)
+                .text_size(px(font_sz))
+                .line_height(px(font_sz * 1.5))
+                .text_color(tokens.text)
+                .child(
+                    TextView::markdown(
+                        SharedString::from(format!("plan-md-{}", e.id)),
+                        preview_markdown,
+                    )
+                    .selectable(true)
+                    .on_link_click(move |url, _ev, _window, cx| {
+                        let raw = url.as_ref().trim();
+                        if raw.starts_with("http://") || raw.starts_with("https://") {
+                            cx.open_url(raw);
+                            return;
+                        }
+                        let resolved = resolve_agent_path(&cwd_for_links, raw);
+                        if resolved.is_file() || resolved.is_dir() {
+                            let _ = weak_self.update(cx, |_, cx| {
+                                cx.emit(AgentPaneEvent::OpenFile { path: resolved });
+                            });
+                        }
+                    }),
+                )
+                .into_any_element(),
+            PlanCardMode::Edit => div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .w_full()
+                        .min_h(px(180.0))
+                        .max_h(px(260.0))
+                        .overflow_y_scrollbar()
+                        .rounded(px(8.0))
+                        .bg(if is_dark {
+                            Hsla::black().opacity(0.28)
+                        } else {
+                            cx.theme().background
+                        })
+                        .border_1()
+                        .border_color(tokens.accent.opacity(0.5))
+                        .p(px(6.0))
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(11.8))
+                        .child(Textarea::new(&self.plan_edit_input).appearance(false)),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(tokens.text_faint)
+                        .child(
+                            "Applying edits saves a copy and sends the updated markdown back so OMP refreshes its snapshot before executing.",
+                        ),
+                )
+                .into_any_element(),
+            PlanCardMode::Revise => div()
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("plan-revise-preview-{}", e.id)))
+                        .w_full()
+                        .max_h(px(155.0))
+                        .overflow_y_scrollbar()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(if is_dark {
+                            Hsla::black().opacity(0.20)
+                        } else {
+                            Hsla::black().opacity(0.03)
+                        })
+                        .border_1()
+                        .border_color(border_subtle)
+                        .text_size(px(font_sz))
+                        .line_height(px(font_sz * 1.48))
+                        .text_color(tokens.text_muted)
+                        .child(
+                            TextView::markdown(
+                                SharedString::from(format!("plan-rev-md-{}", e.id)),
+                                preview_markdown,
+                            )
+                            .selectable(true),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(7.0))
+                        .bg(if is_dark {
+                            Hsla::black().opacity(0.28)
+                        } else {
+                            cx.theme().background
+                        })
+                        .border_1()
+                        .border_color(tokens.accent.opacity(0.45))
+                        .child(Input::new(&self.plan_revise_input).appearance(false)),
+                )
+                .into_any_element(),
+            PlanCardMode::Save => div()
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("plan-save-preview-{}", e.id)))
+                        .w_full()
+                        .max_h(px(155.0))
+                        .overflow_y_scrollbar()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(if is_dark {
+                            Hsla::black().opacity(0.20)
+                        } else {
+                            Hsla::black().opacity(0.03)
+                        })
+                        .border_1()
+                        .border_color(border_subtle)
+                        .text_size(px(font_sz))
+                        .line_height(px(font_sz * 1.48))
+                        .text_color(tokens.text_muted)
+                        .child(
+                            TextView::markdown(
+                                SharedString::from(format!("plan-save-md-{}", e.id)),
+                                preview_markdown,
+                            )
+                            .selectable(true),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.0))
+                                .text_color(tokens.text_muted)
+                                .child("Path"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(8.0))
+                                .py(px(4.5))
+                                .rounded(px(7.0))
+                                .bg(if is_dark {
+                                    Hsla::black().opacity(0.28)
+                                } else {
+                                    cx.theme().background
+                                })
+                                .border_1()
+                                .border_color(tokens.accent.opacity(0.45))
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(11.5))
+                                .child(Input::new(&self.plan_save_path_input).appearance(false)),
+                        ),
+                )
+                .into_any_element(),
+        };
+
+        let footer_el: AnyElement = match mode {
+            PlanCardMode::Preview => {
+                let pid_approve = prompt_id.clone();
+                let pid_edit = prompt_id.clone();
+                let pid_revise = prompt_id.clone();
+                let pid_save = prompt_id.clone();
+                let pid_discard = prompt_id.clone();
+                let pid_decline = prompt_id.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(6.0))
+                            .when(!is_dirty, |row| {
+                                row.child(
+                                    Button::new(SharedString::from(format!(
+                                        "plan-approve-{}",
+                                        e.id
+                                    )))
+                                    .icon(IconName::Check)
+                                    .label("Approve & execute")
+                                    .xsmall()
+                                    .primary()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(sess) = &this.session {
+                                            sess.respond_plan_review(
+                                                &pid_approve,
+                                                &meta_for_approve.field_key,
+                                                &meta_for_approve.approve_option,
+                                                "Approved",
+                                                None,
+                                            );
+                                            this.reset_plan_card_after_resolve();
+                                            this.poll_session(cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .when(is_dirty, |row| {
+                                row.child(
+                                    Button::new(SharedString::from(format!(
+                                        "plan-apply-prev-{}",
+                                        e.id
+                                    )))
+                                    .icon(IconName::Check)
+                                    .label("Apply edit & re-propose")
+                                    .xsmall()
+                                    .primary()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_active_plan_apply_edit(cx);
+                                    })),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("plan-revise-{}", e.id)))
+                                    .label("Revise")
+                                    .xsmall()
+                                    .outline()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.ensure_plan_card_seeded(
+                                            &pid_revise,
+                                            &meta_for_revise,
+                                            window,
+                                            cx,
+                                        );
+                                        this.plan_card_mode = PlanCardMode::Revise;
+                                        this.plan_revise_input
+                                            .read(cx)
+                                            .focus_handle(cx)
+                                            .focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("plan-edit-{}", e.id)))
+                                    .icon(IconName::Pencil)
+                                    .label("Edit")
+                                    .xsmall()
+                                    .outline()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.ensure_plan_card_seeded(
+                                            &pid_edit,
+                                            &meta_for_edit,
+                                            window,
+                                            cx,
+                                        );
+                                        this.plan_card_mode = PlanCardMode::Edit;
+                                        this.plan_edit_input
+                                            .read(cx)
+                                            .focus_handle(cx)
+                                            .focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("plan-save-{}", e.id)))
+                                    .icon(IconName::Save)
+                                    .label("Save")
+                                    .xsmall()
+                                    .outline()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.ensure_plan_card_seeded(
+                                            &pid_save,
+                                            &meta_for_save,
+                                            window,
+                                            cx,
+                                        );
+                                        this.plan_card_mode = PlanCardMode::Save;
+                                        this.plan_save_path_input
+                                            .read(cx)
+                                            .focus_handle(cx)
+                                            .focus(window, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when(is_dirty, |row| {
+                                row.child(
+                                    Button::new(SharedString::from(format!(
+                                        "plan-discard-prev-{}",
+                                        e.id
+                                    )))
+                                    .label("Discard edits")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.plan_active_id = None;
+                                        this.ensure_plan_card_seeded(
+                                            &pid_discard,
+                                            &meta_for_discard,
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("plan-decline-{}", e.id)))
+                                    .label("Decline")
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(sess) = &this.session {
+                                            sess.respond_elicitation(
+                                                &pid_decline,
+                                                "decline",
+                                                None,
+                                                "Declined",
+                                            );
+                                            this.reset_plan_card_after_resolve();
+                                            this.poll_session(cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            PlanCardMode::Edit => {
+                let pid_discard = prompt_id.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "plan-edit-apply-{}",
+                                    e.id
+                                )))
+                                .icon(IconName::Check)
+                                .label("Apply edit & re-propose")
+                                .xsmall()
+                                .primary()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.submit_active_plan_apply_edit(cx);
+                                })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "plan-edit-save-copy-{}",
+                                    e.id
+                                )))
+                                .icon(IconName::Save)
+                                .label("Save copy")
+                                .xsmall()
+                                .outline()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.plan_card_mode = PlanCardMode::Save;
+                                    this.plan_save_path_input
+                                        .read(cx)
+                                        .focus_handle(cx)
+                                        .focus(window, cx);
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "plan-edit-preview-{}",
+                                    e.id
+                                )))
+                                .label("Preview")
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.plan_card_mode = PlanCardMode::Preview;
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "plan-edit-discard-{}",
+                                    e.id
+                                )))
+                                .label("Discard")
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.plan_active_id = None;
+                                    this.ensure_plan_card_seeded(
+                                        &pid_discard,
+                                        &meta_for_discard,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            PlanCardMode::Revise => div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    Button::new(SharedString::from(format!("plan-revise-send-{}", e.id)))
+                        .icon(IconName::RotateCcw)
+                        .label("Send revision")
+                        .xsmall()
+                        .primary()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_active_plan_revise(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("plan-revise-back-{}", e.id)))
+                        .label("Back")
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.plan_card_mode = PlanCardMode::Preview;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+            PlanCardMode::Save => div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    Button::new(SharedString::from(format!("plan-save-confirm-{}", e.id)))
+                        .icon(IconName::Save)
+                        .label("Write file")
+                        .xsmall()
+                        .primary()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.submit_active_plan_save(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("plan-save-back-{}", e.id)))
+                        .label("Back")
+                        .xsmall()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.plan_card_mode = PlanCardMode::Preview;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        };
+
+        div()
+            .id(SharedString::from(format!("plan-card-{}", e.id)))
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Header: badge + title + optional path pill / truncation indicator
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(4.0))
+                                    .bg(accent_bg)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.accent)
+                                    .child(Icon::new(IconName::FileText).size(px(10.5)))
+                                    .child("PLAN"),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text)
+                                    .child(meta.title.clone()),
+                            )
+                            .when(is_dirty, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.5))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb_hex(0xEAB308).opacity(0.18))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb_hex(0xEAB308))
+                                        .child("Edited"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .when(meta.is_truncated_preview && !is_dirty, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("plan-trunc-{}", e.id)))
+                                        .px(px(5.5))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(chip_bg)
+                                        .text_size(px(10.0))
+                                        .text_color(tokens.text_faint)
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new(
+                                                "OMP over ACP truncates plan approval previews to 12 lines when no prior plan write was captured.",
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .child("12-line preview"),
+                                )
+                            })
+                            .when_some(path_label, |el, lbl| {
+                                if let Some(path) = open_disk_path {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "plan-open-{}",
+                                                e.id
+                                            )))
+                                            .cursor_pointer()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(chip_bg)
+                                            .hover(|s| s.opacity(0.85))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(tokens.text_muted)
+                                            .tooltip(|window, cx| {
+                                                Tooltip::new("Open plan file in editor")
+                                                    .build(window, cx)
+                                            })
+                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                cx.emit(AgentPaneEvent::OpenFile {
+                                                    path: path.clone(),
+                                                });
+                                            }))
+                                            .child(lbl)
+                                            .child(Icon::new(IconName::ExternalLink).size(px(9.5))),
+                                    )
+                                } else {
+                                    el.child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.5))
+                                            .rounded(px(4.0))
+                                            .bg(chip_bg)
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(tokens.text_faint)
+                                            .child(lbl),
+                                    )
+                                }
+                            }),
+                    ),
+            )
+            // Body (preview / edit / revise / save)
+            .child(body_el)
+            // Save confirmation / error line
+            .when_some(saved_notice, |el, (msg, is_err)| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(if is_err {
+                            err_col.opacity(0.12)
+                        } else {
+                            ok_col.opacity(0.12)
+                        })
+                        .text_size(px(11.0))
+                        .text_color(if is_err { err_col } else { ok_col })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(Icon::new(if is_err {
+                                    IconName::X
+                                } else {
+                                    IconName::Check
+                                })
+                                .size(px(11.5)))
+                                .child(msg),
+                        )
+                        .when_some(saved_path.filter(|_| !is_err), |row, path| {
+                            row.child(
+                                Button::new(SharedString::from(format!(
+                                    "plan-open-saved-{}",
+                                    e.id
+                                )))
+                                .label("Open")
+                                .xsmall()
+                                .ghost()
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(AgentPaneEvent::OpenFile { path: path.clone() });
+                                })),
+                            )
+                        }),
+                )
+            })
+            // Action bar
+            .child(footer_el)
+            .into_any_element()
+    }
+
     fn render_elicitation_callout(
         &self,
         e: &AgentElicitationPrompt,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(meta) = &e.plan_review {
+            return self.render_plan_review_card(e, meta, tokens, cx);
+        }
         let prompt_id = e.id.clone();
         let selections = self.elicitation_answers.get(&e.id);
         let amber = rgb_hex(0xEAB308);
@@ -4541,6 +5795,47 @@ impl AgentPaneView {
             .into_any_element()
     }
 
+    fn render_compaction_divider(
+        &self,
+        id: &str,
+        tokens_before: Option<u64>,
+        tokens_after: Option<u64>,
+        error: Option<&str>,
+        tokens: &ThemeTokens,
+    ) -> AnyElement {
+        let is_err = error.is_some();
+        let label = format_compaction_divider_label(tokens_before, tokens_after, error);
+        let line_color = if is_err {
+            rgb_hex(0xEF4444).opacity(0.32)
+        } else {
+            tokens.border_subtle.opacity(0.85)
+        };
+        let label_color = if is_err {
+            rgb_hex(0xFCA5A5)
+        } else {
+            tokens.text_faint
+        };
+        div()
+            .id(SharedString::from(format!("compaction-divider-{id}")))
+            .w_full()
+            .py(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(div().flex_1().h(px(1.0)).bg(line_color))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(tokens.ui_mono.clone())
+                    .text_size(px(10.5))
+                    .text_color(label_color)
+                    .whitespace_nowrap()
+                    .child(label),
+            )
+            .child(div().flex_1().h(px(1.0)).bg(line_color))
+            .into_any_element()
+    }
+
     fn render_notice_pill(
         &self,
         id: &str,
@@ -4596,6 +5891,7 @@ impl AgentPaneView {
             Hsla::black().opacity(0.10)
         };
 
+        let top_pad_px = 10.0;
         div()
             .relative()
             .flex_1()
@@ -4608,7 +5904,8 @@ impl AgentPaneView {
                     .overflow_y_scroll()
                     .track_scroll(&self.worker_scroll)
                     .px(px(24.0))
-                    .py(px(14.0))
+                    .pt(px(top_pad_px))
+                    .pb(px(14.0))
                     .child(
                         div()
                             .w_full()
@@ -4815,14 +6112,44 @@ impl AgentPaneView {
         let show_workers = settings.agent_show_live_workers;
         let show_ctx_line = settings.agent_show_context_line;
         let show_provider_icon = settings.agent_show_provider_icon;
-        let docked_flat = settings.agent_composer_shape == AgentComposerShape::DockedFlat;
-        let composer_bg = if is_dark {
-            rgb_hex(0x161719).opacity(0.90)
-        } else {
-            Hsla::white().opacity(0.92)
+        let composer_shape = settings.agent_composer_shape;
+        let composer_layout = settings.agent_composer_layout;
+        let col_max_w = settings.agent_transcript_width.max_width_px();
+        let is_full_extended = composer_shape == AgentComposerShape::FullExtended;
+        let full_bleed_dock = is_full_extended && !hero_mode;
+        let is_chat_bubble = composer_shape == AgentComposerShape::ChatBubble;
+        let is_working = self.snapshot.status.is_busy();
+        let composer_bg = match composer_shape {
+            AgentComposerShape::FullExtended => {
+                if is_dark {
+                    mix_hsla(tokens.term_bg, rgb_hex(0x181A1E), 0.58).opacity(0.96)
+                } else {
+                    Hsla::white().opacity(0.96)
+                }
+            }
+            AgentComposerShape::ChatBubble => {
+                if is_dark {
+                    mix_hsla(rgb_hex(0x17191D), tokens.accent, 0.055).opacity(0.92)
+                } else {
+                    mix_hsla(Hsla::white(), tokens.accent, 0.035).opacity(0.95)
+                }
+            }
+            AgentComposerShape::FloatingCard | AgentComposerShape::DockedFlat => {
+                if is_dark {
+                    rgb_hex(0x161719).opacity(0.90)
+                } else {
+                    Hsla::white().opacity(0.92)
+                }
+            }
         };
-        let border_c = if self.snapshot.status == AgentRunStatus::Streaming {
-            rgb_hex(0x8AC5BD).opacity(0.38)
+        let border_c = if is_working {
+            tokens.accent.opacity(if is_dark { 0.36 } else { 0.42 })
+        } else if is_chat_bubble {
+            if is_dark {
+                Hsla::white().opacity(0.14)
+            } else {
+                Hsla::black().opacity(0.11)
+            }
         } else if is_dark {
             Hsla::white().opacity(0.11)
         } else {
@@ -4832,6 +6159,35 @@ impl AgentPaneView {
             Hsla::white().opacity(0.08)
         } else {
             Hsla::black().opacity(0.06)
+        };
+        let anim_phase = self.anim_phase;
+        let reduce_motion = cx.reduce_motion();
+        let build_top_shimmer = |shape: AgentComposerShape, full_bleed: bool| -> AnyElement {
+            let inset_x = if full_bleed {
+                0.0
+            } else {
+                match shape {
+                    AgentComposerShape::FullExtended => 0.0,
+                    AgentComposerShape::DockedFlat => 4.0,
+                    AgentComposerShape::FloatingCard => 10.0,
+                    AgentComposerShape::ChatBubble => 16.0,
+                }
+            };
+            div()
+                .absolute()
+                .top_0()
+                .left(px(inset_x))
+                .right(px(inset_x))
+                .h(px(2.0))
+                .overflow_hidden()
+                .when(!full_bleed, |d| d.rounded_full())
+                .child(render_streaming_shimmer_bar(
+                    anim_phase,
+                    tokens,
+                    2.0,
+                    reduce_motion,
+                ))
+                .into_any_element()
         };
 
         let model_opt = self.snapshot.config_option("model");
@@ -4866,8 +6222,9 @@ impl AgentPaneView {
             && !settings.agent_keep_composer_open
             && !self.composer_focused
             && current_input.trim().is_empty()
+            && self.pending_attachments.is_empty()
             && self.overlay == ActiveOverlay::None
-            && !is_streaming
+            && !is_working
         {
             let title = self
                 .snapshot
@@ -4875,26 +6232,15 @@ impl AgentPaneView {
                 .clone()
                 .unwrap_or_else(|| "Continue conversation…".to_string());
             let pct = self.snapshot.usage.context_percent();
-            return div()
-                .id("composer-collapsed-bar")
-                .cursor_pointer()
+            let collapsed_row = div()
                 .w_full()
-                .h(px(38.0))
-                .px(px(14.0))
-                .rounded(px(if docked_flat { 9.0 } else { 13.0 }))
-                .bg(composer_bg)
-                .border_1()
-                .border_color(border_c)
-                .hover(move |s| s.border_color(rgb_hex(0x8AC5BD).opacity(0.42)))
+                .when(full_bleed_dock, |d| {
+                    d.when_some(col_max_w, |el, mw| el.max_w(px(mw))).mx_auto()
+                })
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(10.0))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.composer_focused = true;
-                    this.composer.read(cx).focus_handle(cx).focus(window, cx);
-                    cx.notify();
-                }))
                 .child(
                     div()
                         .flex_1()
@@ -4928,7 +6274,40 @@ impl AgentPaneView {
                         .when(self.snapshot.usage.context_window > 0, |el| {
                             el.child(format!("{pct}%"))
                         }),
-                )
+                );
+            return div()
+                .id("composer-collapsed-bar")
+                .relative()
+                .cursor_pointer()
+                .w_full()
+                .h(px(if full_bleed_dock { 42.0 } else { 38.0 }))
+                .px(px(if full_bleed_dock { 22.0 } else { 14.0 }))
+                .when(full_bleed_dock, |d| {
+                    d.border_t_1()
+                        .border_color(border_c)
+                        .shadow(top_dock_shadows(is_dark))
+                })
+                .when(!full_bleed_dock, |d| {
+                    let r = match composer_shape {
+                        AgentComposerShape::ChatBubble => 19.0,
+                        AgentComposerShape::DockedFlat => 9.0,
+                        AgentComposerShape::FloatingCard | AgentComposerShape::FullExtended => 13.0,
+                    };
+                    d.rounded(px(r))
+                        .border_1()
+                        .border_color(border_c)
+                        .when(is_chat_bubble, |b| b.shadow(bubble_composer_shadows(is_dark)))
+                })
+                .bg(composer_bg)
+                .hover(move |s| s.border_color(rgb_hex(0x8AC5BD).opacity(0.42)))
+                .flex()
+                .items_center()
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.composer_focused = true;
+                    this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                    cx.notify();
+                }))
+                .child(collapsed_row)
                 .into_any_element();
         }
 
@@ -4968,14 +6347,16 @@ impl AgentPaneView {
             (ms >= 400).then(|| format_duration_ms(ms))
         });
 
-        let has_workers = show_workers && !self.snapshot.subagents.is_empty();
+        let bg_jobs_running = self.running_background_jobs_count();
+        let has_workers =
+            show_workers && (!self.snapshot.subagents.is_empty() || bg_jobs_running > 0);
         let workers_done = self
             .snapshot
             .subagents
             .iter()
             .filter(|w| w.status == AgentToolStatus::Completed)
             .count();
-        let workers_total = self.snapshot.subagents.len();
+        let workers_total = self.snapshot.subagents.len() + bg_jobs_running;
         let total_pending_approvals = pending_perms + pending_asks;
         let oldest_pending_approval = self.snapshot.items.iter().find(|it| match it {
             AgentTranscriptItem::Permission(p) => p.resolved.is_none(),
@@ -4995,38 +6376,165 @@ impl AgentPaneView {
             None
         };
         let queue_reveal = if !self.snapshot.queued_messages.is_empty() {
+            let queued_snapshot = self.snapshot.queued_messages.clone();
+            let hover_bg_q = hover_bg;
+            let text_faint_q = tokens.text_faint;
+            let text_muted_q = tokens.text_muted;
+            let text_q = tokens.text;
+            let border_q = tokens.border_subtle;
             smooth_reveal(
                 ("agent-queue-reveal", pane_key),
                 self.queue_expanded,
                 window,
                 cx,
-                |_window, _cx| {
+                move |_window, cx| {
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .children(self.snapshot.queued_messages.iter().map(|q| {
+                        .children(queued_snapshot.iter().map(|q| {
+                            let is_steering = q.is_steering;
+                            let id_send = q.id.clone();
+                            let id_rm = q.id.clone();
                             div()
+                                .id(SharedString::from(format!("queue-item-{}", q.id)))
                                 .pl(px(17.0))
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
+                                .justify_between()
+                                .gap(px(8.0))
                                 .text_size(px(11.0))
                                 .child(
                                     div()
-                                        .text_color(if q.is_steering {
-                                            rgb_hex(0xE8B968)
-                                        } else {
-                                            rgb_hex(0x8AC5BD)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(if is_steering {
+                                                    rgb_hex(0xE8B968).opacity(0.14)
+                                                } else {
+                                                    rgb_hex(0x8AC5BD).opacity(0.14)
+                                                })
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if is_steering {
+                                                    rgb_hex(0xE8B968)
+                                                } else {
+                                                    rgb_hex(0x8AC5BD)
+                                                })
+                                                .child(if is_steering { "Sent" } else { "Queued" }),
+                                        )
+                                        .when(!q.images.is_empty(), |row| {
+                                            let img_label = if q.images.len() == 1 {
+                                                "1 image".to_string()
+                                            } else {
+                                                format!("{} images", q.images.len())
+                                            };
+                                            row.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(Hsla::white().opacity(0.08))
+                                                    .text_size(px(10.0))
+                                                    .text_color(text_muted_q)
+                                                    .child(img_label),
+                                            )
                                         })
-                                        .child(if q.is_steering { "Steer" } else { "Next" }),
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(text_muted_q)
+                                                .child(if q.text.trim().is_empty() {
+                                                    "[Image attachment]".to_string()
+                                                } else {
+                                                    q.text.clone()
+                                                }),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_color(tokens.text_muted)
-                                        .child(q.text.clone()),
-                                )
+                                .when(!is_steering, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "queue-send-{}",
+                                                        id_send
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .px(px(6.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.5))
+                                                    .border_1()
+                                                    .border_color(border_q)
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(text_q)
+                                                    .hover(move |s| s.bg(hover_bg_q))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(sess) = &this.session {
+                                                            this.last_queued_msg = None;
+                                                            sess.promote_queued_message(Some(
+                                                                &id_send,
+                                                            ));
+                                                            this.poll_session(cx);
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child("Send now"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "queue-rm-{}",
+                                                        id_rm
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .w(px(18.0))
+                                                    .h(px(18.0))
+                                                    .rounded(px(4.5))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .hover(move |s| s.bg(hover_bg_q))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(sess) = &this.session {
+                                                            sess.remove_queued_message(&id_rm);
+                                                            if this
+                                                                .last_queued_msg
+                                                                .as_ref()
+                                                                .is_some_and(|(id, _)| {
+                                                                    id == &id_rm
+                                                                })
+                                                            {
+                                                                this.last_queued_msg = None;
+                                                            }
+                                                            this.poll_session(cx);
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::X)
+                                                            .size(px(10.0))
+                                                            .text_color(text_faint_q),
+                                                    ),
+                                            ),
+                                    )
+                                })
                         }))
                         .into_any_element()
                 },
@@ -5037,16 +6545,22 @@ impl AgentPaneView {
         let todo_trigger_el = (!hero_mode && !self.snapshot.plan.is_empty())
             .then(|| self.render_composer_todo_button(tokens, window, cx));
 
-        div()
-            .relative()
+        // Build upper accessories (status line, context line, subagent dock, pending approval, queue)
+        // so FullExtended can keep accessories centered while the bottom composer bar runs edge-to-edge.
+        let upper_accessories = div()
             .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(5.0))
-            // Anchored `/` Slash Command Completion Popover
-            .when(!slash_matches.is_empty(), |el| {
-                el.child(self.render_slash_popover(&slash_matches, tokens, slash_t, cx))
+            .when(full_bleed_dock, |d| {
+                d.px(px(22.0))
             })
+            .child(
+                div()
+                    .w_full()
+                    .when(full_bleed_dock, |d| {
+                        d.when_some(col_max_w, |el, mw| el.max_w(px(mw))).mx_auto()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
             // 1. Live Status Line + Sailry Activity Capsules (active conversation only)
             .when(!hero_mode, |el| {
                 el.child(
@@ -5294,6 +6808,10 @@ impl AgentPaneView {
             //     Shows exactly ONE request at a time with `1 of N pending` badge so approvals
             //     never flood or hide the conversation!
             .when_some(oldest_pending_approval, |el, item| {
+                let is_plan_card = matches!(
+                    item,
+                    AgentTranscriptItem::Elicitation(e) if e.plan_review.is_some()
+                );
                 let body = match item {
                     AgentTranscriptItem::Permission(p) => {
                         self.render_permission_callout(p, tokens, cx)
@@ -5303,56 +6821,81 @@ impl AgentPaneView {
                     }
                     _ => div().into_any_element(),
                 };
-                el.child(
-                    div()
-                        .rounded(px(11.0))
-                        .bg(if is_dark {
-                            rgb_hex(0x1C1810).opacity(0.92)
-                        } else {
-                            rgb_hex(0xFFFBEB)
-                        })
-                        .border_1()
-                        .border_color(rgb_hex(0xEAB308).opacity(0.45))
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .max_h(px(210.0))
-                        .overflow_y_scrollbar()
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .when(total_pending_approvals > 1, |c| {
-                            c.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .px(px(6.5))
-                                            .py(px(1.5))
-                                            .rounded_full()
-                                            .bg(rgb_hex(0xEAB308).opacity(0.20))
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb_hex(0xFACC15))
-                                            .child(format!(
-                                                "1 of {total_pending_approvals} pending"
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(tokens.text_faint)
-                                            .child("Each choice resolves only this request"),
-                                    ),
-                            )
-                        })
-                        .child(body),
-                )
+                let dock_bg = if is_plan_card {
+                    if is_dark {
+                        rgb_hex(0x1D1E20).opacity(0.96)
+                    } else {
+                        cx.theme().popover
+                    }
+                } else if is_dark {
+                    rgb_hex(0x1C1810).opacity(0.92)
+                } else {
+                    rgb_hex(0xFFFBEB)
+                };
+                let dock_border = if is_plan_card {
+                    tokens.accent.opacity(0.42)
+                } else {
+                    rgb_hex(0xEAB308).opacity(0.45)
+                };
+                let dock = div()
+                    .rounded(px(if is_plan_card { 12.0 } else { 11.0 }))
+                    .bg(dock_bg)
+                    .border_1()
+                    .border_color(dock_border)
+                    .px(px(if is_plan_card { 14.0 } else { 12.0 }))
+                    .py(px(if is_plan_card { 12.0 } else { 8.0 }))
+                    .max_h(px(if is_plan_card { 460.0 } else { 210.0 }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .when(total_pending_approvals > 1, |c| {
+                        c.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .px(px(6.5))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(rgb_hex(0xEAB308).opacity(0.20))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb_hex(0xFACC15))
+                                        .child(format!(
+                                            "1 of {total_pending_approvals} pending"
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(tokens.text_faint)
+                                        .child("Each choice resolves only this request"),
+                                ),
+                        )
+                    })
+                    .child(body);
+                let dock_el: AnyElement = if is_plan_card {
+                    dock.into_any_element()
+                } else {
+                    dock.overflow_y_scrollbar().into_any_element()
+                };
+                el.child(dock_el)
             })
             // 4. Collapsible Queued Steering / Follow-up Messages Tray fused to top of composer
             .when(!self.snapshot.queued_messages.is_empty(), |el| {
-                let q_count = self.snapshot.queued_messages.len();
+                let pending_count = self.snapshot.pending_queued_count();
+                let sent_count = self.snapshot.queued_messages.len().saturating_sub(pending_count);
+                let header_label = if pending_count > 0 && sent_count > 0 {
+                    format!("{pending_count} queued · {sent_count} steering")
+                } else if pending_count == 1 {
+                    "1 queued message".to_string()
+                } else if pending_count > 1 {
+                    format!("{pending_count} queued messages")
+                } else {
+                    format!("{sent_count} steering")
+                };
                 el.child(
                     div()
                         .rounded(px(10.0))
@@ -5367,419 +6910,899 @@ impl AgentPaneView {
                         .py(px(6.0))
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(5.0))
                         .child(
                             div()
-                                .id("queue-tray-toggle")
-                                .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(11.0))
-                                .text_color(tokens.text_muted)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.queue_expanded = !this.queue_expanded;
-                                    cx.notify();
-                                }))
+                                .justify_between()
+                                .gap(px(8.0))
                                 .child(
-                                    Icon::new(if self.queue_expanded {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .size(px(11.0)),
+                                    div()
+                                        .id("queue-tray-toggle")
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(px(11.0))
+                                        .text_color(tokens.text_muted)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.queue_expanded = !this.queue_expanded;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            Icon::new(if self.queue_expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .size(px(11.0)),
+                                        )
+                                        .child(header_label),
                                 )
-                                .child(format!("{q_count} queued message(s)")),
+                                .when(pending_count > 0, |h| {
+                                    h.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(tokens.text_faint)
+                                            .child("Enter again to send now"),
+                                    )
+                                }),
                         )
                         .when_some(queue_reveal, |qel, body| qel.child(body)),
                 )
-            })
-            // 5. MAIN ELEVATED COMPOSER BOX (honors FloatingCard vs DockedFlat + Provider Badge!)
+            }),
+            );
+
+        let paste_entity = cx.entity().downgrade();
+        let att_border = if is_dark {
+            Hsla::white().opacity(0.12)
+        } else {
+            Hsla::black().opacity(0.12)
+        };
+        let att_rm_bg = if is_dark {
+            rgb_hex(0x161719).opacity(0.92)
+        } else {
+            Hsla::white().opacity(0.94)
+        };
+        let attach_btn_bg = if is_dark {
+            Hsla::white().opacity(0.07)
+        } else {
+            Hsla::black().opacity(0.06)
+        };
+        let attach_btn_border = if is_dark {
+            Hsla::white().opacity(0.10)
+        } else {
+            Hsla::black().opacity(0.10)
+        };
+
+        let is_bubble_layout = composer_layout == AgentComposerLayout::BubbleInline;
+
+        let attachments_tray = (!self.pending_attachments.is_empty()).then(|| {
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .children(self.pending_attachments.iter().map(|att| {
+                    let att_id = att.data.id.clone();
+                    let att_id_rm = att.data.id.clone();
+                    let name = att.data.name.clone();
+                    let tip = format!(
+                        "{} · {}",
+                        att.data.name,
+                        format_byte_size(att.data.byte_len())
+                    );
+                    let preview = att.preview.clone();
+                    let preview_click = att.preview.clone();
+                    let name_click = name.clone();
+                    div()
+                        .relative()
+                        .pt(px(5.0))
+                        .pr(px(5.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("composer-att-{att_id}")))
+                                .cursor_pointer()
+                                .w(px(62.0))
+                                .h(px(62.0))
+                                .rounded(px(9.0))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(att_border)
+                                .bg(attach_btn_bg)
+                                .hover(|s| s.border_color(rgb_hex(0x8AC5BD).opacity(0.70)))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.lightbox_image =
+                                        Some((name_click.clone(), preview_click.clone()));
+                                    cx.notify();
+                                }))
+                                .child(img(preview).size_full().object_fit(ObjectFit::Cover)),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("composer-att-rm-{att_id_rm}")))
+                                .cursor_pointer()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .w(px(18.0))
+                                .h(px(18.0))
+                                .rounded_full()
+                                .bg(att_rm_bg)
+                                .border_1()
+                                .border_color(att_border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(tokens.text_muted)
+                                .hover(|s| {
+                                    s.text_color(tokens.text)
+                                        .border_color(rgb_hex(0xEF4444).opacity(0.65))
+                                })
+                                .tooltip(|window, cx| Tooltip::new("Remove image").build(window, cx))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.remove_pending_attachment(&att_id_rm, cx);
+                                }))
+                                .child(Icon::new(IconName::X).size(px(10.0))),
+                        )
+                }))
+                .into_any_element()
+        });
+
+        let attachment_notice_el = self.attachment_notice.as_ref().map(|(msg, _)| {
+            div()
+                .w_full()
+                .px(px(9.0))
+                .py(px(5.0))
+                .rounded(px(7.0))
+                .bg(rgb_hex(0xEF4444).opacity(0.12))
+                .border_1()
+                .border_color(rgb_hex(0xEF4444).opacity(0.32))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .text_size(px(11.0))
+                .text_color(tokens.text)
+                .child(div().flex_1().min_w_0().truncate().child(msg.clone()))
+                .child(
+                    div()
+                        .id("composer-att-notice-dismiss")
+                        .cursor_pointer()
+                        .p(px(2.0))
+                        .rounded(px(4.0))
+                        .hover(move |s| s.bg(hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.attachment_notice = None;
+                            cx.notify();
+                        }))
+                        .child(Icon::new(IconName::X).size(px(11.0)).text_color(tokens.text_muted)),
+                )
+                .into_any_element()
+        });
+
+        let attach_btn = Button::new("composer-attach-btn")
+            .icon(IconName::Plus)
+            .ghost()
+            .rounded(px(999.0))
+            .accessibility_label("Attach image")
+            .tooltip("Attach image… (or paste / drop)")
+            .flex_shrink_0()
+            .w(px(27.0))
+            .h(px(27.0))
+            .p_0()
+            .bg(attach_btn_bg)
+            .border_1()
+            .border_color(attach_btn_border)
+            .text_color(tokens.text_muted)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_attach_image_picker(window, cx);
+            }));
+
+        let textarea_el = Textarea::new(&self.composer)
+            .appearance(false)
+            .on_paste(move |item, window, cx| {
+                paste_entity
+                    .update(cx, |this, cx| this.handle_composer_paste(item, window, cx))
+                    .unwrap_or(false)
+            });
+
+        let model_and_mode_controls = div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(if is_bubble_layout { 6.0 } else { 7.0 }))
+            // Model & Provider + Sailry Effort Slider trigger pill
             .child(
                 div()
-                    .w_full()
-                    .rounded(px(if docked_flat { 8.0 } else { 15.0 }))
-                    .bg(composer_bg)
+                    .id("composer-model-pill")
+                    .cursor_pointer()
+                    .h(px(if is_bubble_layout { 24.0 } else { 27.0 }))
+                    .pl(px(if show_provider_icon { 5.0 } else { 9.0 }))
+                    .pr(px(9.0))
+                    .rounded_full()
+                    .bg(if self.overlay == ActiveOverlay::ModelAndProvider {
+                        Hsla::white().opacity(0.14)
+                    } else if is_dark {
+                        Hsla::white().opacity(0.07)
+                    } else {
+                        Hsla::black().opacity(0.06)
+                    })
                     .border_1()
-                    .border_color(border_c)
-                    .when(!docked_flat, |d| d.shadow(floating_shadows()))
-                    .px(px(13.0))
-                    .pt(px(10.0))
-                    .pb(px(9.0))
+                    .border_color(if self.overlay == ActiveOverlay::ModelAndProvider {
+                        prov_col.opacity(0.55)
+                    } else {
+                        Hsla::white().opacity(0.10)
+                    })
+                    .hover(move |s| s.bg(hover_bg))
                     .flex()
-                    .flex_col()
-                    .gap(px(9.0))
-                    .child(Textarea::new(&self.composer).appearance(false))
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.text)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.overlay = if this.overlay == ActiveOverlay::ModelAndProvider {
+                            ActiveOverlay::None
+                        } else {
+                            ActiveOverlay::ModelAndProvider
+                        };
+                        cx.notify();
+                    }))
+                    .when(show_provider_icon, |el| {
+                        el.child(if is_streaming {
+                            render_working_ring(
+                                self.anim_phase,
+                                if is_bubble_layout { 13.0 } else { 15.0 },
+                            )
+                        } else {
+                            let badge_sz = if is_bubble_layout { 16.0 } else { 19.0 };
+                            div()
+                                .w(px(badge_sz))
+                                .h(px(badge_sz))
+                                .rounded_full()
+                                .bg(prov_col.opacity(0.18))
+                                .border_1()
+                                .border_color(prov_col.opacity(0.44))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(render_provider_svg(
+                                    &model_raw_id,
+                                    if is_bubble_layout { 10.0 } else { 11.5 },
+                                    prov_col,
+                                ))
+                                .into_any_element()
+                        })
+                    })
+                    .when(!show_provider_icon, |el| {
+                        el.child(if is_streaming {
+                            render_working_ring(self.anim_phase, 11.0)
+                        } else {
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(thinking_effort_colors(&thinking_val).0)
+                                .into_any_element()
+                        })
+                    })
+                    .child(div().max_w(px(150.0)).truncate().child(model_label))
                     .child(
-                        // Single sleek bottom bar inside the composer
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.5))
+                            .bg(thinking_effort_colors(&thinking_val).1)
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(thinking_effort_colors(&thinking_val).0)
+                            .child(
+                                Icon::new(
+                                    if thinking_val.eq_ignore_ascii_case("xhigh")
+                                        || thinking_val.eq_ignore_ascii_case("max")
+                                    {
+                                        IconName::Flame
+                                    } else {
+                                        IconName::Zap
+                                    },
+                                )
+                                .size(px(9.5))
+                                .text_color(thinking_effort_colors(&thinking_val).0),
+                            )
+                            .child(thinking_val),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(px(10.5))
+                            .text_color(tokens.text_muted),
+                    ),
+            )
+            // Mode label (Default / Plan — click to cycle!)
+            .child(
+                div()
+                    .id("composer-mode-label")
+                    .cursor_pointer()
+                    .px(px(6.0))
+                    .py(px(2.5))
+                    .rounded(px(5.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .text_size(px(11.5))
+                    .text_color(tokens.text_muted)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(mo) = this.snapshot.config_option("mode")
+                            && let Some(next) = mo
+                                .options
+                                .iter()
+                                .find(|o| o.value != mo.current_value)
+                                .map(|o| o.value.clone())
+                        {
+                            let id = mo.id.clone();
+                            if let Some(sess) = &this.session {
+                                sess.set_config_option(&id, &next);
+                                this.poll_session(cx);
+                            }
+                        }
+                    }))
+                    .child(mode_label),
+            );
+
+        let context_ring_el = settings.agent_show_context_ring.then(|| {
+            div()
+                .id("composer-context-ring-btn")
+                .cursor_pointer()
+                .p(px(3.0))
+                .rounded_full()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.overlay = if this.overlay == ActiveOverlay::ContextBreakdown {
+                        ActiveOverlay::None
+                    } else {
+                        ActiveOverlay::ContextBreakdown
+                    };
+                    cx.notify();
+                }))
+                .child(render_progress_ring(
+                    smooth_ctx_ratio,
+                    15.0,
+                    2.0,
+                    context_ring_color(ratio),
+                    if is_dark {
+                        Hsla::white().opacity(0.14)
+                    } else {
+                        Hsla::black().opacity(0.14)
+                    },
+                ))
+                .into_any_element()
+        });
+
+        let queue_and_send_controls = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .when(
+                is_streaming
+                    && (!self.composer.read(cx).value().trim().is_empty()
+                        || !self.pending_attachments.is_empty()),
+                |el| {
+                    el.child(
+                        div()
+                            .id("composer-queue-btn")
+                            .cursor_pointer()
+                            .h(px(26.0))
+                            .px(px(9.0))
+                            .rounded_full()
+                            .bg(rgb_hex(0x8AC5BD).opacity(0.16))
+                            .border_1()
+                            .border_color(rgb_hex(0x8AC5BD).opacity(0.35))
+                            .hover(|s| s.opacity(0.88))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb_hex(0x8AC5BD))
+                            .tooltip(|window, cx| {
+                                Tooltip::new(
+                                    "Queue (Enter) · Send now (Enter twice or ⌘Enter)",
+                                )
+                                .build(window, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_composer(false, window, cx);
+                            }))
+                            .child("Queue"),
+                    )
+                },
+            )
+            .child(if is_streaming {
+                div()
+                    .id("composer-stop-btn")
+                    .cursor_pointer()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded_full()
+                    .bg(if is_dark {
+                        rgb_hex(0xEDEDEB)
+                    } else {
+                        rgb_hex(0x181A1C)
+                    })
+                    .hover(|s| s.opacity(0.88))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(sess) = &this.session {
+                            sess.cancel_turn();
+                            this.poll_session(cx);
+                        }
+                    }))
+                    .child(
+                        Icon::new(IconName::Square)
+                            .size(px(11.0))
+                            .text_color(if is_dark {
+                                rgb_hex(0x141517)
+                            } else {
+                                Hsla::white()
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .id("composer-send-btn")
+                    .cursor_pointer()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded_full()
+                    .bg(if is_dark {
+                        rgb_hex(0xEDEDEB)
+                    } else {
+                        rgb_hex(0x181A1C)
+                    })
+                    .hover(|s| s.opacity(0.88))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.submit_composer(false, window, cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::ArrowUp)
+                            .size(px(13.5))
+                            .text_color(if is_dark {
+                                rgb_hex(0x141517)
+                            } else {
+                                Hsla::white()
+                            }),
+                    )
+                    .into_any_element()
+            });
+
+        // 6. Quiet Permissions & Sandbox + Repo/Branch footer strip (also holds model/mode in BubbleInline layout)
+        let sandbox_open = self.overlay == ActiveOverlay::SandboxPopover;
+        let ws_open = self.overlay == ActiveOverlay::WorkspacePopover;
+        let perm_icon = permission_mode_icon(self.permission_mode);
+        let sandbox_icon = sandbox_mode_badge_icon(self.sandbox_mode);
+        let offline_badge =
+            self.sandbox_mode != AgentSandboxMode::Off && !self.sandbox_network_access;
+        let policy_summary = self.current_sandbox_policy(cx).summary();
+        let trigger_active_bg = if is_dark {
+            Hsla::white().opacity(0.10)
+        } else {
+            Hsla::black().opacity(0.08)
+        };
+
+        let sandbox_and_repo_controls = div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            // Permissions & Sandbox dropdown trigger
+            .child(
+                div()
+                    .id("composer-sandbox-btn")
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
+                    .when(sandbox_open, |d| d.bg(trigger_active_bg))
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if sandbox_open {
+                        tokens.text
+                    } else {
+                        tokens.text_muted
+                    })
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(policy_summary.clone()).build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.overlay = if this.overlay == ActiveOverlay::SandboxPopover {
+                            ActiveOverlay::None
+                        } else {
+                            ActiveOverlay::SandboxPopover
+                        };
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(perm_icon)
+                            .size(px(12.5))
+                            .text_color(if sandbox_open {
+                                tokens.text
+                            } else {
+                                tokens.text_muted
+                            }),
+                    )
+                    .child(self.permission_mode.label())
+                    .when_some(sandbox_icon, |el, sb_ic| {
+                        el.child(
+                            Icon::new(sb_ic)
+                                .size(px(12.5))
+                                .text_color(tokens.text_muted),
+                        )
+                    })
+                    .when(offline_badge, |el| {
+                        el.child(
+                            Icon::new(IconName::GlobeOff)
+                                .size(px(11.5))
+                                .text_color(tokens.text_faint),
+                        )
+                    })
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(px(10.5))
+                            .text_color(tokens.text_faint),
+                    ),
+            )
+            // Inline repo + LayerFS / git branch metadata
+            .child(
+                div()
+                    .id("composer-checkout-inline")
+                    .min_w_0()
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
+                    .when(ws_open, |d| d.bg(trigger_active_bg))
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .text_size(px(11.5))
+                    .text_color(if ws_open {
+                        tokens.text
+                    } else {
+                        tokens.text_muted
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.overlay = if this.overlay == ActiveOverlay::WorkspacePopover {
+                            ActiveOverlay::None
+                        } else {
+                            this.isolation_infra = detect_isolation_infra();
+                            ActiveOverlay::WorkspacePopover
+                        };
+                        cx.notify();
+                    }))
+                    .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(4.0))
                             .child(
-                                // Left: Model + Provider pill + Effort/Mode + Repo folder + Branch
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(9.0))
-                                    // Model & Provider + Sailry Effort Slider trigger pill
-                                    .child(
-                                        div()
-                                            .id("composer-model-pill")
-                                            .cursor_pointer()
-                                            .h(px(27.0))
-                                            .pl(px(if show_provider_icon { 5.0 } else { 9.0 }))
-                                            .pr(px(9.0))
-                                            .rounded_full()
-                                            .bg(if self.overlay == ActiveOverlay::ModelAndProvider {
-                                                Hsla::white().opacity(0.14)
-                                            } else if is_dark {
-                                                Hsla::white().opacity(0.07)
-                                            } else {
-                                                Hsla::black().opacity(0.06)
-                                            })
-                                            .border_1()
-                                            .border_color(if self.overlay == ActiveOverlay::ModelAndProvider {
-                                                prov_col.opacity(0.55)
-                                            } else {
-                                                Hsla::white().opacity(0.10)
-                                            })
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(tokens.text)
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.overlay = if this.overlay
-                                                    == ActiveOverlay::ModelAndProvider
-                                                {
-                                                    ActiveOverlay::None
-                                                } else {
-                                                    ActiveOverlay::ModelAndProvider
-                                                };
-                                                cx.notify();
-                                            }))
-                                            .when(show_provider_icon, |el| {
-                                                el.child(if is_streaming {
-                                                    render_working_ring(self.anim_phase, 15.0)
-                                                } else {
-                                                    div()
-                                                        .w(px(19.0))
-                                                        .h(px(19.0))
-                                                        .rounded_full()
-                                                        .bg(prov_col.opacity(0.18))
-                                                        .border_1()
-                                                        .border_color(prov_col.opacity(0.44))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .child(render_provider_svg(
-                                                            &model_raw_id,
-                                                            11.5,
-                                                            prov_col,
-                                                        ))
-                                                        .into_any_element()
-                                                })
-                                            })
-                                            .when(!show_provider_icon, |el| {
-                                                el.child(if is_streaming {
-                                                    render_working_ring(self.anim_phase, 11.0)
-                                                } else {
-                                                    div()
-                                                        .w(px(6.0))
-                                                        .h(px(6.0))
-                                                        .rounded_full()
-                                                        .bg(thinking_effort_colors(&thinking_val).0)
-                                                        .into_any_element()
-                                                })
-                                            })
-                                            .child(
-                                                div()
-                                                    .max_w(px(150.0))
-                                                    .truncate()
-                                                    .child(model_label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.5))
-                                                    .bg(thinking_effort_colors(&thinking_val).1)
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(3.0))
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(
-                                                        thinking_effort_colors(&thinking_val).0,
-                                                    )
-                                                    .child(
-                                                        Icon::new(
-                                                            if thinking_val.eq_ignore_ascii_case("xhigh")
-                                                                || thinking_val.eq_ignore_ascii_case("max")
-                                                            {
-                                                                IconName::Flame
-                                                            } else {
-                                                                IconName::Zap
-                                                            },
-                                                        )
-                                                        .size(px(9.5))
-                                                        .text_color(
-                                                            thinking_effort_colors(&thinking_val).0,
-                                                        ),
-                                                    )
-                                                    .child(thinking_val),
-                                            )
-                                            .child(
-                                                Icon::new(IconName::ChevronDown)
-                                                    .size(px(10.5))
-                                                    .text_color(tokens.text_muted),
-                                            ),
-                                    )
-                                    // Mode label (Default / Plan — click to cycle!)
-                                    .child(
-                                        div()
-                                            .id("composer-mode-label")
-                                            .cursor_pointer()
-                                            .px(px(6.0))
-                                            .py(px(2.5))
-                                            .rounded(px(5.0))
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .text_size(px(11.5))
-                                            .text_color(tokens.text_muted)
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(mo) =
-                                                    this.snapshot.config_option("mode")
-                                                    && let Some(next) = mo
-                                                        .options
-                                                        .iter()
-                                                        .find(|o| o.value != mo.current_value)
-                                                        .map(|o| o.value.clone())
-                                                {
-                                                    let id = mo.id.clone();
-                                                    if let Some(sess) = &this.session {
-                                                        sess.set_config_option(&id, &next);
-                                                        this.poll_session(cx);
-                                                    }
-                                                }
-                                            }))
-                                            .child(mode_label),
-                                    )
-                                    // Inline repo + LayerFS / git branch metadata
-                                    .child(
-                                        div()
-                                            .id("composer-checkout-inline")
-                                            .cursor_pointer()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .text_size(px(11.5))
-                                            .text_color(tokens.text_muted)
-                                            .hover(|s| s.text_color(tokens.text))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation()
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.overlay = if this.overlay
-                                                    == ActiveOverlay::WorkspacePopover
-                                                {
-                                                    ActiveOverlay::None
-                                                } else {
-                                                    this.isolation_infra = detect_isolation_infra();
-                                                    ActiveOverlay::WorkspacePopover
-                                                };
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .child(
-                                                        Icon::new(if self.layerfs_workspace.is_some()
-                                                        {
-                                                            IconName::Layers
-                                                        } else {
-                                                            IconName::Folder
-                                                        })
-                                                        .size(px(11.5))
-                                                        .text_color(
-                                                            if self.layerfs_workspace.is_some() {
-                                                                rgb_hex(0x8AC5BD)
-                                                            } else {
-                                                                tokens.text_muted
-                                                            },
-                                                        ),
-                                                    )
-                                                    .child(
-                                                        div().truncate().max_w(px(110.0)).child(
-                                                            if let Some(ws) =
-                                                                &self.layerfs_workspace
-                                                            {
-                                                                ws.branch.clone()
-                                                            } else {
-                                                                repo_name
-                                                            },
-                                                        ),
-                                                    ),
-                                            )
-                                            .when_some(self.git_branch.clone(), |el, branch| {
-                                                el.child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(4.0))
-                                                        .child(
-                                                            Icon::new(IconName::GitBranch)
-                                                                .size(px(11.0))
-                                                                .text_color(tokens.text_faint),
-                                                        )
-                                                        .child(branch)
-                                                        .when(self.git_dirty_count > 0, |d| {
-                                                            d.child(
-                                                                div()
-                                                                    .w(px(5.5))
-                                                                    .h(px(5.5))
-                                                                    .rounded_full()
-                                                                    .bg(rgb_hex(0xEAB308)),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_color(rgb_hex(0xEAB308))
-                                                                    .child(format!(
-                                                                        "{}",
-                                                                        self.git_dirty_count
-                                                                    )),
-                                                            )
-                                                        }),
-                                                )
-                                            }),
-                                    ),
+                                Icon::new(if self.layerfs_workspace.is_some() {
+                                    IconName::Layers
+                                } else {
+                                    IconName::Folder
+                                })
+                                .size(px(11.5))
+                                .text_color(if self.layerfs_workspace.is_some() {
+                                    rgb_hex(0x8AC5BD)
+                                } else {
+                                    tokens.text_muted
+                                }),
                             )
-                            .child(
-                                // Right: 16×16 Context Ring + circular white Send / Stop button
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .when(
-                                        cx.global::<AppThemeState>().settings.agent_show_context_ring,
-                                        |el| {
-                                            el.child(
-                                                div()
-                                                    .id("composer-context-ring-btn")
-                                                    .cursor_pointer()
-                                                    .p(px(3.0))
-                                                    .rounded_full()
-                                                    .hover(move |s| s.bg(hover_bg))
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                        cx.stop_propagation()
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.overlay = if this.overlay
-                                                            == ActiveOverlay::ContextBreakdown
-                                                        {
-                                                            ActiveOverlay::None
-                                                        } else {
-                                                            ActiveOverlay::ContextBreakdown
-                                                        };
-                                                        cx.notify();
-                                                    }))
-                                                    .child(render_progress_ring(
-                                                        smooth_ctx_ratio,
-                                                        15.0,
-                                                        2.0,
-                                                        context_ring_color(ratio),
-                                                        if is_dark {
-                                                            Hsla::white().opacity(0.14)
-                                                        } else {
-                                                            Hsla::black().opacity(0.14)
-                                                        },
-                                                    )),
-                                            )
-                                        },
+                            .child(div().truncate().max_w(px(120.0)).child(
+                                if let Some(ws) = &self.layerfs_workspace {
+                                    ws.branch.clone()
+                                } else {
+                                    repo_name
+                                },
+                            )),
+                    )
+                    .when_some(self.git_branch.clone(), |el, branch| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    Icon::new(IconName::GitBranch)
+                                        .size(px(11.0))
+                                        .text_color(tokens.text_faint),
+                                )
+                                .child(branch)
+                                .when(self.git_dirty_count > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .w(px(5.5))
+                                            .h(px(5.5))
+                                            .rounded_full()
+                                            .bg(rgb_hex(0xEAB308)),
                                     )
-                                    .child(if is_streaming {
+                                    .child(
                                         div()
-                                            .id("composer-stop-btn")
-                                            .cursor_pointer()
-                                            .w(px(28.0))
-                                            .h(px(28.0))
-                                            .rounded_full()
-                                            .bg(if is_dark {
-                                                rgb_hex(0xEDEDEB)
-                                            } else {
-                                                rgb_hex(0x181A1C)
-                                            })
-                                            .hover(|s| s.opacity(0.88))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(sess) = &this.session {
-                                                    sess.cancel_turn();
-                                                    this.poll_session(cx);
-                                                }
-                                            }))
-                                            .child(
-                                                Icon::new(IconName::Square)
-                                                    .size(px(11.0))
-                                                    .text_color(if is_dark {
-                                                        rgb_hex(0x141517)
-                                                    } else {
-                                                        Hsla::white()
-                                                    }),
-                                            )
-                                    } else {
-                                        div()
-                                            .id("composer-send-btn")
-                                            .cursor_pointer()
-                                            .w(px(28.0))
-                                            .h(px(28.0))
-                                            .rounded_full()
-                                            .bg(if is_dark {
-                                                rgb_hex(0xEDEDEB)
-                                            } else {
-                                                rgb_hex(0x181A1C)
-                                            })
-                                            .hover(|s| s.opacity(0.88))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.submit_composer(false, window, cx);
-                                            }))
-                                            .child(
-                                                Icon::new(IconName::ArrowUp)
-                                                    .size(px(13.5))
-                                                    .text_color(if is_dark {
-                                                        rgb_hex(0x141517)
-                                                    } else {
-                                                        Hsla::white()
-                                                    }),
-                                            )
-                                    }),
-                            ),
+                                            .text_color(rgb_hex(0xEAB308))
+                                            .child(format!("{}", self.git_dirty_count)),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(px(10.5))
+                            .text_color(tokens.text_faint),
                     ),
+            );
+
+        // Assemble composer body according to selected AgentComposerLayout
+        let (composer_body, bubble_footer_model): (AnyElement, Option<AnyElement>) =
+            match composer_layout {
+                AgentComposerLayout::Standard => (
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(9.0))
+                        .when_some(attachments_tray, |el, tray| el.child(tray))
+                        .when_some(attachment_notice_el, |el, note| el.child(note))
+                        .child(textarea_el)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .child(attach_btn)
+                                        .child(model_and_mode_controls),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .when_some(context_ring_el, |el, ring| el.child(ring))
+                                        .child(queue_and_send_controls),
+                                ),
+                        )
+                        .into_any_element(),
+                    None,
+                ),
+                AgentComposerLayout::BubbleInline => (
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .when_some(attachments_tray, |el, tray| el.child(tray))
+                        .when_some(attachment_notice_el, |el, note| el.child(note))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_end()
+                                .gap(px(9.0))
+                                .child(attach_btn)
+                                .child(div().flex_1().min_w_0().pb(px(1.0)).child(textarea_el))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .when_some(context_ring_el, |el, ring| el.child(ring))
+                                        .child(queue_and_send_controls),
+                                ),
+                        )
+                        .into_any_element(),
+                    Some(model_and_mode_controls.into_any_element()),
+                ),
+                AgentComposerLayout::TopToolbar => (
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .pb(px(7.0))
+                                .border_b_1()
+                                .border_color(tokens.border_subtle.opacity(0.65))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(div().flex_1().min_w_0().child(model_and_mode_controls))
+                                .when_some(context_ring_el, |el, ring| el.child(ring)),
+                        )
+                        .when_some(attachments_tray, |el, tray| el.child(tray))
+                        .when_some(attachment_notice_el, |el, note| el.child(note))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_end()
+                                .gap(px(9.0))
+                                .child(attach_btn)
+                                .child(div().flex_1().min_w_0().child(textarea_el))
+                                .child(queue_and_send_controls),
+                        )
+                        .into_any_element(),
+                    None,
+                ),
+            };
+
+        let footer_strip = div()
+            .w_full()
+            .px(px(if full_bleed_dock { 0.0 } else { 4.0 }))
+            .pt(px(if full_bleed_dock { 4.0 } else { 1.0 }))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when_some(bubble_footer_model, |el, mm| el.child(mm))
+                    .child(sandbox_and_repo_controls),
             )
+            .when(self.pending_policy_restart, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(tokens.text_faint)
+                        .child("Applies after turn"),
+                )
+            })
+            .into_any_element();
+
+        let (box_footer, outer_footer) = if full_bleed_dock {
+            (Some(footer_strip), None)
+        } else {
+            (None, Some(footer_strip))
+        };
+
+        // 5. MAIN COMPOSER BOX (honors FloatingCard, FullExtended w/ top drop shadow, ChatBubble, DockedFlat)
+        let composer_box = div()
+            .relative()
+            .w_full()
+            .bg(composer_bg)
+            .drag_over::<ExternalPaths>(|style, _, _, _| {
+                style.border_color(rgb_hex(0x8AC5BD).opacity(0.85))
+            })
+            .when(full_bleed_dock, |d| {
+                d.border_t_1()
+                    .border_color(border_c)
+                    .shadow(top_dock_shadows(is_dark))
+                    .px(px(22.0))
+                    .pt(px(12.0))
+                    .pb(px(10.0))
+            })
+            .when(!full_bleed_dock, |d| {
+                let (radius, pad_x, pad_t, pad_b) = match composer_shape {
+                    AgentComposerShape::FloatingCard => (15.0, 13.0, 10.0, 9.0),
+                    AgentComposerShape::FullExtended => (10.0, 15.0, 11.0, 10.0),
+                    AgentComposerShape::ChatBubble => {
+                        if is_bubble_layout {
+                            (24.0, 16.0, 8.5, 8.5)
+                        } else {
+                            (22.0, 16.0, 10.5, 9.5)
+                        }
+                    }
+                    AgentComposerShape::DockedFlat => (8.0, 13.0, 10.0, 9.0),
+                };
+                d.rounded(px(radius))
+                    .border_1()
+                    .border_color(border_c)
+                    .when(composer_shape == AgentComposerShape::FloatingCard, |el| {
+                        el.shadow(floating_shadows())
+                    })
+                    .when(composer_shape == AgentComposerShape::FullExtended, |el| {
+                        el.shadow(top_dock_shadows(is_dark))
+                    })
+                    .when(composer_shape == AgentComposerShape::ChatBubble, |el| {
+                        el.shadow(bubble_composer_shadows(is_dark))
+                    })
+                    .px(px(pad_x))
+                    .pt(px(pad_t))
+                    .pb(px(pad_b))
+            })
+            // Left-to-right theme-matched loading shimmer along the top of the chat bar while working
+            .when(is_working, |d| {
+                d.child(build_top_shimmer(composer_shape, full_bleed_dock))
+            })
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .when(full_bleed_dock, |d| {
+                        d.when_some(col_max_w, |el, mw| el.max_w(px(mw))).mx_auto()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(if full_bleed_dock { 6.0 } else { 0.0 }))
+                    .child(composer_body)
+                    .when_some(box_footer, |d, f| d.child(f))
+                    // Anchored `/` Slash Command Completion Popover aligned directly with textarea
+                    .when(full_bleed_dock && !slash_matches.is_empty(), |el| {
+                        el.child(self.render_slash_popover(
+                            &slash_matches,
+                            hero_mode,
+                            tokens,
+                            slash_t,
+                            cx,
+                        ))
+                    }),
+            );
+
+        div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(upper_accessories)
+            .child(composer_box)
+            .when_some(outer_footer, |d, f| d.child(f))
+            // Anchored `/` Slash Command Completion Popover (paints cleanly over hero or above chat composer)
+            .when(!full_bleed_dock && !slash_matches.is_empty(), |el| {
+                el.child(self.render_slash_popover(&slash_matches, hero_mode, tokens, slash_t, cx))
+            })
             .into_any_element()
     }
 
     /// Reference Screenshot 11.19.21 PM Subagents & Background Jobs Dock fused above the composer!
     /// Clicking any worker card navigates directly into that subagent's live Worker Inspector.
+    fn running_background_jobs_count(&self) -> usize {
+        self.snapshot
+            .items
+            .iter()
+            .filter(|it| matches!(it, AgentTranscriptItem::Tool(tc) if is_background_job_tool(tc)))
+            .count()
+    }
+
     fn render_subagent_dock_above_composer(
         &self,
         tokens: &ThemeTokens,
@@ -5788,11 +7811,25 @@ impl AgentPaneView {
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
         let workers = &self.snapshot.subagents;
-        let total = workers.len();
+        let bg_jobs: Vec<&AgentToolCall> = self
+            .snapshot
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                AgentTranscriptItem::Tool(tc) if is_background_job_tool(tc) => Some(tc),
+                _ => None,
+            })
+            .collect();
+        let total = workers.len() + bg_jobs.len();
         let done = workers
             .iter()
             .filter(|w| w.status == AgentToolStatus::Completed)
             .count();
+        let running = workers
+            .iter()
+            .filter(|w| w.status == AgentToolStatus::Running)
+            .count()
+            + bg_jobs.len();
         let prog_ratio = done as f32 / total.max(1) as f32;
         let smooth_prog_ratio = spring_f32(
             ("agent-sub-prog", self.pane_id.0.as_u128() as u64),
@@ -5802,6 +7839,248 @@ impl AgentPaneView {
             cx,
         )
         .clamp(0.0, 1.0);
+
+        let header_meta = if !workers.is_empty() && !bg_jobs.is_empty() {
+            format!(
+                "{} subagent{} · {} job{}",
+                workers.len(),
+                if workers.len() == 1 { "" } else { "s" },
+                bg_jobs.len(),
+                if bg_jobs.len() == 1 { "" } else { "s" },
+            )
+        } else if !bg_jobs.is_empty() {
+            format!(
+                "{} background job{}",
+                bg_jobs.len(),
+                if bg_jobs.len() == 1 { "" } else { "s" },
+            )
+        } else {
+            format!(
+                "{} subagent{}",
+                workers.len(),
+                if workers.len() == 1 { "" } else { "s" },
+            )
+        };
+
+        let mut cards: Vec<AnyElement> = Vec::with_capacity(total);
+        for (idx, w) in workers.iter().enumerate() {
+            let wid = w.id.clone();
+            let inspected = self.inspecting_worker_id.as_deref() == Some(w.id.as_str());
+            let is_highlighted =
+                inspected || (self.inspecting_worker_id.is_none() && idx == 0 && bg_jobs.is_empty());
+            let is_running = w.status == AgentToolStatus::Running;
+            let is_failed = w.status == AgentToolStatus::Failed;
+
+            let card_border = if is_highlighted {
+                rgb_hex(0xC99E57).opacity(0.68)
+            } else if is_failed {
+                rgb_hex(0xEF6A70).opacity(0.50)
+            } else if is_dark {
+                Hsla::white().opacity(0.09)
+            } else {
+                Hsla::black().opacity(0.10)
+            };
+            let summary_line = w
+                .current_tool
+                .as_ref()
+                .map(|ct| {
+                    let args = w.current_tool_args.as_deref().unwrap_or("");
+                    format!("{ct} {args}").trim().to_string()
+                })
+                .or_else(|| w.last_intent.clone())
+                .or_else(|| {
+                    w.final_output
+                        .as_deref()
+                        .and_then(|s| s.lines().next())
+                        .map(str::to_string)
+                })
+                .or_else(|| w.recent_output.last().cloned())
+                .unwrap_or_else(|| w.task_prompt.clone());
+
+            let meta_right = if w.duration_ms > 0 {
+                format!("{}/{}", format_duration_ms(w.duration_ms), w.tool_count)
+            } else {
+                format!("{} tools", w.tool_count)
+            };
+
+            cards.push(
+                div()
+                    .id(SharedString::from(format!("dock-subagent-{}", w.id)))
+                    .cursor_pointer()
+                    .w(px(236.0))
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(7.5))
+                    .rounded(px(8.5))
+                    .bg(if inspected {
+                        rgb_hex(0xC99E57).opacity(0.10)
+                    } else if is_dark {
+                        Hsla::white().opacity(0.03)
+                    } else {
+                        Hsla::white().opacity(0.65)
+                    })
+                    .border_1()
+                    .border_color(card_border)
+                    .hover(|s| s.bg(rgb_hex(0xC99E57).opacity(0.12)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.inspecting_worker_id =
+                            if this.inspecting_worker_id.as_deref() == Some(&wid) {
+                                None
+                            } else {
+                                Some(wid.clone())
+                            };
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(if is_running {
+                                        render_working_ring(self.anim_phase, 11.5)
+                                    } else {
+                                        Icon::new(if is_failed {
+                                            IconName::CircleX
+                                        } else {
+                                            subagent_role_icon(&w.agent_role)
+                                        })
+                                        .size(px(12.0))
+                                        .text_color(if is_failed {
+                                            rgb_hex(0xF27983)
+                                        } else {
+                                            rgb_hex(0x5EB878)
+                                        })
+                                        .into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.8))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text)
+                                            .child(w.description.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .font_family("Menlo")
+                                    .text_size(px(10.5))
+                                    .text_color(tokens.text_faint)
+                                    .child(meta_right),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(tokens.text_muted)
+                            .child(summary_line),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        for tc in &bg_jobs {
+            let call_id = tc.call_id.clone();
+            let detail = tc
+                .intent
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    tc.terminal_output
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                })
+                .or_else(|| {
+                    tc.output_text
+                        .lines()
+                        .rev()
+                        .find(|l| !l.trim().is_empty())
+                })
+                .unwrap_or("Running in background…")
+                .to_string();
+            cards.push(
+                div()
+                    .id(SharedString::from(format!("dock-bgjob-{}", tc.call_id)))
+                    .w(px(236.0))
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .py(px(7.5))
+                    .rounded(px(8.5))
+                    .bg(if is_dark {
+                        rgb_hex(0x38BDF8).opacity(0.06)
+                    } else {
+                        rgb_hex(0x0284C7).opacity(0.06)
+                    })
+                    .border_1()
+                    .border_color(rgb_hex(0x38BDF8).opacity(0.32))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(render_working_ring(self.anim_phase, 11.5))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.8))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text)
+                                            .child(tc.title.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(rgb_hex(0x38BDF8).opacity(0.14))
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(9.5))
+                                    .text_color(rgb_hex(0x7DD3FC))
+                                    .child(tc.category.badge_label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(tokens.ui_mono.clone())
+                            .text_size(px(10.5))
+                            .text_color(tokens.text_muted)
+                            .child(detail),
+                    )
+                    .into_any_element(),
+            );
+            let _ = call_id;
+        }
 
         div()
             .rounded(px(11.0))
@@ -5820,149 +8099,37 @@ impl AgentPaneView {
             .flex()
             .flex_col()
             .gap(px(6.0))
-            // Side-by-side worker cards (clicking enters subagent inspector!)
+            // Single-row horizontal scrolling pane for all subagents & running background jobs
             .child(
                 div()
+                    .id(("dock-hscroll", self.pane_id.0.as_u128() as u64))
                     .w_full()
+                    .overflow_x_scroll()
+                    .pb(px(2.0))
                     .flex()
-                    .flex_wrap()
+                    .flex_nowrap()
                     .gap(px(7.0))
-                    .children(workers.iter().enumerate().map(|(idx, w)| {
-                        let wid = w.id.clone();
-                        let inspected =
-                            self.inspecting_worker_id.as_deref() == Some(w.id.as_str());
-                        let is_highlighted = inspected || (self.inspecting_worker_id.is_none() && idx == 0);
-                        let is_running = w.status == AgentToolStatus::Running;
-                        let is_failed = w.status == AgentToolStatus::Failed;
-
-                        let card_border = if is_highlighted {
-                            rgb_hex(0xC99E57).opacity(0.68)
-                        } else if is_failed {
-                            rgb_hex(0xEF6A70).opacity(0.50)
-                        } else if is_dark {
-                            Hsla::white().opacity(0.09)
-                        } else {
-                            Hsla::black().opacity(0.10)
-                        };
-                        let summary_line = w
-                            .current_tool
-                            .as_ref()
-                            .map(|ct| {
-                                let args = w.current_tool_args.as_deref().unwrap_or("");
-                                format!("{ct} {args}").trim().to_string()
-                            })
-                            .or_else(|| w.last_intent.clone())
-                            .or_else(|| {
-                                w.final_output
-                                    .as_deref()
-                                    .and_then(|s| s.lines().next())
-                                    .map(str::to_string)
-                            })
-                            .or_else(|| w.recent_output.last().cloned())
-                            .unwrap_or_else(|| w.task_prompt.clone());
-
-                        let meta_right = if w.duration_ms > 0 {
-                            format!("{}/{}", format_duration_ms(w.duration_ms), w.tool_count)
-                        } else {
-                            format!("{} tools", w.tool_count)
-                        };
-
-                        div()
-                            .id(SharedString::from(format!("dock-subagent-{}", w.id)))
-                            .cursor_pointer()
-                            .flex_1()
-                            .min_w(px(220.0))
-                            .px(px(10.0))
-                            .py(px(7.5))
-                            .rounded(px(8.5))
-                            .bg(if inspected {
-                                rgb_hex(0xC99E57).opacity(0.10)
-                            } else if is_dark {
-                                Hsla::white().opacity(0.03)
-                            } else {
-                                Hsla::white().opacity(0.65)
-                            })
-                            .border_1()
-                            .border_color(card_border)
-                            .hover(|s| s.bg(rgb_hex(0xC99E57).opacity(0.12)))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.inspecting_worker_id =
-                                    if this.inspecting_worker_id.as_deref() == Some(&wid) {
-                                        None
-                                    } else {
-                                        Some(wid.clone())
-                                    };
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(if is_running {
-                                                render_working_ring(self.anim_phase, 11.5)
-                                            } else {
-                                                Icon::new(if is_failed {
-                                                    IconName::CircleX
-                                                } else {
-                                                    subagent_role_icon(&w.agent_role)
-                                                })
-                                                .size(px(12.0))
-                                                .text_color(if is_failed {
-                                                    rgb_hex(0xF27983)
-                                                } else {
-                                                    rgb_hex(0x5EB878)
-                                                })
-                                                .into_any_element()
-                                            })
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_size(px(11.8))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(tokens.text)
-                                                    .child(w.description.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(4.0))
-                                            .font_family("Menlo")
-                                            .text_size(px(10.5))
-                                            .text_color(tokens.text_faint)
-                                            .child(meta_right),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(tokens.text_muted)
-                                    .child(summary_line),
-                            )
-                    })),
+                    .children(cards),
             )
-            // Bottom micro progress line + `✓ N` collapse button (matching Screenshot 11.19.21 PM!)
+            // Bottom micro progress line + counts + collapse button
             .child(
                 div()
                     .px(px(2.0))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.5))
+                            .font_family(tokens.ui_mono.clone())
+                            .text_color(tokens.text_faint)
+                            .child(if running > 0 {
+                                format!("{header_meta} · {running} running")
+                            } else {
+                                header_meta
+                            }),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -5973,9 +8140,9 @@ impl AgentPaneView {
                             .child(
                                 div()
                                     .h_full()
-                                    .w(relative(smooth_prog_ratio.max(0.08)))
+                                    .w(relative(smooth_prog_ratio.max(0.06)))
                                     .rounded_full()
-                                    .bg(if done == total {
+                                    .bg(if done == total && total > 0 {
                                         rgb_hex(0x5EB878)
                                     } else {
                                         rgb_hex(0xE8B968)
@@ -5997,7 +8164,7 @@ impl AgentPaneView {
                                 cx.notify();
                             }))
                             .child(Icon::new(IconName::Check).size(px(10.5)))
-                            .child(format!("{done}")),
+                            .child(format!("{done}/{total}")),
                     ),
             )
             .into_any_element()
@@ -6500,13 +8667,17 @@ impl AgentPaneView {
                                             ox,
                                             w,
                                         );
-                                        this.thinking_drag_ratio = Some(ratio);
+                                        // Keep `thinking_drag_ratio` unset on initial click so the
+                                        // thumb glides via the 120Hz critically-damped spring to
+                                        // the clicked notch; dragging takes over 1:1 tracking.
+                                        this.thinking_drag_ratio = None;
                                         let idx =
                                             effort_index_for_ratio(ratio, levels_down.len());
                                         if let Some(next_val) = levels_down.get(idx) {
                                             this.apply_thinking_level(&tid_down, next_val, cx);
                                         }
                                     }
+                                    cx.stop_propagation();
                                 }),
                             )
                             .on_drag(ThinkingSliderDrag { pane_key }, |_, _, _, cx| {
@@ -6526,11 +8697,14 @@ impl AgentPaneView {
                                     let idx = effort_index_for_ratio(ratio, levels_drag.len());
                                     if let Some(next_val) = levels_drag.get(idx) {
                                         this.apply_thinking_level(&tid_drag, next_val, cx);
-                                    } else {
-                                        cx.notify();
                                     }
+                                    cx.notify();
                                 },
                             ))
+                            .on_drop::<ThinkingSliderDrag>(cx.listener(|this, _, _, cx| {
+                                this.thinking_drag_ratio = None;
+                                cx.notify();
+                            }))
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
@@ -7170,78 +9344,375 @@ impl AgentPaneView {
     fn render_slash_popover(
         &self,
         commands: &[AgentSlashCommand],
+        hero_mode: bool,
         tokens: &ThemeTokens,
         open_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pop_bg = cx.theme().popover;
+        let visible_count = commands.len().clamp(1, 9);
+        let pop_h = (visible_count as f32 * 30.0 + 14.0).min(278.0);
+        let slide = (1.0 - open_t) * 6.0;
         div()
             .id("agent-slash-popover")
             .absolute()
             .left_0()
-            .bottom(px(108.0 - (1.0 - open_t) * 8.0))
+            .when(hero_mode, |d| d.top(px(110.0 + slide)))
+            .when(!hero_mode, |d| d.bottom(px(108.0 - slide)))
             .opacity(open_t)
-            .w(px(340.0))
-            .max_h(px(210.0))
-            .overflow_y_scrollbar()
+            .w(px(410.0))
+            .h(px(pop_h))
             .rounded(px(12.0))
             .bg(pop_bg)
             .border_1()
             .border_color(tokens.border_strong)
             .shadow(popover_shadows(tokens.is_dark))
-            .p(px(6.0))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("agent-slash-popover-scroll")
+                    .size_full()
+                    .overflow_y_scrollbar()
+                    .p(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(commands.iter().take(12).map(|cmd| {
+                        let slash_line = format!("/{}", cmd.name);
+                        let local_action = parse_local_slash_command(&slash_line);
+                        let fill_cmd = format!("/{} ", cmd.name);
+                        let is_local = local_action.is_some();
+                        div()
+                            .id(SharedString::from(format!("slash-{}", cmd.name)))
+                            .cursor_pointer()
+                            .h(px(28.0))
+                            .flex_none()
+                            .px(px(9.0))
+                            .rounded(px(7.0))
+                            .hover(|s| {
+                                s.bg(if tokens.is_dark {
+                                    Hsla::white().opacity(0.08)
+                                } else {
+                                    Hsla::black().opacity(0.06)
+                                })
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(action) = local_action {
+                                    this.composer
+                                        .update(cx, |st, cx| st.set_value("", window, cx));
+                                    this.execute_local_slash_action(action, cx);
+                                } else {
+                                    this.composer
+                                        .update(cx, |st, cx| st.set_value(fill_cmd.clone(), window, cx));
+                                    cx.notify();
+                                }
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                div()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if is_local {
+                                        tokens.accent
+                                    } else {
+                                        rgb_hex(0x8AC5BD)
+                                    })
+                                    .child(slash_line),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(tokens.text_muted)
+                                    .child(cmd.description.clone()),
+                            )
+                            .when(is_local, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(tokens.accent.opacity(0.14))
+                                        .text_size(px(9.5))
+                                        .text_color(tokens.accent)
+                                        .child("TermEmu"),
+                                )
+                            })
+                    })),
+            )
+            .into_any_element()
+    }
+
+    // ── Floating Permissions & Sandbox Popover ──────────────────────────────
+
+    fn render_sandbox_popover(
+        &self,
+        hero_mode: bool,
+        tokens: &ThemeTokens,
+        open_t: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pop_bg = cx.theme().popover;
+        let row_hover = tokens.hover_bg;
+        let row_selected = tokens.active_bg;
+        let cur_perm = self.permission_mode;
+        let cur_sb = self.sandbox_mode;
+        let cur_net = self.sandbox_network_access;
+        let os_supported = is_os_sandbox_supported();
+
+        let render_option_row = |id: SharedString,
+                                 icon: IconName,
+                                 title: &'static str,
+                                 subtitle: &'static str,
+                                 selected: bool,
+                                 on_select: Box<
+            dyn Fn(&mut AgentPaneView, &mut Context<AgentPaneView>),
+        >,
+                                 cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .mx(px(5.0))
+                .px(px(9.0))
+                .py(px(7.5))
+                .rounded(px(8.0))
+                .when(selected, |d| d.bg(row_selected))
+                .hover(move |s| s.bg(if selected { row_selected } else { row_hover }))
+                .flex()
+                .items_start()
+                .gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    on_select(this, cx);
+                }))
+                .child(
+                    div()
+                        .pt(px(2.0))
+                        .flex_shrink_0()
+                        .child(
+                            Icon::new(icon)
+                                .size(px(14.5))
+                                .text_color(if selected {
+                                    tokens.text
+                                } else {
+                                    tokens.text_muted
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .line_height(px(14.5))
+                                .text_color(tokens.text_muted)
+                                .child(subtitle),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(16.0))
+                        .pt(px(2.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(selected, |d| {
+                            d.child(
+                                Icon::new(IconName::Check)
+                                    .size(px(14.0))
+                                    .text_color(tokens.text),
+                            )
+                        }),
+                )
+                .into_any_element()
+        };
+
+        let mut perm_rows = Vec::with_capacity(AgentPermissionMode::ALL.len());
+        for &mode in AgentPermissionMode::ALL {
+            perm_rows.push(render_option_row(
+                SharedString::from(format!("sandbox-perm-{}", mode.wire_str())),
+                permission_mode_icon(mode),
+                mode.label(),
+                mode.description(),
+                cur_perm == mode,
+                Box::new(move |this, cx| {
+                    this.apply_sandbox_policy(mode, cur_sb, cur_net, cx);
+                }),
+                cx,
+            ));
+        }
+
+        let mut sandbox_rows = Vec::with_capacity(AgentSandboxMode::ALL.len() + 1);
+        for &mode in AgentSandboxMode::ALL {
+            sandbox_rows.push(render_option_row(
+                SharedString::from(format!("sandbox-fs-{}", mode.wire_str())),
+                sandbox_mode_menu_icon(mode),
+                mode.label(),
+                mode.description(),
+                cur_sb == mode,
+                Box::new(move |this, cx| {
+                    this.apply_sandbox_policy(cur_perm, mode, cur_net, cx);
+                }),
+                cx,
+            ));
+        }
+        sandbox_rows.push(render_option_row(
+            SharedString::from("sandbox-network-access"),
+            IconName::Globe,
+            "Network access",
+            "Package registries, the agent's API and the hosts you allow",
+            cur_net,
+            Box::new(move |this, cx| {
+                this.apply_sandbox_policy(cur_perm, cur_sb, !cur_net, cx);
+            }),
+            cx,
+        ));
+
+        let card = div()
+            .id("agent-sandbox-popover")
+            .w(px(368.0))
+            .max_w(px(400.0))
+            .rounded(px(12.0))
+            .bg(pop_bg)
+            .border_1()
+            .border_color(tokens.border_strong)
+            .shadow(popover_shadows(tokens.is_dark))
+            .py(px(6.0))
             .flex()
             .flex_col()
-            .gap(px(2.0))
-            .children(commands.iter().take(10).map(|cmd| {
-                let fill_cmd = format!("/{} ", cmd.name);
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Section 1: Permissions
+            .child(
                 div()
-                    .id(SharedString::from(format!("slash-{}", cmd.name)))
-                    .cursor_pointer()
-                    .px(px(9.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
-                    .hover(|s| {
-                        s.bg(if tokens.is_dark {
-                            Hsla::white().opacity(0.08)
-                        } else {
-                            Hsla::black().opacity(0.06)
-                        })
-                    })
+                    .px(px(14.0))
+                    .pt(px(5.0))
+                    .pb(px(4.0))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.0))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.composer
-                            .update(cx, |st, cx| st.set_value(fill_cmd.clone(), window, cx));
-                        cx.notify();
-                    }))
                     .child(
                         div()
-                            .font_family("Menlo")
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb_hex(0x8AC5BD))
-                            .child(format!("/{}", cmd.name)),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
                             .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(tokens.text_muted)
-                            .child(cmd.description.clone()),
+                            .child("Permissions"),
                     )
-            }))
-            .into_any_element()
+                    .when(self.pending_policy_restart, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(tokens.text_faint)
+                                .child("Applies after turn"),
+                        )
+                    }),
+            )
+            .child(div().flex().flex_col().gap(px(1.0)).children(perm_rows))
+            // Divider
+            .child(div().my(px(6.0)).h(px(1.0)).w_full().bg(tokens.border_subtle))
+            // Section 2: Sandbox
+            .child(
+                div()
+                    .px(px(14.0))
+                    .pt(px(2.0))
+                    .pb(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.text_muted)
+                            .child("Sandbox"),
+                    )
+                    .when(!os_supported, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(tokens.text_faint)
+                                .child("Policy only"),
+                        )
+                    }),
+            )
+            .child(div().flex().flex_col().gap(px(1.0)).children(sandbox_rows));
+
+        if hero_mode {
+            let col_max_w = cx
+                .global::<AppThemeState>()
+                .settings
+                .agent_transcript_width
+                .max_width_px()
+                .unwrap_or(920.0)
+                .min(720.0);
+            div()
+                .absolute()
+                .top(px(52.0 - (1.0 - open_t) * 8.0))
+                .left_0()
+                .right_0()
+                .px(px(28.0))
+                .opacity(open_t)
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(col_max_w))
+                        .mx_auto()
+                        .flex()
+                        .justify_start()
+                        .child(card),
+                )
+                .into_any_element()
+        } else {
+            let col_max_w = cx
+                .global::<AppThemeState>()
+                .settings
+                .agent_transcript_width
+                .max_width_px();
+            div()
+                .absolute()
+                .bottom(px(46.0 - (1.0 - open_t) * 8.0))
+                .left_0()
+                .right_0()
+                .px(px(22.0))
+                .opacity(open_t)
+                .child(
+                    div()
+                        .w_full()
+                        .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
+                        .mx_auto()
+                        .flex()
+                        .justify_start()
+                        .child(card),
+                )
+                .into_any_element()
+        }
     }
 
     // ── Floating Opaque LayerFS & Ephemeral Sandbox Workspace Popover ────────
 
     fn render_workspace_popover(
         &self,
+        hero_mode: bool,
         tokens: &ThemeTokens,
         open_t: f32,
         cx: &mut Context<Self>,
@@ -7249,13 +9720,9 @@ impl AgentPaneView {
         let pop_bg = cx.theme().popover;
         let infra = &self.isolation_infra;
 
-        div()
+        let card = div()
             .id("agent-workspace-popover")
-            .absolute()
-            .top(px(40.0 - (1.0 - open_t) * 8.0))
-            .right(px(14.0))
-            .opacity(open_t)
-            .w(px(360.0))
+            .w(px(380.0))
             .rounded(px(13.0))
             .bg(pop_bg)
             .border_1()
@@ -7474,14 +9941,51 @@ impl AgentPaneView {
                         })
                         .child(msg),
                 )
-            })
-            .into_any_element()
+            });
+
+        if hero_mode {
+            div()
+                .absolute()
+                .top(px(56.0 - (1.0 - open_t) * 10.0))
+                .left_0()
+                .right_0()
+                .px(px(24.0))
+                .opacity(open_t)
+                .flex()
+                .justify_center()
+                .child(card)
+                .into_any_element()
+        } else {
+            let col_max_w = cx
+                .global::<AppThemeState>()
+                .settings
+                .agent_transcript_width
+                .max_width_px();
+            div()
+                .absolute()
+                .bottom(px(116.0 - (1.0 - open_t) * 10.0))
+                .left_0()
+                .right_0()
+                .px(px(22.0))
+                .opacity(open_t)
+                .child(
+                    div()
+                        .w_full()
+                        .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
+                        .mx_auto()
+                        .flex()
+                        .justify_start()
+                        .child(card),
+                )
+                .into_any_element()
+        }
     }
 
     // ── Floating Opaque MCP Drawer ───────────────────────────────────────────
 
     fn render_mcp_drawer(
         &self,
+        hero_mode: bool,
         tokens: &ThemeTokens,
         open_t: f32,
         window: &mut Window,
@@ -7564,14 +10068,10 @@ impl AgentPaneView {
             },
         );
 
-        div()
+        let card = div()
             .id("agent-mcp-drawer")
-            .absolute()
-            .top(px(40.0 - (1.0 - open_t) * 8.0))
-            .right(px(14.0))
-            .opacity(open_t)
-            .w(px(360.0))
-            .max_h(px(420.0))
+            .w(px(380.0))
+            .max_h(px(440.0))
             .rounded(px(13.0))
             .bg(pop_bg)
             .border_1()
@@ -7787,8 +10287,44 @@ impl AgentPaneView {
                                 this.overlay = ActiveOverlay::None;
                             })),
                     ),
-            )
-            .into_any_element()
+            );
+
+        if hero_mode {
+            div()
+                .absolute()
+                .top(px(56.0 - (1.0 - open_t) * 10.0))
+                .left_0()
+                .right_0()
+                .px(px(24.0))
+                .opacity(open_t)
+                .flex()
+                .justify_center()
+                .child(card)
+                .into_any_element()
+        } else {
+            let col_max_w = cx
+                .global::<AppThemeState>()
+                .settings
+                .agent_transcript_width
+                .max_width_px();
+            div()
+                .absolute()
+                .bottom(px(116.0 - (1.0 - open_t) * 10.0))
+                .left_0()
+                .right_0()
+                .px(px(22.0))
+                .opacity(open_t)
+                .child(
+                    div()
+                        .w_full()
+                        .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
+                        .mx_auto()
+                        .flex()
+                        .justify_start()
+                        .child(card),
+                )
+                .into_any_element()
+        }
     }
 
     fn relative_display_path(&self, raw: &str) -> String {
@@ -7869,20 +10405,29 @@ impl Render for AgentPaneView {
 
         // Native 120Hz ProMotion frame-clock for smooth streaming output reveal, top shimmer,
         // working ring, animated pixelated start-page backdrop, and effort slider sheen.
+        let has_running_scripts = self.rich_ui.has_running_scripts();
         let needs_clock = is_streaming
             || stream_catching_up
             || has_running_workers
+            || has_running_scripts
             || self.layerfs_busy
             || is_hero
             || self.overlay == ActiveOverlay::ModelAndProvider;
         if needs_clock && !cx.reduce_motion() {
-            let speed = if is_streaming || has_running_workers || self.layerfs_busy {
+            let speed = if is_streaming
+                || has_running_workers
+                || has_running_scripts
+                || self.layerfs_busy
+            {
                 1.4
             } else {
                 0.75
             };
             self.anim_phase =
                 (self.anim_phase + dt * speed) % (std::f32::consts::TAU * 16.0);
+            window.request_animation_frame();
+        } else if has_running_scripts {
+            // Even under reduce_motion, keep polling live stdout frames while a script runs
             window.request_animation_frame();
         }
 
@@ -7945,6 +10490,13 @@ impl Render for AgentPaneView {
             window,
             cx,
         );
+        let sandbox_pres = sample_presence(
+            ("agent-ov-sandbox", pane_key),
+            self.overlay == ActiveOverlay::SandboxPopover,
+            popover_transition(),
+            window,
+            cx,
+        );
 
         let stage_el = if is_hero {
             self.render_hero_stage(&tokens, window, cx)
@@ -7960,26 +10512,32 @@ impl Render for AgentPaneView {
                 } else {
                     self.render_transcript(&tokens, window, cx)
                 })
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(22.0))
-                        .pb(px(14.0))
-                        .pt(px(4.0))
-                        .child(
-                            div()
-                                .w_full()
-                                .when_some(
-                                    cx.global::<AppThemeState>()
-                                        .settings
-                                        .agent_transcript_width
-                                        .max_width_px(),
-                                    |d, mw| d.max_w(px(mw)),
-                                )
-                                .mx_auto()
-                                .child(self.render_composer_dock(&tokens, false, window, cx)),
-                        ),
-                )
+                .child({
+                    let settings_ref = &cx.global::<AppThemeState>().settings;
+                    let is_full_extended =
+                        settings_ref.agent_composer_shape == AgentComposerShape::FullExtended;
+                    let max_w = settings_ref.agent_transcript_width.max_width_px();
+                    if is_full_extended {
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .pt(px(4.0))
+                            .child(self.render_composer_dock(&tokens, false, window, cx))
+                    } else {
+                        div()
+                            .flex_shrink_0()
+                            .px(px(22.0))
+                            .pb(px(14.0))
+                            .pt(px(4.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .when_some(max_w, |d, mw| d.max_w(px(mw)))
+                                    .mx_auto()
+                                    .child(self.render_composer_dock(&tokens, false, window, cx)),
+                            )
+                    }
+                })
                 .into_any_element()
         };
 
@@ -8025,16 +10583,106 @@ impl Render for AgentPaneView {
             )
         });
         let mcp_overlay = mcp_pres.should_render().then(|| {
-            self.render_mcp_drawer(&tokens, mcp_pres.progress.clamp(0.0, 1.0), window, cx)
+            self.render_mcp_drawer(is_hero, &tokens, mcp_pres.progress.clamp(0.0, 1.0), window, cx)
         });
         let ws_overlay = ws_pres.should_render().then(|| {
-            self.render_workspace_popover(&tokens, ws_pres.progress.clamp(0.0, 1.0), cx)
+            self.render_workspace_popover(is_hero, &tokens, ws_pres.progress.clamp(0.0, 1.0), cx)
+        });
+        let sandbox_overlay = sandbox_pres.should_render().then(|| {
+            self.render_sandbox_popover(is_hero, &tokens, sandbox_pres.progress.clamp(0.0, 1.0), cx)
+        });
+
+        let lightbox_overlay = self.lightbox_image.clone().map(|(name, preview)| {
+            let is_dark = tokens.is_dark;
+            div()
+                .id("agent-image-lightbox")
+                .absolute()
+                .inset_0()
+                .bg(Hsla::black().opacity(if is_dark { 0.72 } else { 0.52 }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(28.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.lightbox_image = None;
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("agent-image-lightbox-card")
+                        .max_w(relative(0.90))
+                        .max_h(relative(0.88))
+                        .rounded(px(14.0))
+                        .bg(if is_dark {
+                            rgb_hex(0x161719)
+                        } else {
+                            Hsla::white()
+                        })
+                        .border_1()
+                        .border_color(tokens.border_strong)
+                        .shadow(popover_shadows(is_dark))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .border_b_1()
+                                .border_color(tokens.border_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.text)
+                                        .child(name),
+                                )
+                                .child(
+                                    Button::new("agent-image-lightbox-close")
+                                        .icon(IconName::X)
+                                        .ghost()
+                                        .xsmall()
+                                        .accessibility_label("Close image preview")
+                                        .tooltip("Close (Esc)")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.lightbox_image = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .p(px(12.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    img(preview)
+                                        .max_w(px(760.0))
+                                        .max_h(px(540.0))
+                                        .rounded(px(8.0))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        ),
+                )
         });
 
         div()
             .id(("agent-pane-root", self.pane_id.0.as_u128() as usize))
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_key_down))
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.attach_paths(paths.paths().to_vec(), window, cx);
+            }))
             .relative()
             .size_full()
             .overflow_hidden()
@@ -8049,6 +10697,15 @@ impl Render for AgentPaneView {
                     }
                     if this.overlay != ActiveOverlay::None {
                         this.overlay = ActiveOverlay::None;
+                        this.thinking_drag_ratio = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.thinking_drag_ratio.is_some() {
                         this.thinking_drag_ratio = None;
                         cx.notify();
                     }
@@ -8073,7 +10730,7 @@ impl Render for AgentPaneView {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .child(self.render_header(&tokens, cx))
+                    .child(render_agent_top_toolbar(self, is_hero, &tokens, cx))
                     .child(
                         div()
                             .flex_1()
@@ -8091,6 +10748,18 @@ impl Render for AgentPaneView {
             .when_some(todo_overlay, |el, ov| el.child(ov))
             .when_some(mcp_overlay, |el, ov| el.child(ov))
             .when_some(ws_overlay, |el, ov| el.child(ov))
+            .when_some(sandbox_overlay, |el, ov| el.child(ov))
+            .when_some(lightbox_overlay, |el, ov| el.child(ov))
+    }
+}
+
+fn format_byte_size(bytes: usize) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
     }
 }
 
@@ -8098,10 +10767,11 @@ impl Render for AgentPaneView {
 
 fn collect_effective_mcp_servers(cwd: &PathBuf, cx: &App) -> (Option<String>, Vec<McpServerEntry>) {
     let s = &cx.global::<AppThemeState>().settings;
-    let mut servers = discover_mcp_servers(
+    let mut servers = discover_mcp_servers_with_enabled(
         Some(cwd.as_path()),
         &s.agent_custom_mcp_servers,
         &s.agent_disabled_mcp_servers,
+        &s.agent_enabled_mcp_servers,
     );
     let iso_servers = build_isolation_mcp_servers(
         s.agent_attach_layerfs_mcp,
@@ -8357,11 +11027,62 @@ fn transcript_content_fingerprint(snap: &AgentTranscriptState) -> (usize, usize)
                 bytes += tc.output_text.len() + tc.terminal_output.len() + tc.input_json.len();
             }
             AgentTranscriptItem::Permission(p) => bytes += p.summary.len(),
-            AgentTranscriptItem::Elicitation(e) => bytes += e.message.len(),
+            AgentTranscriptItem::Elicitation(e) => {
+                bytes += e.message.len();
+                if let Some(meta) = &e.plan_review {
+                    bytes = bytes
+                        .wrapping_add(meta.content.len())
+                        .wrapping_add(meta.plan_path.as_deref().map_or(0, str::len));
+                }
+            }
+            AgentTranscriptItem::Compaction {
+                tokens_before,
+                tokens_after,
+                error,
+                ..
+            } => {
+                bytes = bytes
+                    .wrapping_add(tokens_before.unwrap_or(0) as usize)
+                    .wrapping_add(tokens_after.unwrap_or(0) as usize)
+                    .wrapping_add(error.as_deref().map_or(0, str::len));
+            }
             AgentTranscriptItem::Notice { text, .. } => bytes += text.len(),
         }
     }
     (snap.items.len(), bytes)
+}
+
+fn format_compaction_divider_label(
+    tokens_before: Option<u64>,
+    tokens_after: Option<u64>,
+    error: Option<&str>,
+) -> String {
+    if let Some(err) = error {
+        let trimmed = err.trim();
+        if trimmed.is_empty() {
+            return "compaction failed".to_string();
+        }
+        return format!("compaction failed ({trimmed})");
+    }
+    match (tokens_before, tokens_after) {
+        (Some(before), Some(after)) => {
+            format!(
+                "compacted ({} tokens → {} tokens)",
+                format_tokens(before),
+                format_tokens(after)
+            )
+        }
+        (Some(before), None) => format!("compacted ({} tokens)", format_tokens(before)),
+        (None, Some(after)) => format!("compacted (→ {} tokens)", format_tokens(after)),
+        (None, None) => "compacted".to_string(),
+    }
+}
+
+fn is_background_job_tool(tc: &AgentToolCall) -> bool {
+    tc.status == AgentToolStatus::Running
+        && tc.category != AgentToolCategory::Subagent
+        && (tc.category == AgentToolCategory::Shell
+            || matches!(tc.name.as_str(), "eval" | "wait"))
 }
 
 fn is_foldable_work_item(item: &AgentTranscriptItem) -> bool {
@@ -8457,19 +11178,102 @@ fn subagent_role_icon(role: &str) -> IconName {
     }
 }
 
+fn permission_mode_icon(mode: AgentPermissionMode) -> IconName {
+    match mode {
+        AgentPermissionMode::Supervised => IconName::Lock,
+        AgentPermissionMode::AutoAcceptEdits => IconName::FilePen,
+        AgentPermissionMode::Auto => IconName::ShieldCheck,
+        AgentPermissionMode::FullAccess => IconName::LockOpen,
+    }
+}
+
+fn sandbox_mode_menu_icon(mode: AgentSandboxMode) -> IconName {
+    match mode {
+        AgentSandboxMode::Off => IconName::Ban,
+        AgentSandboxMode::WorkspaceWrite => IconName::FolderPen,
+        AgentSandboxMode::ReadOnly => IconName::Eye,
+    }
+}
+
+fn sandbox_mode_badge_icon(mode: AgentSandboxMode) -> Option<IconName> {
+    match mode {
+        AgentSandboxMode::Off => None,
+        AgentSandboxMode::WorkspaceWrite => Some(IconName::FolderPen),
+        AgentSandboxMode::ReadOnly => Some(IconName::Eye),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalSlashAction {
+    SwitchToCli,
+    SetAcpDefault,
+    OpenMcp,
+    OpenLayerFs,
+    OpenSandbox,
+    OpenSettings,
+    NewConversation,
+    OpenModel,
+    OpenContext,
+    ToggleTasks,
+}
+
+const LOCAL_SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("sandbox", "Configure Agent Permissions & Sandbox"),
+    ("mcp", "Open MCP Servers drawer"),
+    ("layerfs", "Open LayerFS & Ephemeral Sandbox controls"),
+    ("settings", "Open Agent & OMP settings"),
+    ("cli", "Switch this pane to OMP CLI Terminal"),
+    ("acp", "Set default Agent interface to Visual Agent (ACP)"),
+    ("new", "Start a fresh conversation"),
+    ("model", "Open Model & Thinking Effort picker"),
+    ("context", "Inspect Context Window breakdown"),
+    ("tasks", "Toggle Tasks list popover"),
+];
+
+fn parse_local_slash_command(input: &str) -> Option<LocalSlashAction> {
+    let trimmed = input.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let cmd = rest.split_whitespace().next()?.to_ascii_lowercase();
+    match cmd.as_str() {
+        "cli" => Some(LocalSlashAction::SwitchToCli),
+        "acp" => Some(LocalSlashAction::SetAcpDefault),
+        "mcp" => Some(LocalSlashAction::OpenMcp),
+        "layerfs" | "isolation" => Some(LocalSlashAction::OpenLayerFs),
+        "sandbox" | "permissions" | "permission" => Some(LocalSlashAction::OpenSandbox),
+        "settings" | "config" => Some(LocalSlashAction::OpenSettings),
+        "new" | "reset" => Some(LocalSlashAction::NewConversation),
+        "model" | "models" => Some(LocalSlashAction::OpenModel),
+        "context" | "ctx" => Some(LocalSlashAction::OpenContext),
+        "tasks" | "todo" | "todos" => Some(LocalSlashAction::ToggleTasks),
+        _ => None,
+    }
+}
+
 fn matching_slash_commands(input: &str, live: &[AgentSlashCommand]) -> Vec<AgentSlashCommand> {
     let trimmed = input.trim_start();
     if !trimmed.starts_with('/') || trimmed.contains(' ') || trimmed.contains('\n') {
         return Vec::new();
     }
     let query = trimmed[1..].to_ascii_lowercase();
+    let mut pool: Vec<AgentSlashCommand> = LOCAL_SLASH_COMMANDS
+        .iter()
+        .map(|(n, d)| AgentSlashCommand {
+            name: (*n).to_string(),
+            description: (*d).to_string(),
+            hint: None,
+        })
+        .collect();
+    let mut seen: HashSet<String> = pool
+        .iter()
+        .map(|c| c.name.to_ascii_lowercase())
+        .collect();
+
     let defaults = [
         ("compact", "Compact conversation context window"),
         ("plan", "Toggle Plan Mode"),
-        ("clear", "Start a fresh conversation"),
-        ("model", "Switch active model"),
+        ("clear", "Clear conversation history"),
     ];
-    let mut pool: Vec<AgentSlashCommand> = if !live.is_empty() {
+    let remote_source: Vec<AgentSlashCommand> = if !live.is_empty() {
         live.to_vec()
     } else {
         defaults
@@ -8481,6 +11285,12 @@ fn matching_slash_commands(input: &str, live: &[AgentSlashCommand]) -> Vec<Agent
             })
             .collect()
     };
+    for cmd in remote_source {
+        let key = cmd.name.to_ascii_lowercase();
+        if seen.insert(key) {
+            pool.push(cmd);
+        }
+    }
     pool.retain(|c| query.is_empty() || c.name.to_ascii_lowercase().starts_with(&query));
     pool
 }
@@ -8759,5 +11569,47 @@ mod tests {
         assert_eq!(smooth_stream_prefix(sample, 8), "Hello ");
         assert_eq!(smooth_stream_prefix(sample, 32), "Hello world from ");
         assert_eq!(smooth_stream_prefix(sample, sample.len()), sample);
+    }
+
+    #[test]
+    fn local_slash_commands_parse_and_autocomplete_cleanly() {
+        assert_eq!(
+            parse_local_slash_command("/cli"),
+            Some(LocalSlashAction::SwitchToCli)
+        );
+        assert_eq!(
+            parse_local_slash_command("/acp"),
+            Some(LocalSlashAction::SetAcpDefault)
+        );
+        assert_eq!(
+            parse_local_slash_command("/mcp"),
+            Some(LocalSlashAction::OpenMcp)
+        );
+        assert_eq!(
+            parse_local_slash_command("/layerfs"),
+            Some(LocalSlashAction::OpenLayerFs)
+        );
+        assert_eq!(
+            parse_local_slash_command("/sandbox"),
+            Some(LocalSlashAction::OpenSandbox)
+        );
+        assert_eq!(
+            parse_local_slash_command("/permissions"),
+            Some(LocalSlashAction::OpenSandbox)
+        );
+        assert_eq!(
+            parse_local_slash_command("/settings"),
+            Some(LocalSlashAction::OpenSettings)
+        );
+        assert_eq!(parse_local_slash_command("/compact"), None);
+
+        let all = matching_slash_commands("/", &[]);
+        let names: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
+        for expected in ["sandbox", "mcp", "layerfs", "settings", "cli", "acp", "compact"] {
+            assert!(names.contains(&expected), "missing /{expected} in {names:?}");
+        }
+        let filtered = matching_slash_commands("/lay", &[]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].name, "layerfs");
     }
 }

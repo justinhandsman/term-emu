@@ -968,6 +968,15 @@ impl Render for TerminalPaneView {
             scrollbar_visibility: settings.scrollbar_visibility,
             scrollbar_hovered: self.scrollbar_hovered,
             dragging_scrollbar: self.dragging_scrollbar,
+            top_clearance_px: match settings.layout {
+                term_core::LayoutMode::Float => 54.0,
+                term_core::LayoutMode::Rail
+                    if settings.rail_side == term_core::RailSide::Right =>
+                {
+                    34.0
+                }
+                _ => 0.0,
+            },
         };
 
         let term_el = TerminalElement::new(
@@ -1070,11 +1079,16 @@ impl Render for TerminalPaneView {
             })
             // Multiline paste confirmation guard bar
             .when_some(pending_paste_preview, |el, (line_count, preview)| {
+                let top_px = if settings.layout == term_core::LayoutMode::Float {
+                    58.0
+                } else {
+                    10.0
+                };
                 el.child(
                     div()
                         .id("terminal-paste-guard")
                         .absolute()
-                        .top(px(10.0))
+                        .top(px(top_px))
                         .left(px(14.0))
                         .right(px(14.0))
                         .p(px(11.0))

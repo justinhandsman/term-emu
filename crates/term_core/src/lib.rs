@@ -1,13 +1,20 @@
 pub mod agent;
+pub mod automations;
 pub mod files;
 pub mod input;
 pub mod layerfs;
+pub mod mcp_marketplace;
 pub mod notifications;
 pub mod omp_config;
+pub mod omp_providers;
+pub mod omp_usage;
 pub mod osc;
 pub mod prompt_render;
+pub mod rich_content;
+pub mod sandbox;
 pub mod selection;
 pub mod settings;
+pub mod skills_marketplace;
 pub mod split_tree;
 pub mod terminal;
 pub mod updater;
@@ -15,15 +22,36 @@ pub mod workspace;
 
 pub use agent::{
     AcpAgentSession, AgentCompactionStatus, AgentConfigChoice, AgentConfigOption,
-    AgentElicitationField, AgentElicitationPrompt, AgentInlineDiff, AgentPendingAlert,
-    AgentPermissionOption, AgentPermissionPrompt, AgentPlanEntry, AgentQueuedMessage,
-    AgentRetryStatus, AgentRunStatus, AgentSlashCommand, AgentSubagentWorker, AgentToolCall,
-    AgentToolCategory, AgentToolStatus, AgentTranscriptItem, AgentTranscriptState,
-    AgentUsageMetrics, ContextBreakdown, ContextSlice, ContextSliceRole, McpConfigScope,
-    McpServerEntry, McpTransport, OmpShellLaunch, WordDiffSpan, WorkerRecentTool,
-    apply_acp_method, build_omp_cli_command, compute_context_breakdown, compute_word_diff,
-    discover_mcp_servers, encode_acp_mcp_servers, extract_subagent_workers, parse_mcp_config_json,
-    parse_omp_shell_invocation, resolve_omp_binary,
+    AgentElicitationField, AgentElicitationPrompt, AgentImageAttachment, AgentInlineDiff,
+    AgentPendingAlert, AgentPermissionOption, AgentPermissionPrompt, AgentPlanDraft,
+    AgentPlanEntry, AgentPlanReviewMeta, AgentQueuedMessage, AgentRetryStatus, AgentRunStatus,
+    AgentSlashCommand, AgentSubagentWorker, AgentToolCall, AgentToolCategory, AgentToolStatus,
+    AgentTranscriptItem, AgentTranscriptState, AgentUsageMetrics, ContextBreakdown, ContextSlice,
+    ContextSliceRole, MAX_IMAGE_ATTACHMENT_BYTES, McpConfigScope, McpServerEntry, McpTransport,
+    OmpShellLaunch, WordDiffSpan, WorkerRecentTool, apply_acp_method, build_acp_prompt_blocks,
+    build_omp_cli_command, compute_context_breakdown, compute_word_diff, decode_base64_bytes,
+    build_omp_cli_command_with_mcp, default_plan_save_path, detect_image_mime_type,
+    discover_mcp_servers, discover_mcp_servers_with_enabled, encode_acp_mcp_servers,
+    encode_base64, extract_subagent_workers, image_attachment_from_bytes, is_plan_file_path,
+    load_image_attachment_from_path, parse_mcp_config_json, parse_omp_shell_invocation,
+    plan_filename_for_title, resolve_omp_binary, resolve_plan_disk_path, save_plan_markdown,
+};
+pub use automations::{
+    AutomationWebhookServer, AutomationWorkflow, AutomationsStore, CRON_PRESETS, CalendarEntry,
+    CalendarEntryKind, CalendarViewMode, CivilDate, CivilDateTime, ConditionRule, CronPreset,
+    CronSchedule, EdgeCondition, EventSource, EventTriggerFilter, GitOperation,
+    IncomingAutomationEvent, MAX_EVENT_LOG, MAX_RUN_HISTORY, RunExecutionOptions, RunMode,
+    RunStatus, RunTriggerKind, ScheduleSpec, SimMockOutcome, StepRunRecord, StepRunStatus,
+    TriggerSpec, ValidationIssue, ValidationSeverity, WebhookSecrets, WebhookServerConfig,
+    WorkflowEdge, WorkflowNode, WorkflowNodeKind, WorkflowNotifyPayload, WorkflowRun,
+    WorkflowTemplateKind, auto_layout_workflow, automations_now_ms, build_calendar_entries,
+    build_omp_argv, create_workflow_from_template, default_automations_path, describe_cron_human,
+    execute_workflow_run, format_duration_compact, hmac_sha256_hex, load_automations_store,
+    local_tz_offset_secs, matches_event_trigger, parse_incoming_event, parse_rfc822_tz_offset,
+    post_event_to_local_webhook, render_template, sample_event_for_source, sample_webhook_payload,
+    save_automations_store, schedule_due_minute, seed_starter_store, sha256,
+    slack_url_verification_challenge, starter_workflows, topological_order, truncate_one_line,
+    validate_workflow, verify_webhook_signature, would_create_cycle,
 };
 pub use files::{
     FileEntry, FileViewerContent, collect_git_modified_paths, language_for_extension,
@@ -40,18 +68,46 @@ pub use layerfs::{
     layerfs_branch_publish, layerfs_mount_isolated_workspace, layerfs_workspace_commit,
     layerfs_workspace_status, layerfs_workspace_unmount, sanitize_layerfs_ident,
 };
+pub use mcp_marketplace::{
+    InstalledMcpServer, MCP_REGISTRY_API_BASE_URL, McpCategory, McpConfigField,
+    McpConfigFieldKind, McpInstallOutcome, McpMarketplaceEntry, McpRegistryPage,
+    McpTransportOption, OmpMcpScope, build_omp_mcp_server_json, default_mcp_registry_cache_path,
+    derive_mcp_server_key, featured_mcp_servers, fetch_mcp_registry_page,
+    format_mcp_config_preview, infer_mcp_category, install_mcp_server_to_file,
+    install_mcp_server_to_omp, load_cached_mcp_registry, omp_global_mcp_config_path,
+    omp_project_mcp_config_path, parse_mcp_registry_json, scan_installed_mcp_in_files,
+    scan_installed_omp_mcp_servers, search_mcp_registry, target_mcp_config_path,
+    uninstall_mcp_server_from_file,
+};
 pub use notifications::{
     AgentHookKind, AgentHookStatus, AgentNotification, DEFAULT_TOAST_DURATION_MS,
-    IncomingHookPayload, MAX_NOTIFICATIONS, NOTIFICATION_SOUNDS, NotificationCenter,
-    NotificationFilter, NotificationId, NotificationKind, NotificationOrigin, NotifySocketGuard,
-    classify_notification_kind, default_notify_socket_path, deliver_os_notification,
-    detect_all_agent_hooks, format_relative_time, install_agent_hook, normalize_agent_label,
-    parse_agent_hook_payload, play_notification_sound, resolve_notify_binary_path,
-    send_hook_notification, start_notify_listener, truncate_chars, uninstall_agent_hook,
+    IncomingHookPayload, IncomingSocketMessage, MAX_NOTIFICATIONS, NOTIFICATION_SOUNDS,
+    NotificationCenter, NotificationFilter, NotificationId, NotificationKind, NotificationOrigin,
+    NotifySocketGuard, ShellCommand, classify_notification_kind, default_notify_socket_path,
+    deliver_os_notification, detect_all_agent_hooks, format_relative_time, install_agent_hook,
+    normalize_agent_label, parse_agent_hook_payload, play_notification_sound,
+    resolve_notify_binary_path, send_hook_notification, send_shell_command, start_ipc_listener,
+    start_notify_listener, truncate_chars, uninstall_agent_hook,
 };
 pub use omp_config::{
-    OmpLiveConfig, load_omp_live_config, parse_omp_config_list_json, reset_omp_config_value,
+    OmpConfigEntry, OmpLiveConfig, OmpValueType, load_omp_live_config,
+    parse_omp_config_list_json, parse_omp_config_list_json_with_overrides,
+    parse_omp_enum_valid_values, probe_omp_enum_options, reset_omp_config_value,
     set_omp_config_value,
+};
+pub use omp_providers::{
+    OMP_PROVIDERS, OmpProviderAuthKind, OmpProviderCategory, OmpProviderConnectionState,
+    OmpProviderSnapshot, OmpProviderSpec, detect_provider_snapshot, parse_models_providers,
+    parse_usage_connected_providers,
+};
+pub use omp_usage::{
+    DailyUsageBucket, ModelUsageSummary, OmpUsageDataset, OmpUsageEvent, OmpUsageRange,
+    OmpUsageReport, ProjectUsageSummary, SpendSeriesEntry, TokenKind, UsageTotals,
+    build_usage_report, civil_from_days, current_local_day_epoch, days_from_civil,
+    format_compact_tokens, format_usd, load_omp_usage_dataset, load_omp_usage_dataset_from_dir,
+    load_omp_usage_dataset_with_clock, month_short, nice_cost_axis_ceiling,
+    nice_token_axis_ceiling, parse_iso8601_unix_secs, parse_timestamp_to_local_day,
+    resolve_omp_agent_dir, resolve_omp_sessions_dir, weekday_short,
 };
 pub use osc::{OscEvent, OscScanner, OscUrgency, SessionKind, classify_session, detect_agent_name};
 pub use prompt_render::{
@@ -59,17 +115,48 @@ pub use prompt_render::{
     read_native_prompt_config, render_ansi_prompt, run_render_prompt_cli, should_use_native_prompt,
     write_native_prompt_config,
 };
+pub use rich_content::{
+    ChartBlock, ChartKind, ChartSankeyLink, ChartSankeyNode, ChartSeries, ChartSpec,
+    CodeBlockSpec, DiagramBlock, DiagramDirection, DiagramEdge, DiagramEdgeStyle, DiagramGroup,
+    DiagramKind, DiagramNode, DiagramNodeShape, DiagramSpec, FlowchartLayout, LayoutEdge,
+    LayoutGroup, LayoutNode, RichMarkdownSegment, ScriptRunner, SequenceLayout,
+    SequenceLayoutColumn, SequenceLayoutMessage, SequenceMessage, SequenceNote,
+    SequenceParticipant, display_language_name, extract_chart_from_output, format_compact_number,
+    language_file_extension, layout_flowchart, layout_sequence, normalize_code_language,
+    parse_chart_spec, parse_diagram_spec, parse_rich_markdown,
+};
+pub use sandbox::{
+    AgentSandboxPolicy, MACOS_SANDBOX_EXEC_PATH, build_macos_seatbelt_profile,
+    build_omp_config_overlay_yaml, build_omp_launch_command, is_os_sandbox_supported,
+    resolve_git_worktree_dirs,
+};
 pub use selection::{auto_scroll_delta, pixel_to_grid_point};
+pub use skills_marketplace::{
+    InstalledSkill, InstalledSkillLocation, OmpSkillScope, SKILLS_SH_BASE_URL, SkillCatalogPage,
+    SkillDetail, SkillEntry, SkillInstallOutcome, SkillSearchResult, agents_global_skills_dir,
+    agents_project_skills_dir, default_skills_catalog_cache_path, fetch_skill_detail,
+    fetch_skills_catalog, find_matching_skill_dir, format_install_count,
+    install_from_local_skill_dir, install_skill_to_dir, install_skill_to_omp,
+    load_cached_skills_catalog, omp_global_skills_dir, omp_project_skills_dir,
+    parse_catalog_page_json,
+    parse_github_owner_repo, parse_search_result_json, parse_skill_frontmatter,
+    sanitize_skill_dir_name, scan_installed_omp_skills, scan_installed_omp_skills_in_roots,
+    search_skills_sh, target_skills_root, uninstall_skill_from_omp,
+    uninstall_skill_in_allowed_roots, url_encode_query,
+};
 pub use settings::{
-    AccentPreset, AgentBackdropStyle, AgentChatStyle, AgentComposerShape, AgentDensity,
+    AccentPreset, AgentBackdropStyle, AgentChatStyle, AgentComposerLayout, AgentComposerShape,
+    AgentDensity,
     AgentDiffViewStyle, AgentHeroStyle, AgentInterfaceMode, AgentIsolationMode, AgentOpenPlacement,
-    AgentToolDisplay, AgentTranscriptWidth, AgentUserBubbleStyle, AppSettings, AppearanceMode,
+    AgentPermissionMode, AgentSandboxMode, AgentToolDisplay, AgentTranscriptWidth,
+    AgentUserBubbleStyle, AppSettings, AppearanceMode,
     BellBehavior, CloseOnExit, ColorAdjustments, CursorStyleSetting, CustomMcpServer,
     DEFAULT_APP_ZOOM, DEFAULT_CHROME_CONTRAST, DEFAULT_SEMANTIC_ESCAPE_CHARS, EditorKeymap,
     LayoutMode, MAX_APP_ZOOM, MAX_CHROME_CONTRAST, MIN_APP_ZOOM, MIN_CHROME_CONTRAST,
     NotificationSettings, PromptClockStyle, PromptColorScheme, PromptDirectoryStyle, PromptFill,
     PromptFrame, PromptGitStyle, PromptPreset, PromptSegment, PromptSeparator, PromptShape,
-    PromptStyleSpec, ScrollbarVisibility, TerminalPromptSettings, UiDensity, WindowMaterial,
+    PromptStyleSpec, RailSide, ScrollbarVisibility, TerminalPromptSettings, UiDensity,
+    WindowMaterial,
     default_settings_path, load_settings, save_settings,
 };
 pub use split_tree::{

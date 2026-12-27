@@ -1,3 +1,6 @@
+use crate::sandbox::{
+    AgentSandboxPolicy, build_omp_config_overlay_yaml, build_omp_launch_command,
+};
 use crate::settings::CustomMcpServer;
 use crate::terminal::now_unix_ms;
 use anyhow::{Context, Result, bail};
@@ -73,29 +76,46 @@ pub struct McpServerEntry {
     pub enabled: bool,
 }
 
-/// Discovers MCP servers from project configs, OMP/Claude/Antigravity user configs,
+/// Discovers MCP servers from project configs, OMP user config, imported third-party
+/// configs (Claude/Antigravity — opt-in so desktop-app MCPs like FigCraft don't auto-launch),
 /// and user-defined custom servers in TermEmu settings.
 pub fn discover_mcp_servers(
     project_root: Option<&Path>,
     custom: &[CustomMcpServer],
     disabled: &[String],
 ) -> Vec<McpServerEntry> {
+    discover_mcp_servers_with_enabled(project_root, custom, disabled, &[])
+}
+
+pub fn discover_mcp_servers_with_enabled(
+    project_root: Option<&Path>,
+    custom: &[CustomMcpServer],
+    disabled: &[String],
+    enabled_external: &[String],
+) -> Vec<McpServerEntry> {
     let disabled_set: HashSet<String> = disabled
         .iter()
         .map(|s| s.trim().to_ascii_lowercase())
         .collect();
-    let mut candidates: Vec<(PathBuf, String, McpConfigScope)> = Vec::new();
+    let enabled_ext_set: HashSet<String> = enabled_external
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect();
+    // (path, source label, scope, opt_in_external)
+    let mut candidates: Vec<(PathBuf, String, McpConfigScope, bool)> = Vec::new();
 
     if let Some(root) = project_root {
         candidates.push((
             root.join(".mcp.json"),
             ".mcp.json".to_string(),
             McpConfigScope::Project,
+            false,
         ));
         candidates.push((
             root.join(".omp").join("mcp.json"),
             ".omp/mcp.json".to_string(),
             McpConfigScope::Project,
+            false,
         ));
     }
 
@@ -104,11 +124,16 @@ pub fn discover_mcp_servers(
             home.join(".omp").join("agent").join("mcp.json"),
             "~/.omp/agent/mcp.json".to_string(),
             McpConfigScope::User,
+            false,
         ));
+        // Third-party app configs are discovered for convenience in the MCP drawer,
+        // but stay disabled until explicitly enabled in TermEmu so servers like
+        // figcraft-mcp never auto-launch external desktop apps on OMP startup.
         candidates.push((
             home.join(".claude.json"),
             "~/.claude.json".to_string(),
             McpConfigScope::User,
+            true,
         ));
         candidates.push((
             home.join(".config")
@@ -116,6 +141,7 @@ pub fn discover_mcp_servers(
                 .join("claude_desktop_config.json"),
             "~/.config/claude/claude_desktop_config.json".to_string(),
             McpConfigScope::User,
+            true,
         ));
         candidates.push((
             home.join("Library")
@@ -124,6 +150,7 @@ pub fn discover_mcp_servers(
                 .join("claude_desktop_config.json"),
             "~/Library/Application Support/Claude/claude_desktop_config.json".to_string(),
             McpConfigScope::User,
+            true,
         ));
         candidates.push((
             home.join(".gemini")
@@ -131,6 +158,7 @@ pub fn discover_mcp_servers(
                 .join("mcp_config.json"),
             "~/.gemini/antigravity/mcp_config.json".to_string(),
             McpConfigScope::User,
+            true,
         ));
     }
 
@@ -182,7 +210,7 @@ pub fn discover_mcp_servers(
         }
     }
 
-    for (path, source, scope) in candidates {
+    for (path, source, scope, opt_in_external) in candidates {
         let Ok(raw) = fs::read_to_string(&path) else {
             continue;
         };
@@ -191,6 +219,8 @@ pub fn discover_mcp_servers(
             if seen.insert(key.clone()) {
                 if disabled_set.contains(&key) {
                     entry.enabled = false;
+                } else if opt_in_external {
+                    entry.enabled = entry.enabled && enabled_ext_set.contains(&key);
                 }
                 results.push(entry);
             }
@@ -467,14 +497,29 @@ pub fn parse_omp_shell_invocation(raw_line: &str) -> Option<OmpShellLaunch> {
 /// Builds a shell-safe interactive CLI command to launch `omp` in a Terminal pane,
 /// optionally resuming an ACP session ID for seamless ACP ⇄ CLI handoff.
 pub fn build_omp_cli_command(omp_binary: Option<&Path>, session_id: Option<&str>) -> String {
-    let bin = omp_binary
+    build_omp_cli_command_with_mcp(omp_binary, session_id, None)
+}
+
+pub fn build_omp_cli_command_with_mcp(
+    omp_binary: Option<&Path>,
+    session_id: Option<&str>,
+    enabled_mcp_names: Option<&[String]>,
+) -> String {
+    let mut cmd = omp_binary
         .map(|p| shell_quote(&p.to_string_lossy()))
         .unwrap_or_else(|| "omp".to_string());
-    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        format!("{bin} --resume {}", shell_quote(sid))
-    } else {
-        bin
+    if let Some(names) = enabled_mcp_names {
+        let only = if names.is_empty() {
+            "__none__".to_string()
+        } else {
+            names.join(",")
+        };
+        cmd.push_str(&format!(" --only-mcp {}", shell_quote(&only)));
     }
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.push_str(&format!(" --resume {}", shell_quote(sid)));
+    }
+    cmd
 }
 
 fn shell_quote(s: &str) -> String {
@@ -874,6 +919,7 @@ pub struct AgentCompactionStatus {
     pub reason: String,
     pub action: String,
     pub tokens_before: Option<u64>,
+    pub tokens_after: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -886,10 +932,291 @@ pub struct AgentRetryStatus {
     pub error: Option<String>,
 }
 
+/// Maximum encoded file size accepted for a single image attachment (20 MiB).
+pub const MAX_IMAGE_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentImageAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    /// Raw image bytes (PNG/JPEG/WebP/GIF) kept for UI thumbnail decoding.
+    pub bytes: Vec<u8>,
+    /// RFC 4648 base64 payload sent to ACP (`type: "image"`).
+    pub data_base64: String,
+}
+
+impl AgentImageAttachment {
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
+/// Encodes raw bytes as standard RFC 4648 base64 (no line breaks).
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for chunk in chunks.by_ref() {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    match chunks.remainder() {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Decodes standard RFC 4648 base64 (ignoring ASCII whitespace) into raw bytes.
+pub fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let v = val(b)?;
+        buf = (buf << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Detects an image MIME type from magic bytes first, falling back to file extension.
+pub fn detect_image_mime_type(bytes: &[u8], path: Option<&Path>) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
+        return Some("image/bmp");
+    }
+    if bytes.len() >= 4
+        && ((&bytes[..4] == b"II*\0") || (&bytes[..4] == b"MM\0*"))
+    {
+        return Some("image/tiff");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1") {
+            return Some("image/heic");
+        }
+    }
+    let ext = path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "tif" | "tiff" => Some("image/tiff"),
+        "heic" | "heif" => Some("image/heic"),
+        _ => None,
+    }
+}
+
+fn is_vision_native_mime(mime: &str) -> bool {
+    matches!(mime, "image/png" | "image/jpeg" | "image/webp" | "image/gif")
+}
+
+#[cfg(target_os = "macos")]
+fn convert_image_to_png_macos(bytes: &[u8], ext_hint: &str) -> Option<Vec<u8>> {
+    let dir = std::env::temp_dir().join(format!("termemu-img-{}", Uuid::new_v4()));
+    fs::create_dir_all(&dir).ok()?;
+    let in_path = dir.join(format!("in.{ext_hint}"));
+    let out_path = dir.join("out.png");
+    let res = (|| {
+        fs::write(&in_path, bytes).ok()?;
+        let status = Command::new("/usr/bin/sips")
+            .args(["-s", "format", "png"])
+            .arg(&in_path)
+            .arg("--out")
+            .arg(&out_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .ok()?;
+        if !status.success() {
+            return None;
+        }
+        fs::read(&out_path).ok()
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+fn normalize_image_for_vision(
+    mime: &str,
+    bytes: Vec<u8>,
+    ext_hint: &str,
+) -> Result<(String, Vec<u8>)> {
+    if is_vision_native_mime(mime) {
+        return Ok((mime.to_string(), bytes));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if matches!(mime, "image/tiff" | "image/bmp" | "image/heic" | "image/heif")
+            && let Some(png_bytes) = convert_image_to_png_macos(&bytes, ext_hint)
+            && !png_bytes.is_empty()
+        {
+            if png_bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+                bail!("Converted PNG exceeds 20 MB limit");
+            }
+            return Ok(("image/png".to_string(), png_bytes));
+        }
+    }
+    let _ = ext_hint;
+    bail!("Unsupported image format ({mime}). Use PNG, JPEG, WebP, or GIF.")
+}
+
+/// Builds an `AgentImageAttachment` from raw in-memory bytes (e.g. clipboard image).
+pub fn image_attachment_from_bytes(
+    name: String,
+    mime_hint: Option<&str>,
+    bytes: Vec<u8>,
+) -> Result<AgentImageAttachment> {
+    if bytes.is_empty() {
+        bail!("Image is empty");
+    }
+    if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+        bail!(
+            "Image is too large ({:.1} MB, max 20 MB)",
+            bytes.len() as f64 / (1024.0 * 1024.0)
+        );
+    }
+    let detected = detect_image_mime_type(&bytes, None).or(mime_hint);
+    let Some(mime) = detected else {
+        bail!("Unsupported image format. Use PNG, JPEG, WebP, or GIF.");
+    };
+    let ext_hint = match mime {
+        "image/tiff" => "tiff",
+        "image/bmp" => "bmp",
+        "image/heic" | "image/heif" => "heic",
+        _ => "png",
+    };
+    let (final_mime, final_bytes) = normalize_image_for_vision(mime, bytes, ext_hint)?;
+    let data_base64 = encode_base64(&final_bytes);
+    Ok(AgentImageAttachment {
+        id: Uuid::new_v4().to_string(),
+        name,
+        mime_type: final_mime,
+        bytes: final_bytes,
+        data_base64,
+    })
+}
+
+/// Loads an image file from disk as an `AgentImageAttachment`.
+pub fn load_image_attachment_from_path(path: &Path) -> Result<AgentImageAttachment> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("Cannot read {}", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a file", path.display());
+    }
+    if meta.len() as usize > MAX_IMAGE_ATTACHMENT_BYTES {
+        bail!(
+            "{} is too large ({:.1} MB, max 20 MB)",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Image"),
+            meta.len() as f64 / (1024.0 * 1024.0)
+        );
+    }
+    let bytes = fs::read(path)
+        .with_context(|| format!("Failed reading {}", path.display()))?;
+    if bytes.is_empty() {
+        bail!("Image file is empty");
+    }
+    let Some(mime) = detect_image_mime_type(&bytes, Some(path)) else {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("File");
+        bail!("{name} is not a supported image (use PNG, JPEG, WebP, or GIF)");
+    };
+    let ext_hint = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png");
+    let (final_mime, final_bytes) = normalize_image_for_vision(mime, bytes, ext_hint)?;
+    let data_base64 = encode_base64(&final_bytes);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image.png")
+        .to_string();
+    Ok(AgentImageAttachment {
+        id: Uuid::new_v4().to_string(),
+        name,
+        mime_type: final_mime,
+        bytes: final_bytes,
+        data_base64,
+    })
+}
+
+/// Builds ACP `prompt` content blocks for `session/prompt` and `_session/steering`.
+pub fn build_acp_prompt_blocks(text: &str, images: &[AgentImageAttachment]) -> Vec<Value> {
+    let mut blocks = Vec::with_capacity(images.len() + usize::from(!text.trim().is_empty()));
+    if !text.trim().is_empty() {
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    for img in images {
+        blocks.push(json!({
+            "type": "image",
+            "data": img.data_base64,
+            "mimeType": img.mime_type,
+        }));
+    }
+    blocks
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentQueuedMessage {
     pub id: String,
     pub text: String,
+    pub images: Vec<AgentImageAttachment>,
     pub is_steering: bool,
 }
 
@@ -922,6 +1249,27 @@ pub struct AgentElicitationField {
     pub default_value: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AgentPlanDraft {
+    /// Raw path reported by tool calls or plan results (e.g. `local://PLAN.md` or disk path).
+    pub plan_path: Option<String>,
+    /// Latest drafted markdown content captured from `write`/`edit` tool calls.
+    pub content: Option<String>,
+    /// Title parsed from the first markdown `# Heading` or plan result metadata.
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPlanReviewMeta {
+    pub title: String,
+    pub content: String,
+    pub plan_path: Option<String>,
+    pub field_key: String,
+    pub approve_option: String,
+    pub refine_option: String,
+    pub is_truncated_preview: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentElicitationPrompt {
     pub id: String,
@@ -929,6 +1277,7 @@ pub struct AgentElicitationPrompt {
     pub message: String,
     pub fields: Vec<AgentElicitationField>,
     pub resolved: Option<String>,
+    pub plan_review: Option<AgentPlanReviewMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -936,6 +1285,7 @@ pub enum AgentTranscriptItem {
     User {
         id: String,
         text: String,
+        images: Vec<AgentImageAttachment>,
         timestamp_ms: u64,
     },
     Thinking {
@@ -950,6 +1300,12 @@ pub enum AgentTranscriptItem {
     Tool(AgentToolCall),
     Permission(AgentPermissionPrompt),
     Elicitation(AgentElicitationPrompt),
+    Compaction {
+        id: String,
+        tokens_before: Option<u64>,
+        tokens_after: Option<u64>,
+        error: Option<String>,
+    },
     Notice {
         id: String,
         text: String,
@@ -974,6 +1330,7 @@ pub struct AgentTranscriptState {
     pub config_options: Vec<AgentConfigOption>,
     pub slash_commands: Vec<AgentSlashCommand>,
     pub plan: Vec<AgentPlanEntry>,
+    pub plan_draft: AgentPlanDraft,
     pub items: Vec<AgentTranscriptItem>,
     pub subagents: Vec<AgentSubagentWorker>,
     pub usage: AgentUsageMetrics,
@@ -998,6 +1355,7 @@ impl AgentTranscriptState {
             config_options: Vec::new(),
             slash_commands: Vec::new(),
             plan: Vec::new(),
+            plan_draft: AgentPlanDraft::default(),
             items: Vec::new(),
             subagents: Vec::new(),
             usage: AgentUsageMetrics::default(),
@@ -1053,6 +1411,74 @@ impl AgentTranscriptState {
             .count()
     }
 
+    pub fn pending_queued_count(&self) -> usize {
+        self.queued_messages.iter().filter(|q| !q.is_steering).count()
+    }
+
+    pub fn enqueue_pending_message(&mut self, text: &str) -> String {
+        self.enqueue_pending_message_with_images(text, Vec::new())
+    }
+
+    pub fn enqueue_pending_message_with_images(
+        &mut self,
+        text: &str,
+        images: Vec<AgentImageAttachment>,
+    ) -> String {
+        let id = Uuid::new_v4().to_string();
+        self.queued_messages.push(AgentQueuedMessage {
+            id: id.clone(),
+            text: text.to_string(),
+            images,
+            is_steering: false,
+        });
+        self.bump();
+        id
+    }
+
+    /// Promotes a locally queued (`!is_steering`) message to immediate steering.
+    /// If `target_id` is `Some` and still pending, promotes that exact entry;
+    /// otherwise promotes the oldest pending entry (FIFO).
+    pub fn promote_pending_message(&mut self, target_id: Option<&str>) -> Option<(String, String)> {
+        self.promote_pending_message_with_images(target_id)
+            .map(|(id, text, _)| (id, text))
+    }
+
+    pub fn promote_pending_message_with_images(
+        &mut self,
+        target_id: Option<&str>,
+    ) -> Option<(String, String, Vec<AgentImageAttachment>)> {
+        let idx = target_id
+            .and_then(|tid| {
+                self.queued_messages
+                    .iter()
+                    .position(|q| !q.is_steering && q.id == tid)
+            })
+            .or_else(|| self.queued_messages.iter().position(|q| !q.is_steering))?;
+        let item = &mut self.queued_messages[idx];
+        item.is_steering = true;
+        let promoted = (item.id.clone(), item.text.clone(), item.images.clone());
+        self.bump();
+        Some(promoted)
+    }
+
+    pub fn remove_pending_message(&mut self, target_id: &str) -> Option<String> {
+        let idx = self
+            .queued_messages
+            .iter()
+            .position(|q| !q.is_steering && q.id == target_id)?;
+        let removed = self.queued_messages.remove(idx);
+        self.bump();
+        Some(removed.text)
+    }
+
+    /// Clears steering entries consumed by the completed turn and pops the next
+    /// locally queued follow-up message (FIFO), if any.
+    pub fn take_next_queued_after_turn(&mut self) -> Option<AgentQueuedMessage> {
+        self.queued_messages.retain(|q| !q.is_steering);
+        let idx = self.queued_messages.iter().position(|q| !q.is_steering)?;
+        Some(self.queued_messages.remove(idx))
+    }
+
     fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
@@ -1106,6 +1532,21 @@ impl AgentTranscriptState {
             self.items.push(AgentTranscriptItem::User {
                 id: Uuid::new_v4().to_string(),
                 text: delta.to_string(),
+                images: Vec::new(),
+                timestamp_ms: now_unix_ms(),
+            });
+        }
+        self.bump();
+    }
+
+    fn append_user_image_replay(&mut self, img: AgentImageAttachment) {
+        if let Some(AgentTranscriptItem::User { images, .. }) = self.items.last_mut() {
+            images.push(img);
+        } else {
+            self.items.push(AgentTranscriptItem::User {
+                id: Uuid::new_v4().to_string(),
+                text: String::new(),
+                images: vec![img],
                 timestamp_ms: now_unix_ms(),
             });
         }
@@ -1219,7 +1660,7 @@ struct AcpWire {
     session_req_id: Option<u64>,
     tried_load_session: bool,
     active_prompt_id: Option<u64>,
-    pending_prompts: VecDeque<String>,
+    pending_prompts: VecDeque<(String, Vec<AgentImageAttachment>)>,
     /// Tracks in-flight `session/set_config_option` RPC ids -> config key so stale
     /// responses from rapid slider drags never overwrite a newer selection.
     pending_config_reqs: HashMap<u64, String>,
@@ -1300,7 +1741,16 @@ impl AcpWire {
         }))
     }
 
-    fn send_prompt(&mut self, session_id: &str, text: &str) -> bool {
+    fn send_prompt(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        images: &[AgentImageAttachment],
+    ) -> bool {
+        let blocks = build_acp_prompt_blocks(text, images);
+        if blocks.is_empty() {
+            return false;
+        }
         let id = self.alloc_id();
         self.active_prompt_id = Some(id);
         self.send_json(&json!({
@@ -1309,12 +1759,22 @@ impl AcpWire {
             "method": "session/prompt",
             "params": {
                 "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": text }]
+                "prompt": blocks
             }
         }))
     }
 
-    fn send_steering(&mut self, session_id: &str, text: &str, is_steering: bool) -> bool {
+    fn send_steering(
+        &mut self,
+        session_id: &str,
+        text: &str,
+        images: &[AgentImageAttachment],
+        is_steering: bool,
+    ) -> bool {
+        let blocks = build_acp_prompt_blocks(text, images);
+        if blocks.is_empty() {
+            return false;
+        }
         let id = self.alloc_id();
         let queue = if is_steering { "steering" } else { "followUp" };
         self.send_json(&json!({
@@ -1323,7 +1783,7 @@ impl AcpWire {
             "method": "_session/steering",
             "params": {
                 "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": text }],
+                "prompt": blocks,
                 "_meta": {
                     "steering": { "queue": queue }
                 }
@@ -1392,6 +1852,8 @@ pub struct AcpAgentSession {
     state: Arc<Mutex<AgentTranscriptState>>,
     wire: Arc<Mutex<Option<AcpWire>>>,
     child: Mutex<Option<Child>>,
+    sandbox_policy: AgentSandboxPolicy,
+    overlay_config_path: Option<PathBuf>,
 }
 
 impl AcpAgentSession {
@@ -1401,6 +1863,7 @@ impl AcpAgentSession {
         omp_override: Option<&str>,
         mcp_servers: Vec<McpServerEntry>,
         env_extra: Vec<(String, String)>,
+        sandbox_policy: AgentSandboxPolicy,
     ) -> Result<Self> {
         let Some(omp_bin) = resolve_omp_binary(omp_override) else {
             bail!(
@@ -1408,20 +1871,45 @@ impl AcpAgentSession {
             );
         };
 
-        let mut cmd = Command::new(&omp_bin);
-        cmd.args(["--mode", "acp", "--cwd"])
-            .arg(&cwd)
-            .current_dir(&cwd)
-            .stdin(Stdio::piped())
+        let overlay_config_path = if let Some(yaml) = build_omp_config_overlay_yaml(&sandbox_policy)
+        {
+            let path = std::env::temp_dir()
+                .join(format!("term-emu-omp-sandbox-{}.yml", Uuid::new_v4()));
+            fs::write(&path, yaml)
+                .with_context(|| format!("failed to write sandbox overlay {}", path.display()))?;
+            Some(path)
+        } else {
+            None
+        };
+
+        let enabled_mcp_names: Vec<String> = mcp_servers
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.name.clone())
+            .collect();
+        let mut cmd = build_omp_launch_command(
+            &omp_bin,
+            &cwd,
+            &sandbox_policy,
+            overlay_config_path.as_deref(),
+            &enabled_mcp_names,
+        );
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (k, v) in env_extra {
             cmd.env(k, v);
         }
 
-        let mut child = cmd
-            .spawn()
-            .with_context(|| format!("failed to spawn {}", omp_bin.display()))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                if let Some(p) = &overlay_config_path {
+                    let _ = fs::remove_file(p);
+                }
+                return Err(err).with_context(|| format!("failed to spawn {}", omp_bin.display()));
+            }
+        };
         let stdin = child.stdin.take().context("omp ACP stdin unavailable")?;
         let stdout = child.stdout.take().context("omp ACP stdout unavailable")?;
         let stderr = child.stderr.take();
@@ -1593,7 +2081,13 @@ impl AcpAgentSession {
             state,
             wire,
             child: Mutex::new(Some(child)),
+            sandbox_policy,
+            overlay_config_path,
         })
+    }
+
+    pub fn sandbox_policy(&self) -> &AgentSandboxPolicy {
+        &self.sandbox_policy
     }
 
     pub fn snapshot(&self) -> AgentTranscriptState {
@@ -1613,8 +2107,12 @@ impl AcpAgentSession {
     }
 
     pub fn send_prompt(&self, raw_text: &str) {
+        self.send_prompt_with_images(raw_text, Vec::new());
+    }
+
+    pub fn send_prompt_with_images(&self, raw_text: &str, images: Vec<AgentImageAttachment>) {
         let text = raw_text.trim();
-        if text.is_empty() {
+        if text.is_empty() && images.is_empty() {
             return;
         }
         let (session_id, is_streaming) = {
@@ -1625,6 +2123,7 @@ impl AcpAgentSession {
                 st.queued_messages.push(AgentQueuedMessage {
                     id: Uuid::new_v4().to_string(),
                     text: text.to_string(),
+                    images: images.clone(),
                     is_steering: true,
                 });
                 st.bump();
@@ -1633,6 +2132,7 @@ impl AcpAgentSession {
                 st.items.push(AgentTranscriptItem::User {
                     id: Uuid::new_v4().to_string(),
                     text: text.to_string(),
+                    images: images.clone(),
                     timestamp_ms: now_unix_ms(),
                 });
                 st.status = AgentRunStatus::Streaming;
@@ -1648,37 +2148,127 @@ impl AcpAgentSession {
         if let Some(wire) = wire_guard.as_mut() {
             if is_streaming {
                 if let Some(sid) = session_id {
-                    let _ = wire.send_steering(&sid, text, true);
+                    let _ = wire.send_steering(&sid, text, &images, true);
                 }
             } else if let Some(sid) = session_id {
-                if !wire.send_prompt(&sid, text) {
+                if !wire.send_prompt(&sid, text, &images) {
                     let mut st = self.state.lock();
                     st.status = AgentRunStatus::Error("Failed to write prompt to omp ACP".into());
                     st.bump();
                 }
             } else {
-                wire.pending_prompts.push_back(text.to_string());
+                wire.pending_prompts.push_back((text.to_string(), images));
             }
         }
+    }
+
+    /// Holds a message locally in the client-side queue while the agent is busy
+    /// (first Enter), so it waits until the active turn finishes unless promoted
+    /// immediately (second Enter / "Send now"). When idle, sends immediately.
+    pub fn queue_message(&self, raw_text: &str) -> Option<String> {
+        self.queue_message_with_images(raw_text, Vec::new())
+    }
+
+    pub fn queue_message_with_images(
+        &self,
+        raw_text: &str,
+        images: Vec<AgentImageAttachment>,
+    ) -> Option<String> {
+        let text = raw_text.trim();
+        if text.is_empty() && images.is_empty() {
+            return None;
+        }
+        let mut st = self.state.lock();
+        if !matches!(
+            st.status,
+            AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
+        ) {
+            drop(st);
+            self.send_prompt_with_images(text, images);
+            return None;
+        }
+        Some(st.enqueue_pending_message_with_images(text, images))
+    }
+
+    /// Promotes a locally queued message to immediate mid-turn steering (second Enter
+    /// or "Send now"), or sends it as a normal prompt if the session became idle.
+    pub fn promote_queued_message(&self, target_id: Option<&str>) -> bool {
+        let action = {
+            let mut st = self.state.lock();
+            if matches!(
+                st.status,
+                AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
+            ) {
+                st.promote_pending_message_with_images(target_id)
+                    .map(|(_, text, images)| (true, st.session_id.clone(), text, images))
+            } else {
+                let idx = target_id
+                    .and_then(|tid| {
+                        st.queued_messages
+                            .iter()
+                            .position(|q| !q.is_steering && q.id == tid)
+                    })
+                    .or_else(|| st.queued_messages.iter().position(|q| !q.is_steering));
+                idx.map(|i| {
+                    let msg = st.queued_messages.remove(i);
+                    st.bump();
+                    (false, st.session_id.clone(), msg.text, msg.images)
+                })
+            }
+        };
+
+        let Some((is_busy, sid, text, images)) = action else {
+            return false;
+        };
+
+        if is_busy {
+            if let Some(sid) = sid {
+                let mut wire_guard = self.wire.lock();
+                if let Some(wire) = wire_guard.as_mut() {
+                    let _ = wire.send_steering(&sid, &text, &images, true);
+                }
+            }
+        } else {
+            self.send_prompt_with_images(&text, images);
+        }
+        true
+    }
+
+    /// Removes a locally queued (`!is_steering`) message before it is sent.
+    pub fn remove_queued_message(&self, target_id: &str) -> Option<String> {
+        self.state.lock().remove_pending_message(target_id)
     }
 
     /// Sends a mid-turn steering (`is_steering = true`) or post-turn follow-up (`is_steering = false`)
     /// message over OMP's `_session/steering` extension.
     pub fn send_steering(&self, raw_text: &str, is_steering: bool) {
+        self.send_steering_with_images(raw_text, Vec::new(), is_steering);
+    }
+
+    pub fn send_steering_with_images(
+        &self,
+        raw_text: &str,
+        images: Vec<AgentImageAttachment>,
+        is_steering: bool,
+    ) {
         let text = raw_text.trim();
-        if text.is_empty() {
+        if text.is_empty() && images.is_empty() {
             return;
         }
         let sid = {
             let mut st = self.state.lock();
-            if !matches!(st.status, AgentRunStatus::Streaming) {
+            if !matches!(
+                st.status,
+                AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
+            ) {
                 drop(st);
-                self.send_prompt(text);
+                self.send_prompt_with_images(text, images);
                 return;
             }
             st.queued_messages.push(AgentQueuedMessage {
                 id: Uuid::new_v4().to_string(),
                 text: text.to_string(),
+                images: images.clone(),
                 is_steering,
             });
             st.bump();
@@ -1687,7 +2277,7 @@ impl AcpAgentSession {
         if let Some(sid) = sid {
             let mut wire_guard = self.wire.lock();
             if let Some(wire) = wire_guard.as_mut() {
-                let _ = wire.send_steering(&sid, text, is_steering);
+                let _ = wire.send_steering(&sid, text, &images, is_steering);
             }
         }
     }
@@ -1801,6 +2391,25 @@ impl AcpAgentSession {
         }
     }
 
+    /// Resolves a plan-review elicitation (`Approve and execute` / `Refine plan`), optionally
+    /// following up immediately via `_session/steering` (or `session/prompt` when idle) so
+    /// revision notes or edited plan content reach the agent right after rejection.
+    pub fn respond_plan_review(
+        &self,
+        prompt_id: &str,
+        field_key: &str,
+        option_value: &str,
+        label: &str,
+        follow_up_text: Option<&str>,
+    ) {
+        let mut obj = serde_json::Map::new();
+        obj.insert(field_key.to_string(), json!(option_value));
+        self.respond_elicitation(prompt_id, "accept", Some(Value::Object(obj)), label);
+        if let Some(text) = follow_up_text.map(str::trim).filter(|s| !s.is_empty()) {
+            self.send_steering(text, true);
+        }
+    }
+
     /// Starts a fresh ACP session on the live `omp` process with an updated MCP server set
     /// and optional new working directory (e.g. a mounted LayerFS isolated workspace).
     pub fn reset_with_workspace(&self, cwd: PathBuf, mcp_servers: Vec<McpServerEntry>) {
@@ -1809,6 +2418,7 @@ impl AcpAgentSession {
             st.cwd = cwd.clone();
             st.items.clear();
             st.plan.clear();
+            st.plan_draft = AgentPlanDraft::default();
             st.subagents.clear();
             st.queued_messages.clear();
             st.startup_warnings.clear();
@@ -1862,6 +2472,9 @@ impl Drop for AcpAgentSession {
         if let Some(mut child) = self.child.lock().take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(path) = self.overlay_config_path.take() {
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -1961,8 +2574,8 @@ fn process_acp_line(
             };
             st.bump();
         }
-        if let (Some(sid), Some(prompt)) = (sid, next_prompt) {
-            let _ = wire.send_prompt(&sid, &prompt);
+        if let (Some(sid), Some((prompt, images))) = (sid, next_prompt) {
+            let _ = wire.send_prompt(&sid, &prompt, &images);
         }
         return;
     }
@@ -2011,11 +2624,12 @@ fn process_acp_line(
                 st.usage.cache_write_tokens = turn_cw;
             }
         }
-        st.queued_messages.clear();
         st.usage.turn_started_ms = None;
         st.retry = None;
 
         if let Some(err) = json.get("error") {
+            // Drop steering items consumed by this turn, but keep unsent local queued follow-ups.
+            st.queued_messages.retain(|q| !q.is_steering);
             let msg = extract_rpc_error(err);
             st.items.push(AgentTranscriptItem::Notice {
                 id: Uuid::new_v4().to_string(),
@@ -2028,25 +2642,49 @@ fn process_acp_line(
                 body: msg,
                 needs_input: false,
             });
-        } else {
-            st.status = AgentRunStatus::Idle;
-            let preview = st
-                .items
-                .iter()
-                .rev()
-                .find_map(|item| match item {
-                    AgentTranscriptItem::Assistant { text, .. } if !text.trim().is_empty() => {
-                        Some(text.trim().lines().next().unwrap_or("").chars().take(120).collect())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| "Response ready".to_string());
-            st.pending_alert = Some(AgentPendingAlert {
-                title: "OMP finished".to_string(),
-                body: preview,
-                needs_input: false,
-            });
+            st.bump();
+            return;
         }
+
+        let next_queued = st.take_next_queued_after_turn();
+        if let (Some(next), Some(sid)) = (next_queued, st.session_id.clone()) {
+            st.items.push(AgentTranscriptItem::User {
+                id: next.id,
+                text: next.text.clone(),
+                images: next.images.clone(),
+                timestamp_ms: now_unix_ms(),
+            });
+            st.status = AgentRunStatus::Streaming;
+            st.usage.turn_started_ms = Some(now_unix_ms());
+            st.compaction = None;
+            st.retry = None;
+            st.bump();
+            drop(st);
+            if !wire.send_prompt(&sid, &next.text, &next.images) {
+                let mut st_err = state_lock.lock();
+                st_err.status = AgentRunStatus::Error("Failed to write prompt to omp ACP".into());
+                st_err.bump();
+            }
+            return;
+        }
+
+        st.status = AgentRunStatus::Idle;
+        let preview = st
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                AgentTranscriptItem::Assistant { text, .. } if !text.trim().is_empty() => {
+                    Some(text.trim().lines().next().unwrap_or("").chars().take(120).collect())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "Response ready".to_string());
+        st.pending_alert = Some(AgentPendingAlert {
+            title: "OMP finished".to_string(),
+            body: preview,
+            needs_input: false,
+        });
         st.bump();
         return;
     }
@@ -2095,6 +2733,10 @@ pub fn apply_acp_method(
 ) {
     match method {
         "_omp/compaction/start" => {
+            let tokens_before = params
+                .get("tokensBefore")
+                .and_then(Value::as_u64)
+                .or_else(|| (st.usage.context_tokens > 0).then_some(st.usage.context_tokens));
             st.compaction = Some(AgentCompactionStatus {
                 active: true,
                 reason: params
@@ -2107,13 +2749,27 @@ pub fn apply_acp_method(
                     .and_then(Value::as_str)
                     .unwrap_or("compact")
                     .to_string(),
-                tokens_before: None,
+                tokens_before,
+                tokens_after: None,
                 error: None,
             });
             st.bump();
         }
         "_omp/compaction/end" => {
-            let tokens_before = params.get("tokensBefore").and_then(Value::as_u64);
+            let tokens_before = params
+                .get("tokensBefore")
+                .or_else(|| params.pointer("/result/tokensBefore"))
+                .and_then(Value::as_u64)
+                .or_else(|| st.compaction.as_ref().and_then(|c| c.tokens_before))
+                .or_else(|| (st.usage.context_tokens > 0).then_some(st.usage.context_tokens));
+            let tokens_after = params
+                .get("tokensAfter")
+                .or_else(|| params.get("afterTokens"))
+                .or_else(|| params.get("estimatedTokens"))
+                .or_else(|| params.pointer("/result/tokensAfter"))
+                .or_else(|| params.pointer("/result/afterTokens"))
+                .or_else(|| params.pointer("/result/estimatedTokens"))
+                .and_then(Value::as_u64);
             let error = params
                 .get("errorMessage")
                 .and_then(Value::as_str)
@@ -2128,6 +2784,13 @@ pub fn apply_acp_method(
                 reason: "done".to_string(),
                 action,
                 tokens_before,
+                tokens_after,
+                error: error.clone(),
+            });
+            st.items.push(AgentTranscriptItem::Compaction {
+                id: Uuid::new_v4().to_string(),
+                tokens_before,
+                tokens_after,
                 error,
             });
             st.bump();
@@ -2167,12 +2830,16 @@ pub fn apply_acp_method(
             st.bump();
         }
         "elicitation/create" => {
-            let prompt = parse_elicitation_prompt(params, rpc_id);
-            let preview = prompt.message.clone();
+            let prompt = parse_elicitation_prompt(params, rpc_id, &st.plan_draft, &st.cwd);
+            let (alert_title, preview) = if let Some(meta) = &prompt.plan_review {
+                ("OMP proposed a plan".to_string(), meta.title.clone())
+            } else {
+                ("OMP has a question".to_string(), prompt.message.clone())
+            };
             st.items.push(AgentTranscriptItem::Elicitation(prompt));
             st.status = AgentRunStatus::WaitingApproval;
             st.pending_alert = Some(AgentPendingAlert {
-                title: "OMP has a question".to_string(),
+                title: alert_title,
                 body: preview,
                 needs_input: true,
             });
@@ -2277,6 +2944,8 @@ pub fn apply_acp_method(
                 "user_message_chunk" => {
                     if let Some(text) = extract_chunk_text(update) {
                         st.append_user_replay(&text);
+                    } else if let Some(img) = extract_chunk_image(update) {
+                        st.append_user_image_replay(img);
                     }
                 }
                 "agent_thought_chunk" => {
@@ -2295,6 +2964,26 @@ pub fn apply_acp_method(
                     }
                     if let Some(used) = update.get("used").and_then(Value::as_u64) {
                         st.usage.context_tokens = used;
+                        // Backfill tokens_after on the most recent inline compaction divider
+                        // when OMP's _omp/compaction/end payload didn't carry tokensAfter.
+                        if used > 0 {
+                            if let Some(AgentTranscriptItem::Compaction {
+                                tokens_after,
+                                error: None,
+                                ..
+                            }) = st.items.iter_mut().rev().find(|it| {
+                                matches!(it, AgentTranscriptItem::Compaction { .. })
+                            }) && tokens_after.is_none()
+                            {
+                                *tokens_after = Some(used);
+                                if let Some(c) = st.compaction.as_mut()
+                                    && !c.active
+                                    && c.tokens_after.is_none()
+                                {
+                                    c.tokens_after = Some(used);
+                                }
+                            }
+                        }
                     }
                     if let Some(amount) = update.pointer("/cost/amount").and_then(Value::as_f64) {
                         st.usage.cost_usd = amount;
@@ -2535,11 +3224,18 @@ pub fn apply_acp_method(
                         .and_then(Value::as_i64)
                         .map(|v| v as i32);
 
-                    let language = match raw_name.to_ascii_lowercase().as_str() {
-                        "python" => Some("python".to_string()),
-                        "bash" | "ssh" => Some("bash".to_string()),
-                        _ => None,
-                    };
+                    let language = raw_input
+                        .get("language")
+                        .or_else(|| raw_input.get("lang"))
+                        .and_then(Value::as_str)
+                        .map(crate::rich_content::normalize_code_language)
+                        .filter(|s| !s.is_empty() && s != "text")
+                        .or_else(|| match raw_name.to_ascii_lowercase().as_str() {
+                            "python" | "python3" => Some("python".to_string()),
+                            "bash" | "ssh" | "shell" => Some("bash".to_string()),
+                            "eval" => Some("python".to_string()),
+                            _ => None,
+                        });
 
                     let sources = extract_web_sources(raw_output);
                     let match_count = raw_output
@@ -2569,6 +3265,16 @@ pub fn apply_acp_method(
                             st.plan = extracted;
                         }
                     }
+                    // Capture drafted plan markdown/path for interactive ACP plan review cards.
+                    update_plan_draft_from_tool(
+                        &mut st.plan_draft,
+                        &mut st.items,
+                        &raw_name,
+                        file_path.as_deref(),
+                        &raw_input,
+                        raw_output,
+                        update,
+                    );
 
                     st.upsert_tool(AgentToolCall {
                         call_id,
@@ -2601,7 +3307,12 @@ pub fn apply_acp_method(
     }
 }
 
-fn parse_elicitation_prompt(params: &Value, rpc_id: Option<&Value>) -> AgentElicitationPrompt {
+fn parse_elicitation_prompt(
+    params: &Value,
+    rpc_id: Option<&Value>,
+    plan_draft: &AgentPlanDraft,
+    cwd: &Path,
+) -> AgentElicitationPrompt {
     let message = params
         .get("message")
         .and_then(Value::as_str)
@@ -2669,13 +3380,405 @@ fn parse_elicitation_prompt(params: &Value, rpc_id: Option<&Value>) -> AgentElic
         }
     }
 
+    let plan_review = detect_plan_review_meta(params, &message, &fields, plan_draft, cwd);
+
     AgentElicitationPrompt {
         id: Uuid::new_v4().to_string(),
         rpc_id: rpc_id.cloned(),
         message,
         fields,
         resolved: None,
+        plan_review,
     }
+}
+
+/// Returns `true` when `raw_path` refers to a plan markdown artifact such as `local://PLAN.md`,
+/// `PLAN.md`, `FOO_PLAN.md`, or a markdown file inside a `plans/` directory.
+pub fn is_plan_file_path(raw_path: &str) -> bool {
+    let trimmed = raw_path.trim().to_ascii_lowercase().replace('\\', "/");
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix("local://") {
+        return rest.ends_with(".md");
+    }
+    let basename = trimmed.rsplit('/').next().unwrap_or(&trimmed);
+    if !basename.ends_with(".md") {
+        return false;
+    }
+    basename == "plan.md"
+        || basename.ends_with("_plan.md")
+        || basename.ends_with("-plan.md")
+        || trimmed.contains("/.omp/plans/")
+        || trimmed.contains("/plans/")
+}
+
+/// Resolves a plan path to a real host filesystem path, returning `None` for virtual `local://`
+/// URIs and empty strings.
+pub fn resolve_plan_disk_path(cwd: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().starts_with("local://") {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return dirs::home_dir().map(|h| h.join(rest));
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        Some(path)
+    } else {
+        Some(cwd.join(path))
+    }
+}
+
+/// Converts a plan title into an uppercase snake-case `_PLAN.md` filename matching OMP's
+/// autosave slug convention.
+pub fn plan_filename_for_title(title: &str) -> String {
+    const MAX_LEN: usize = 48;
+    let mut slug = String::new();
+    let mut prev_underscore = true;
+    for ch in title.chars() {
+        if ch.is_alphanumeric() {
+            for up in ch.to_uppercase() {
+                slug.push(up);
+            }
+            prev_underscore = false;
+        } else if !prev_underscore {
+            slug.push('_');
+            prev_underscore = true;
+        }
+    }
+    while slug.ends_with('_') {
+        slug.pop();
+    }
+    if slug.len() > MAX_LEN {
+        let cut = slug[..MAX_LEN]
+            .rfind('_')
+            .filter(|&idx| idx > 0)
+            .unwrap_or(MAX_LEN);
+        slug.truncate(cut);
+        while slug.ends_with('_') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() || slug == "PLAN" {
+        "PLAN.md".to_string()
+    } else if slug.ends_with("_PLAN") {
+        format!("{slug}.md")
+    } else {
+        format!("{slug}_PLAN.md")
+    }
+}
+
+/// Returns the default workspace save path under `<cwd>/.omp/plans/`, appending `-1`, `-2`, ...
+/// if a file with that name already exists so auto-saves do not overwrite earlier plans.
+pub fn default_plan_save_path(cwd: &Path, title: &str) -> PathBuf {
+    let dir = cwd.join(".omp").join("plans");
+    let filename = plan_filename_for_title(title);
+    let candidate = dir.join(&filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = filename.strip_suffix(".md").unwrap_or(&filename);
+    for n in 1..10_000 {
+        let next = dir.join(format!("{stem}-{n}.md"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    candidate
+}
+
+/// Writes `content` to `custom_path` (when provided and non-empty, resolved relative to `cwd`)
+/// or to `default_plan_save_path(cwd, title)`. Creates parent directories automatically.
+pub fn save_plan_markdown(
+    cwd: &Path,
+    title: &str,
+    content: &str,
+    custom_path: Option<&str>,
+) -> Result<PathBuf> {
+    let target = match custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => resolve_plan_disk_path(cwd, raw)
+            .ok_or_else(|| anyhow::anyhow!("Cannot save plan to virtual URI `{raw}`"))?,
+        None => default_plan_save_path(cwd, title),
+    };
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let mut normalized = content.to_string();
+    if !normalized.is_empty() && !normalized.ends_with('\n') {
+        normalized.push('\n');
+    }
+    std::fs::write(&target, normalized)
+        .with_context(|| format!("failed to write plan file {}", target.display()))?;
+    Ok(target)
+}
+
+fn extract_markdown_plan_title(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("# ") {
+            let title = rest.trim();
+            if !title.is_empty() {
+                return Some(title.to_string());
+            }
+        }
+        if !trimmed.is_empty() {
+            break;
+        }
+    }
+    None
+}
+
+fn update_plan_draft_from_tool(
+    draft: &mut AgentPlanDraft,
+    items: &mut [AgentTranscriptItem],
+    raw_name: &str,
+    file_path: Option<&str>,
+    raw_input: &Value,
+    raw_output: Option<&Value>,
+    update: &Value,
+) {
+    // Backfill path/title/content from plan-tool result details (e.g. `exit_plan_mode`).
+    if let Some(details) = raw_output.and_then(|o| o.get("details")) {
+        let det_path = details
+            .get("planFilePath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let det_title = details
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let det_content = details
+            .get("planContent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty());
+
+        if det_path.is_some() || det_title.is_some() || det_content.is_some() {
+            if let Some(p) = det_path {
+                draft.plan_path = Some(p.to_string());
+            }
+            if let Some(t) = det_title {
+                draft.title = Some(t.to_string());
+            }
+            if let Some(c) = det_content {
+                draft.content = Some(c.to_string());
+            }
+            if let Some(AgentTranscriptItem::Elicitation(el)) = items.iter_mut().rev().find(|it| {
+                matches!(it, AgentTranscriptItem::Elicitation(e) if e.plan_review.is_some())
+            }) && let Some(meta) = el.plan_review.as_mut()
+            {
+                if let Some(p) = det_path {
+                    let cur_virtual = meta
+                        .plan_path
+                        .as_deref()
+                        .is_none_or(|cur| cur.to_ascii_lowercase().starts_with("local://"));
+                    if cur_virtual || !p.to_ascii_lowercase().starts_with("local://") {
+                        meta.plan_path = Some(p.to_string());
+                    }
+                }
+                if let Some(t) = det_title
+                    && (meta.title.is_empty() || meta.title == "Implementation plan")
+                {
+                    meta.title = t.to_string();
+                }
+                if let Some(c) = det_content {
+                    meta.content = c.to_string();
+                    meta.is_truncated_preview = false;
+                }
+            }
+        }
+    }
+
+    let tool_lower = raw_name.trim().to_ascii_lowercase();
+    let is_write_or_edit = matches!(
+        tool_lower.as_str(),
+        "write" | "edit" | "ast_edit" | "create" | "apply_patch"
+    );
+    if !is_write_or_edit {
+        return;
+    }
+
+    let candidate_path = file_path
+        .or_else(|| {
+            raw_input
+                .get("path")
+                .or_else(|| raw_input.get("file_path"))
+                .or_else(|| raw_input.get("file"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let Some(path_str) = candidate_path else {
+        return;
+    };
+    if !is_plan_file_path(path_str) {
+        return;
+    }
+
+    draft.plan_path = Some(path_str.to_string());
+
+    // 1. Direct full-file write content in `rawInput`.
+    if let Some(full) = raw_input
+        .get("content")
+        .or_else(|| raw_input.get("text"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        draft.content = Some(full.to_string());
+        if let Some(title) = extract_markdown_plan_title(full) {
+            draft.title = Some(title);
+        }
+        return;
+    }
+
+    // 2. ACP `content: [{ type: "diff", newText }]` carries full resulting file text.
+    if let Some(new_text) = update
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|item| item.get("type").and_then(Value::as_str) == Some("diff"))
+                .and_then(|item| item.get("newText").and_then(Value::as_str))
+        })
+        .filter(|s| !s.trim().is_empty())
+    {
+        draft.content = Some(new_text.to_string());
+        if let Some(title) = extract_markdown_plan_title(new_text) {
+            draft.title = Some(title);
+        }
+        return;
+    }
+
+    // 3. Fallback partial `old_text`/`new_text` edit against previously captured plan draft.
+    if let Some(old_text) = raw_input
+        .get("old_text")
+        .or_else(|| raw_input.get("oldText"))
+        .and_then(Value::as_str)
+        && let Some(new_text) = raw_input
+            .get("new_text")
+            .or_else(|| raw_input.get("newText"))
+            .and_then(Value::as_str)
+        && let Some(existing) = draft.content.as_mut()
+        && existing.contains(old_text)
+    {
+        *existing = existing.replacen(old_text, new_text, 1);
+        if let Some(title) = extract_markdown_plan_title(existing) {
+            draft.title = Some(title);
+        }
+    }
+}
+
+fn detect_plan_review_meta(
+    params: &Value,
+    message: &str,
+    fields: &[AgentElicitationField],
+    plan_draft: &AgentPlanDraft,
+    cwd: &Path,
+) -> Option<AgentPlanReviewMeta> {
+    let mut matched_field = None;
+    for f in fields {
+        let approve = f
+            .options
+            .iter()
+            .find(|o| o.eq_ignore_ascii_case("Approve and execute"));
+        let refine = f
+            .options
+            .iter()
+            .find(|o| o.eq_ignore_ascii_case("Refine plan"));
+        if let (Some(a), Some(r)) = (approve, refine) {
+            matched_field = Some((f.key.clone(), a.clone(), r.clone()));
+            break;
+        }
+    }
+    let (field_key, approve_option, refine_option) = matched_field?;
+
+    let (msg_title, msg_body, msg_truncated) = parse_acp_plan_message(message);
+
+    let explicit_path = params
+        .get("planFilePath")
+        .or_else(|| params.pointer("/_meta/planFilePath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let plan_path = explicit_path.or_else(|| plan_draft.plan_path.clone());
+
+    let explicit_content = params
+        .get("planContent")
+        .or_else(|| params.pointer("/_meta/planContent"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+
+    let disk_content = if explicit_content.is_none() && plan_draft.content.is_none() {
+        plan_path
+            .as_deref()
+            .and_then(|p| resolve_plan_disk_path(cwd, p))
+            .filter(|p| p.is_file())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        None
+    };
+
+    let (content, is_truncated_preview) = if let Some(c) = explicit_content {
+        (c, false)
+    } else if let Some(c) = plan_draft.content.clone().filter(|s| !s.trim().is_empty()) {
+        (c, false)
+    } else if let Some(c) = disk_content {
+        (c, false)
+    } else {
+        (msg_body, msg_truncated)
+    };
+
+    let title = msg_title
+        .or_else(|| plan_draft.title.clone())
+        .or_else(|| extract_markdown_plan_title(&content))
+        .unwrap_or_else(|| "Implementation plan".to_string());
+
+    Some(AgentPlanReviewMeta {
+        title,
+        content,
+        plan_path,
+        field_key,
+        approve_option,
+        refine_option,
+        is_truncated_preview,
+    })
+}
+
+fn parse_acp_plan_message(message: &str) -> (Option<String>, String, bool) {
+    let trimmed = message.trim();
+    let (title, body_raw) = if let Some(rest) = trimmed.strip_prefix("Approve plan \"")
+        && let Some((t, after)) = rest.split_once("\" and start implementation?")
+    {
+        let title = (!t.trim().is_empty()).then(|| t.trim().to_string());
+        (title, after.trim())
+    } else if let Some((_, after)) = trimmed.split_once("\n\n") {
+        (None, after.trim())
+    } else {
+        (None, trimmed)
+    };
+
+    let mut is_truncated = false;
+    let body = if let Some(stripped) = body_raw.strip_suffix('\u{2026}') {
+        is_truncated = true;
+        stripped.trim_end().to_string()
+    } else if let Some(stripped) = body_raw.strip_suffix("\n...") {
+        is_truncated = true;
+        stripped.trim_end().to_string()
+    } else {
+        body_raw.to_string()
+    };
+
+    (title, body, is_truncated)
 }
 
 /// Extracts structured phase-grouped todo checklist entries from OMP `todo` / `todo_write`
@@ -3112,8 +4215,19 @@ fn summarize_tool_input_label(raw_name: &str, raw_input: &Value) -> Option<Strin
         }
         return Some(path.to_string());
     }
+    if let Some(title) = get_s("title") {
+        return Some(title.to_string());
+    }
     if let Some(cmd) = get_s("command").or_else(|| get_s("cmd")) {
         return Some(cmd.lines().next().unwrap_or(cmd).to_string());
+    }
+    if let Some(code) = get_s("code") {
+        let first = code
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or(code);
+        return Some(first.chars().take(72).collect());
     }
     None
 }
@@ -3165,6 +4279,35 @@ fn extract_chunk_text(update: &Value) -> Option<String> {
         return (!text.is_empty()).then(|| text.to_string());
     }
     None
+}
+
+fn extract_chunk_image(update: &Value) -> Option<AgentImageAttachment> {
+    let content = update.get("content")?;
+    if content.get("type").and_then(Value::as_str) != Some("image") {
+        return None;
+    }
+    let data = content.get("data").and_then(Value::as_str)?;
+    let mime = content
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .unwrap_or("image/png");
+    let bytes = decode_base64_bytes(data)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let ext = match mime {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+    Some(AgentImageAttachment {
+        id: Uuid::new_v4().to_string(),
+        name: format!("image.{ext}"),
+        mime_type: mime.to_string(),
+        bytes,
+        data_base64: data.to_string(),
+    })
 }
 
 fn parse_config_options(val: Option<&Value>) -> Vec<AgentConfigOption> {
@@ -3476,7 +4619,7 @@ pub fn parse_omp_models_context_windows(raw: &str) -> HashMap<String, u64> {
     map
 }
 
-fn find_omp_session_jsonl(session_id: &str) -> Option<PathBuf> {
+pub fn find_omp_session_jsonl(session_id: &str) -> Option<PathBuf> {
     let sessions_root = dirs::home_dir()?.join(".omp").join("agent").join("sessions");
     let suffix = format!("_{session_id}.jsonl");
     let exact = format!("{session_id}.jsonl");
@@ -3501,7 +4644,7 @@ fn find_omp_session_jsonl(session_id: &str) -> Option<PathBuf> {
     None
 }
 
-fn parse_omp_session_jsonl_usage(path: &Path) -> Option<AgentUsageMetrics> {
+pub fn parse_omp_session_jsonl_usage(path: &Path) -> Option<AgentUsageMetrics> {
     let raw = fs::read_to_string(path).ok()?;
     Some(parse_omp_session_jsonl_usage_str(&raw))
 }
@@ -3874,6 +5017,38 @@ mod tests {
             None,
         );
         assert!(st.compaction.as_ref().is_some_and(|c| c.active));
+        apply_acp_method(
+            &mut st,
+            "_omp/compaction/end",
+            &json!({ "tokensBefore": 64000, "action": "compact" }),
+            None,
+        );
+        assert!(matches!(
+            st.items.last(),
+            Some(AgentTranscriptItem::Compaction {
+                tokens_before: Some(64000),
+                tokens_after: None,
+                error: None,
+                ..
+            })
+        ));
+        let post_usage = json!({
+            "update": {
+                "sessionUpdate": "usage_update",
+                "size": 200000,
+                "used": 14200
+            }
+        });
+        apply_acp_method(&mut st, "session/update", &post_usage, None);
+        assert!(matches!(
+            st.items.last(),
+            Some(AgentTranscriptItem::Compaction {
+                tokens_before: Some(64000),
+                tokens_after: Some(14200),
+                error: None,
+                ..
+            })
+        ));
 
         let elicit = json!({
             "message": "Choose workspace isolation mode",
@@ -3970,6 +5145,7 @@ mod tests {
         st.items.push(AgentTranscriptItem::User {
             id: "u1".into(),
             text: "Explain the architecture of this crate.".into(),
+            images: Vec::new(),
             timestamp_ms: 1,
         });
         st.items.push(AgentTranscriptItem::Assistant {
@@ -4030,5 +5206,381 @@ mod tests {
         assert!(st.plan[1].is_in_progress());
         assert_eq!(st.plan[1].notes.as_deref(), Some("Checking details.phases"));
         assert!(st.plan[3].is_skipped());
+    }
+
+    #[test]
+    fn queues_promotes_removes_and_drains_messages_in_order() {
+        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp/demo"), Vec::new());
+        let id1 = st.enqueue_pending_message("first follow-up");
+        let id2 = st.enqueue_pending_message("urgent double-enter");
+        let id3 = st.enqueue_pending_message("second follow-up");
+        assert_eq!(st.pending_queued_count(), 3);
+        assert!(st.queued_messages.iter().all(|q| !q.is_steering));
+
+        // Double-Enter targeting the just-queued item promotes only that item to steering.
+        let promoted = st.promote_pending_message(Some(&id2));
+        assert_eq!(promoted, Some((id2.clone(), "urgent double-enter".to_string())));
+        assert_eq!(st.pending_queued_count(), 2);
+        assert!(st.queued_messages.iter().any(|q| q.id == id2 && q.is_steering));
+
+        // Cannot remove an already-sent steering item, can remove a pending item.
+        assert_eq!(st.remove_pending_message(&id2), None);
+        assert_eq!(st.remove_pending_message(&id3), Some("second follow-up".to_string()));
+        assert_eq!(st.pending_queued_count(), 1);
+
+        // Turn completion clears consumed steering items and pops the oldest pending item FIFO.
+        let next = st.take_next_queued_after_turn();
+        assert_eq!(next.as_ref().map(|q| q.id.as_str()), Some(id1.as_str()));
+        assert_eq!(next.as_ref().map(|q| q.text.as_str()), Some("first follow-up"));
+        assert!(st.queued_messages.is_empty());
+        assert_eq!(st.take_next_queued_after_turn(), None);
+    }
+
+    #[test]
+    fn recognizes_plan_paths_and_builds_omp_style_filenames() {
+        assert!(is_plan_file_path("local://PLAN.md"));
+        assert!(is_plan_file_path("local://AUTH_PLAN.md"));
+        assert!(is_plan_file_path("/tmp/repo/.omp/plans/refactor.md"));
+        assert!(is_plan_file_path("docs/plans/migration.md"));
+        assert!(is_plan_file_path("PLAN.md"));
+        assert!(is_plan_file_path("feature_plan.md"));
+        assert!(!is_plan_file_path("README.md"));
+        assert!(!is_plan_file_path("local://notes.txt"));
+        assert!(!is_plan_file_path("src/planner.rs"));
+
+        assert_eq!(plan_filename_for_title("Refactor Auth"), "REFACTOR_AUTH_PLAN.md");
+        assert_eq!(plan_filename_for_title("Plan"), "PLAN.md");
+        assert_eq!(plan_filename_for_title("Release Plan"), "RELEASE_PLAN.md");
+        assert_eq!(plan_filename_for_title("   "), "PLAN.md");
+
+        assert_eq!(resolve_plan_disk_path(Path::new("/repo"), "local://PLAN.md"), None);
+        assert_eq!(
+            resolve_plan_disk_path(Path::new("/repo"), "docs/PLAN.md"),
+            Some(PathBuf::from("/repo/docs/PLAN.md"))
+        );
+    }
+
+    #[test]
+    fn captures_full_plan_draft_edits_and_backfills_result_path() {
+        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp/demo"), Vec::new());
+
+        // 1. Agent writes `local://PLAN.md` (>12 lines) in plan mode.
+        let full_plan = (1..=16)
+            .map(|i| {
+                if i == 1 {
+                    "# Interactive Plan Mode".to_string()
+                } else {
+                    format!("- Step {i}: wire component")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let write_tc = json!({
+            "sessionId": "s-plan",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-w1",
+                "toolName": "write",
+                "title": "Write local://PLAN.md",
+                "status": "completed",
+                "rawInput": {
+                    "path": "local://PLAN.md",
+                    "content": full_plan
+                }
+            }
+        });
+        apply_acp_method(&mut st, "session/update", &write_tc, None);
+        assert_eq!(st.plan_draft.plan_path.as_deref(), Some("local://PLAN.md"));
+        assert_eq!(st.plan_draft.title.as_deref(), Some("Interactive Plan Mode"));
+
+        // 2. Agent refines a line using partial `old_text` / `new_text` edit.
+        let edit_tc = json!({
+            "sessionId": "s-plan",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-e1",
+                "toolName": "edit",
+                "title": "Edit local://PLAN.md",
+                "status": "completed",
+                "rawInput": {
+                    "path": "local://PLAN.md",
+                    "old_text": "Step 2: wire component",
+                    "new_text": "Step 2: add AgentPlanReviewMeta"
+                }
+            }
+        });
+        apply_acp_method(&mut st, "session/update", &edit_tc, None);
+        assert!(
+            st.plan_draft
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("AgentPlanReviewMeta"))
+        );
+
+        // 3. ACP sends truncated 12-line `elicitation/create`. TermEmu promotes full draft!
+        let elicit = json!({
+            "message": "Approve plan \"Interactive Plan Mode\" and start implementation?\n\n# Interactive Plan Mode\n- Step 2\n…",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "value": {
+                        "type": "string",
+                        "enum": ["Approve and execute", "Refine plan"]
+                    }
+                },
+                "required": ["value"]
+            }
+        });
+        apply_acp_method(&mut st, "elicitation/create", &elicit, Some(&json!(42)));
+        assert_eq!(st.status, AgentRunStatus::WaitingApproval);
+        assert_eq!(
+            st.pending_alert.as_ref().map(|a| a.title.as_str()),
+            Some("OMP proposed a plan")
+        );
+        let Some(AgentTranscriptItem::Elicitation(el)) = st.items.last() else {
+            panic!("expected elicitation item");
+        };
+        let meta = el.plan_review.as_ref().expect("expected plan_review meta");
+        assert_eq!(meta.title, "Interactive Plan Mode");
+        assert_eq!(meta.plan_path.as_deref(), Some("local://PLAN.md"));
+        assert!(!meta.is_truncated_preview);
+        assert!(meta.content.contains("Step 16: wire component"));
+        assert!(meta.content.contains("AgentPlanReviewMeta"));
+        assert_eq!(meta.approve_option, "Approve and execute");
+        assert_eq!(meta.refine_option, "Refine plan");
+
+        // 4. After elicitation resolves, `exit_plan_mode` details backfill the real disk path.
+        let exit_tc = json!({
+            "sessionId": "s-plan",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-exit",
+                "toolName": "exit_plan_mode",
+                "status": "completed",
+                "rawOutput": {
+                    "details": {
+                        "planFilePath": "/tmp/demo/.omp/plans/INTERACTIVE_PLAN_MODE_PLAN.md",
+                        "title": "Interactive Plan Mode",
+                        "planExists": true
+                    }
+                }
+            }
+        });
+        apply_acp_method(&mut st, "session/update", &exit_tc, None);
+        let el_after = st
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                AgentTranscriptItem::Elicitation(el) => Some(el),
+                _ => None,
+            })
+            .expect("expected elicitation item");
+        assert_eq!(
+            el_after.plan_review.as_ref().and_then(|m| m.plan_path.as_deref()),
+            Some("/tmp/demo/.omp/plans/INTERACTIVE_PLAN_MODE_PLAN.md")
+        );
+    }
+
+    #[test]
+    fn falls_back_to_truncated_preview_and_leaves_regular_elicitations_plain() {
+        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp/demo"), Vec::new());
+
+        let plan_elicit = json!({
+            "message": "Approve plan \"Ship It\" and start implementation?\n\n# Ship It\n- One\n…",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "value": {
+                        "type": "string",
+                        "oneOf": [
+                            { "const": "Approve and execute", "title": "Approve and execute" },
+                            { "const": "Refine plan", "title": "Refine plan" }
+                        ]
+                    }
+                },
+                "required": ["value"]
+            }
+        });
+        apply_acp_method(&mut st, "elicitation/create", &plan_elicit, Some(&json!(7)));
+        let Some(AgentTranscriptItem::Elicitation(el)) = st.items.last() else {
+            panic!("expected plan elicitation");
+        };
+        let meta = el.plan_review.as_ref().expect("expected plan_review meta");
+        assert!(meta.is_truncated_preview);
+        assert_eq!(meta.content, "# Ship It\n- One");
+
+        let plain_elicit = json!({
+            "message": "Pick a format",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "fmt": { "type": "string", "enum": ["JSON", "TOML"] }
+                }
+            }
+        });
+        apply_acp_method(&mut st, "elicitation/create", &plain_elicit, Some(&json!(8)));
+        let Some(AgentTranscriptItem::Elicitation(plain)) = st.items.last() else {
+            panic!("expected plain elicitation");
+        };
+        assert!(plain.plan_review.is_none());
+    }
+
+    #[test]
+    fn saves_plan_markdown_with_collision_suffix_and_custom_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p1 = save_plan_markdown(dir.path(), "Cache Layer", "# Cache Layer\n- Add LRU", None)
+            .expect("save first plan");
+        assert_eq!(
+            p1,
+            dir.path().join(".omp/plans/CACHE_LAYER_PLAN.md")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&p1).expect("read p1"),
+            "# Cache Layer\n- Add LRU\n"
+        );
+
+        let p2 = save_plan_markdown(dir.path(), "Cache Layer", "# Cache Layer v2", None)
+            .expect("save colliding plan");
+        assert_eq!(
+            p2,
+            dir.path().join(".omp/plans/CACHE_LAYER_PLAN-1.md")
+        );
+
+        let custom = save_plan_markdown(
+            dir.path(),
+            "Cache Layer",
+            "# Custom",
+            Some("docs/custom-plan.md"),
+        )
+        .expect("save custom path");
+        assert_eq!(custom, dir.path().join("docs/custom-plan.md"));
+        assert!(
+            save_plan_markdown(dir.path(), "Cache Layer", "# Bad", Some("local://PLAN.md"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn encodes_decodes_base64_and_builds_acp_image_prompt_blocks() {
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        ];
+        let b64 = encode_base64(&png_bytes);
+        assert_eq!(decode_base64_bytes(&b64), Some(png_bytes.clone()));
+        assert_eq!(detect_image_mime_type(&png_bytes, None), Some("image/png"));
+
+        let att = image_attachment_from_bytes("shot.png".into(), None, png_bytes.clone())
+            .expect("valid png attachment");
+        assert_eq!(att.mime_type, "image/png");
+        assert_eq!(att.data_base64, b64);
+
+        // Text + image
+        let blocks = build_acp_prompt_blocks("What is in this screenshot?", &[att.clone()]);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0], json!({ "type": "text", "text": "What is in this screenshot?" }));
+        assert_eq!(
+            blocks[1],
+            json!({ "type": "image", "data": b64, "mimeType": "image/png" })
+        );
+
+        // Image-only prompt (empty text)
+        let img_only = build_acp_prompt_blocks("   ", &[att.clone()]);
+        assert_eq!(img_only.len(), 1);
+        assert_eq!(img_only[0]["type"], "image");
+
+        // Replay user_message_chunk with image content
+        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp/demo"), Vec::new());
+        apply_acp_method(
+            &mut st,
+            "session/update",
+            &json!({
+                "sessionId": "s-img",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": { "type": "text", "text": "Look at this" }
+                }
+            }),
+            None,
+        );
+        apply_acp_method(
+            &mut st,
+            "session/update",
+            &json!({
+                "sessionId": "s-img",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": { "type": "image", "data": att.data_base64, "mimeType": "image/png" }
+                }
+            }),
+            None,
+        );
+        let Some(AgentTranscriptItem::User { text, images, .. }) = st.items.last() else {
+            panic!("expected replayed user message");
+        };
+        assert_eq!(text, "Look at this");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].bytes, png_bytes);
+        assert_eq!(images[0].mime_type, "image/png");
+    }
+
+    #[test]
+    fn loads_image_attachment_from_disk_and_rejects_non_images() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png_path = dir.path().join("screen.png");
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        ];
+        std::fs::write(&png_path, &png_bytes).expect("write png");
+        let att = load_image_attachment_from_path(&png_path).expect("load png");
+        assert_eq!(att.name, "screen.png");
+        assert_eq!(att.mime_type, "image/png");
+        assert_eq!(att.bytes, png_bytes);
+
+        let txt_path = dir.path().join("notes.txt");
+        std::fs::write(&txt_path, b"hello world").expect("write txt");
+        assert!(load_image_attachment_from_path(&txt_path).is_err());
+    }
+
+    #[test]
+    fn extracts_eval_python_language_and_title_metadata() {
+        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp"), vec![]);
+        let call = json!({
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "eval-1",
+                "toolName": "eval",
+                "title": "eval",
+                "status": "running",
+                "rawInput": {
+                    "language": "py",
+                    "title": "Compute crate LOC",
+                    "code": "import os\nprint('ok')"
+                }
+            }
+        });
+        apply_acp_method(&mut st, "session/update", &call, None);
+        let Some(AgentTranscriptItem::Tool(tc)) = st.items.last() else {
+            panic!("expected tool item");
+        };
+        assert_eq!(tc.category, AgentToolCategory::Shell);
+        assert_eq!(tc.language.as_deref(), Some("python"));
+        assert_eq!(tc.intent.as_deref(), Some("Compute crate LOC"));
+    }
+
+    #[test]
+    fn cli_command_restricts_mcp_discovery_to_enabled_servers() {
+        assert_eq!(
+            build_omp_cli_command_with_mcp(None, None, Some(&[])),
+            "omp --only-mcp __none__"
+        );
+        assert_eq!(
+            build_omp_cli_command_with_mcp(
+                None,
+                Some("sid-1"),
+                Some(&["github".to_string(), "linear".to_string()])
+            ),
+            "omp --only-mcp 'github,linear' --resume sid-1"
+        );
     }
 }

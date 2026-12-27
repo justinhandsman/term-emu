@@ -12,7 +12,7 @@ use gpui_kit::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 use term_core::{
-    AgentNotification, AppearanceMode, LayoutMode, NotificationFilter, NotificationKind,
+    AgentNotification, AppearanceMode, LayoutMode, NotificationFilter, NotificationKind, RailSide,
     WindowMaterial, format_relative_time, now_unix_ms,
 };
 
@@ -103,19 +103,11 @@ pub fn render_notification_toasts(
 
     let top_offset = match layout {
         LayoutMode::Studio => 48.0,
-        LayoutMode::Deck => 44.0,
         LayoutMode::Float => 56.0,
-        LayoutMode::Zen => {
-            if shell.zen_bar_open {
-                56.0
-            } else {
-                14.0
-            }
-        }
-        LayoutMode::Rail | LayoutMode::Dock | LayoutMode::Focus | LayoutMode::Edge => 14.0,
+        LayoutMode::Rail | LayoutMode::Dock | LayoutMode::Focus => 14.0,
     };
-    let right_offset = if layout == LayoutMode::Edge {
-        242.0
+    let right_offset = if layout == LayoutMode::Rail && settings.rail_side == RailSide::Right {
+        234.0
     } else {
         14.0
     };
@@ -763,20 +755,18 @@ pub fn render_notification_center(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.text)
                         .child(if total_count == 0 {
-                            "No agent alerts yet"
+                            "No alerts yet"
                         } else {
                             "No alerts match this filter"
                         }),
                 )
                 .child(
                     div()
-                        .max_w(px(290.0))
+                        .max_w(px(260.0))
                         .text_size(px(11.5))
-                        .line_height(px(16.5))
+                        .line_height(px(16.0))
                         .text_color(tokens.text_muted)
-                        .child(
-                            "Terminal OSC 9/777/99 and BEL alerts work automatically. Connect lifecycle hooks for rich permission and completion alerts.",
-                        ),
+                        .child("Agent and terminal alerts will appear here."),
                 )
                 .child(
                     div()
@@ -832,11 +822,11 @@ pub fn render_notification_center(
                 .text_color(tokens.text_faint)
                 .child(if connected_hooks > 0 {
                     format!(
-                        "OSC 9/777/99 active · {connected_hooks} agent {} connected",
+                        "{connected_hooks} agent {} connected",
                         if connected_hooks == 1 { "hook" } else { "hooks" }
                     )
                 } else {
-                    "OSC 9/777/99 active · Connect hooks in Settings".to_string()
+                    "No hooks connected".to_string()
                 })
                 .child("esc close"),
         );
@@ -851,6 +841,20 @@ pub fn render_notification_center(
             .pr(px(14.0))
             .flex()
             .items_end()
+            .justify_end()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.close_overlays(window, cx)),
+            )
+            .child(card),
+        LayoutMode::Rail if settings.rail_side == RailSide::Right => div()
+            .id("notif-center-backdrop")
+            .absolute()
+            .inset_0()
+            .pt(px((14.0 - slide_px).max(2.0)))
+            .pr(px(234.0))
+            .flex()
+            .items_start()
             .justify_end()
             .on_mouse_down(
                 MouseButton::Left,
@@ -874,35 +878,13 @@ pub fn render_notification_center(
                 )
                 .child(card)
         }
-        LayoutMode::Edge => div()
-            .id("notif-center-backdrop")
-            .absolute()
-            .inset_0()
-            .pt(px((14.0 - slide_px).max(2.0)))
-            .pr(px(242.0))
-            .flex()
-            .items_start()
-            .justify_end()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.close_overlays(window, cx)),
-            )
-            .child(card),
-        LayoutMode::Studio | LayoutMode::Float | LayoutMode::Deck | LayoutMode::Zen => div()
+        LayoutMode::Studio | LayoutMode::Float => div()
             .id("notif-center-backdrop")
             .absolute()
             .inset_0()
             .pt(px((match layout {
                 LayoutMode::Float => 56.0,
                 LayoutMode::Studio => 46.0,
-                LayoutMode::Deck => 42.0,
-                LayoutMode::Zen => {
-                    if shell.zen_bar_open {
-                        54.0
-                    } else {
-                        14.0
-                    }
-                }
                 _ => 46.0,
             } - slide_px).max(4.0)))
             .pr(px(14.0))

@@ -1,0 +1,3604 @@
+//! Interactive inline charts, diagrams, collapsible syntax-highlighted script/code cards,
+//! live inline script execution, and the Agent pane top tools bar — all rendered strictly
+//! in TermEmu's active theme palette (`ThemeTokens` + `cx.theme()`).
+
+use crate::agent_canvas::render_working_ring;
+use crate::agent_pane::{AgentPaneEvent, AgentPaneView};
+use crate::theme::{ThemeTokens, mix_hsla, px};
+use gpui_kit::component::chart::{
+    AreaChart, BarChart, LineChart, PieChart, RadarChart, SankeyChart,
+};
+use gpui_kit::component::plot::shape::{BarAlignment, SankeyLink};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{ActiveTheme as _, Icon};
+use gpui_kit::{
+    AnyElement, BorderStyle, Bounds, Context, Corners, Edges, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathBuilder, Pixels,
+    Point, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window,
+    canvas, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, quad,
+    size, transparent_black,
+};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static NEXT_INLINE_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+use std::thread;
+use std::time::Instant;
+use term_core::{
+    AgentToolCall, AgentToolStatus, ChartBlock, ChartKind, ChartSpec, CodeBlockSpec, DiagramBlock,
+    DiagramDirection, DiagramEdgeStyle, DiagramKind, DiagramNodeShape, DiagramSpec,
+    RichMarkdownSegment, ScriptRunner, display_language_name, extract_chart_from_output,
+    format_compact_number, layout_flowchart, layout_sequence, normalize_code_language,
+    parse_rich_markdown,
+};
+
+// ── Retained UI State for Rich Chat Blocks ────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartViewMode {
+    Kind(ChartKind),
+    Table,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScriptRunStatus {
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+pub struct InlineScriptRun {
+    pub status: Arc<Mutex<ScriptRunStatus>>,
+    pub output: Arc<Mutex<String>>,
+    pub exit_code: Arc<Mutex<Option<i32>>>,
+    pub started_at: Instant,
+    pub finished_ms: Arc<Mutex<Option<u64>>>,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub child_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl InlineScriptRun {
+    pub fn current_status(&self) -> ScriptRunStatus {
+        *self.status.lock()
+    }
+
+    pub fn current_output(&self) -> String {
+        self.output.lock().clone()
+    }
+
+    pub fn current_exit_code(&self) -> Option<i32> {
+        *self.exit_code.lock()
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        if let Some(done) = *self.finished_ms.lock() {
+            done
+        } else {
+            self.started_at.elapsed().as_millis() as u64
+        }
+    }
+
+    pub fn stop(&self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        if let Some(pid) = *self.child_pid.lock() {
+            #[cfg(unix)]
+            {
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        *self.status.lock() = ScriptRunStatus::Cancelled;
+        *self.finished_ms.lock() = Some(self.started_at.elapsed().as_millis() as u64);
+    }
+}
+
+#[derive(Default)]
+pub struct RichBlockUiState {
+    pub code_collapsed: HashMap<String, bool>,
+    pub output_collapsed: HashMap<String, bool>,
+    pub all_scripts_collapsed: bool,
+    pub code_runs: HashMap<String, InlineScriptRun>,
+    pub chart_view_override: HashMap<String, ChartViewMode>,
+    pub chart_hidden_series: HashMap<String, HashSet<usize>>,
+    pub chart_collapsed: HashMap<String, bool>,
+    pub diagram_direction_override: HashMap<String, DiagramDirection>,
+    pub diagram_zoom: HashMap<String, f32>,
+    pub diagram_selected_node: HashMap<String, String>,
+    pub diagram_show_source: HashMap<String, bool>,
+    pub diagram_collapsed: HashMap<String, bool>,
+    pub saved_script_feedback: HashMap<String, (PathBuf, Instant)>,
+}
+
+impl RichBlockUiState {
+    pub fn has_running_scripts(&self) -> bool {
+        self.code_runs
+            .values()
+            .any(|r| r.current_status() == ScriptRunStatus::Running)
+    }
+
+    pub fn is_code_collapsed(&self, block_id: &str, default_collapsed: bool) -> bool {
+        if let Some(&explicit) = self.code_collapsed.get(block_id) {
+            explicit
+        } else if self.all_scripts_collapsed {
+            true
+        } else {
+            default_collapsed
+        }
+    }
+
+    pub fn toggle_code_collapsed(&mut self, block_id: String, default_collapsed: bool) {
+        let cur = self.is_code_collapsed(&block_id, default_collapsed);
+        self.code_collapsed.insert(block_id, !cur);
+    }
+
+    pub fn toggle_all_scripts(&mut self) {
+        self.all_scripts_collapsed = !self.all_scripts_collapsed;
+        self.code_collapsed.clear();
+    }
+
+    pub fn start_script_run(
+        &mut self,
+        block_id: String,
+        runner: ScriptRunner,
+        code: String,
+        cwd: PathBuf,
+    ) {
+        if let Some(prev) = self.code_runs.get(&block_id) {
+            if prev.current_status() == ScriptRunStatus::Running {
+                prev.stop();
+            }
+        }
+        self.output_collapsed.insert(block_id.clone(), false);
+
+        let status = Arc::new(Mutex::new(ScriptRunStatus::Running));
+        let output = Arc::new(Mutex::new(String::new()));
+        let exit_code = Arc::new(Mutex::new(None));
+        let finished_ms = Arc::new(Mutex::new(None));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let child_pid = Arc::new(Mutex::new(None));
+        let started_at = Instant::now();
+
+        let run = InlineScriptRun {
+            status: Arc::clone(&status),
+            output: Arc::clone(&output),
+            exit_code: Arc::clone(&exit_code),
+            started_at,
+            finished_ms: Arc::clone(&finished_ms),
+            cancel_flag: Arc::clone(&cancel_flag),
+            child_pid: Arc::clone(&child_pid),
+        };
+        self.code_runs.insert(block_id.clone(), run);
+
+        thread::spawn(move || {
+            let ext = runner.extension();
+            let seq = NEXT_INLINE_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = std::env::temp_dir().join(format!(
+                "termemu-inline-{}-{seq}.{ext}",
+                std::process::id(),
+            ));
+            if let Err(err) = fs::write(&tmp_path, &code) {
+                *output.lock() = format!("Failed to prepare script: {err}\n");
+                *status.lock() = ScriptRunStatus::Failed;
+                *finished_ms.lock() = Some(started_at.elapsed().as_millis() as u64);
+                return;
+            }
+
+            let mut cmd = match runner {
+                ScriptRunner::Python => {
+                    let mut c = Command::new("python3");
+                    c.arg("-u").arg(&tmp_path);
+                    c
+                }
+                ScriptRunner::Shell => {
+                    let mut c = Command::new("bash");
+                    c.arg(&tmp_path);
+                    c
+                }
+                ScriptRunner::JavaScript => {
+                    let mut c = Command::new("node");
+                    c.arg(&tmp_path);
+                    c
+                }
+                ScriptRunner::TypeScript => {
+                    let mut c = Command::new("bun");
+                    c.arg("run").arg(&tmp_path);
+                    c
+                }
+                ScriptRunner::Ruby => {
+                    let mut c = Command::new("ruby");
+                    c.arg(&tmp_path);
+                    c
+                }
+            };
+            cmd.current_dir(&cwd)
+                .env("PYTHONUNBUFFERED", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(err) => {
+                    *output.lock() = format!("Failed to start {}: {err}\n", runner.run_label());
+                    *status.lock() = ScriptRunStatus::Failed;
+                    *finished_ms.lock() = Some(started_at.elapsed().as_millis() as u64);
+                    let _ = fs::remove_file(&tmp_path);
+                    return;
+                }
+            };
+
+            *child_pid.lock() = Some(child.id());
+
+            let out_stdout = Arc::clone(&output);
+            let stdout_handle = child.stdout.take().map(|stdout| {
+                thread::spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let mut buf = out_stdout.lock();
+                        if buf.len() < 256 * 1024 {
+                            buf.push_str(&line);
+                            buf.push('\n');
+                        }
+                    }
+                })
+            });
+
+            let out_stderr = Arc::clone(&output);
+            let stderr_handle = child.stderr.take().map(|stderr| {
+                thread::spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let mut buf = out_stderr.lock();
+                        if buf.len() < 256 * 1024 {
+                            buf.push_str(&line);
+                            buf.push('\n');
+                        }
+                    }
+                })
+            });
+
+            let wait_res = child.wait();
+            if let Some(h) = stdout_handle {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            let _ = fs::remove_file(&tmp_path);
+            *child_pid.lock() = None;
+
+            let elapsed = started_at.elapsed().as_millis() as u64;
+            *finished_ms.lock() = Some(elapsed);
+
+            if cancel_flag.load(Ordering::SeqCst) {
+                *status.lock() = ScriptRunStatus::Cancelled;
+            } else {
+                match wait_res {
+                    Ok(st) => {
+                        let code = st.code();
+                        *exit_code.lock() = code;
+                        *status.lock() = if st.success() {
+                            ScriptRunStatus::Completed
+                        } else {
+                            ScriptRunStatus::Failed
+                        };
+                    }
+                    Err(err) => {
+                        output
+                            .lock()
+                            .push_str(&format!("\nProcess error: {err}\n"));
+                        *status.lock() = ScriptRunStatus::Failed;
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn stop_script_run(&mut self, block_id: &str) {
+        if let Some(run) = self.code_runs.get(block_id) {
+            run.stop();
+        }
+    }
+
+    pub fn clear_script_run(&mut self, block_id: &str) {
+        if let Some(run) = self.code_runs.remove(block_id) {
+            if run.current_status() == ScriptRunStatus::Running {
+                run.stop();
+            }
+        }
+    }
+
+    pub fn save_script_to_workspace(
+        &mut self,
+        block_id: &str,
+        suggested_filename: &str,
+        code: &str,
+        cwd: &Path,
+    ) -> Result<PathBuf, String> {
+        let dir = cwd.join(".termemu").join("scripts");
+        fs::create_dir_all(&dir).map_err(|e| format!("Could not create scripts folder: {e}"))?;
+        let base_name = if suggested_filename.trim().is_empty() {
+            "script.txt"
+        } else {
+            suggested_filename.trim()
+        };
+        let mut target = dir.join(base_name);
+        if target.exists() {
+            if let Ok(existing) = fs::read_to_string(&target) {
+                if existing != code {
+                    let stem = Path::new(base_name)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("script");
+                    let ext = Path::new(base_name)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("txt");
+                    for idx in 2..=99 {
+                        let cand = dir.join(format!("{stem}_{idx}.{ext}"));
+                        if !cand.exists() {
+                            target = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        fs::write(&target, code).map_err(|e| format!("Failed writing script: {e}"))?;
+        self.saved_script_feedback
+            .insert(block_id.to_string(), (target.clone(), Instant::now()));
+        Ok(target)
+    }
+
+    pub fn is_recently_saved(&self, block_id: &str) -> Option<&PathBuf> {
+        let (path, at) = self.saved_script_feedback.get(block_id)?;
+        (at.elapsed().as_secs_f32() < 3.5).then_some(path)
+    }
+}
+
+// ── Transcript Counters (for Top Toolbar Badges) ──────────────────────────────
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RichChatSummary {
+    pub charts: usize,
+    pub diagrams: usize,
+    pub scripts: usize,
+}
+
+pub fn summarize_rich_transcript(items: &[term_core::AgentTranscriptItem]) -> RichChatSummary {
+    let mut out = RichChatSummary::default();
+    for item in items {
+        match item {
+            term_core::AgentTranscriptItem::Assistant { text, .. } => {
+                if !text.contains("```") && !text.contains("~~~") {
+                    continue;
+                }
+                for seg in parse_rich_markdown(text) {
+                    match seg {
+                        RichMarkdownSegment::Chart(_) => out.charts += 1,
+                        RichMarkdownSegment::Diagram(_) => out.diagrams += 1,
+                        RichMarkdownSegment::Code(_) => out.scripts += 1,
+                        RichMarkdownSegment::Markdown(_) => {}
+                    }
+                }
+            }
+            term_core::AgentTranscriptItem::Tool(tc)
+                if tc.category == term_core::AgentToolCategory::Shell =>
+            {
+                out.scripts += 1;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+// ── Shared Visual Helpers ─────────────────────────────────────────────────────
+
+fn card_surface_colors(tokens: &ThemeTokens, _cx: &gpui_kit::App) -> (Hsla, Hsla, Hsla) {
+    let is_dark = tokens.is_dark;
+    let card_bg = if is_dark {
+        mix_hsla(tokens.term_bg, Hsla::white(), 0.045).opacity(0.90)
+    } else {
+        mix_hsla(tokens.term_bg, Hsla::white(), 0.55).opacity(0.94)
+    };
+    let header_bg = if is_dark {
+        Hsla::white().opacity(0.038)
+    } else {
+        Hsla::black().opacity(0.032)
+    };
+    let border_c = if is_dark {
+        tokens.border_subtle.opacity(0.95)
+    } else {
+        tokens.border_strong.opacity(0.75)
+    };
+    (card_bg, header_bg, border_c)
+}
+
+fn tool_pill_button(
+    id: impl Into<SharedString>,
+    icon: IconName,
+    label: impl Into<SharedString>,
+    active: bool,
+    accent: Hsla,
+    tokens: &ThemeTokens,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let is_dark = tokens.is_dark;
+    let hover_bg = if is_dark {
+        Hsla::white().opacity(0.09)
+    } else {
+        Hsla::black().opacity(0.07)
+    };
+    let active_bg = accent.opacity(if is_dark { 0.22 } else { 0.16 });
+    let fg = if active { accent } else { tokens.text_muted };
+    let text_hover = tokens.text;
+    let label_str: SharedString = label.into();
+    let has_label = !label_str.is_empty();
+
+    div()
+        .id(id.into())
+        .cursor_pointer()
+        .h(px(22.0))
+        .px(px(if has_label { 7.0 } else { 5.5 }))
+        .rounded(px(6.0))
+        .when(active, |d| d.bg(active_bg))
+        .hover(move |s| s.bg(hover_bg).text_color(text_hover))
+        .flex()
+        .items_center()
+        .gap(px(4.0))
+        .text_size(px(10.5))
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(fg)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(Icon::new(icon).size(px(11.0)).text_color(fg))
+        .when(has_label, |d| d.child(label_str))
+}
+
+fn language_accent(lang: &str, tokens: &ThemeTokens) -> Hsla {
+    let pal = tokens.chart_palette();
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "python" | "py" => pal[3],
+        "bash" | "sh" | "zsh" | "shell" => pal[2],
+        "javascript" | "js" | "typescript" | "ts" => pal[1],
+        "rust" | "rs" => pal[5],
+        "sql" | "json" | "yaml" | "toml" => pal[4],
+        _ => pal[0],
+    }
+}
+
+fn format_ms(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let secs = ms / 1_000;
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for nc in chars.by_ref() {
+                    if nc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn seamless_code_text_view(
+    id: impl Into<SharedString>,
+    lang: &str,
+    code: &str,
+    tokens: &ThemeTokens,
+    cx: &gpui_kit::App,
+) -> AnyElement {
+    // Use 4 backticks if the code itself contains triple backticks so syntect parses cleanly
+    let fence = if code.contains("```") { "````" } else { "```" };
+    let md = format!("{fence}{lang}\n{code}\n{fence}");
+    let mut cb_style = StyleRefinement::default();
+    cb_style.background = Some(transparent_black().into());
+    cb_style.padding.top = Some(px(0.0).into());
+    cb_style.padding.bottom = Some(px(0.0).into());
+    cb_style.padding.left = Some(px(0.0).into());
+    cb_style.padding.right = Some(px(0.0).into());
+    cb_style.border_widths.top = Some(px(0.0).into());
+    cb_style.border_widths.bottom = Some(px(0.0).into());
+    cb_style.border_widths.left = Some(px(0.0).into());
+    cb_style.border_widths.right = Some(px(0.0).into());
+
+    let mut tv_style = TextViewStyle::default();
+    tv_style.highlight_theme = cx.theme().highlight_theme.clone();
+    tv_style.code_block = cb_style;
+    tv_style.is_dark = tokens.is_dark;
+
+    div()
+        .w_full()
+        .font_family(tokens.ui_mono.clone())
+        .text_size(px(11.6))
+        .line_height(px(17.5))
+        .text_color(tokens.text)
+        .child(
+            TextView::markdown(id.into(), md)
+                .style(tv_style)
+                .selectable(true),
+        )
+        .into_any_element()
+}
+
+// ── Top Tools Bar for the Agent Pane ──────────────────────────────────────────
+
+pub fn render_agent_top_toolbar(
+    view: &AgentPaneView,
+    is_hero: bool,
+    tokens: &ThemeTokens,
+    cx: &mut Context<AgentPaneView>,
+) -> AnyElement {
+    let settings = cx.global::<crate::theme::AppThemeState>().settings.clone();
+    let is_dark = tokens.is_dark;
+    let top_inset = match settings.layout {
+        term_core::LayoutMode::Float => 46.0,
+        term_core::LayoutMode::Rail if settings.rail_side == term_core::RailSide::Right => 30.0,
+        _ => 8.0,
+    };
+    let bar_bg = if is_dark {
+        mix_hsla(tokens.term_bg, Hsla::white(), 0.055).opacity(0.86)
+    } else {
+        mix_hsla(tokens.term_bg, Hsla::white(), 0.65).opacity(0.92)
+    };
+    let border_c = tokens.border_subtle;
+    let pal = tokens.chart_palette();
+    let summary = summarize_rich_transcript(&view.snapshot_ref().items);
+    let scripts_collapsed = view.rich_ui_ref().all_scripts_collapsed;
+    let mcp_count = view.snapshot_ref().enabled_mcp_count();
+    let repo_name = view
+        .cwd
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("workspace")
+        .to_string();
+
+    let col_max_w = settings.agent_transcript_width.max_width_px();
+
+    div()
+        .flex_shrink_0()
+        .w_full()
+        .pt(px(top_inset))
+        .pb(px(4.0))
+        .px(px(20.0))
+        .child(
+            div()
+                .w_full()
+                .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
+                .mx_auto()
+                .h(px(32.0))
+                .px(px(10.0))
+                .rounded(px(9.0))
+                .bg(bar_bg)
+                .border_1()
+                .border_color(border_c)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                // Left: workspace identity & inline artifact counters
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text)
+                                .child(
+                                    Icon::new(IconName::Folder)
+                                        .size(px(11.5))
+                                        .text_color(tokens.accent),
+                                )
+                                .child(div().max_w(px(150.0)).truncate().child(repo_name)),
+                        )
+                        .when_some(view.git_branch_ref(), |el, branch| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.5))
+                                    .text_size(px(10.5))
+                                    .text_color(tokens.text_faint)
+                                    .child(Icon::new(IconName::GitBranch).size(px(10.0)))
+                                    .child(branch.to_string()),
+                            )
+                        })
+                        .when(!is_hero && (summary.charts > 0 || summary.diagrams > 0 || summary.scripts > 0), |el| {
+                            el.child(
+                                div()
+                                    .h(px(12.0))
+                                    .w(px(1.0))
+                                    .bg(border_c),
+                            )
+                            .when(summary.charts > 0, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(5.5))
+                                        .py(px(1.5))
+                                        .rounded(px(5.0))
+                                        .bg(pal[0].opacity(0.14))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal[0])
+                                        .child(format!(
+                                            "{} chart{}",
+                                            summary.charts,
+                                            if summary.charts == 1 { "" } else { "s" }
+                                        )),
+                                )
+                            })
+                            .when(summary.diagrams > 0, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(5.5))
+                                        .py(px(1.5))
+                                        .rounded(px(5.0))
+                                        .bg(pal[1].opacity(0.14))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal[1])
+                                        .child(format!(
+                                            "{} diagram{}",
+                                            summary.diagrams,
+                                            if summary.diagrams == 1 { "" } else { "s" }
+                                        )),
+                                )
+                            })
+                            .when(summary.scripts > 0, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(5.5))
+                                        .py(px(1.5))
+                                        .rounded(px(5.0))
+                                        .bg(pal[3].opacity(0.14))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal[3])
+                                        .child(format!(
+                                            "{} script{}",
+                                            summary.scripts,
+                                            if summary.scripts == 1 { "" } else { "s" }
+                                        )),
+                                )
+                            })
+                        }),
+                )
+                // Right: Top set of tools
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .child(
+                            tool_pill_button(
+                                "agent-top-tool-chart",
+                                IconName::ChartColumn,
+                                "Chart",
+                                false,
+                                pal[0],
+                                tokens,
+                            )
+                            .tooltip(|w, cx| {
+                                Tooltip::new("Ask agent to analyze repo or data with an inline chart")
+                                    .build(w, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.prefill_composer_prompt(
+                                    "Analyze this repo's crates, files, and code distribution and show interactive charts.",
+                                    window,
+                                    cx,
+                                );
+                            })),
+                        )
+                        .child(
+                            tool_pill_button(
+                                "agent-top-tool-diagram",
+                                IconName::Workflow,
+                                "Diagram",
+                                false,
+                                pal[1],
+                                tokens,
+                            )
+                            .tooltip(|w, cx| {
+                                Tooltip::new("Ask agent for an interactive architecture diagram")
+                                    .build(w, cx)
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.prefill_composer_prompt(
+                                    "Draw an interactive mermaid architecture diagram of how this repository works.",
+                                    window,
+                                    cx,
+                                );
+                            })),
+                        )
+                        .when(!is_hero && summary.scripts > 0, |el| {
+                            el.child(
+                                tool_pill_button(
+                                    "agent-top-tool-scripts",
+                                    if scripts_collapsed {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronUp
+                                    },
+                                    if scripts_collapsed {
+                                        "Expand Scripts"
+                                    } else {
+                                        "Collapse Scripts"
+                                    },
+                                    scripts_collapsed,
+                                    pal[3],
+                                    tokens,
+                                )
+                                .tooltip(|w, cx| {
+                                    Tooltip::new("Collapse or expand all code & script cards")
+                                        .build(w, cx)
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_all_rich_scripts(cx);
+                                })),
+                            )
+                        })
+                        .child(div().h(px(12.0)).w(px(1.0)).mx(px(2.0)).bg(border_c))
+                        .child(
+                            tool_pill_button(
+                                "agent-top-tool-mcp",
+                                IconName::Blocks,
+                                if mcp_count > 0 {
+                                    format!("MCP ({mcp_count})")
+                                } else {
+                                    "MCP".to_string()
+                                },
+                                view.is_mcp_overlay_open(),
+                                pal[2],
+                                tokens,
+                            )
+                            .tooltip(|w, cx| Tooltip::new("Manage MCP servers").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_mcp_overlay(cx);
+                            })),
+                        )
+                        .child(
+                            tool_pill_button(
+                                "agent-top-tool-ws",
+                                IconName::Shield,
+                                "Workspace",
+                                view.is_workspace_overlay_open(),
+                                pal[4],
+                                tokens,
+                            )
+                            .tooltip(|w, cx| {
+                                Tooltip::new("Sandbox & LayerFS isolation controls").build(w, cx)
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_workspace_overlay(cx);
+                            })),
+                        )
+                        .child(
+                            tool_pill_button(
+                                "agent-top-tool-settings",
+                                IconName::SlidersHorizontal,
+                                "",
+                                false,
+                                tokens.accent,
+                                tokens,
+                            )
+                            .tooltip(|w, cx| Tooltip::new("Agent settings").build(w, cx))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(AgentPaneEvent::OpenAgentSettings);
+                            })),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+// ── Rich Assistant Message Renderer ───────────────────────────────────────────
+
+pub fn render_rich_markdown_body(
+    view: &AgentPaneView,
+    msg_id: &str,
+    visible_text: &str,
+    use_stream_fade: bool,
+    font_sz: f32,
+    tokens: &ThemeTokens,
+    cx: &mut Context<AgentPaneView>,
+) -> AnyElement {
+    let segments = parse_rich_markdown(visible_text);
+    if segments.is_empty() {
+        return div().into_any_element();
+    }
+
+    let weak_self = cx.entity().downgrade();
+    let cwd_for_links = view.cwd.clone();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .children(segments.into_iter().enumerate().map(|(seg_idx, seg)| {
+            let block_id = format!("{msg_id}-seg-{seg_idx}");
+            match seg {
+                RichMarkdownSegment::Markdown(md) => {
+                    let weak_link = weak_self.clone();
+                    let cwd_link = cwd_for_links.clone();
+                    div()
+                        .w_full()
+                        .text_size(px(font_sz))
+                        .line_height(px(font_sz * 1.56))
+                        .text_color(tokens.text)
+                        .child(
+                            TextView::markdown(SharedString::from(format!("md-{block_id}")), md)
+                                .selectable(true)
+                                .stream_fade(use_stream_fade)
+                                .on_link_click(move |url, _ev, _window, cx| {
+                                    let raw = url.as_ref().trim();
+                                    if raw.starts_with("http://") || raw.starts_with("https://") {
+                                        cx.open_url(raw);
+                                        return;
+                                    }
+                                    let resolved = resolve_workspace_path(&cwd_link, raw);
+                                    if resolved.is_file() || resolved.is_dir() {
+                                        let _ = weak_link.update(cx, |_, cx| {
+                                            cx.emit(AgentPaneEvent::OpenFile { path: resolved });
+                                        });
+                                    }
+                                }),
+                        )
+                        .into_any_element()
+                }
+                RichMarkdownSegment::Chart(chart_block) => {
+                    render_chart_block(view, &block_id, chart_block, tokens, cx)
+                }
+                RichMarkdownSegment::Diagram(diagram_block) => {
+                    render_diagram_block(view, &block_id, diagram_block, tokens, cx)
+                }
+                RichMarkdownSegment::Code(code_spec) => {
+                    render_code_script_card(view, &block_id, &code_spec, None, tokens, cx)
+                }
+            }
+        }))
+        .into_any_element()
+}
+
+// ── Interactive Chart Card ────────────────────────────────────────────────────
+
+fn render_chart_block(
+    view: &AgentPaneView,
+    block_id: &str,
+    block: ChartBlock,
+    tokens: &ThemeTokens,
+    cx: &mut Context<AgentPaneView>,
+) -> AnyElement {
+    let (card_bg, header_bg, border_c) = card_surface_colors(tokens, cx);
+    let pal = tokens.chart_palette();
+
+    match block {
+        ChartBlock::Streaming {
+            title_hint,
+            kind_hint,
+        } => {
+            let label = title_hint.unwrap_or_else(|| {
+                kind_hint
+                    .map(|k| format!("Building {} chart…", k.label()))
+                    .unwrap_or_else(|| "Building interactive chart…".to_string())
+            });
+            div()
+                .id(SharedString::from(format!("chart-stream-{block_id}")))
+                .w_full()
+                .rounded(px(11.0))
+                .bg(card_bg)
+                .border_1()
+                .border_color(border_c)
+                .px(px(14.0))
+                .py(px(14.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(render_working_ring(view.anim_phase_val(), 14.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text_muted)
+                        .child(label),
+                )
+                .into_any_element()
+        }
+        ChartBlock::Invalid { raw, error } => {
+            // Fall back cleanly to a collapsible code card with an error hint
+            let spec = CodeBlockSpec::from_fence("json title=\"Chart Spec\"", &raw, false);
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(10.8))
+                        .text_color(pal[5])
+                        .child(format!("Chart spec could not be plotted: {error}")),
+                )
+                .child(render_code_script_card(view, block_id, &spec, None, tokens, cx))
+                .into_any_element()
+        }
+        ChartBlock::Ready { spec, raw } => {
+            render_ready_chart_card(view, block_id, &spec, &raw, card_bg, header_bg, border_c, tokens, cx)
+        }
+    }
+}
+
+pub fn render_ready_chart_card(
+    view: &AgentPaneView,
+    block_id: &str,
+    spec: &ChartSpec,
+    raw_json: &str,
+    card_bg: Hsla,
+    header_bg: Hsla,
+    border_c: Hsla,
+    tokens: &ThemeTokens,
+    cx: &mut Context<AgentPaneView>,
+) -> AnyElement {
+    let pal = tokens.chart_palette();
+    let rich = view.rich_ui_ref();
+    let collapsed = rich.chart_collapsed.get(block_id).copied().unwrap_or(false);
+    let active_mode = rich
+        .chart_view_override
+        .get(block_id)
+        .copied()
+        .unwrap_or(ChartViewMode::Kind(spec.kind));
+    let hidden_series = rich
+        .chart_hidden_series
+        .get(block_id)
+        .cloned()
+        .unwrap_or_default();
+
+    let compatible = spec.compatible_kinds();
+    let title = spec
+        .title
+        .clone()
+        .unwrap_or_else(|| format!("{} Chart", spec.kind.label()));
+    let copy_key = format!("chart-csv-{block_id}");
+    let copied = view.is_copied_key(&copy_key);
+    let csv_payload = spec.to_csv();
+
+    let bid_collapse = block_id.to_string();
+    let bid_table = block_id.to_string();
+    let bid_json = block_id.to_string();
+
+    div()
+        .id(SharedString::from(format!("chart-card-{block_id}")))
+        .w_full()
+        .rounded(px(11.0))
+        .bg(card_bg)
+        .border_1()
+        .border_color(border_c)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        // Top Toolbar
+        .child(
+            div()
+                .w_full()
+                .px(px(11.0))
+                .py(px(7.0))
+                .bg(header_bg)
+                .when(!collapsed, |d| d.border_b_1().border_color(border_c))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                // Left: chevron + icon + title
+                .child(
+                    div()
+                        .id(SharedString::from(format!("chart-hdr-toggle-{block_id}")))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let cur = this
+                                .rich_ui_mut()
+                                .chart_collapsed
+                                .get(&bid_collapse)
+                                .copied()
+                                .unwrap_or(false);
+                            this.rich_ui_mut()
+                                .chart_collapsed
+                                .insert(bid_collapse.clone(), !cur);
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(if collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .size(px(11.5))
+                            .text_color(tokens.text_faint),
+                        )
+                        .child(
+                            Icon::new(IconName::ChartColumn)
+                                .size(px(12.5))
+                                .text_color(pal[0]),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text)
+                                .child(title),
+                        )
+                        .when_some(spec.unit.clone(), |el, unit| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.5))
+                                    .bg(pal[0].opacity(0.14))
+                                    .text_size(px(9.8))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal[0])
+                                    .child(unit),
+                            )
+                        }),
+                )
+                // Right: interactive chart view switcher & export tools
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.5))
+                        .children(compatible.into_iter().take(4).map(|k| {
+                            let bid = block_id.to_string();
+                            let is_active = active_mode == ChartViewMode::Kind(k);
+                            tool_pill_button(
+                                format!("chart-mode-{block_id}-{}", k.short_label()),
+                                match k {
+                                    ChartKind::Bar | ChartKind::HorizontalBar => {
+                                        IconName::ChartColumn
+                                    }
+                                    ChartKind::Line | ChartKind::Area => IconName::TrendingUp,
+                                    ChartKind::Pie | ChartKind::Donut => IconName::ChartPie,
+                                    ChartKind::Radar => IconName::Compass,
+                                    ChartKind::Sankey => IconName::Workflow,
+                                },
+                                k.short_label(),
+                                is_active,
+                                pal[0],
+                                tokens,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rich_ui_mut()
+                                    .chart_view_override
+                                    .insert(bid.clone(), ChartViewMode::Kind(k));
+                                this.rich_ui_mut().chart_collapsed.insert(bid.clone(), false);
+                                cx.notify();
+                            }))
+                        }))
+                        .child(
+                            tool_pill_button(
+                                format!("chart-mode-tbl-{block_id}"),
+                                IconName::Table,
+                                "Table",
+                                active_mode == ChartViewMode::Table,
+                                pal[1],
+                                tokens,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rich_ui_mut()
+                                    .chart_view_override
+                                    .insert(bid_table.clone(), ChartViewMode::Table);
+                                this.rich_ui_mut()
+                                    .chart_collapsed
+                                    .insert(bid_table.clone(), false);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tool_pill_button(
+                                format!("chart-mode-json-{block_id}"),
+                                IconName::Braces,
+                                "",
+                                active_mode == ChartViewMode::Json,
+                                pal[4],
+                                tokens,
+                            )
+                            .tooltip(|w, cx| Tooltip::new("Inspect chart JSON").build(w, cx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rich_ui_mut()
+                                    .chart_view_override
+                                    .insert(bid_json.clone(), ChartViewMode::Json);
+                                this.rich_ui_mut()
+                                    .chart_collapsed
+                                    .insert(bid_json.clone(), false);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tool_pill_button(
+                                format!("chart-copy-csv-{block_id}"),
+                                if copied { IconName::Check } else { IconName::Copy },
+                                if copied { "Copied" } else { "CSV" },
+                                copied,
+                                pal[2],
+                                tokens,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_text_with_feedback_pub(
+                                    copy_key.clone(),
+                                    csv_payload.clone(),
+                                    cx,
+                                );
+                            })),
+                        ),
+                ),
+        )
+        // Body
+        .when(!collapsed, |el| {
+            let show_series_legend = spec.series.len() > 1
+                && !matches!(active_mode, ChartViewMode::Table | ChartViewMode::Json);
+            el.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .when_some(spec.subtitle.clone(), |d, sub| {
+                        d.child(
+                            div()
+                                .text_size(px(11.2))
+                                .text_color(tokens.text_muted)
+                                .child(sub),
+                        )
+                    })
+                    .when(show_series_legend, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .children(spec.series.iter().enumerate().map(|(si, ser)| {
+                                    let is_hidden = hidden_series.contains(&si);
+                                    let c = pal[si % pal.len()];
+                                    let bid = block_id.to_string();
+                                    let total_series = spec.series.len();
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "chart-leg-{block_id}-{si}"
+                                        )))
+                                        .cursor_pointer()
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(px(6.0))
+                                        .bg(if is_hidden {
+                                            transparent_black()
+                                        } else {
+                                            c.opacity(0.14)
+                                        })
+                                        .border_1()
+                                        .border_color(if is_hidden {
+                                            border_c
+                                        } else {
+                                            c.opacity(0.45)
+                                        })
+                                        .opacity(if is_hidden { 0.45 } else { 1.0 })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_size(px(10.5))
+                                        .text_color(tokens.text)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let set = this
+                                                .rich_ui_mut()
+                                                .chart_hidden_series
+                                                .entry(bid.clone())
+                                                .or_default();
+                                            if set.contains(&si) {
+                                                set.remove(&si);
+                                            } else if set.len() + 1 < total_series {
+                                                set.insert(si);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(c))
+                                        .child(ser.name.clone())
+                                })),
+                        )
+                    })
+                    .child(match active_mode {
+                        ChartViewMode::Table => render_chart_table(spec, tokens, border_c),
+                        ChartViewMode::Json => div()
+                            .id(SharedString::from(format!("chart-json-{block_id}")))
+                            .max_h(px(260.0))
+                            .overflow_y_scrollbar()
+                            .child(seamless_code_text_view(
+                                format!("chart-json-tv-{block_id}"),
+                                "json",
+                                raw_json,
+                                tokens,
+                                cx,
+                            ))
+                            .into_any_element(),
+                        ChartViewMode::Kind(kind) => render_chart_plot(
+                            block_id,
+                            spec,
+                            kind,
+                            &hidden_series,
+                            tokens,
+                            cx,
+                        ),
+                    }),
+            )
+        })
+        .into_any_element()
+}
+
+#[derive(Clone)]
+struct SinglePoint {
+    label: SharedString,
+    value: f64,
+    color: Hsla,
+}
+
+#[derive(Clone)]
+struct MultiPoint {
+    label: SharedString,
+    values: Vec<f64>,
+}
+
+#[derive(Clone)]
+struct SankeyNodeDatum {
+    label: SharedString,
+    color: Hsla,
+}
+
+fn render_chart_plot(
+    block_id: &str,
+    spec: &ChartSpec,
+    kind: ChartKind,
+    hidden_series: &HashSet<usize>,
+    tokens: &ThemeTokens,
+    _cx: &gpui_kit::App,
+) -> AnyElement {
+    let pal = tokens.chart_palette();
+    let visible_indices: Vec<usize> = (0..spec.series.len())
+        .filter(|i| !hidden_series.contains(i))
+        .collect();
+    let unit_clone = spec.unit.clone();
+    let fmt_val = move |v: f64| -> SharedString {
+        let base = format_compact_number(v);
+        match unit_clone.as_deref().map(str::trim) {
+            Some(u) if !u.is_empty() => {
+                if u == "$" || u == "€" || u == "£" {
+                    format!("{u}{base}").into()
+                } else if u == "%" {
+                    format!("{base}%").into()
+                } else {
+                    format!("{base} {u}").into()
+                }
+            }
+            _ => base.into(),
+        }
+    };
+
+    match kind {
+        ChartKind::Sankey => {
+            if spec.sankey_nodes.is_empty() || spec.sankey_links.is_empty() {
+                return div()
+                    .text_size(px(11.5))
+                    .text_color(tokens.text_muted)
+                    .child("No flow links to display.")
+                    .into_any_element();
+            }
+            let nodes: Vec<SankeyNodeDatum> = spec
+                .sankey_nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| SankeyNodeDatum {
+                    label: SharedString::from(n.label.clone()),
+                    color: pal[i % pal.len()],
+                })
+                .collect();
+            let links: Vec<SankeyLink> = spec
+                .sankey_links
+                .iter()
+                .map(|l| SankeyLink::new(l.source, l.target, l.value))
+                .collect();
+            let fmt = fmt_val.clone();
+            div()
+                .w_full()
+                .h(px(240.0))
+                .child(
+                    SankeyChart::new(nodes, links)
+                        .id(SharedString::from(format!("plt-sankey-{block_id}")))
+                        .node_corner_radius(gpui_kit::px(3.0))
+                        .node_color(|n| n.color)
+                        .node_label(|n| n.label.clone())
+                        .tooltip_name(|n| n.label.clone())
+                        .tooltip_value(move |_, v| fmt(v))
+                        .appear(false)
+                        .interactive(true),
+                )
+                .into_any_element()
+        }
+        ChartKind::Bar | ChartKind::HorizontalBar => {
+            let active_si = visible_indices.first().copied().unwrap_or(0);
+            let Some(ser) = spec.series.get(active_si) else {
+                return div().into_any_element();
+            };
+            let multi_color_bars = spec.series.len() == 1 && spec.labels.len() <= 8;
+            let series_color = pal[active_si % pal.len()];
+            let rows: Vec<SinglePoint> = spec
+                .labels
+                .iter()
+                .enumerate()
+                .map(|(i, lbl)| SinglePoint {
+                    label: SharedString::from(lbl.clone()),
+                    value: ser.values.get(i).copied().unwrap_or(0.0),
+                    color: if multi_color_bars {
+                        pal[i % pal.len()]
+                    } else {
+                        series_color
+                    },
+                })
+                .collect();
+            let horizontal = kind == ChartKind::HorizontalBar;
+            let height_px = if horizontal {
+                (rows.len() as f32 * 30.0 + 48.0).clamp(180.0, 320.0)
+            } else {
+                235.0
+            };
+            let fmt_t = fmt_val.clone();
+            let fmt_axis = fmt_val.clone();
+            let mut chart = BarChart::new(rows)
+                .id(SharedString::from(format!(
+                    "plt-bar-{block_id}-{}-{active_si}",
+                    if horizontal { "h" } else { "v" }
+                )))
+                .band(|d| d.label.clone())
+                .value(|d| d.value)
+                .fill(|d, _, _, _| d.color)
+                .corner_radii(Corners::all(gpui_kit::px(4.0)))
+                .value_axis(true)
+                .value_tick_format(move |v| fmt_axis(v))
+                .grid(true)
+                .name(SharedString::from(ser.name.clone()))
+                .tooltip_value(move |_, v| fmt_t(v))
+                .appear(false)
+                .interactive(true);
+            if horizontal {
+                chart = chart.alignment(BarAlignment::Left);
+            }
+            div().w_full().h(px(height_px)).child(chart).into_any_element()
+        }
+        ChartKind::Line if visible_indices.len() <= 1 => {
+            let active_si = visible_indices.first().copied().unwrap_or(0);
+            let Some(ser) = spec.series.get(active_si) else {
+                return div().into_any_element();
+            };
+            let c = pal[active_si % pal.len()];
+            let rows: Vec<SinglePoint> = spec
+                .labels
+                .iter()
+                .enumerate()
+                .map(|(i, lbl)| SinglePoint {
+                    label: SharedString::from(lbl.clone()),
+                    value: ser.values.get(i).copied().unwrap_or(0.0),
+                    color: c,
+                })
+                .collect();
+            let fmt_t = fmt_val.clone();
+            div()
+                .w_full()
+                .h(px(235.0))
+                .child(
+                    LineChart::new(rows)
+                        .id(SharedString::from(format!("plt-line-{block_id}-{active_si}")))
+                        .x(|d| d.label.clone())
+                        .y(|d| d.value)
+                        .stroke(c)
+                        .natural()
+                        .dot()
+                        .y_axis(true)
+                        .grid(true)
+                        .name(SharedString::from(ser.name.clone()))
+                        .tooltip_value(move |_, v| fmt_t(v))
+                        .appear(false)
+                        .interactive(true),
+                )
+                .into_any_element()
+        }
+        ChartKind::Area | ChartKind::Line => {
+            let is_line_only = kind == ChartKind::Line;
+            let rows: Vec<MultiPoint> = spec
+                .labels
+                .iter()
+                .enumerate()
+                .map(|(i, lbl)| MultiPoint {
+                    label: SharedString::from(lbl.clone()),
+                    values: visible_indices
+                        .iter()
+                        .map(|&si| spec.series[si].values.get(i).copied().unwrap_or(0.0))
+                        .collect(),
+                })
+                .collect();
+            let fmt_t = fmt_val.clone();
+            let mut chart = AreaChart::new(rows)
+                .id(SharedString::from(format!(
+                    "plt-area-{block_id}-{}-{}",
+                    if is_line_only { "l" } else { "a" },
+                    visible_indices.len()
+                )))
+                .x(|d| d.label.clone())
+                .y_axis(true)
+                .grid(true)
+                .tooltip_value(move |_, _, v| fmt_t(v))
+                .appear(false)
+                .interactive(true);
+
+            for (pos, &si) in visible_indices.iter().enumerate() {
+                let c = pal[si % pal.len()];
+                let fill_bg = if is_line_only {
+                    transparent_black().into()
+                } else {
+                    linear_gradient(
+                        0.0,
+                        linear_color_stop(c.opacity(0.30), 0.0),
+                        linear_color_stop(c.opacity(0.02), 1.0),
+                    )
+                };
+                chart = chart
+                    .y(move |d: &MultiPoint| d.values.get(pos).copied().unwrap_or(0.0))
+                    .stroke(c)
+                    .fill(fill_bg)
+                    .natural()
+                    .name(SharedString::from(spec.series[si].name.clone()));
+            }
+            div().w_full().h(px(235.0)).child(chart).into_any_element()
+        }
+        ChartKind::Pie | ChartKind::Donut => {
+            let active_si = visible_indices.first().copied().unwrap_or(0);
+            let Some(ser) = spec.series.get(active_si) else {
+                return div().into_any_element();
+            };
+            let rows: Vec<SinglePoint> = spec
+                .labels
+                .iter()
+                .enumerate()
+                .filter_map(|(i, lbl)| {
+                    let v = ser.values.get(i).copied().unwrap_or(0.0);
+                    (v > 0.0).then(|| SinglePoint {
+                        label: SharedString::from(lbl.clone()),
+                        value: v,
+                        color: pal[i % pal.len()],
+                    })
+                })
+                .collect();
+            let is_donut = kind == ChartKind::Donut;
+            let fmt_t = fmt_val.clone();
+            let mut chart = PieChart::new(rows)
+                .id(SharedString::from(format!(
+                    "plt-pie-{block_id}-{}",
+                    if is_donut { "d" } else { "p" }
+                )))
+                .value(|d| d.value as f32)
+                .color(|d| d.color)
+                .pad_angle(0.025)
+                .label(|d| d.label.clone())
+                .label_color(tokens.text_muted)
+                .tooltip_name(|d| d.label.clone())
+                .tooltip_value(move |_, v, share| {
+                    format!("{} ({:.0}%)", fmt_t(v as f64), share * 100.0).into()
+                })
+                .appear(false)
+                .interactive(true);
+            if is_donut {
+                chart = chart.inner_radius_ratio(0.56);
+            }
+            div().w_full().h(px(240.0)).child(chart).into_any_element()
+        }
+        ChartKind::Radar => {
+            let rows: Vec<MultiPoint> = spec
+                .labels
+                .iter()
+                .enumerate()
+                .map(|(i, lbl)| MultiPoint {
+                    label: SharedString::from(lbl.clone()),
+                    values: visible_indices
+                        .iter()
+                        .map(|&si| spec.series[si].values.get(i).copied().unwrap_or(0.0))
+                        .collect(),
+                })
+                .collect();
+            let fmt_t = fmt_val.clone();
+            let mut chart = RadarChart::new(rows)
+                .id(SharedString::from(format!(
+                    "plt-radar-{block_id}-{}",
+                    visible_indices.len()
+                )))
+                .label(|d| d.label.clone())
+                .label_color(tokens.text_muted)
+                .grid(true)
+                .dot()
+                .tooltip_value(move |_, _, v| fmt_t(v))
+                .appear(false)
+                .interactive(true);
+            for (pos, &si) in visible_indices.iter().enumerate() {
+                let c = pal[si % pal.len()];
+                chart = chart
+                    .value(move |d: &MultiPoint| d.values.get(pos).copied().unwrap_or(0.0))
+                    .stroke(c)
+                    .fill(c.opacity(0.22))
+                    .name(SharedString::from(spec.series[si].name.clone()));
+            }
+            div().w_full().h(px(250.0)).child(chart).into_any_element()
+        }
+    }
+}
+
+fn render_chart_table(spec: &ChartSpec, tokens: &ThemeTokens, border_c: Hsla) -> AnyElement {
+    let is_dark = tokens.is_dark;
+    let row_hover = if is_dark {
+        Hsla::white().opacity(0.04)
+    } else {
+        Hsla::black().opacity(0.035)
+    };
+    let pal = tokens.chart_palette();
+
+    if spec.kind == ChartKind::Sankey && !spec.sankey_links.is_empty() {
+        return div()
+            .w_full()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(border_c)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .bg(row_hover)
+                    .border_b_1()
+                    .border_color(border_c)
+                    .flex()
+                    .items_center()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(tokens.text_muted)
+                    .child(div().flex_1().child("Source"))
+                    .child(div().flex_1().child("Target"))
+                    .child(div().w(px(90.0)).text_right().child("Value")),
+            )
+            .children(spec.sankey_links.iter().enumerate().map(|(i, l)| {
+                let s = spec
+                    .sankey_nodes
+                    .get(l.source)
+                    .map(|n| n.label.clone())
+                    .unwrap_or_default();
+                let t = spec
+                    .sankey_nodes
+                    .get(l.target)
+                    .map(|n| n.label.clone())
+                    .unwrap_or_default();
+                div()
+                    .px(px(10.0))
+                    .py(px(5.5))
+                    .when(i > 0, |d| d.border_t_1().border_color(border_c.opacity(0.6)))
+                    .hover(move |st| st.bg(row_hover))
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.3))
+                    .text_color(tokens.text)
+                    .child(div().flex_1().min_w_0().truncate().child(s))
+                    .child(div().flex_1().min_w_0().truncate().child(t))
+                    .child(
+                        div()
+                            .w(px(90.0))
+                            .font_family(tokens.ui_mono.clone())
+                            .text_right()
+                            .child(spec.format_value(l.value)),
+                    )
+            }))
+            .into_any_element();
+    }
+
+    let x_hdr = spec.x_label.as_deref().unwrap_or("Category").to_string();
+    div()
+        .w_full()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(border_c)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .px(px(10.0))
+                .py(px(6.0))
+                .bg(row_hover)
+                .border_b_1()
+                .border_color(border_c)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(tokens.text_muted)
+                .child(div().flex_1().min_w_0().truncate().child(x_hdr))
+                .children(spec.series.iter().enumerate().map(|(si, ser)| {
+                    div()
+                        .w(px(96.0))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(pal[si % pal.len()]),
+                        )
+                        .child(ser.name.clone())
+                })),
+        )
+        .children(spec.labels.iter().enumerate().map(|(ri, lbl)| {
+            div()
+                .px(px(10.0))
+                .py(px(5.5))
+                .when(ri > 0, |d| d.border_t_1().border_color(border_c.opacity(0.6)))
+                .hover(move |st| st.bg(row_hover))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(11.3))
+                .text_color(tokens.text)
+                .child(div().flex_1().min_w_0().truncate().child(lbl.clone()))
+                .children(spec.series.iter().map(|ser| {
+                    let v = ser.values.get(ri).copied().unwrap_or(0.0);
+                    div()
+                        .w(px(96.0))
+                        .font_family(tokens.ui_mono.clone())
+                        .text_right()
+                        .text_color(tokens.text_muted)
+                        .child(spec.format_value(v))
+                }))
+        }))
+        .into_any_element()
+}
+
+// ── Interactive Diagram Card ──────────────────────────────────────────────────
+
+fn render_diagram_block(
+    view: &AgentPaneView,
+    block_id: &str,
+    block: DiagramBlock,
+    tokens: &ThemeTokens,
+    cx: &mut Context<AgentPaneView>,
+) -> AnyElement {
+    let (card_bg, header_bg, border_c) = card_surface_colors(tokens, cx);
+    let pal = tokens.chart_palette();
+
+    match block {
+        DiagramBlock::Streaming { kind_hint } => div()
+            .id(SharedString::from(format!("diag-stream-{block_id}")))
+            .w_full()
+            .rounded(px(11.0))
+            .bg(card_bg)
+            .border_1()
+            .border_color(border_c)
+            .px(px(14.0))
+            .py(px(14.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(render_working_ring(view.anim_phase_val(), 14.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.text_muted)
+                    .child(format!("Drawing {} diagram…", kind_hint.label())),
+            )
+            .into_any_element(),
+        DiagramBlock::Invalid { raw, error } => {
+            let spec = CodeBlockSpec::from_fence("mermaid title=\"Diagram\"", &raw, false);
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(10.8))
+                        .text_color(pal[5])
+                        .child(format!("Diagram preview unavailable: {error}")),
+                )
+                .child(render_code_script_card(view, block_id, &spec, None, tokens, cx))
+                .into_any_element()
+        }
+        DiagramBlock::Ready { spec, raw } => {
+            render_ready_diagram_card(view, block_id, &spec, &raw, card_bg, header_bg, border_c, tokens, cx)
+        }
+    }
+}
+
+fn render_ready_diagram_card(
+    view: &AgentPaneView,
+    block_id: &str,
+    spec: &DiagramSpec,
+    raw_source: &str,
+    card_bg: Hsla,
+    header_bg: Hsla,
+    border_c: Hsla,
+    tokens: &ThemeTokens,
+    cx: &mut Context<AgentPaneView>,
+) -> AnyElement {
+    let pal = tokens.chart_palette();
+    let rich = view.rich_ui_ref();
+    let collapsed = rich.diagram_collapsed.get(block_id).copied().unwrap_or(false);
+    let show_source = rich.diagram_show_source.get(block_id).copied().unwrap_or(false);
+    let zoom = rich
+        .diagram_zoom
+        .get(block_id)
+        .copied()
+        .unwrap_or(1.0)
+        .clamp(0.65, 1.5);
+    let selected_node = rich.diagram_selected_node.get(block_id).cloned();
+
+    let title = spec
+        .title()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{} Diagram", spec.kind().label()));
+    let summary_badge = spec.summary_badge();
+
+    let copy_key = format!("diag-copy-{block_id}");
+    let copied = view.is_copied_key(&copy_key);
+    let raw_for_copy = raw_source.to_string();
+
+    let is_flowchart = spec.kind() == DiagramKind::Flowchart;
+    let effective_dir = match spec {
+        DiagramSpec::Flowchart { direction, .. } => rich
+            .diagram_direction_override
+            .get(block_id)
+            .copied()
+            .unwrap_or(*direction),
+        DiagramSpec::Sequence { .. } => DiagramDirection::LeftRight,
+    };
+
+    let bid_col = block_id.to_string();
+    let bid_dir = block_id.to_string();
+    let bid_zin = block_id.to_string();
+    let bid_zout = block_id.to_string();
+    let bid_zrst = block_id.to_string();
+    let bid_src = block_id.to_string();
+
+    div()
+        .id(SharedString::from(format!("diag-card-{block_id}")))
+        .w_full()
+        .rounded(px(11.0))
+        .bg(card_bg)
+        .border_1()
+        .border_color(border_c)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        // Top Toolbar
+        .child(
+            div()
+                .w_full()
+                .px(px(11.0))
+                .py(px(7.0))
+                .bg(header_bg)
+                .when(!collapsed, |d| d.border_b_1().border_color(border_c))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("diag-hdr-toggle-{block_id}")))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let cur = this
+                                .rich_ui_mut()
+                                .diagram_collapsed
+                                .get(&bid_col)
+                                .copied()
+                                .unwrap_or(false);
+                            this.rich_ui_mut()
+                                .diagram_collapsed
+                                .insert(bid_col.clone(), !cur);
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(if collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .size(px(11.5))
+                            .text_color(tokens.text_faint),
+                        )
+                        .child(Icon::new(IconName::Workflow).size(px(12.5)).text_color(pal[1]))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.0))
+                                .text_color(tokens.text_faint)
+                                .child(summary_badge),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.5))
+                        .when(is_flowchart && !show_source, |el| {
+                            let next_dir = effective_dir.toggled_axis();
+                            el.child(
+                                tool_pill_button(
+                                    format!("diag-dir-{block_id}"),
+                                    IconName::ArrowRightLeft,
+                                    effective_dir.short_label(),
+                                    false,
+                                    pal[1],
+                                    tokens,
+                                )
+                                .tooltip(|w, cx| {
+                                    Tooltip::new("Switch diagram direction (TD ↔ LR)").build(w, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.rich_ui_mut()
+                                        .diagram_direction_override
+                                        .insert(bid_dir.clone(), next_dir);
+                                    cx.notify();
+                                })),
+                            )
+                        })
+                        .when(!show_source, |el| {
+                            el.child(
+                                tool_pill_button(
+                                    format!("diag-zout-{block_id}"),
+                                    IconName::Minus,
+                                    "",
+                                    false,
+                                    tokens.accent,
+                                    tokens,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let z = this
+                                        .rich_ui_mut()
+                                        .diagram_zoom
+                                        .get(&bid_zout)
+                                        .copied()
+                                        .unwrap_or(1.0);
+                                    this.rich_ui_mut()
+                                        .diagram_zoom
+                                        .insert(bid_zout.clone(), (z - 0.15).clamp(0.65, 1.5));
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("diag-zrst-{block_id}")))
+                                    .cursor_pointer()
+                                    .px(px(4.5))
+                                    .text_size(px(10.0))
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_color(tokens.text_faint)
+                                    .hover(|s| s.text_color(tokens.text))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rich_ui_mut()
+                                            .diagram_zoom
+                                            .insert(bid_zrst.clone(), 1.0);
+                                        cx.notify();
+                                    }))
+                                    .child(format!("{}%", (zoom * 100.0).round() as i32)),
+                            )
+                            .child(
+                                tool_pill_button(
+                                    format!("diag-zin-{block_id}"),
+                                    IconName::Plus,
+                                    "",
+                                    false,
+                                    tokens.accent,
+                                    tokens,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let z = this
+                                        .rich_ui_mut()
+                                        .diagram_zoom
+                                        .get(&bid_zin)
+                                        .copied()
+                                        .unwrap_or(1.0);
+                                    this.rich_ui_mut()
+                                        .diagram_zoom
+                                        .insert(bid_zin.clone(), (z + 0.15).clamp(0.65, 1.5));
+                                    cx.notify();
+                                })),
+                            )
+                        })
+                        .child(
+                            tool_pill_button(
+                                format!("diag-src-{block_id}"),
+                                IconName::SquareCode,
+                                "Source",
+                                show_source,
+                                pal[4],
+                                tokens,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let cur = this
+                                    .rich_ui_mut()
+                                    .diagram_show_source
+                                    .get(&bid_src)
+                                    .copied()
+                                    .unwrap_or(false);
+                                this.rich_ui_mut()
+                                    .diagram_show_source
+                                    .insert(bid_src.clone(), !cur);
+                                this.rich_ui_mut()
+                                    .diagram_collapsed
+                                    .insert(bid_src.clone(), false);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            tool_pill_button(
+                                format!("diag-copy-{block_id}"),
+                                if copied { IconName::Check } else { IconName::Copy },
+                                if copied { "Copied" } else { "Copy" },
+                                copied,
+                                pal[2],
+                                tokens,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_text_with_feedback_pub(
+                                    copy_key.clone(),
+                                    raw_for_copy.clone(),
+                                    cx,
+                                );
+                            })),
+                        ),
+                ),
+        )
+        // Body
+        .when(!collapsed, |el| {
+            if show_source {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("diag-src-body-{block_id}")))
+                        .max_h(px(280.0))
+                        .overflow_y_scrollbar()
+                        .p(px(12.0))
+                        .child(seamless_code_text_view(
+                            format!("diag-src-tv-{block_id}"),
+                            "mermaid",
+                            raw_source,
+                            tokens,
+                            cx,
+                        )),
+                )
+            } else {
+                match spec {
+                    DiagramSpec::Flowchart {
+                        nodes,
+                        edges,
+                        groups,
+                        ..
+                    } => el.child(render_interactive_flowchart(
+                        view,
+                        block_id,
+                        nodes,
+                        edges,
+                        groups,
+                        effective_dir,
+                        zoom,
+                        selected_node.as_deref(),
+                        border_c,
+                        tokens,
+                        cx,
+                    )),
+                    DiagramSpec::Sequence {
+                        participants,
+                        messages,
+                        ..
+                    } => el.child(render_interactive_sequence(
+                        block_id,
+                        participants,
+                        messages,
+                        zoom,
+                        tokens,
+                    )),
+                }
+            }
+        })
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_interactive_flowchart(
+    view: &AgentPaneView,
+    block_id: &str,
+    nodes: &[term_core::DiagramNode],
+    edges: &[term_core::DiagramEdge],
+    groups: &[term_core::DiagramGroup],
+    direction: DiagramDirection,
+    zoom: f32,
+    selected_node_id: Option<&str>,
+    border_c: Hsla,
+    tokens: &ThemeTokens,
+    cx: &mut Context<AgentPaneView>,
+) -> AnyElement {
+    let layout = layout_flowchart(nodes, edges, groups, direction);
+    let pal = tokens.chart_palette();
+    let is_dark = tokens.is_dark;
+    let cw = (layout.width * zoom).max(260.0);
+    let ch = (layout.height * zoom).max(150.0);
+
+    // Compute connected neighborhood when a node is selected
+    let mut connected_nodes: HashSet<String> = HashSet::new();
+    let mut incoming_labels: Vec<String> = Vec::new();
+    let mut outgoing_labels: Vec<String> = Vec::new();
+    if let Some(sel) = selected_node_id {
+        connected_nodes.insert(sel.to_string());
+        for e in &layout.edges {
+            if e.from == sel {
+                connected_nodes.insert(e.to.clone());
+                let target_lbl = layout
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == e.to)
+                    .map(|n| n.label.replace('\n', " "))
+                    .unwrap_or_else(|| e.to.clone());
+                outgoing_labels.push(target_lbl);
+            }
+            if e.to == sel {
+                connected_nodes.insert(e.from.clone());
+                let src_lbl = layout
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == e.from)
+                    .map(|n| n.label.replace('\n', " "))
+                    .unwrap_or_else(|| e.from.clone());
+                incoming_labels.push(src_lbl);
+            }
+        }
+    }
+
+    // Clone data for GPU canvas edge/group painting
+    let edges_paint = layout.edges.clone();
+    let groups_paint = layout.groups.clone();
+    let sel_paint = selected_node_id.map(str::to_string);
+    let edge_base = if is_dark {
+        tokens.text_faint.opacity(0.72)
+    } else {
+        tokens.text_faint.opacity(0.85)
+    };
+    let edge_hi = tokens.accent;
+
+    let canvas_el = canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds: Bounds<Pixels>, (), window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+
+            // 1. Subgraph containers
+            for grp in &groups_paint {
+                let c = pal[grp.color_index % pal.len()];
+                let gx = ox + grp.x * zoom;
+                let gy = oy + grp.y * zoom;
+                let gw = grp.width * zoom;
+                let gh = grp.height * zoom;
+                window.paint_quad(quad(
+                    Bounds::new(point(px(gx), px(gy)), size(px(gw), px(gh))),
+                    Corners::all(px(10.0 * zoom)),
+                    c.opacity(if is_dark { 0.065 } else { 0.055 }),
+                    Edges::all(px(1.0)),
+                    c.opacity(0.32),
+                    BorderStyle::Dashed,
+                ));
+            }
+
+            // 2. Edges & Arrowheads
+            for e in &edges_paint {
+                if e.points.len() < 2 {
+                    continue;
+                }
+                let is_connected = sel_paint
+                    .as_deref()
+                    .is_some_and(|s| e.from == s || e.to == s);
+                let is_dimmed = sel_paint.is_some() && !is_connected;
+                let stroke_c = if is_connected {
+                    edge_hi
+                } else if is_dimmed {
+                    edge_base.opacity(0.24)
+                } else {
+                    edge_base
+                };
+                let stroke_w = match e.style {
+                    DiagramEdgeStyle::Thick => 2.5,
+                    _ => {
+                        if is_connected {
+                            2.1
+                        } else {
+                            1.5
+                        }
+                    }
+                };
+
+                let pts: Vec<Point<Pixels>> = e
+                    .points
+                    .iter()
+                    .map(|&(x, y)| point(px(ox + x * zoom), px(oy + y * zoom)))
+                    .collect();
+
+                if e.style == DiagramEdgeStyle::Dashed {
+                    paint_dashed_curve(&pts, stroke_w, stroke_c, window);
+                } else {
+                    let mut pb = PathBuilder::stroke(px(stroke_w));
+                    pb.move_to(pts[0]);
+                    if pts.len() == 4 {
+                        pb.cubic_bezier_to(pts[3], pts[1], pts[2]);
+                    } else {
+                        for p in &pts[1..] {
+                            pb.line_to(*p);
+                        }
+                    }
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, stroke_c);
+                    }
+                }
+
+                // Arrowhead at target
+                let n = pts.len();
+                paint_arrowhead(pts[n - 2], pts[n - 1], 7.0 * zoom, stroke_c, window);
+                if e.bidirectional {
+                    paint_arrowhead(pts[1], pts[0], 7.0 * zoom, stroke_c, window);
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full();
+
+    let node_bg_base = if is_dark {
+        mix_hsla(tokens.term_bg, Hsla::white(), 0.055)
+    } else {
+        Hsla::white().opacity(0.92)
+    };
+
+    let selected_info = selected_node_id.and_then(|sid| {
+        layout
+            .nodes
+            .iter()
+            .find(|n| n.id == sid)
+            .map(|n| (n.id.clone(), n.label.replace('\n', " ")))
+    });
+    let inspector_file = selected_info
+        .as_ref()
+        .and_then(|(_, lbl)| find_workspace_path_in_label(&view.cwd, lbl));
+    let bid_clear = block_id.to_string();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .id(SharedString::from(format!("diag-scroll-{block_id}")))
+                .w_full()
+                .max_h(px(380.0))
+                .overflow_scroll()
+                .child(
+                    div()
+                        .relative()
+                        .w(px(cw))
+                        .h(px(ch))
+                        .mx_auto()
+                        .child(canvas_el)
+                        // Group title pills
+                        .children(layout.groups.iter().map(|grp| {
+                            let c = pal[grp.color_index % pal.len()];
+                            div()
+                                .absolute()
+                                .left(px((grp.x + 10.0) * zoom))
+                                .top(px((grp.y + 5.0) * zoom))
+                                .text_size(px((10.0 * zoom).clamp(8.5, 13.0)))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(c.opacity(0.9))
+                                .child(grp.label.clone())
+                        }))
+                        // Edge labels
+                        .children(layout.edges.iter().enumerate().filter_map(|(ei, e)| {
+                            let (Some(lbl), Some((lx, ly))) = (&e.label, e.label_pos) else {
+                                return None;
+                            };
+                            let is_conn = selected_node_id
+                                .is_some_and(|s| e.from == s || e.to == s);
+                            let dimmed = selected_node_id.is_some() && !is_conn;
+                            let est_w = (lbl.chars().count() as f32 * 5.8 + 12.0).clamp(36.0, 128.0);
+                            Some(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "diag-elbl-{block_id}-{ei}"
+                                    )))
+                                    .absolute()
+                                    .left(px((lx - est_w * 0.5) * zoom))
+                                    .top(px((ly - 9.0) * zoom))
+                                    .max_w(px(132.0 * zoom))
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(node_bg_base.opacity(0.95))
+                                    .border_1()
+                                    .border_color(if is_conn {
+                                        tokens.accent.opacity(0.55)
+                                    } else {
+                                        border_c
+                                    })
+                                    .opacity(if dimmed { 0.32 } else { 1.0 })
+                                    .text_size(px((9.5 * zoom).clamp(8.0, 12.0)))
+                                    .text_color(if is_conn {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_muted
+                                    })
+                                    .truncate()
+                                    .child(lbl.clone()),
+                            )
+                        }))
+                        // Interactive Nodes
+                        .children(layout.nodes.iter().map(|node| {
+                            let c = pal[node.color_index % pal.len()];
+                            let is_selected = selected_node_id == Some(node.id.as_str());
+                            let is_neighbor = connected_nodes.contains(&node.id);
+                            let dimmed = selected_node_id.is_some() && !is_neighbor;
+                            let radius = match node.shape {
+                                DiagramNodeShape::Rect => 4.0,
+                                DiagramNodeShape::Stadium | DiagramNodeShape::Circle => {
+                                    node.height * 0.5
+                                }
+                                DiagramNodeShape::Diamond => 12.0,
+                                _ => 8.0,
+                            };
+                            let bid = block_id.to_string();
+                            let nid = node.id.clone();
+
+                            div()
+                                .id(SharedString::from(format!(
+                                    "diag-node-{block_id}-{}",
+                                    node.id
+                                )))
+                                .cursor_pointer()
+                                .absolute()
+                                .left(px(node.x * zoom))
+                                .top(px(node.y * zoom))
+                                .w(px(node.width * zoom))
+                                .h(px(node.height * zoom))
+                                .px(px(8.0 * zoom))
+                                .rounded(px(radius * zoom))
+                                .bg(if is_selected {
+                                    mix_hsla(node_bg_base, c, 0.24)
+                                } else {
+                                    mix_hsla(node_bg_base, c, if is_dark { 0.08 } else { 0.06 })
+                                })
+                                .border_1()
+                                .border_color(if is_selected {
+                                    c
+                                } else {
+                                    c.opacity(if is_dark { 0.45 } else { 0.55 })
+                                })
+                                .when(node.shape == DiagramNodeShape::Database, |d| {
+                                    d.border_t_2().border_b_2()
+                                })
+                                .when(node.shape == DiagramNodeShape::Subroutine, |d| {
+                                    d.border_l_2().border_r_2()
+                                })
+                                .opacity(if dimmed { 0.36 } else { 1.0 })
+                                .hover(move |s| s.border_color(c))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_center()
+                                .text_size(px((11.2 * zoom).clamp(9.0, 14.0)))
+                                .font_weight(if is_selected {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(tokens.text)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let sel_map = &mut this.rich_ui_mut().diagram_selected_node;
+                                    if sel_map.get(&bid).map(String::as_str) == Some(nid.as_str()) {
+                                        sel_map.remove(&bid);
+                                    } else {
+                                        sel_map.insert(bid.clone(), nid.clone());
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(div().min_w_0().truncate().child(node.label.clone()))
+                        })),
+                ),
+        )
+        // Interactive Node Inspector bar (when a node is clicked)
+        .when_some(selected_info, |el, (_nid, lbl)| {
+            el.child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .border_t_1()
+                    .border_color(border_c)
+                    .bg(if is_dark {
+                        Hsla::white().opacity(0.025)
+                    } else {
+                        Hsla::black().opacity(0.025)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(px(10.8))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.accent)
+                                    .child(lbl),
+                            )
+                            .when(!incoming_labels.is_empty(), |r| {
+                                r.child(
+                                    div()
+                                        .text_color(tokens.text_muted)
+                                        .child(format!("← {}", incoming_labels.join(", "))),
+                                )
+                            })
+                            .when(!outgoing_labels.is_empty(), |r| {
+                                r.child(
+                                    div()
+                                        .text_color(tokens.text_muted)
+                                        .child(format!("→ {}", outgoing_labels.join(", "))),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when_some(inspector_file, |r, path| {
+                                r.child(
+                                    tool_pill_button(
+                                        format!("diag-open-file-{block_id}"),
+                                        IconName::ExternalLink,
+                                        "Open File",
+                                        true,
+                                        tokens.accent,
+                                        tokens,
+                                    )
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(AgentPaneEvent::OpenFile { path: path.clone() });
+                                    })),
+                                )
+                            })
+                            .child(
+                                tool_pill_button(
+                                    format!("diag-clear-sel-{block_id}"),
+                                    IconName::X,
+                                    "",
+                                    false,
+                                    tokens.text_muted,
+                                    tokens,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.rich_ui_mut().diagram_selected_node.remove(&bid_clear);
+                                    cx.notify();
+                                })),
+                            ),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_interactive_sequence(
+    block_id: &str,
+    participants: &[term_core::SequenceParticipant],
+    messages: &[term_core::SequenceMessage],
+    zoom: f32,
+    tokens: &ThemeTokens,
+) -> AnyElement {
+    let layout = layout_sequence(participants, messages);
+    let pal = tokens.chart_palette();
+    let is_dark = tokens.is_dark;
+    let cw = (layout.width * zoom).max(280.0);
+    let ch = (layout.height * zoom).max(160.0);
+
+    let cols_paint = layout.columns.clone();
+    let msgs_paint = layout.messages.clone();
+    let lifeline_top = layout.lifeline_top;
+    let lifeline_bottom = layout.lifeline_bottom;
+    let line_c = tokens.text_faint.opacity(0.45);
+    let arrow_c = tokens.accent;
+
+    let canvas_el = canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds: Bounds<Pixels>, (), window, _cx| {
+            let ox: f32 = bounds.origin.x.into();
+            let oy: f32 = bounds.origin.y.into();
+
+            // Dashed lifelines
+            for col in &cols_paint {
+                let x = ox + col.center_x * zoom;
+                let y0 = oy + lifeline_top * zoom;
+                let y1 = oy + lifeline_bottom * zoom;
+                paint_dashed_segment(point(px(x), px(y0)), point(px(x), px(y1)), 1.2, line_c, window);
+            }
+
+            // Messages
+            for m in &msgs_paint {
+                let c = pal[m.from_idx % pal.len()];
+                let y = oy + m.y * zoom;
+                let x0 = ox + m.from_x * zoom;
+                let x1 = ox + m.to_x * zoom;
+                if m.is_self {
+                    let loop_x = x0 + 36.0 * zoom;
+                    let y2 = y + 18.0 * zoom;
+                    let pts = [
+                        point(px(x0), px(y)),
+                        point(px(loop_x), px(y)),
+                        point(px(loop_x), px(y2)),
+                        point(px(x0), px(y2)),
+                    ];
+                    let mut pb = PathBuilder::stroke(px(1.5));
+                    pb.move_to(pts[0]);
+                    for p in &pts[1..] {
+                        pb.line_to(*p);
+                    }
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, c);
+                    }
+                    paint_arrowhead(pts[2], pts[3], 6.5 * zoom, c, window);
+                } else {
+                    let p0 = point(px(x0), px(y));
+                    let p1 = point(px(x1), px(y));
+                    if m.dashed {
+                        paint_dashed_segment(p0, p1, 1.5, arrow_c.opacity(0.85), window);
+                        paint_arrowhead(p0, p1, 6.5 * zoom, arrow_c.opacity(0.85), window);
+                    } else {
+                        let mut pb = PathBuilder::stroke(px(1.6));
+                        pb.move_to(p0);
+                        pb.line_to(p1);
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, c);
+                        }
+                        paint_arrowhead(p0, p1, 6.5 * zoom, c, window);
+                    }
+                }
+            }
+        },
+    )
+    .absolute()
+    .size_full();
+
+    let box_bg = if is_dark {
+        mix_hsla(tokens.term_bg, Hsla::white(), 0.06)
+    } else {
+        Hsla::white().opacity(0.92)
+    };
+
+    div()
+        .id(SharedString::from(format!("seq-scroll-{block_id}")))
+        .w_full()
+        .max_h(px(360.0))
+        .overflow_scroll()
+        .child(
+            div()
+                .relative()
+                .w(px(cw))
+                .h(px(ch))
+                .mx_auto()
+                .child(canvas_el)
+                // Participant headers
+                .children(layout.columns.iter().map(|col| {
+                    let c = pal[col.color_index % pal.len()];
+                    div()
+                        .absolute()
+                        .left(px(col.x * zoom))
+                        .top(px(layout.header_y * zoom))
+                        .w(px(col.width * zoom))
+                        .h(px(layout.header_h * zoom))
+                        .px(px(6.0))
+                        .rounded(px(7.0 * zoom))
+                        .bg(mix_hsla(box_bg, c, 0.12))
+                        .border_1()
+                        .border_color(c.opacity(0.55))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px((11.0 * zoom).clamp(9.0, 13.5)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.text)
+                        .truncate()
+                        .child(col.label.clone())
+                }))
+                // Message labels
+                .children(layout.messages.iter().filter_map(|m| {
+                    if m.label.is_empty() {
+                        return None;
+                    }
+                    let mid_x = if m.is_self {
+                        m.from_x + 42.0
+                    } else {
+                        (m.from_x + m.to_x) * 0.5 - 55.0
+                    };
+                    Some(
+                        div()
+                            .absolute()
+                            .left(px(mid_x * zoom))
+                            .top(px((m.y - 16.0) * zoom))
+                            .max_w(px(150.0 * zoom))
+                            .px(px(4.0))
+                            .rounded(px(3.5))
+                            .bg(box_bg.opacity(0.88))
+                            .text_size(px((10.0 * zoom).clamp(8.5, 12.5)))
+                            .text_color(tokens.text_muted)
+                            .truncate()
+                            .child(m.label.clone()),
+                    )
+                })),
+        )
+        .into_any_element()
+}
+
+fn paint_dashed_curve(pts: &[Point<Pixels>], width: f32, color: Hsla, window: &mut Window) {
+    if pts.len() < 2 {
+        return;
+    }
+    if pts.len() == 4 {
+        let p0 = (f32::from(pts[0].x), f32::from(pts[0].y));
+        let c1 = (f32::from(pts[1].x), f32::from(pts[1].y));
+        let c2 = (f32::from(pts[2].x), f32::from(pts[2].y));
+        let p3 = (f32::from(pts[3].x), f32::from(pts[3].y));
+        let steps = 20usize;
+        for i in (0..steps).step_by(2) {
+            let t0 = i as f32 / steps as f32;
+            let t1 = (i + 1).min(steps) as f32 / steps as f32;
+            let a = cubic_pt(p0, c1, c2, p3, t0);
+            let b = cubic_pt(p0, c1, c2, p3, t1);
+            let mut pb = PathBuilder::stroke(px(width));
+            pb.move_to(point(px(a.0), px(a.1)));
+            pb.line_to(point(px(b.0), px(b.1)));
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, color);
+            }
+        }
+    } else {
+        for pair in pts.windows(2) {
+            paint_dashed_segment(pair[0], pair[1], width, color, window);
+        }
+    }
+}
+
+fn cubic_pt(
+    p0: (f32, f32),
+    c1: (f32, f32),
+    c2: (f32, f32),
+    p3: (f32, f32),
+    t: f32,
+) -> (f32, f32) {
+    let u = 1.0 - t;
+    let x = u * u * u * p0.0
+        + 3.0 * u * u * t * c1.0
+        + 3.0 * u * t * t * c2.0
+        + t * t * t * p3.0;
+    let y = u * u * u * p0.1
+        + 3.0 * u * u * t * c1.1
+        + 3.0 * u * t * t * c2.1
+        + t * t * t * p3.1;
+    (x, y)
+}
+
+fn paint_dashed_segment(
+    a: Point<Pixels>,
+    b: Point<Pixels>,
+    width: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let (ax, ay): (f32, f32) = (a.x.into(), a.y.into());
+    let (bx, by): (f32, f32) = (b.x.into(), b.y.into());
+    let dx = bx - ax;
+    let dy = by - ay;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist < 2.0 {
+        return;
+    }
+    let dash = 5.0_f32;
+    let gap = 4.0_f32;
+    let step = dash + gap;
+    let mut d = 0.0_f32;
+    while d < dist {
+        let d_end = (d + dash).min(dist);
+        let t0 = d / dist;
+        let t1 = d_end / dist;
+        let mut pb = PathBuilder::stroke(px(width));
+        pb.move_to(point(px(ax + dx * t0), px(ay + dy * t0)));
+        pb.line_to(point(px(ax + dx * t1), px(ay + dy * t1)));
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, color);
+        }
+        d += step;
+    }
+}
+
+fn paint_arrowhead(
+    from: Point<Pixels>,
+    tip: Point<Pixels>,
+    size_px: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let (fx, fy): (f32, f32) = (from.x.into(), from.y.into());
+    let (tx, ty): (f32, f32) = (tip.x.into(), tip.y.into());
+    let dx = tx - fx;
+    let dy = ty - fy;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len < 0.5 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let px_v = -uy;
+    let py_v = ux;
+    let base_x = tx - ux * size_px;
+    let base_y = ty - uy * size_px;
+    let half_w = size_px * 0.45;
+
+    let mut pb = PathBuilder::fill();
+    pb.move_to(point(px(tx), px(ty)));
+    pb.line_to(point(px(base_x + px_v * half_w), px(base_y + py_v * half_w)));
+    pb.line_to(point(px(base_x - px_v * half_w), px(base_y - py_v * half_w)));
+    pb.close();
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}
+
+// ── Collapsible Syntax-Highlighted Script / Code Card ─────────────────────────
+
+pub struct ToolOutputOverlay {
+    pub status: AgentToolStatus,
+    pub output: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+}
+
+pub fn render_tool_script_card(
+    view: &AgentPaneView,
+    tc: &AgentToolCall,
+    code: &str,
+    tokens: &ThemeTokens,
+    cx: &mut Context<AgentPaneView>,
+) -> AnyElement {
+    let lang = tc
+        .language
+        .as_deref()
+        .map(normalize_code_language)
+        .unwrap_or_else(|| {
+            match tc.name.to_ascii_lowercase().as_str() {
+                "python" | "python3" | "eval" => "python".to_string(),
+                _ => "bash".to_string(),
+            }
+        });
+    let display_language = display_language_name(&lang);
+    let title = tc
+        .intent
+        .clone()
+        .or_else(|| {
+            let t = tc.title.trim();
+            (!t.is_empty() && !t.eq_ignore_ascii_case(&tc.name)).then(|| t.to_string())
+        });
+    let line_count = if code.is_empty() {
+        0
+    } else {
+        code.lines().count()
+    };
+    let runner = ScriptRunner::from_lang(&lang);
+    let spec = CodeBlockSpec {
+        language: lang,
+        display_language,
+        title,
+        code: code.to_string(),
+        line_count,
+        runner,
+        reusable_script: line_count >= 3 || runner == Some(ScriptRunner::Python),
+        is_streaming: false,
+    };
+
+    let combined_out = if !tc.terminal_output.is_empty() {
+        strip_ansi(&tc.terminal_output)
+    } else {
+        strip_ansi(&tc.output_text)
+    };
+    let overlay = ToolOutputOverlay {
+        status: tc.status,
+        output: combined_out,
+        exit_code: tc.exit_code,
+        duration_ms: tc.duration_ms,
+    };
+    let block_id = format!("tool-script-{}", tc.call_id);
+    render_code_script_card(view, &block_id, &spec, Some(&overlay), tokens, cx)
+}
+
+pub fn render_code_script_card(
+    view: &AgentPaneView,
+    block_id: &str,
+    spec: &CodeBlockSpec,
+    tool_overlay: Option<&ToolOutputOverlay>,
+    tokens: &ThemeTokens,
+    cx: &mut Context<AgentPaneView>,
+) -> AnyElement {
+    let (card_bg, header_bg, border_c) = card_surface_colors(tokens, cx);
+    let lang_c = language_accent(&spec.language, tokens);
+    let pal = tokens.chart_palette();
+    let rich = view.rich_ui_ref();
+
+    // Long reusable scripts in tool calls default collapsed once finished so chat stays scannable;
+    // fenced markdown scripts stay expanded unless > 28 lines (still 1-click collapsible anytime).
+    let default_collapsed = if let Some(ov) = tool_overlay {
+        ov.status != AgentToolStatus::Running && spec.line_count > 10
+    } else {
+        spec.reusable_script && spec.line_count > 26 && !spec.is_streaming
+    };
+    let code_collapsed = rich.is_code_collapsed(block_id, default_collapsed);
+    let local_run = rich.code_runs.get(block_id);
+
+    // Effective execution status & output (local inline re-run takes precedence over ACP tool output)
+    let (run_status, out_text, out_exit, out_ms, is_local_run) = if let Some(run) = local_run {
+        (
+            Some(run.current_status()),
+            strip_ansi(&run.current_output()),
+            run.current_exit_code(),
+            Some(run.elapsed_ms()),
+            true,
+        )
+    } else if let Some(ov) = tool_overlay {
+        let st = match ov.status {
+            AgentToolStatus::Running => ScriptRunStatus::Running,
+            AgentToolStatus::Completed => ScriptRunStatus::Completed,
+            AgentToolStatus::Failed => ScriptRunStatus::Failed,
+        };
+        (
+            Some(st),
+            ov.output.clone(),
+            ov.exit_code,
+            ov.duration_ms,
+            false,
+        )
+    } else {
+        (None, String::new(), None, None, false)
+    };
+
+    let is_running = run_status == Some(ScriptRunStatus::Running);
+    let show_output_panel = is_running || !out_text.trim().is_empty() || is_local_run;
+    let out_collapsed = rich
+        .output_collapsed
+        .get(block_id)
+        .copied()
+        .unwrap_or(false);
+
+    let copy_key = format!("code-copy-{block_id}");
+    let copied = view.is_copied_key(&copy_key);
+    let out_copy_key = format!("code-out-copy-{block_id}");
+    let out_copied = view.is_copied_key(&out_copy_key);
+    let recently_saved = rich.is_recently_saved(block_id).cloned();
+
+    let bid_toggle = block_id.to_string();
+    let bid_run = block_id.to_string();
+    let bid_stop = block_id.to_string();
+    let bid_save = block_id.to_string();
+    let bid_out_toggle = block_id.to_string();
+    let bid_out_clear = block_id.to_string();
+
+    let code_for_copy = spec.code.clone();
+    let code_for_run = spec.code.clone();
+    let code_for_save = spec.code.clone();
+    let code_for_term = spec.code.clone();
+    let suggested_file = spec.suggested_filename();
+    let out_for_copy = out_text.clone();
+
+    let effective_border = if run_status == Some(ScriptRunStatus::Failed) {
+        pal[5].opacity(0.50)
+    } else if is_running {
+        pal[3].opacity(0.50)
+    } else {
+        border_c
+    };
+
+    let line_label = format!(
+        "{} line{}",
+        spec.line_count,
+        if spec.line_count == 1 { "" } else { "s" }
+    );
+    let header_title = spec
+        .title
+        .clone()
+        .unwrap_or_else(|| {
+            if spec.reusable_script {
+                format!("Reusable {} script", spec.display_language)
+            } else {
+                line_label.clone()
+            }
+        });
+
+    // Bonus: if script stdout emitted a valid chart spec, render it interactively below output!
+    let auto_chart = (!is_running && !out_text.trim().is_empty())
+        .then(|| extract_chart_from_output(&out_text))
+        .flatten();
+
+    div()
+        .id(SharedString::from(format!("code-card-{block_id}")))
+        .w_full()
+        .rounded(px(11.0))
+        .bg(card_bg)
+        .border_1()
+        .border_color(effective_border)
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        // Top Toolbar ("At the top we should have a set of tools")
+        .child(
+            div()
+                .w_full()
+                .px(px(11.0))
+                .py(px(6.5))
+                .bg(header_bg)
+                .when(!code_collapsed || show_output_panel, |d| {
+                    d.border_b_1().border_color(border_c)
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                // Left: collapse chevron + language pill + script title + status
+                .child(
+                    div()
+                        .id(SharedString::from(format!("code-hdr-toggle-{block_id}")))
+                        .cursor_pointer()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.rich_ui_mut()
+                                .toggle_code_collapsed(bid_toggle.clone(), default_collapsed);
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(if code_collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .size(px(11.5))
+                            .text_color(tokens.text_faint),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(lang_c.opacity(if tokens.is_dark { 0.18 } else { 0.14 }))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.5))
+                                .text_size(px(10.2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(lang_c)
+                                .child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(lang_c))
+                                .child(spec.display_language.clone()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.8))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text)
+                                .child(header_title),
+                        )
+                        .when(spec.title.is_some() || spec.reusable_script, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.0))
+                                    .text_color(tokens.text_faint)
+                                    .child(line_label),
+                            )
+                        })
+                        .when(is_running, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.5))
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(pal[3].opacity(0.16))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal[3])
+                                    .child(render_working_ring(view.anim_phase_val(), 10.0))
+                                    .child("Running…"),
+                            )
+                        }),
+                )
+                // Right: Top tool buttons (Run/Stop, Terminal, Save, Copy)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.5))
+                        .when_some(spec.runner, |el, runner| {
+                            if is_running && is_local_run {
+                                el.child(
+                                    tool_pill_button(
+                                        format!("code-stop-{block_id}"),
+                                        IconName::Square,
+                                        "Stop",
+                                        true,
+                                        pal[5],
+                                        tokens,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rich_ui_mut().stop_script_run(&bid_stop);
+                                        cx.notify();
+                                    })),
+                                )
+                            } else {
+                                let run_label = if tool_overlay.is_some() || is_local_run {
+                                    "Re-run"
+                                } else {
+                                    "Run"
+                                };
+                                el.child(
+                                    tool_pill_button(
+                                        format!("code-run-{block_id}"),
+                                        IconName::Play,
+                                        run_label,
+                                        false,
+                                        pal[2],
+                                        tokens,
+                                    )
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(format!(
+                                            "{} inline and stream output underneath",
+                                            runner.run_label()
+                                        ))
+                                        .build(w, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let cwd = this.cwd.clone();
+                                        this.rich_ui_mut().start_script_run(
+                                            bid_run.clone(),
+                                            runner,
+                                            code_for_run.clone(),
+                                            cwd,
+                                        );
+                                        cx.notify();
+                                    })),
+                                )
+                            }
+                        })
+                        .when_some(spec.runner, |el, runner| {
+                            let sug = suggested_file.clone();
+                            let bid_t = block_id.to_string();
+                            el.child(
+                                tool_pill_button(
+                                    format!("code-term-{block_id}"),
+                                    IconName::SquareTerminal,
+                                    "",
+                                    false,
+                                    pal[1],
+                                    tokens,
+                                )
+                                .tooltip(|w, cx| {
+                                    Tooltip::new("Run in TermEmu terminal").build(w, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if runner == ScriptRunner::Shell
+                                        && !code_for_term.contains('\n')
+                                    {
+                                        cx.emit(AgentPaneEvent::RunInTerminal {
+                                            command: code_for_term.trim().to_string(),
+                                        });
+                                    } else {
+                                        let cwd = this.cwd.clone();
+                                        if let Ok(saved) = this
+                                            .rich_ui_mut()
+                                            .save_script_to_workspace(
+                                                &bid_t,
+                                                &sug,
+                                                &code_for_term,
+                                                &cwd,
+                                            )
+                                        {
+                                            let rel = saved
+                                                .strip_prefix(&cwd)
+                                                .unwrap_or(&saved)
+                                                .to_string_lossy()
+                                                .into_owned();
+                                            cx.emit(AgentPaneEvent::RunInTerminal {
+                                                command: runner.terminal_command_for_file(&rel),
+                                            });
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                        })
+                        .when(spec.reusable_script || spec.runner.is_some(), |el| {
+                            let is_saved = recently_saved.is_some();
+                            let saved_path_opt = recently_saved.clone();
+                            el.child(
+                                tool_pill_button(
+                                    format!("code-save-{block_id}"),
+                                    if is_saved {
+                                        IconName::Check
+                                    } else {
+                                        IconName::Save
+                                    },
+                                    if is_saved { "Saved" } else { "Save" },
+                                    is_saved,
+                                    pal[0],
+                                    tokens,
+                                )
+                                .tooltip(|w, cx| {
+                                    Tooltip::new(
+                                        "Save reusable script to .termemu/scripts and open in viewer",
+                                    )
+                                    .build(w, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(p) = &saved_path_opt {
+                                        cx.emit(AgentPaneEvent::OpenFile { path: p.clone() });
+                                        return;
+                                    }
+                                    let cwd = this.cwd.clone();
+                                    if let Ok(path) = this
+                                        .rich_ui_mut()
+                                        .save_script_to_workspace(
+                                            &bid_save,
+                                            &suggested_file,
+                                            &code_for_save,
+                                            &cwd,
+                                        )
+                                    {
+                                        cx.emit(AgentPaneEvent::OpenFile { path });
+                                        cx.notify();
+                                    }
+                                })),
+                            )
+                        })
+                        .child(
+                            tool_pill_button(
+                                format!("code-copy-{block_id}"),
+                                if copied { IconName::Check } else { IconName::Copy },
+                                if copied { "Copied" } else { "Copy" },
+                                copied,
+                                pal[2],
+                                tokens,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_text_with_feedback_pub(
+                                    copy_key.clone(),
+                                    code_for_copy.clone(),
+                                    cx,
+                                );
+                            })),
+                        ),
+                ),
+        )
+        // Collapsible Code Box Body
+        .when(code_collapsed, |el| {
+            let preview = spec.first_meaningful_line();
+            let bid_exp = block_id.to_string();
+            el.child(
+                div()
+                    .id(SharedString::from(format!("code-collapsed-bar-{block_id}")))
+                    .cursor_pointer()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .when(show_output_panel, |d| {
+                        d.border_b_1().border_color(border_c.opacity(0.75))
+                    })
+                    .hover(|s| {
+                        s.bg(if tokens.is_dark {
+                            Hsla::white().opacity(0.035)
+                        } else {
+                            Hsla::black().opacity(0.03)
+                        })
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.rich_ui_mut()
+                            .code_collapsed
+                            .insert(bid_exp.clone(), false);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(tokens.ui_mono.clone())
+                            .text_size(px(10.8))
+                            .text_color(tokens.text_faint)
+                            .child(preview),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.2))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.accent)
+                            .child("Show code"),
+                    ),
+            )
+        })
+        .when(!code_collapsed, |el| {
+            el.child(
+                div()
+                    .id(SharedString::from(format!("code-body-{block_id}")))
+                    .w_full()
+                    .max_h(px(320.0))
+                    .overflow_y_scrollbar()
+                    .px(px(13.0))
+                    .py(px(10.0))
+                    .when(show_output_panel, |d| {
+                        d.border_b_1().border_color(border_c.opacity(0.75))
+                    })
+                    .child(seamless_code_text_view(
+                        format!("code-tv-{block_id}"),
+                        &spec.language,
+                        &spec.code,
+                        tokens,
+                        cx,
+                    )),
+            )
+        })
+        // Live Running / Completed Output Box Directly Underneath!
+        .when(show_output_panel, |el| {
+            let status_color = match run_status {
+                Some(ScriptRunStatus::Running) => pal[3],
+                Some(ScriptRunStatus::Completed) => pal[2],
+                Some(ScriptRunStatus::Failed) => pal[5],
+                Some(ScriptRunStatus::Cancelled) => tokens.text_muted,
+                None => tokens.text_muted,
+            };
+            let status_text = match run_status {
+                Some(ScriptRunStatus::Running) => "Running…".to_string(),
+                Some(ScriptRunStatus::Completed) => {
+                    if let Some(code) = out_exit {
+                        format!("Exit {code}")
+                    } else {
+                        "Output".to_string()
+                    }
+                }
+                Some(ScriptRunStatus::Failed) => {
+                    if let Some(code) = out_exit {
+                        format!("Failed (exit {code})")
+                    } else {
+                        "Failed".to_string()
+                    }
+                }
+                Some(ScriptRunStatus::Cancelled) => "Stopped".to_string(),
+                None => "Output".to_string(),
+            };
+            let out_lines = out_text.lines().count();
+            let out_bg = if tokens.is_dark {
+                Hsla::black().opacity(0.24)
+            } else {
+                Hsla::black().opacity(0.03)
+            };
+
+            el.child(
+                div()
+                    .w_full()
+                    .bg(out_bg)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .when(!out_collapsed, |d| {
+                                d.border_b_1().border_color(border_c.opacity(0.55))
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "code-out-toggle-{block_id}"
+                                    )))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let cur = this
+                                            .rich_ui_mut()
+                                            .output_collapsed
+                                            .get(&bid_out_toggle)
+                                            .copied()
+                                            .unwrap_or(false);
+                                        this.rich_ui_mut()
+                                            .output_collapsed
+                                            .insert(bid_out_toggle.clone(), !cur);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        Icon::new(if out_collapsed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .size(px(10.5))
+                                        .text_color(tokens.text_faint),
+                                    )
+                                    .child(if is_running {
+                                        render_working_ring(view.anim_phase_val(), 10.5)
+                                    } else {
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(status_color)
+                                            .into_any_element()
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(status_color)
+                                            .child(status_text),
+                                    )
+                                    .when_some(out_ms, |r, ms| {
+                                        r.child(
+                                            div()
+                                                .font_family(tokens.ui_mono.clone())
+                                                .text_size(px(10.0))
+                                                .text_color(tokens.text_faint)
+                                                .child(format_ms(ms)),
+                                        )
+                                    })
+                                    .when(out_lines > 0, |r| {
+                                        r.child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(tokens.text_faint)
+                                                .child(format!(
+                                                    "· {out_lines} line{}",
+                                                    if out_lines == 1 { "" } else { "s" }
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.5))
+                                    .when(!out_text.trim().is_empty(), |r| {
+                                        r.child(
+                                            tool_pill_button(
+                                                format!("code-out-copy-{block_id}"),
+                                                if out_copied {
+                                                    IconName::Check
+                                                } else {
+                                                    IconName::Copy
+                                                },
+                                                if out_copied { "Copied" } else { "Copy" },
+                                                out_copied,
+                                                pal[2],
+                                                tokens,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_text_with_feedback_pub(
+                                                    out_copy_key.clone(),
+                                                    out_for_copy.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                        )
+                                    })
+                                    .when(is_local_run && !is_running, |r| {
+                                        r.child(
+                                            tool_pill_button(
+                                                format!("code-out-clear-{block_id}"),
+                                                IconName::X,
+                                                "",
+                                                false,
+                                                tokens.text_muted,
+                                                tokens,
+                                            )
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("Clear output").build(w, cx)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.rich_ui_mut()
+                                                    .clear_script_run(&bid_out_clear);
+                                                cx.notify();
+                                            })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(!out_collapsed, |d| {
+                        let body_text = if out_text.trim().is_empty() {
+                            if is_running {
+                                "Waiting for output…".to_string()
+                            } else {
+                                "(no output)".to_string()
+                            }
+                        } else {
+                            out_text.clone()
+                        };
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("code-out-body-{block_id}")))
+                                .max_h(px(220.0))
+                                .overflow_y_scrollbar()
+                                .px(px(13.0))
+                                .py(px(8.0))
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(11.1))
+                                .line_height(px(16.5))
+                                .text_color(if out_text.trim().is_empty() {
+                                    tokens.text_faint
+                                } else {
+                                    tokens.text_muted
+                                })
+                                .child(body_text),
+                        )
+                    })
+                    .when_some(auto_chart, |d, chart_spec| {
+                        let chart_id = format!("{block_id}-out-chart");
+                        let raw_pretty = serde_json::to_string_pretty(&serde_json::json!({
+                            "type": chart_spec.kind.short_label(),
+                            "title": chart_spec.title,
+                            "labels": chart_spec.labels,
+                        }))
+                        .unwrap_or_default();
+                        d.child(
+                            div()
+                                .px(px(10.0))
+                                .pb(px(10.0))
+                                .child(render_ready_chart_card(
+                                    view,
+                                    &chart_id,
+                                    &chart_spec,
+                                    &raw_pretty,
+                                    card_bg,
+                                    header_bg,
+                                    border_c,
+                                    tokens,
+                                    cx,
+                                )),
+                        )
+                    }),
+            )
+        })
+        .into_any_element()
+}
+
+// ── Path Resolution Helper ────────────────────────────────────────────────────
+
+fn resolve_workspace_path(cwd: &Path, raw: &str) -> PathBuf {
+    let mut s = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '(' | ')'));
+    if let Some(rest) = s.strip_prefix("file://") {
+        s = rest;
+    }
+    if let Some((base, _)) = s.split_once("#L") {
+        s = base;
+    }
+    if let Some(idx) = s.rfind(':') {
+        let suffix = &s[idx + 1..];
+        if !suffix.is_empty()
+            && suffix
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | ','))
+        {
+            s = &s[..idx];
+        }
+    }
+    let p = PathBuf::from(s);
+    if p.is_absolute() { p } else { cwd.join(p) }
+}
+
+fn find_workspace_path_in_label(cwd: &Path, label: &str) -> Option<PathBuf> {
+    for tok in label.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')) {
+        let clean = tok.trim_matches(|c| matches!(c, '`' | '"' | '\'' | ':'));
+        if clean.is_empty() || (!clean.contains('.') && !clean.contains('/')) {
+            continue;
+        }
+        let direct = cwd.join(clean);
+        if direct.is_file() || direct.is_dir() {
+            return Some(direct);
+        }
+        // Try crates/term_app/src/<tok> and crates/term_core/src/<tok>
+        for sub in ["crates/term_app/src", "crates/term_core/src", "src"] {
+            let cand = cwd.join(sub).join(clean);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn inline_python_runner_streams_stdout_and_reports_exit_code() {
+        let dir = std::env::temp_dir().join(format!(
+            "termemu-rich-run-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let mut ui = RichBlockUiState::default();
+        ui.start_script_run(
+            "blk-1".to_string(),
+            ScriptRunner::Python,
+            "print('hello-chart')\nprint(2 + 40)".to_string(),
+            dir.clone(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ui.has_running_scripts() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let run = ui.code_runs.get("blk-1").expect("run exists");
+        assert_eq!(run.current_status(), ScriptRunStatus::Completed);
+        assert_eq!(run.current_exit_code(), Some(0));
+        let out = run.current_output();
+        assert!(out.contains("hello-chart"), "unexpected stdout: {out:?}");
+        assert!(out.contains("42"), "unexpected stdout: {out:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saves_reusable_script_with_collision_suffix_and_toggles_collapse() {
+        let dir = std::env::temp_dir().join(format!(
+            "termemu-rich-save-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let mut ui = RichBlockUiState::default();
+        let p1 = ui
+            .save_script_to_workspace("b1", "analyze.py", "print(1)", &dir)
+            .expect("save first");
+        assert_eq!(p1, dir.join(".termemu/scripts/analyze.py"));
+        let p2 = ui
+            .save_script_to_workspace("b2", "analyze.py", "print(2)", &dir)
+            .expect("save second");
+        assert_eq!(p2, dir.join(".termemu/scripts/analyze_2.py"));
+
+        assert!(!ui.is_code_collapsed("b1", false));
+        ui.toggle_code_collapsed("b1".to_string(), false);
+        assert!(ui.is_code_collapsed("b1", false));
+        ui.toggle_all_scripts();
+        assert!(ui.all_scripts_collapsed);
+        assert!(ui.is_code_collapsed("b2", false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -89,6 +89,8 @@ pub enum PaneKind {
     Terminal,
     FilePreview { path: PathBuf },
     Settings,
+    UsageInsights,
+    Automations,
     Agent {
         #[serde(default)]
         session_id: Option<String>,
@@ -108,6 +110,8 @@ impl PaneInfo {
     pub fn display_name(&self) -> String {
         match &self.kind {
             PaneKind::Settings => return "Settings".to_string(),
+            PaneKind::UsageInsights => return "Usage Insights".to_string(),
+            PaneKind::Automations => return "Automations".to_string(),
             PaneKind::Agent { .. } => {
                 if let Some(t) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     return t.to_string();
@@ -525,6 +529,174 @@ impl WorkspaceState {
         Some((old_id, new_id))
     }
 
+    /// Returns `(tab_id, pane_id)` of any open `PaneKind::UsageInsights` pane across tabs.
+    pub fn find_usage_insights_pane(&self) -> Option<(TabId, PaneId)> {
+        if let Some(tab) = self.active_tab()
+            && let Some((&pid, _)) = tab
+                .panes
+                .iter()
+                .find(|(_, info)| matches!(info.kind, PaneKind::UsageInsights))
+        {
+            return Some((tab.id, pid));
+        }
+        for tab in &self.tabs {
+            if let Some((&pid, _)) = tab
+                .panes
+                .iter()
+                .find(|(_, info)| matches!(info.kind, PaneKind::UsageInsights))
+            {
+                return Some((tab.id, pid));
+            }
+        }
+        None
+    }
+
+    /// Opens Usage Insights full-page in the active tab (maximizing it over active splits
+    /// so closing it restores all workspace panes cleanly). Returns `(pane_id, created_new)`.
+    pub fn open_usage_insights_pane(&mut self, axis: SplitAxis) -> Option<(PaneId, bool)> {
+        if let Some((tab_id, existing_id)) = self.find_usage_insights_pane() {
+            self.select_tab(tab_id);
+            if let Some(tab) = self.active_tab_mut() {
+                tab.focused_pane = existing_id;
+                if tab.panes.len() > 1 {
+                    tab.maximized_pane = Some(existing_id);
+                }
+            }
+            return Some((existing_id, false));
+        }
+        let tab = self.active_tab_mut()?;
+        let cwd = tab.focused_cwd();
+        let new_pane = PaneId::new();
+        if tab.root.split_pane(tab.focused_pane, axis, new_pane) {
+            tab.panes.insert(
+                new_pane,
+                PaneInfo {
+                    id: new_pane,
+                    cwd,
+                    title: Some("Usage Insights".to_string()),
+                    kind: PaneKind::UsageInsights,
+                },
+            );
+            tab.focused_pane = new_pane;
+            tab.maximized_pane = Some(new_pane);
+            Some((new_pane, true))
+        } else {
+            None
+        }
+    }
+
+    /// Replaces the active tab's sole Terminal pane in-place with a Usage Insights pane.
+    pub fn replace_single_pane_with_usage_insights(&mut self) -> Option<(PaneId, PaneId)> {
+        let tab = self.active_tab_mut()?;
+        if tab.root.pane_count() != 1 {
+            return None;
+        }
+        let old_id = tab.root.pane_ids().into_iter().next()?;
+        if !matches!(tab.panes.get(&old_id)?.kind, PaneKind::Terminal) {
+            return None;
+        }
+        let cwd = tab.focused_cwd();
+        let new_id = PaneId::new();
+        tab.panes.remove(&old_id);
+        tab.panes.insert(
+            new_id,
+            PaneInfo {
+                id: new_id,
+                cwd,
+                title: Some("Usage Insights".to_string()),
+                kind: PaneKind::UsageInsights,
+            },
+        );
+        tab.root = SplitNode::leaf(new_id);
+        tab.focused_pane = new_id;
+        tab.maximized_pane = None;
+        Some((old_id, new_id))
+    }
+
+    /// Returns `(tab_id, pane_id)` of any open `PaneKind::Automations` pane across tabs.
+    pub fn find_automations_pane(&self) -> Option<(TabId, PaneId)> {
+        if let Some(tab) = self.active_tab()
+            && let Some((&pid, _)) = tab
+                .panes
+                .iter()
+                .find(|(_, info)| matches!(info.kind, PaneKind::Automations))
+        {
+            return Some((tab.id, pid));
+        }
+        for tab in &self.tabs {
+            if let Some((&pid, _)) = tab
+                .panes
+                .iter()
+                .find(|(_, info)| matches!(info.kind, PaneKind::Automations))
+            {
+                return Some((tab.id, pid));
+            }
+        }
+        None
+    }
+
+    /// Opens Automations & Workflows full-page in the active tab (maximizing it over active splits
+    /// so closing it restores all workspace panes cleanly). Returns `(pane_id, created_new)`.
+    pub fn open_automations_pane(&mut self, axis: SplitAxis) -> Option<(PaneId, bool)> {
+        if let Some((tab_id, existing_id)) = self.find_automations_pane() {
+            self.select_tab(tab_id);
+            if let Some(tab) = self.active_tab_mut() {
+                tab.focused_pane = existing_id;
+                if tab.panes.len() > 1 {
+                    tab.maximized_pane = Some(existing_id);
+                }
+            }
+            return Some((existing_id, false));
+        }
+        let tab = self.active_tab_mut()?;
+        let cwd = tab.focused_cwd();
+        let new_pane = PaneId::new();
+        if tab.root.split_pane(tab.focused_pane, axis, new_pane) {
+            tab.panes.insert(
+                new_pane,
+                PaneInfo {
+                    id: new_pane,
+                    cwd,
+                    title: Some("Automations".to_string()),
+                    kind: PaneKind::Automations,
+                },
+            );
+            tab.focused_pane = new_pane;
+            tab.maximized_pane = Some(new_pane);
+            Some((new_pane, true))
+        } else {
+            None
+        }
+    }
+
+    /// Replaces the active tab's sole Terminal pane in-place with an Automations pane.
+    pub fn replace_single_pane_with_automations(&mut self) -> Option<(PaneId, PaneId)> {
+        let tab = self.active_tab_mut()?;
+        if tab.root.pane_count() != 1 {
+            return None;
+        }
+        let old_id = tab.root.pane_ids().into_iter().next()?;
+        if !matches!(tab.panes.get(&old_id)?.kind, PaneKind::Terminal) {
+            return None;
+        }
+        let cwd = tab.focused_cwd();
+        let new_id = PaneId::new();
+        tab.panes.remove(&old_id);
+        tab.panes.insert(
+            new_id,
+            PaneInfo {
+                id: new_id,
+                cwd,
+                title: Some("Automations".to_string()),
+                kind: PaneKind::Automations,
+            },
+        );
+        tab.root = SplitNode::leaf(new_id);
+        tab.focused_pane = new_id;
+        tab.maximized_pane = None;
+        Some((old_id, new_id))
+    }
+
     /// Opens an OMP ACP + MCP Agent pane inside the active tab (splitting beside the
     /// focused pane, or replacing a sole empty terminal if `replace_single` is requested).
     pub fn open_agent_pane(
@@ -791,7 +963,13 @@ impl WorkspaceState {
             if matches!(info.kind, PaneKind::Terminal) {
                 info.cwd = dir.clone();
                 terminal_panes.push(pid);
-            } else if matches!(info.kind, PaneKind::Settings | PaneKind::Agent { .. }) {
+            } else if matches!(
+                info.kind,
+                PaneKind::Settings
+                    | PaneKind::UsageInsights
+                    | PaneKind::Automations
+                    | PaneKind::Agent { .. }
+            ) {
                 info.cwd = dir.clone();
             }
         }

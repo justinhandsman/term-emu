@@ -60,27 +60,24 @@ fn default_prompt_right_segments() -> Vec<PromptSegment> {
     ]
 }
 
-/// The 8 first-class window chrome layouts in `term-emu` (`⌃⌘L` cycles them smoothly).
+/// The 5 first-class window chrome layouts in `term-emu` (`⌃⌘L` cycles them smoothly).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutMode {
-    /// Left translucent vertical rail with tabs, Files, and Settings; zero top bar.
+    /// Translucent vertical rail (left or right) for tabs & quick actions with full-height canvas.
     #[default]
+    #[serde(alias = "edge")]
     Rail,
-    /// Floating centered top glass capsule pill over a full-bleed terminal canvas.
+    /// Floating centered top glass capsule pill over a full-bleed canvas.
     Float,
-    /// Compact unified top tab bar + inset rounded terminal canvas + side Files panel.
+    /// Compact unified top tab bar + inset rounded canvas + side Files panel.
+    #[serde(alias = "deck")]
     Studio,
-    /// Full-bleed terminal canvas with a fixed Windows 11-style bottom taskbar.
+    /// Full-bleed canvas with a fixed bottom glass taskbar.
     Dock,
-    /// Zero-chrome pure edge-to-edge canvas with a spring-animated top-edge hover ribbon.
-    Zen,
-    /// Live multi-workspace bento grid showing all tabs side-by-side for multi-agent monitoring.
-    Deck,
     /// Razor-thin 26px tmux-style monochrome bottom statusbar with numbered tabs.
+    #[serde(alias = "zen")]
     Focus,
-    /// Right-anchored translucent workspace & live-alerts sidebar keeping prompts flush left.
-    Edge,
 }
 
 impl LayoutMode {
@@ -89,10 +86,7 @@ impl LayoutMode {
         Self::Float,
         Self::Studio,
         Self::Dock,
-        Self::Zen,
-        Self::Deck,
         Self::Focus,
-        Self::Edge,
     ];
 
     pub fn label(self) -> &'static str {
@@ -101,23 +95,17 @@ impl LayoutMode {
             Self::Float => "Float",
             Self::Studio => "Studio",
             Self::Dock => "Dock",
-            Self::Zen => "Zen",
-            Self::Deck => "Deck",
             Self::Focus => "Focus",
-            Self::Edge => "Edge",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Rail => "Translucent left rail for tabs & quick actions with full-height terminal.",
-            Self::Float => "Floating top glass island pill over a pure edge-to-edge terminal.",
-            Self::Studio => "Classic unified top tab bar with an inset rounded terminal canvas.",
-            Self::Dock => "Fixed bottom glass taskbar with centered tabs and quick system tray.",
-            Self::Zen => "Zero-chrome edge-to-edge canvas with a top-edge hover ribbon.",
-            Self::Deck => "Live multi-workspace bento grid for monitoring agents side-by-side.",
-            Self::Focus => "Minimal 26px tmux-style bottom statusbar with numbered tabs.",
-            Self::Edge => "Right-anchored workspace & live-alerts strip keeping prompts flush left.",
+            Self::Rail => "Translucent vertical sidebar on the left or right.",
+            Self::Float => "Floating top glass island over a full-bleed canvas.",
+            Self::Studio => "Unified top tab bar with an inset workspace canvas.",
+            Self::Dock => "Fixed bottom glass taskbar with centered tabs.",
+            Self::Focus => "Minimal 26px tmux-style bottom statusbar.",
         }
     }
 
@@ -126,11 +114,35 @@ impl LayoutMode {
             Self::Rail => Self::Float,
             Self::Float => Self::Studio,
             Self::Studio => Self::Dock,
-            Self::Dock => Self::Zen,
-            Self::Zen => Self::Deck,
-            Self::Deck => Self::Focus,
-            Self::Focus => Self::Edge,
-            Self::Edge => Self::Rail,
+            Self::Dock => Self::Focus,
+            Self::Focus => Self::Rail,
+        }
+    }
+}
+
+/// Which edge the translucent Rail sidebar anchors to when `LayoutMode::Rail` is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RailSide {
+    #[default]
+    Left,
+    Right,
+}
+
+impl RailSide {
+    pub const ALL: &[Self] = &[Self::Left, Self::Right];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Right => "Right",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
         }
     }
 }
@@ -552,16 +564,69 @@ impl AgentUserBubbleStyle {
 pub enum AgentComposerShape {
     #[default]
     FloatingCard,
+    /// Full-width edge-to-edge bottom sheet with an upward top drop shadow.
+    FullExtended,
+    /// Deeply rounded conversational chat-bubble frame.
+    ChatBubble,
     DockedFlat,
 }
 
 impl AgentComposerShape {
-    pub const ALL: &[Self] = &[Self::FloatingCard, Self::DockedFlat];
+    pub const ALL: &[Self] = &[
+        Self::FloatingCard,
+        Self::FullExtended,
+        Self::ChatBubble,
+        Self::DockedFlat,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::FloatingCard => "Floating Card",
+            Self::FullExtended => "Full Extended",
+            Self::ChatBubble => "Chat Bubble",
             Self::DockedFlat => "Docked Bar",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::FloatingCard => "Elevated rounded glass card",
+            Self::FullExtended => "Edge-to-edge dock with top shadow",
+            Self::ChatBubble => "Pill-rounded conversational bubble",
+            Self::DockedFlat => "Crisp flat architectural bar",
+        }
+    }
+}
+
+/// Internal arrangement of input and controls inside the Agent chat box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentComposerLayout {
+    /// Textarea above, model/mode/actions toolbar below.
+    #[default]
+    Standard,
+    /// Conversational chat-bubble row: input + inline Send button, quiet controls bar below.
+    BubbleInline,
+    /// Controls header across the top with a hairline divider, writing area & Send below.
+    TopToolbar,
+}
+
+impl AgentComposerLayout {
+    pub const ALL: &[Self] = &[Self::Standard, Self::BubbleInline, Self::TopToolbar];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::BubbleInline => "Chat Bubble",
+            Self::TopToolbar => "Top Bar",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Standard => "Input on top, toolbar below",
+            Self::BubbleInline => "Inline bubble input & send, slim footer",
+            Self::TopToolbar => "Controls header above writing area",
         }
     }
 }
@@ -642,6 +707,108 @@ impl AgentChatStyle {
             Self::Reader => "Reader",
             Self::Spine => "Spine",
             Self::Console => "Console",
+        }
+    }
+}
+
+/// Tool approval policy for Agent sessions in the chat pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentPermissionMode {
+    /// Ask before commands and file changes.
+    Supervised,
+    /// Auto-approve edits, ask before other actions.
+    AutoAcceptEdits,
+    /// Supported providers approve routine actions; others still ask.
+    Auto,
+    /// Allows commands and edits without prompts.
+    #[default]
+    FullAccess,
+}
+
+impl AgentPermissionMode {
+    pub const ALL: &[Self] = &[
+        Self::Supervised,
+        Self::AutoAcceptEdits,
+        Self::Auto,
+        Self::FullAccess,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Supervised => "Supervised",
+            Self::AutoAcceptEdits => "Auto-accept edits",
+            Self::Auto => "Auto",
+            Self::FullAccess => "Full access",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Supervised => "Ask before commands and file changes.",
+            Self::AutoAcceptEdits => "Auto-approve edits, ask before other actions.",
+            Self::Auto => "Supported providers approve routine actions; others still ask.",
+            Self::FullAccess => "Allows commands and edits without prompts.",
+        }
+    }
+
+    pub fn wire_str(self) -> &'static str {
+        match self {
+            Self::Supervised => "supervised",
+            Self::AutoAcceptEdits => "auto_accept_edits",
+            Self::Auto => "auto",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    /// Maps to OMP's `--approval-mode` session flag (`always-ask|always-ask-cached|write|yolo`).
+    pub fn omp_approval_mode(self) -> &'static str {
+        match self {
+            Self::Supervised => "always-ask",
+            Self::AutoAcceptEdits => "write",
+            Self::Auto => "write",
+            Self::FullAccess => "yolo",
+        }
+    }
+}
+
+/// Filesystem sandboxing mode enforced around Agent sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSandboxMode {
+    /// The agent runs with the user's normal OS permissions.
+    Off,
+    /// Writes stay in this project, its worktree, and temp folders.
+    #[default]
+    WorkspaceWrite,
+    /// Nothing is written except temp folders and explicitly allowed folders.
+    ReadOnly,
+}
+
+impl AgentSandboxMode {
+    pub const ALL: &[Self] = &[Self::Off, Self::WorkspaceWrite, Self::ReadOnly];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::WorkspaceWrite => "Workspace write",
+            Self::ReadOnly => "Read-only",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Off => "The agent runs with your permissions",
+            Self::WorkspaceWrite => "Writes stay in this project, its worktree and temp folders",
+            Self::ReadOnly => "Nothing is written except temp folders and folders you allow",
+        }
+    }
+
+    pub fn wire_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::WorkspaceWrite => "workspace_write",
+            Self::ReadOnly => "read_only",
         }
     }
 }
@@ -1448,6 +1615,8 @@ impl ColorAdjustments {
 pub struct AppSettings {
     // Layout & Interface Style
     pub layout: LayoutMode,
+    #[serde(default)]
+    pub rail_side: RailSide,
     pub window_material: WindowMaterial,
     pub appearance_mode: AppearanceMode,
     pub theme_id: String,
@@ -1567,6 +1736,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub agent_composer_shape: AgentComposerShape,
     #[serde(default)]
+    pub agent_composer_layout: AgentComposerLayout,
+    #[serde(default)]
     pub agent_tool_display: AgentToolDisplay,
     #[serde(default)]
     pub agent_diff_style: AgentDiffViewStyle,
@@ -1578,6 +1749,16 @@ pub struct AppSettings {
     pub agent_show_prompt_rail: bool,
     #[serde(default = "default_true")]
     pub agent_show_context_ring: bool,
+    #[serde(default)]
+    pub agent_permission_mode: AgentPermissionMode,
+    #[serde(default)]
+    pub agent_sandbox_mode: AgentSandboxMode,
+    #[serde(default = "default_true")]
+    pub agent_sandbox_network_access: bool,
+    #[serde(default)]
+    pub agent_sandbox_allowed_dirs: Vec<String>,
+    #[serde(default)]
+    pub agent_sandbox_allowed_hosts: Vec<String>,
     #[serde(default)]
     pub agent_isolation_mode: AgentIsolationMode,
     #[serde(default = "default_layerfs_store")]
@@ -1596,6 +1777,8 @@ pub struct AppSettings {
     pub agent_omp_binary: Option<String>,
     #[serde(default)]
     pub agent_custom_mcp_servers: Vec<CustomMcpServer>,
+    #[serde(default)]
+    pub agent_enabled_mcp_servers: Vec<String>,
     #[serde(default)]
     pub agent_disabled_mcp_servers: Vec<String>,
 
@@ -1616,6 +1799,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             layout: LayoutMode::Rail,
+            rail_side: RailSide::Left,
             window_material: WindowMaterial::LiquidGlass,
             appearance_mode: AppearanceMode::Dark,
             theme_id: "obsidian-liquid".to_string(),
@@ -1685,12 +1869,18 @@ impl Default for AppSettings {
             agent_font_size: default_agent_font_size(),
             agent_user_bubble_style: AgentUserBubbleStyle::RightPill,
             agent_composer_shape: AgentComposerShape::FloatingCard,
+            agent_composer_layout: AgentComposerLayout::Standard,
             agent_tool_display: AgentToolDisplay::CompactRows,
             agent_diff_style: AgentDiffViewStyle::Unified,
             agent_show_live_workers: true,
             agent_group_file_reads: true,
             agent_show_prompt_rail: true,
             agent_show_context_ring: true,
+            agent_permission_mode: AgentPermissionMode::FullAccess,
+            agent_sandbox_mode: AgentSandboxMode::WorkspaceWrite,
+            agent_sandbox_network_access: true,
+            agent_sandbox_allowed_dirs: Vec::new(),
+            agent_sandbox_allowed_hosts: Vec::new(),
             agent_isolation_mode: AgentIsolationMode::Auto,
             agent_layerfs_store: default_layerfs_store(),
             agent_attach_layerfs_mcp: false,
@@ -1700,6 +1890,7 @@ impl Default for AppSettings {
             agent_attach_sandbox_obs_mcp: false,
             agent_omp_binary: None,
             agent_custom_mcp_servers: Vec::new(),
+            agent_enabled_mcp_servers: Vec::new(),
             agent_disabled_mcp_servers: Vec::new(),
             restore_session_on_launch: true,
             auto_check_updates: true,
@@ -1800,22 +1991,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layout_mode_cycles_all_eight_cleanly() {
-        assert_eq!(LayoutMode::ALL.len(), 8);
+    fn layout_mode_cycles_all_five_cleanly() {
+        assert_eq!(LayoutMode::ALL.len(), 5);
         assert_eq!(LayoutMode::Rail.next(), LayoutMode::Float);
         assert_eq!(LayoutMode::Float.next(), LayoutMode::Studio);
         assert_eq!(LayoutMode::Studio.next(), LayoutMode::Dock);
-        assert_eq!(LayoutMode::Dock.next(), LayoutMode::Zen);
-        assert_eq!(LayoutMode::Zen.next(), LayoutMode::Deck);
-        assert_eq!(LayoutMode::Deck.next(), LayoutMode::Focus);
-        assert_eq!(LayoutMode::Focus.next(), LayoutMode::Edge);
-        assert_eq!(LayoutMode::Edge.next(), LayoutMode::Rail);
+        assert_eq!(LayoutMode::Dock.next(), LayoutMode::Focus);
+        assert_eq!(LayoutMode::Focus.next(), LayoutMode::Rail);
 
         for &mode in LayoutMode::ALL {
             let encoded = serde_json::to_string(&mode).unwrap();
             let decoded: LayoutMode = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, mode);
         }
+        // Legacy removed layout names deserialize gracefully into their closest counterparts
+        assert_eq!(serde_json::from_str::<LayoutMode>("\"edge\"").unwrap(), LayoutMode::Rail);
+        assert_eq!(serde_json::from_str::<LayoutMode>("\"deck\"").unwrap(), LayoutMode::Studio);
+        assert_eq!(serde_json::from_str::<LayoutMode>("\"zen\"").unwrap(), LayoutMode::Focus);
+
+        for &side in RailSide::ALL {
+            let encoded = serde_json::to_string(&side).unwrap();
+            let decoded: RailSide = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, side);
+        }
+        assert_eq!(RailSide::Left.toggled(), RailSide::Right);
+        assert_eq!(RailSide::Right.toggled(), RailSide::Left);
+
         for &km in EditorKeymap::ALL {
             let encoded = serde_json::to_string(&km).unwrap();
             let decoded: EditorKeymap = serde_json::from_str(&encoded).unwrap();
@@ -1825,6 +2026,26 @@ mod tests {
             let encoded = serde_json::to_string(&am).unwrap();
             let decoded: AgentInterfaceMode = serde_json::from_str(&encoded).unwrap();
             assert_eq!(decoded, am);
+        }
+        for &pm in AgentPermissionMode::ALL {
+            let encoded = serde_json::to_string(&pm).unwrap();
+            let decoded: AgentPermissionMode = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, pm);
+        }
+        for &sm in AgentSandboxMode::ALL {
+            let encoded = serde_json::to_string(&sm).unwrap();
+            let decoded: AgentSandboxMode = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, sm);
+        }
+        for &cs in AgentComposerShape::ALL {
+            let encoded = serde_json::to_string(&cs).unwrap();
+            let decoded: AgentComposerShape = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, cs);
+        }
+        for &cl in AgentComposerLayout::ALL {
+            let encoded = serde_json::to_string(&cl).unwrap();
+            let decoded: AgentComposerLayout = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, cl);
         }
     }
 

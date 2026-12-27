@@ -1,9 +1,110 @@
 use crate::agent::resolve_omp_binary;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OmpValueType {
+    Boolean,
+    Number,
+    Enum,
+    String,
+    Array,
+    Record,
+}
+
+impl OmpValueType {
+    pub fn from_type_str(s: &str) -> Self {
+        match s {
+            "boolean" => Self::Boolean,
+            "number" => Self::Number,
+            "enum" => Self::Enum,
+            "array" => Self::Array,
+            "record" => Self::Record,
+            _ => Self::String,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Boolean => "bool",
+            Self::Number => "num",
+            Self::Enum => "enum",
+            Self::String => "str",
+            Self::Array => "array",
+            Self::Record => "record",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmpConfigEntry {
+    pub key: String,
+    pub namespace: String,
+    pub value_type: OmpValueType,
+    pub value: Value,
+    pub description: String,
+    pub is_overridden: bool,
+}
+
+impl OmpConfigEntry {
+    pub fn display_value(&self) -> String {
+        match &self.value {
+            Value::Null => "unset".to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => {
+                if s.is_empty() {
+                    "\"\"".to_string()
+                } else {
+                    s.clone()
+                }
+            }
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    "[]".to_string()
+                } else {
+                    let s = serde_json::to_string(arr).unwrap_or_else(|_| "[]".to_string());
+                    if s.chars().count() > 42 {
+                        format!("{} items", arr.len())
+                    } else {
+                        s
+                    }
+                }
+            }
+            Value::Object(obj) => {
+                if obj.is_empty() {
+                    "{}".to_string()
+                } else {
+                    let s = serde_json::to_string(obj).unwrap_or_else(|_| "{}".to_string());
+                    if s.chars().count() > 42 {
+                        format!("{} keys", obj.len())
+                    } else {
+                        s
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn edit_value(&self) -> String {
+        match &self.value {
+            Value::Null => String::new(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => s.clone(),
+            Value::Array(_) | Value::Object(_) => {
+                serde_json::to_string(&self.value).unwrap_or_default()
+            }
+        }
+    }
+
+    pub fn as_bool(&self) -> bool {
+        self.value.as_bool().unwrap_or(false)
+    }
+}
 
 /// Structured view of `~/.omp/agent/config.yml` read and mutated directly through
 /// `omp config list --json` and `omp config set <key> <value>` so TermEmu manages
@@ -66,6 +167,7 @@ pub struct OmpLiveConfig {
     pub computer_enabled: bool,
     pub plan_enabled: bool,
     pub todo_enabled: bool,
+    pub todo_reminders: bool,
     pub checkpoint_enabled: bool,
     pub web_search_enabled: bool,
     pub github_enabled: bool,
@@ -76,6 +178,9 @@ pub struct OmpLiveConfig {
     pub task_max_concurrency: u32,
     pub task_auto_parallel: String,
     pub task_isolation_enabled: bool,
+
+    // Complete dynamic catalog from `omp config list --json`
+    pub entries: Vec<OmpConfigEntry>,
 }
 
 impl Default for OmpLiveConfig {
@@ -129,6 +234,7 @@ impl Default for OmpLiveConfig {
             computer_enabled: false,
             plan_enabled: true,
             todo_enabled: true,
+            todo_reminders: true,
             checkpoint_enabled: false,
             web_search_enabled: true,
             github_enabled: false,
@@ -139,6 +245,7 @@ impl Default for OmpLiveConfig {
             task_max_concurrency: 32,
             task_auto_parallel: "off".to_string(),
             task_isolation_enabled: false,
+            entries: Vec::new(),
         }
     }
 }
@@ -162,16 +269,68 @@ pub fn load_omp_live_config(omp_override: Option<&str>) -> OmpLiveConfig {
     let Ok(raw) = String::from_utf8(out.stdout) else {
         return cfg;
     };
-    parse_omp_config_list_json(&raw, &mut cfg);
+    let global_raw = Command::new(&bin)
+        .args(["config", "list", "--scope=global", "--json"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok());
+    parse_omp_config_list_json_with_overrides(&raw, global_raw.as_deref(), &mut cfg);
     cfg
 }
 
 pub fn parse_omp_config_list_json(raw: &str, cfg: &mut OmpLiveConfig) {
+    parse_omp_config_list_json_with_overrides(raw, None, cfg);
+}
+
+pub fn parse_omp_config_list_json_with_overrides(
+    raw: &str,
+    global_raw: Option<&str>,
+    cfg: &mut OmpLiveConfig,
+) {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) else {
         return;
     };
+    let overridden: HashSet<String> = global_raw
+        .and_then(|g| serde_json::from_str::<Value>(g).ok())
+        .and_then(|v| match v {
+            Value::Object(m) => Some(m.keys().cloned().collect()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
     cfg.loaded = true;
     cfg.total_keys = map.len();
+    cfg.entries.clear();
+    cfg.entries.reserve(map.len());
+    for (k, entry) in &map {
+        let value_type = entry
+            .get("type")
+            .and_then(Value::as_str)
+            .map(OmpValueType::from_type_str)
+            .unwrap_or(OmpValueType::String);
+        let value = entry.get("value").cloned().unwrap_or(Value::Null);
+        let description = entry
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let namespace = k
+            .split('.')
+            .next()
+            .filter(|ns| k.contains('.') && !ns.is_empty())
+            .unwrap_or("general")
+            .to_string();
+        cfg.entries.push(OmpConfigEntry {
+            key: k.clone(),
+            namespace,
+            value_type,
+            value,
+            description,
+            is_overridden: overridden.contains(k),
+        });
+    }
+    cfg.entries.sort_by(|a, b| a.key.cmp(&b.key));
 
     let get_val = |k: &str| -> Option<&Value> { map.get(k).and_then(|entry| entry.get("value")) };
     let get_str = |k: &str, default: &str| -> String {
@@ -273,6 +432,7 @@ pub fn parse_omp_config_list_json(raw: &str, cfg: &mut OmpLiveConfig) {
     cfg.computer_enabled = get_bool("computer.enabled", cfg.computer_enabled);
     cfg.plan_enabled = get_bool("plan.enabled", cfg.plan_enabled);
     cfg.todo_enabled = get_bool("todo.enabled", cfg.todo_enabled);
+    cfg.todo_reminders = get_bool("todo.reminders", cfg.todo_reminders);
     cfg.checkpoint_enabled = get_bool("checkpoint.enabled", cfg.checkpoint_enabled);
     cfg.web_search_enabled = get_bool("web_search.enabled", cfg.web_search_enabled);
     cfg.github_enabled = get_bool("github.enabled", cfg.github_enabled);
@@ -300,6 +460,41 @@ pub fn set_omp_config_value(omp_override: Option<&str>, key: &str, value: &str) 
         bail!("omp config set {key} failed: {}", stderr.trim());
     }
     Ok(())
+}
+
+/// Parses valid choices from `omp config set <enum-key> __probe__` stderr output.
+pub fn parse_omp_enum_valid_values(stderr: &str) -> Vec<String> {
+    let Some((_, rest)) = stderr.split_once("Valid values:") else {
+        return Vec::new();
+    };
+    rest.lines()
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Lazily probes OMP's exact valid values for an `enum` setting without mutating `config.yml`.
+pub fn probe_omp_enum_options(omp_override: Option<&str>, key: &str) -> Vec<String> {
+    let Some(bin) = resolve_omp_binary(omp_override) else {
+        return Vec::new();
+    };
+    let Ok(out) = Command::new(&bin)
+        .args(["config", "set", key, "__termemu_enum_probe__"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if out.status.success() {
+        // Unexpectedly accepted — immediately reset back to default so config.yml stays clean.
+        let _ = Command::new(&bin).args(["config", "reset", key]).output();
+        return Vec::new();
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_omp_enum_valid_values(&stderr)
 }
 
 /// Resets an OMP configuration key back to OMP's built-in default via `omp config reset <key>`.
@@ -330,6 +525,9 @@ mod tests {
             "compaction.thresholdPercent": { "value": 55, "type": "number" },
             "compaction.reserveTokens": { "value": 24576, "type": "number" },
             "compaction.keepRecentTokens": { "value": 32768, "type": "number" },
+            "prewalk.enabled": { "value": false, "type": "boolean" },
+            "todo.reminders": { "value": false, "type": "boolean" },
+            "retry.baseDelayMs": { "value": 1500, "type": "number" },
             "tools.approvalMode": { "value": "write", "type": "enum" },
             "modelRoles": { "value": { "default": "google-ai-ultra/gemini-4-neon", "plan": "google-ai-ultra/gemini-4-neon:xhigh" } },
             "task.maxConcurrency": { "value": 16, "type": "number" }
@@ -341,11 +539,37 @@ mod tests {
         assert_eq!(cfg.compaction_threshold_percent, 55);
         assert_eq!(cfg.compaction_reserve_tokens, 24_576);
         assert_eq!(cfg.compaction_keep_recent_tokens, 32_768);
+        assert!(!cfg.prewalk_enabled);
+        assert!(!cfg.todo_reminders);
+        assert_eq!(cfg.retry_base_delay_ms, 1500);
         assert_eq!(cfg.approval_mode, "write");
         assert_eq!(cfg.task_max_concurrency, 16);
         assert_eq!(
             cfg.model_roles.get("plan").map(String::as_str),
             Some("google-ai-ultra/gemini-4-neon:xhigh")
+        );
+        assert_eq!(cfg.entries.len(), 11);
+        assert!(cfg.entries.iter().any(|e| e.key == "todo.reminders" && e.namespace == "todo"));
+    }
+
+    #[test]
+    fn marks_global_overrides_and_parses_enum_choices() {
+        let all = r#"{
+            "advisor.reviewMode": { "value": "turn", "type": "enum", "description": "Cadence" },
+            "todo.reminders": { "value": false, "type": "boolean", "description": "Stop nudges" }
+        }"#;
+        let global = r#"{ "todo.reminders": { "value": false, "type": "boolean" } }"#;
+        let mut cfg = OmpLiveConfig::default();
+        parse_omp_config_list_json_with_overrides(all, Some(global), &mut cfg);
+        let reminders = cfg.entries.iter().find(|e| e.key == "todo.reminders").unwrap();
+        assert!(reminders.is_overridden);
+        let review = cfg.entries.iter().find(|e| e.key == "advisor.reviewMode").unwrap();
+        assert!(!review.is_overridden);
+        assert_eq!(review.value_type, OmpValueType::Enum);
+
+        assert_eq!(
+            parse_omp_enum_valid_values("Error: Invalid value: __probe__. Valid values: turn, agent-end\n"),
+            vec!["turn".to_string(), "agent-end".to_string()]
         );
     }
 }

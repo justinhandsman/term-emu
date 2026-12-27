@@ -1,18 +1,23 @@
 mod actions;
 mod agent_canvas;
 mod agent_pane;
+mod agent_rich_blocks;
+mod automations;
 mod command_palette;
 mod file_preview_pane;
 mod files_panel;
+mod mcp_marketplace;
 mod motion;
 mod notifications_view;
 mod pane_context_menu;
 mod provider_assets;
 mod settings_view;
 mod shell;
+mod skills_marketplace;
 mod terminal_element;
 mod terminal_pane;
 mod theme;
+mod usage_insights_view;
 
 use actions::Quit;
 use gpui_kit::{
@@ -23,9 +28,11 @@ use shell::ShellView;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use term_core::{
-    AppSettings, IncomingHookPayload, NotificationKind, OscUrgency, classify_notification_kind,
-    default_notify_socket_path, default_settings_path, load_settings, normalize_agent_label,
-    parse_agent_hook_payload, run_render_prompt_cli, send_hook_notification, truncate_chars,
+    AppSettings, EventSource, IncomingHookPayload, NotificationKind, OscUrgency, ShellCommand,
+    classify_notification_kind, default_automations_path, default_notify_socket_path,
+    default_settings_path, load_automations_store, load_settings, normalize_agent_label,
+    parse_agent_hook_payload, post_event_to_local_webhook, run_render_prompt_cli,
+    sample_webhook_payload, send_hook_notification, send_shell_command, truncate_chars,
 };
 use theme::AppThemeState;
 
@@ -35,10 +42,25 @@ fn main() {
         run_notify_cli(&args[2..]);
         return;
     }
+    if args.get(1).map(String::as_str) == Some("trigger") {
+        run_trigger_cli(&args[2..]);
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("--render-prompt") {
         print!("{}", run_render_prompt_cli(&args[2..]));
         return;
     }
+    let initial_command = match args.get(1).map(String::as_str) {
+        Some("skills" | "marketplace") => match handle_skills_cli(&args[2..]) {
+            MarketplaceCliOutcome::Exit => return,
+            MarketplaceCliOutcome::LaunchGui(cmd) => Some(cmd),
+        },
+        Some("mcp" | "mcps") => match handle_mcp_cli(&args[2..]) {
+            MarketplaceCliOutcome::Exit => return,
+            MarketplaceCliOutcome::LaunchGui(cmd) => Some(cmd),
+        },
+        _ => None,
+    };
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -52,12 +74,12 @@ fn main() {
 
     app.on_reopen(|cx: &mut App| {
         if cx.windows().is_empty() {
-            open_main_window(cx);
+            open_main_window(None, cx);
         }
         cx.activate(true);
     });
 
-    app.run(|cx: &mut App| {
+    app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
         actions::snapshot_base_keybindings(cx);
         let settings = load_initial_settings();
@@ -67,9 +89,192 @@ fn main() {
         actions::register_keybindings_with_overrides(&overrides, cx);
         actions::register_menus(cx);
         cx.on_action::<Quit>(|_, cx| cx.quit());
-        open_main_window(cx);
+        open_main_window(initial_command, cx);
         cx.activate(true);
     });
+}
+
+enum MarketplaceCliOutcome {
+    Exit,
+    LaunchGui(ShellCommand),
+}
+
+/// CLI entrypoint (`term-emu skills [QUERY...] [--query Q] [--source OWNER/REPO] [--cwd DIR]`).
+/// When a TermEmu window is already running, sends an IPC command over the local Unix socket to
+/// focus the app and open the Skills Marketplace immediately. Otherwise launches TermEmu directly
+/// into the Skills Marketplace (unless `--no-launch` is passed).
+fn handle_skills_cli(args: &[String]) -> MarketplaceCliOutcome {
+    let mut query_arg: Option<String> = None;
+    let mut source_arg: Option<String> = None;
+    let mut cwd_arg: Option<String> = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let mut socket_arg: Option<PathBuf> = std::env::var("TERMEMU_NOTIFY_SOCK")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut no_launch = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-q" | "--query" => {
+                if let Some(v) = args.get(i + 1) {
+                    query_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "-s" | "--source" | "--repo" => {
+                if let Some(v) = args.get(i + 1) {
+                    source_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--cwd" => {
+                if let Some(v) = args.get(i + 1) {
+                    cwd_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--socket" => {
+                if let Some(v) = args.get(i + 1) {
+                    socket_arg = Some(PathBuf::from(v));
+                    i += 1;
+                }
+            }
+            "--no-launch" => {
+                no_launch = true;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: term-emu skills [QUERY...] [--query TEXT] [--source OWNER/REPO] [--cwd DIR] [--no-launch]\n\nOpens the skills.sh Marketplace in TermEmu to search and install skills into OMP."
+                );
+                return MarketplaceCliOutcome::Exit;
+            }
+            other if !other.starts_with('-') => positional.push(other.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let query = query_arg.or_else(|| {
+        if positional.is_empty() {
+            None
+        } else {
+            Some(positional.join(" "))
+        }
+    });
+    dispatch_marketplace_cli_command(
+        ShellCommand::OpenSkillsMarketplace {
+            query,
+            source: source_arg,
+            cwd: cwd_arg,
+        },
+        socket_arg,
+        no_launch,
+    )
+}
+
+/// CLI entrypoint (`term-emu mcp [QUERY...] [--query Q] [--category CAT] [--cwd DIR]`).
+/// Opens the MCP Marketplace in a running TermEmu window via IPC or launches TermEmu directly.
+fn handle_mcp_cli(args: &[String]) -> MarketplaceCliOutcome {
+    let mut query_arg: Option<String> = None;
+    let mut category_arg: Option<String> = None;
+    let mut cwd_arg: Option<String> = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let mut socket_arg: Option<PathBuf> = std::env::var("TERMEMU_NOTIFY_SOCK")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut no_launch = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-q" | "--query" => {
+                if let Some(v) = args.get(i + 1) {
+                    query_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "-c" | "--category" => {
+                if let Some(v) = args.get(i + 1) {
+                    category_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--cwd" => {
+                if let Some(v) = args.get(i + 1) {
+                    cwd_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--socket" => {
+                if let Some(v) = args.get(i + 1) {
+                    socket_arg = Some(PathBuf::from(v));
+                    i += 1;
+                }
+            }
+            "--no-launch" => {
+                no_launch = true;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: term-emu mcp [QUERY...] [--query TEXT] [--category featured|registry|installed|remote|local|code|issues|cloud|browser|design|tools] [--cwd DIR] [--no-launch]\n\nOpens the MCP Marketplace in TermEmu to search and install MCP servers into OMP."
+                );
+                return MarketplaceCliOutcome::Exit;
+            }
+            other if !other.starts_with('-') => positional.push(other.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let query = query_arg.or_else(|| {
+        if positional.is_empty() {
+            None
+        } else {
+            Some(positional.join(" "))
+        }
+    });
+    dispatch_marketplace_cli_command(
+        ShellCommand::OpenMcpMarketplace {
+            query,
+            category: category_arg,
+            cwd: cwd_arg,
+        },
+        socket_arg,
+        no_launch,
+    )
+}
+
+fn dispatch_marketplace_cli_command(
+    cmd: ShellCommand,
+    socket_arg: Option<PathBuf>,
+    no_launch: bool,
+) -> MarketplaceCliOutcome {
+    let target_sock = socket_arg.or_else(default_notify_socket_path);
+    if let Some(sock) = target_sock {
+        if send_shell_command(&sock, &cmd).is_ok() {
+            return MarketplaceCliOutcome::Exit;
+        }
+        if let Some(fallback) = default_notify_socket_path()
+            && fallback != sock
+            && send_shell_command(&fallback, &cmd).is_ok()
+        {
+            return MarketplaceCliOutcome::Exit;
+        }
+    }
+
+    if no_launch {
+        eprintln!("term-emu is not running (omit --no-launch to start it automatically).");
+        std::process::exit(1);
+    }
+
+    MarketplaceCliOutcome::LaunchGui(cmd)
 }
 
 /// Fast-path CLI (`term-emu notify ...`) invoked by coding agent lifecycle hooks
@@ -252,7 +457,7 @@ fn load_initial_settings() -> AppSettings {
     AppSettings::default()
 }
 
-fn open_main_window(cx: &mut App) {
+fn open_main_window(initial_command: Option<ShellCommand>, cx: &mut App) {
     let startup_pref = cx
         .global::<AppThemeState>()
         .settings
@@ -297,7 +502,129 @@ fn open_main_window(cx: &mut App) {
     };
 
     gpui_kit::open_window(options, cx, move |window, cx| {
-        cx.new(|cx| ShellView::new(cwd, window, cx))
+        cx.new(|cx| ShellView::new_with_command(cwd, initial_command, window, cx))
     })
     .detach_and_log_err(cx);
+}
+
+/// Fast-path CLI (`term-emu trigger --source github|slack|linear|sentry ...`) that delivers
+/// an event payload (from stdin, flags, or built-in sample) to the running TermEmu webhook
+/// server, triggering matching live or simulated OMP workflows.
+fn run_trigger_cli(args: &[String]) {
+    let mut source_arg: Option<EventSource> = None;
+    let mut event_arg: Option<String> = None;
+    let mut title_arg: Option<String> = None;
+    let mut body_arg: Option<String> = None;
+    let mut repo_arg: Option<String> = None;
+    let mut branch_arg: Option<String> = None;
+    let mut port_arg: Option<u16> = None;
+    let mut simulate = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-s" | "--source" => {
+                if let Some(v) = args.get(i + 1) {
+                    source_arg = EventSource::parse_loose(v);
+                    i += 1;
+                }
+            }
+            "-e" | "--event" => {
+                if let Some(v) = args.get(i + 1) {
+                    event_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "-t" | "--title" => {
+                if let Some(v) = args.get(i + 1) {
+                    title_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "-b" | "--body" => {
+                if let Some(v) = args.get(i + 1) {
+                    body_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--repo" | "--project" => {
+                if let Some(v) = args.get(i + 1) {
+                    repo_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "--branch" | "--channel" => {
+                if let Some(v) = args.get(i + 1) {
+                    branch_arg = Some(v.clone());
+                    i += 1;
+                }
+            }
+            "-p" | "--port" => {
+                if let Some(v) = args.get(i + 1) {
+                    port_arg = v.parse::<u16>().ok();
+                    i += 1;
+                }
+            }
+            "--simulate" | "--dry-run" => {
+                simulate = true;
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: term-emu trigger --source github|slack|linear|sentry [--event TYPE] [--title TEXT] [--body TEXT] [--repo NAME] [--branch NAME] [--port PORT] [--simulate] [JSON_OR_STDIN]"
+                );
+                return;
+            }
+            other if !other.starts_with('-') => positional.push(other.to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let source = source_arg.unwrap_or(EventSource::GitHub);
+    let port = port_arg.unwrap_or_else(|| {
+        default_automations_path()
+            .map(|p| load_automations_store(&p).webhook.port)
+            .unwrap_or(18765)
+    });
+
+    let stdin_raw = if !std::io::stdin().is_terminal() {
+        let mut buf = String::new();
+        let _ = std::io::stdin().read_to_string(&mut buf);
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() { None } else { Some(trimmed) }
+    } else {
+        None
+    };
+
+    let payload_json = if let Some(raw) = stdin_raw {
+        raw
+    } else if !positional.is_empty() && positional[0].trim_start().starts_with('{') {
+        positional.join(" ")
+    } else if title_arg.is_some() || body_arg.is_some() || repo_arg.is_some() {
+        serde_json::json!({
+            "event": event_arg.clone().unwrap_or_else(|| source.default_event_types()[0].to_string()),
+            "title": title_arg.unwrap_or_else(|| format!("CLI {} trigger", source.label())),
+            "body": body_arg.unwrap_or_default(),
+            "repo": repo_arg.unwrap_or_default(),
+            "branch": branch_arg.unwrap_or_default(),
+        })
+        .to_string()
+    } else {
+        sample_webhook_payload(source).1
+    };
+
+    match post_event_to_local_webhook(
+        port,
+        source,
+        event_arg.as_deref(),
+        &payload_json,
+        simulate,
+    ) {
+        Ok(resp) => println!("{resp}"),
+        Err(err) => {
+            eprintln!("term-emu trigger error: {err}");
+            std::process::exit(1);
+        }
+    }
 }

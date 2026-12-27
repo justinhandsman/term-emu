@@ -19,7 +19,8 @@ use gpui_kit::{
 use std::fs;
 use std::path::{Path, PathBuf};
 use term_core::{
-    AgentInterfaceMode, AppearanceMode, Direction, EditorKeymap, LayoutMode, TabId, WindowMaterial,
+    AgentInterfaceMode, AppearanceMode, Direction, EditorKeymap, LayoutMode, RailSide, TabId,
+    WindowMaterial,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -101,12 +102,17 @@ pub enum PaletteIcon {
 #[derive(Clone)]
 pub enum PaletteAction {
     SetLayout(LayoutMode),
+    ToggleRailSide,
     ApplyDesignSchema(&'static str),
     ApplyTheme(&'static str),
     OpenFile(PathBuf),
     SaveFile,
     OpenAgent,
     ToggleAgentInterface,
+    ToggleAutomations,
+    OpenSkillsMarketplace,
+    OpenMcpMarketplace,
+    ToggleUsageInsights,
     SetEditorKeymap(EditorKeymap),
     NewTab,
     RenameTab,
@@ -347,6 +353,10 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                     },
                     term_core::PaneKind::Terminal => PaletteIcon::Glyph(IconName::Terminal),
                     term_core::PaneKind::Settings => PaletteIcon::Glyph(IconName::Settings),
+                    term_core::PaneKind::UsageInsights => {
+                        PaletteIcon::Glyph(IconName::ChartSpline)
+                    }
+                    term_core::PaneKind::Automations => PaletteIcon::Glyph(IconName::Workflow),
                     term_core::PaneKind::Agent { .. } => PaletteIcon::Glyph(IconName::Sparkles),
                 })
                 .unwrap_or(PaletteIcon::Glyph(IconName::Terminal));
@@ -417,6 +427,44 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 shortcut: sc("toggle_agent_interface"),
                 is_active: false,
                 action: PaletteAction::ToggleAgentInterface,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Automations & Workflows".into(),
+                detail: "scheduled & GitHub/Slack/Linear/Sentry agent canvas + calendar".into(),
+                icon: PaletteIcon::Glyph(IconName::Workflow),
+                shortcut: sc("automations"),
+                is_active: shell.is_automations_open(),
+                action: PaletteAction::ToggleAutomations,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Open Skills Marketplace".into(),
+                detail: "browse & install skills.sh skills for OMP".into(),
+                icon: PaletteIcon::Glyph(IconName::Sparkles),
+                shortcut: sc("skills_marketplace"),
+                is_active: shell.is_skills_marketplace_open(),
+                action: PaletteAction::OpenSkillsMarketplace,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Open MCP Marketplace".into(),
+                detail: "browse & install MCP servers for OMP".into(),
+                icon: PaletteIcon::Glyph(IconName::Plug),
+                shortcut: sc("mcp_marketplace"),
+                is_active: shell.is_mcp_marketplace_open(),
+                action: PaletteAction::OpenMcpMarketplace,
+            },
+
+
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "OMP Usage Insights".into(),
+                detail: "tokens, cache hit rate & spend by model".into(),
+                icon: PaletteIcon::Glyph(IconName::ChartSpline),
+                shortcut: sc("usage_insights"),
+                is_active: shell.is_usage_insights_open(),
+                action: PaletteAction::ToggleUsageInsights,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
@@ -696,15 +744,26 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
 
     // 5. Layouts
     if matches!(filter, PaletteFilter::All | PaletteFilter::Layouts) {
+        let rail_side = cx.global::<AppThemeState>().settings.rail_side;
         let layouts = [
-            (LayoutMode::Rail, "Rail", "left sidebar", IconName::PanelLeft),
-            (LayoutMode::Float, "Float", "top glass pill", IconName::PanelTop),
+            (
+                LayoutMode::Rail,
+                "Rail",
+                if rail_side == RailSide::Right {
+                    "right sidebar"
+                } else {
+                    "left sidebar"
+                },
+                if rail_side == RailSide::Right {
+                    IconName::PanelRight
+                } else {
+                    IconName::PanelLeft
+                },
+            ),
+            (LayoutMode::Float, "Float", "floating glass pill", IconName::PanelTop),
             (LayoutMode::Studio, "Studio", "top tab bar", IconName::AppWindow),
             (LayoutMode::Dock, "Dock", "bottom taskbar", IconName::PanelBottom),
-            (LayoutMode::Zen, "Zen", "zero-chrome canvas", IconName::Square),
-            (LayoutMode::Deck, "Deck", "live multi-agent grid", IconName::LayoutGrid),
             (LayoutMode::Focus, "Focus", "26px tmux statusline", IconName::Minus),
-            (LayoutMode::Edge, "Edge", "right rail & alerts", IconName::PanelRight),
         ];
         for (mode, name, detail, icon) in layouts {
             let is_cur = mode == active_layout;
@@ -722,6 +781,23 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 action: PaletteAction::SetLayout(mode),
             });
         }
+        push(PaletteItem {
+            section: PaletteSection::Layouts,
+            label: if rail_side == RailSide::Left {
+                "Move Rail to right".into()
+            } else {
+                "Move Rail to left".into()
+            },
+            detail: "rail position".into(),
+            icon: PaletteIcon::Glyph(if rail_side == RailSide::Left {
+                IconName::PanelRight
+            } else {
+                IconName::PanelLeft
+            }),
+            shortcut: None,
+            is_active: false,
+            action: PaletteAction::ToggleRailSide,
+        });
     }
 
     // 6. Design schemas & Color schemes

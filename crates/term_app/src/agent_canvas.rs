@@ -407,38 +407,107 @@ pub fn render_ambient_agent_backdrop(
 
             // Continuous left-to-right theme-matched streaming shimmer beam (never reverses)
             if is_streaming {
-                let pulse_w = (w * 0.34).clamp(140.0, 380.0);
-                let half_w = pulse_w * 0.5;
-                let t = (phase * (32.0 / (TAU * 16.0))).rem_euclid(1.0);
-                let start_x = ox - pulse_w + t * (w + pulse_w);
-                let peak = pal.primary.opacity(0.74);
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    // Left half: transparent secondary -> active theme accent center peak
-                    window.paint_quad(fill(
-                        Bounds::new(point(px(start_x), px(oy)), size(px(half_w), px(2.0))),
-                        linear_gradient(
-                            90.0,
-                            linear_color_stop(pal.secondary.opacity(0.0), 0.0),
-                            linear_color_stop(peak, 1.0),
-                        ),
-                    ));
-                    // Right half: active theme accent peak -> transparent warm tail
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(px(start_x + half_w), px(oy)),
-                            size(px(half_w), px(2.0)),
-                        ),
-                        linear_gradient(
-                            90.0,
-                            linear_color_stop(peak, 0.0),
-                            linear_color_stop(pal.sparkle_warm.opacity(0.0), 1.0),
-                        ),
-                    ));
-                });
+                paint_streaming_shimmer_beam(bounds, phase, pal, 2.0, false, window);
             }
         },
     )
     .size_full()
+    .into_any_element()
+}
+
+/// Paints a continuous unidirectional left-to-right theme-matched loading shimmer beam
+/// along the top edge of `bounds` (matching the top pane panel streaming beam).
+fn paint_streaming_shimmer_beam(
+    bounds: Bounds<Pixels>,
+    phase: f32,
+    pal: PixelThemePalette,
+    thickness_px: f32,
+    reduce_motion: bool,
+    window: &mut gpui_kit::Window,
+) {
+    let w: f32 = bounds.size.width.into();
+    if w < 8.0 {
+        return;
+    }
+    let ox: f32 = bounds.origin.x.into();
+    let oy: f32 = bounds.origin.y.into();
+
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        if reduce_motion {
+            let half_w = w * 0.5;
+            let peak = pal.primary.opacity(0.62);
+            window.paint_quad(fill(
+                Bounds::new(point(px(ox), px(oy)), size(px(half_w), px(thickness_px))),
+                linear_gradient(
+                    90.0,
+                    linear_color_stop(pal.secondary.opacity(0.14), 0.0),
+                    linear_color_stop(peak, 1.0),
+                ),
+            ));
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(ox + half_w), px(oy)),
+                    size(px(half_w), px(thickness_px)),
+                ),
+                linear_gradient(
+                    90.0,
+                    linear_color_stop(peak, 0.0),
+                    linear_color_stop(pal.sparkle_warm.opacity(0.14), 1.0),
+                ),
+            ));
+            return;
+        }
+
+        let pulse_w = (w * 0.34).clamp(100.0, 380.0);
+        let half_w = pulse_w * 0.5;
+        let t = (phase * (32.0 / (TAU * 16.0))).rem_euclid(1.0);
+        let start_x = ox - pulse_w + t * (w + pulse_w);
+        let peak = pal.primary.opacity(0.78);
+
+        // Left half: transparent secondary -> active theme accent center peak
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(start_x), px(oy)),
+                size(px(half_w), px(thickness_px)),
+            ),
+            linear_gradient(
+                90.0,
+                linear_color_stop(pal.secondary.opacity(0.0), 0.0),
+                linear_color_stop(peak, 1.0),
+            ),
+        ));
+        // Right half: active theme accent peak -> transparent warm tail
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(start_x + half_w), px(oy)),
+                size(px(half_w), px(thickness_px)),
+            ),
+            linear_gradient(
+                90.0,
+                linear_color_stop(peak, 0.0),
+                linear_color_stop(pal.sparkle_warm.opacity(0.0), 1.0),
+            ),
+        ));
+    });
+}
+
+/// Reusable top-edge left-to-right loading shimmer bar (e.g. along the top of the chat bar
+/// while the agent is working, matching the top pane panel beam).
+pub fn render_streaming_shimmer_bar(
+    phase: f32,
+    tokens: &ThemeTokens,
+    height_px: f32,
+    reduce_motion: bool,
+) -> AnyElement {
+    let pal = PixelThemePalette::from_tokens(tokens);
+    canvas(
+        move |_bounds, _window, _cx| (),
+        move |bounds: Bounds<Pixels>, (), window, _cx| {
+            paint_streaming_shimmer_beam(bounds, phase, pal, height_px, reduce_motion, window);
+        },
+    )
+    .w_full()
+    .h(zpx(height_px))
     .into_any_element()
 }
 
@@ -459,26 +528,53 @@ pub fn effort_index_for_ratio(ratio: f32, total_steps: usize) -> usize {
     ((ratio.clamp(0.0, 1.0)) * (total_steps - 1) as f32).round() as usize
 }
 
+/// Smoothly interpolates the effort slider's gradient pair and accent hue across `[0.0, 1.0]`
+/// so the track color morphs seamlessly as the thumb glides between notches instead of snapping.
+fn continuous_effort_palette(frac: f32) -> (Hsla, Hsla, Hsla) {
+    // 6-stop ramp: off(slate) -> minimal(sky) -> low(indigo) -> medium(violet) -> high(amber) -> xhigh(ember)
+    const STOPS: &[(f32, u32, u32, u32)] = &[
+        (0.00, 0x64748B, 0x94A3B8, 0x94A3B8),
+        (0.20, 0x3B82F6, 0x60A5FA, 0x60A5FA),
+        (0.40, 0x4F46E5, 0x818CF8, 0x818CF8),
+        (0.60, 0x7C3AED, 0xA855F7, 0xA855F7),
+        (0.80, 0xD97706, 0xF59E0B, 0xF59E0B),
+        (1.00, 0xEA580C, 0xF59E0B, 0xFB923C),
+    ];
+    let t = frac.clamp(0.0, 1.0);
+    for pair in STOPS.windows(2) {
+        let (t0, a0, b0, f0) = pair[0];
+        let (t1, a1, b1, f1) = pair[1];
+        if t <= t1 {
+            let u = ((t - t0) / (t1 - t0).max(0.0001)).clamp(0.0, 1.0);
+            let s = u * u * (3.0 - 2.0 * u);
+            return (
+                mix_hsla(rgb_hex(a0), rgb_hex(a1), s),
+                mix_hsla(rgb_hex(b0), rgb_hex(b1), s),
+                mix_hsla(rgb_hex(f0), rgb_hex(f1), s),
+            );
+        }
+    }
+    (rgb_hex(0xEA580C), rgb_hex(0xF59E0B), rgb_hex(0xFB923C))
+}
+
 /// Sailry `composer/track.go` × original TermEmu fiery Thinking Effort Slider track!
-/// Supports smooth pixel-level dragging via `drag_ratio`, escalating effort colors
-/// (slate → indigo → purple → amber → fiery ember orange-red with warm sheen),
-/// discrete notch ticks, and a crisp floating thumb with color halo.
+/// Supports 120Hz critically-damped glide on click, 1:1 tracking while dragging,
+/// continuously interpolated effort hues (slate → sky → indigo → violet → amber → ember),
+/// clipped unidirectional left-to-right specular sheen on max effort, and a tactile thumb.
 pub fn render_sailry_effort_track(
-    step_idx: usize,
+    _step_idx: usize,
     total_steps: usize,
     visual_ratio: f32,
     is_dragging: bool,
-    level_name: &str,
+    _level_name: &str,
     phase: f32,
     is_dark: bool,
 ) -> AnyElement {
     let steps = total_steps.max(2);
-    let idx = step_idx.min(steps - 1);
     let frac = visual_ratio.clamp(0.0, 1.0);
-    let lower = level_name.trim().to_ascii_lowercase();
-    let is_ember = lower == "xhigh" || lower == "max" || (idx + 1 == steps && lower != "off");
-    let is_off = lower == "off" || lower == "none";
-    let (level_fg, _) = thinking_effort_colors(&lower);
+    let (c0, c1, accent_hue) = continuous_effort_palette(frac);
+    let fill_alpha = (frac / 0.09).clamp(0.0, 1.0);
+    let ember_intensity = ((frac - 0.80) / 0.20).clamp(0.0, 1.0);
 
     canvas(
         move |_bounds, _window, _cx| (),
@@ -500,23 +596,26 @@ pub fn render_sailry_effort_track(
             let inner_w = (track_w - inner_pad * 2.0).max(1.0);
             let thumb_cx = inner_x + inner_w * frac;
 
-            // Base rounded track with subtle border matching original TermEmu's fiery slider
+            // Base rounded track with smoothly-blended active border
             let track_bg = if is_dark {
-                Hsla::white().opacity(0.08)
+                Hsla::white().opacity(0.075)
             } else {
-                Hsla::black().opacity(0.08)
+                Hsla::black().opacity(0.075)
             };
-            let track_border = if is_ember {
-                rgb_hex(0xFB923C).opacity(0.65)
-            } else if !is_off && frac > 0.01 {
-                level_fg.opacity(0.42)
-            } else if is_dark {
+            let idle_border = if is_dark {
                 Hsla::white().opacity(0.10)
             } else {
                 Hsla::black().opacity(0.12)
             };
+            let track_border = mix_hsla(
+                idle_border,
+                accent_hue.opacity(0.42 + ember_intensity * 0.22),
+                fill_alpha,
+            );
+            let track_bounds =
+                Bounds::new(point(px(track_x), px(track_y)), size(px(track_w), px(track_h)));
             window.paint_quad(quad(
-                Bounds::new(point(px(track_x), px(track_y)), size(px(track_w), px(track_h))),
+                track_bounds,
                 Corners::all(px(track_h * 0.5)),
                 track_bg,
                 Edges::all(px(1.0)),
@@ -524,98 +623,110 @@ pub fn render_sailry_effort_track(
                 BorderStyle::Solid,
             ));
 
-            // Filled escalating glow bar up to thumb center
-            let fill_w = (thumb_cx - track_x + track_h * 0.45).clamp(track_h * 0.5, track_w);
-            let fill_bounds = Bounds::new(
-                point(px(track_x), px(track_y)),
-                size(px(fill_w), px(track_h)),
-            );
-            if is_ember {
-                // Fiery ember→amber gradient with gentle top sheen & specular sweep
+            // Continuously-tinted glow bar up to thumb center (dissolves cleanly to 0 at "off")
+            if fill_alpha > 0.005 {
+                let fill_w = (thumb_cx - track_x + track_h * 0.45).clamp(track_h * 0.5, track_w);
+                let fill_bounds = Bounds::new(
+                    point(px(track_x), px(track_y)),
+                    size(px(fill_w), px(track_h)),
+                );
+                let bar_a = (0.92 * fill_alpha).clamp(0.0, 1.0);
                 window.paint_quad(quad(
                     fill_bounds,
                     Corners::all(px(track_h * 0.5)),
                     linear_gradient(
                         90.0,
-                        linear_color_stop(rgb_hex(0xEA580C), 0.0),
-                        linear_color_stop(rgb_hex(0xF59E0B), 1.0),
+                        linear_color_stop(c0.opacity(bar_a), 0.0),
+                        linear_color_stop(c1.opacity(bar_a), 1.0),
                     ),
                     Edges::default(),
                     Hsla::transparent_black(),
                     BorderStyle::Solid,
                 ));
+
+                // Soft glass top highlight rim
+                let gloss_color = mix_hsla(
+                    Hsla::white(),
+                    rgb_hex(0xFEF08A),
+                    ember_intensity,
+                );
                 window.paint_quad(quad(
                     Bounds::new(
-                        point(px(track_x + 2.0), px(track_y + 1.0)),
-                        size(px((fill_w - 4.0).max(4.0)), px(8.0)),
+                        point(px(track_x + 3.0), px(track_y + 1.5)),
+                        size(px((fill_w - 6.0).max(4.0)), px(6.5)),
                     ),
-                    Corners::all(px(4.0)),
-                    rgb_hex(0xFEF08A).opacity(0.32),
+                    Corners::all(px(3.25)),
+                    gloss_color.opacity((0.17 + ember_intensity * 0.11) * fill_alpha),
                     Edges::default(),
                     Hsla::transparent_black(),
                     BorderStyle::Solid,
                 ));
-                let sheen_w = (fill_w * 0.34).max(22.0);
-                let sweep = ((phase * 0.55).sin() * 0.5 + 0.5) * (fill_w - sheen_w).max(0.0);
-                window.paint_quad(quad(
-                    Bounds::new(
-                        point(px(track_x + sweep), px(track_y)),
-                        size(px(sheen_w), px(track_h)),
-                    ),
-                    Corners::all(px(track_h * 0.5)),
-                    linear_gradient(
-                        90.0,
-                        linear_color_stop(Hsla::white().opacity(0.0), 0.0),
-                        linear_color_stop(Hsla::white().opacity(0.24), 0.5),
-                    ),
-                    Edges::default(),
-                    Hsla::transparent_black(),
-                    BorderStyle::Solid,
-                ));
-            } else if !is_off && (idx > 0 || frac > 0.02) {
-                let (c0, c1) = match lower.as_str() {
-                    "minimal" => (rgb_hex(0x3B82F6), rgb_hex(0x60A5FA)),
-                    "low" => (rgb_hex(0x4F46E5), rgb_hex(0x818CF8)),
-                    "medium" => (rgb_hex(0x7C3AED), rgb_hex(0xA855F7)),
-                    "high" => (rgb_hex(0xD97706), rgb_hex(0xF59E0B)),
-                    _ => (rgb_hex(0x4C847E), rgb_hex(0x8AC5BD)),
-                };
-                window.paint_quad(quad(
-                    fill_bounds,
-                    Corners::all(px(track_h * 0.5)),
-                    linear_gradient(
-                        90.0,
-                        linear_color_stop(c0.opacity(0.92), 0.0),
-                        linear_color_stop(c1.opacity(0.92), 1.0),
-                    ),
-                    Edges::default(),
-                    Hsla::transparent_black(),
-                    BorderStyle::Solid,
-                ));
-                window.paint_quad(quad(
-                    Bounds::new(
-                        point(px(track_x + 2.0), px(track_y + 1.0)),
-                        size(px((fill_w - 4.0).max(4.0)), px(7.0)),
-                    ),
-                    Corners::all(px(3.5)),
-                    Hsla::white().opacity(0.18),
-                    Edges::default(),
-                    Hsla::transparent_black(),
-                    BorderStyle::Solid,
-                ));
+
+                // Unidirectional left-to-right feathered specular sweep on max effort (clipped to fill)
+                if ember_intensity > 0.02 && phase > 0.0 {
+                    let cycle = (phase * 0.36).rem_euclid(1.65);
+                    if cycle <= 1.0 {
+                        // Smooth ease-in-out sweep position with soft fade-in/out at ends
+                        let eased = cycle * cycle * (3.0 - 2.0 * cycle);
+                        let end_fade = (cycle / 0.16).min((1.0 - cycle) / 0.16).clamp(0.0, 1.0);
+                        let sheen_w = (fill_w * 0.40).clamp(32.0, 96.0);
+                        let half_w = sheen_w * 0.5;
+                        let sheen_x = track_x - sheen_w + eased * (fill_w + sheen_w);
+                        let peak_a = 0.26 * ember_intensity * end_fade;
+                        window.with_content_mask(
+                            Some(gpui_kit::ContentMask {
+                                bounds: fill_bounds,
+                            }),
+                            |window| {
+                                // Left half: transparent -> peak
+                                window.paint_quad(quad(
+                                    Bounds::new(
+                                        point(px(sheen_x), px(track_y)),
+                                        size(px(half_w), px(track_h)),
+                                    ),
+                                    Corners::default(),
+                                    linear_gradient(
+                                        90.0,
+                                        linear_color_stop(Hsla::white().opacity(0.0), 0.0),
+                                        linear_color_stop(Hsla::white().opacity(peak_a), 1.0),
+                                    ),
+                                    Edges::default(),
+                                    Hsla::transparent_black(),
+                                    BorderStyle::Solid,
+                                ));
+                                // Right half: peak -> transparent (zero hard edge!)
+                                window.paint_quad(quad(
+                                    Bounds::new(
+                                        point(px(sheen_x + half_w), px(track_y)),
+                                        size(px(half_w), px(track_h)),
+                                    ),
+                                    Corners::default(),
+                                    linear_gradient(
+                                        90.0,
+                                        linear_color_stop(Hsla::white().opacity(peak_a), 0.0),
+                                        linear_color_stop(Hsla::white().opacity(0.0), 1.0),
+                                    ),
+                                    Edges::default(),
+                                    Hsla::transparent_black(),
+                                    BorderStyle::Solid,
+                                ));
+                            },
+                        );
+                    }
+                }
             }
 
             // Discrete notch ticks along the track
             for i in 0..steps {
                 let dx = inner_x + inner_w * (i as f32 / (steps - 1) as f32);
                 let dy = track_y + track_h * 0.5;
-                let filled = dx <= thumb_cx + 1.0 && !is_off;
+                let filled = dx <= thumb_cx + 1.0 && fill_alpha > 0.35;
                 let dot_c = if filled {
-                    Hsla::white().opacity(0.75)
+                    Hsla::white().opacity(0.76)
                 } else if is_dark {
-                    Hsla::white().opacity(0.32)
+                    Hsla::white().opacity(0.30)
                 } else {
-                    Hsla::black().opacity(0.28)
+                    Hsla::black().opacity(0.26)
                 };
                 window.paint_quad(quad(
                     Bounds::new(point(px(dx - 2.0), px(dy - 2.0)), size(px(4.0), px(4.0))),
@@ -627,8 +738,24 @@ pub fn render_sailry_effort_track(
                 ));
             }
 
+            // Soft color halo behind the thumb while dragging
+            if is_dragging {
+                let halo_sz = 33.0_f32;
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(px(thumb_cx - halo_sz * 0.5), px(track_y + (track_h - halo_sz) * 0.5)),
+                        size(px(halo_sz), px(halo_sz)),
+                    ),
+                    Corners::all(px(halo_sz * 0.5)),
+                    accent_hue.opacity(0.22),
+                    Edges::default(),
+                    Hsla::transparent_black(),
+                    BorderStyle::Solid,
+                ));
+            }
+
             // Tactile floating thumb centered cleanly on `thumb_cx`
-            let thumb_sz = if is_dragging { 29.0_f32 } else { 27.0_f32 };
+            let thumb_sz = if is_dragging { 28.0_f32 } else { 26.0_f32 };
             let thumb_x = thumb_cx - thumb_sz * 0.5;
             let thumb_y = track_y + (track_h - thumb_sz) * 0.5;
             let thumb_bg = if is_dark {
@@ -637,7 +764,7 @@ pub fn render_sailry_effort_track(
                 Hsla::white()
             };
             let thumb_border = if is_dragging {
-                level_fg.opacity(0.85)
+                accent_hue.opacity(0.85)
             } else {
                 Hsla::black().opacity(0.24)
             };
@@ -649,7 +776,7 @@ pub fn render_sailry_effort_track(
                 thumb_border,
                 BorderStyle::Solid,
             ));
-            // Inner center dot matching the active effort hue
+            // Inner center dot matching the smoothly interpolated effort hue
             let dot_sz = 6.0_f32;
             window.paint_quad(quad(
                 Bounds::new(
@@ -657,7 +784,7 @@ pub fn render_sailry_effort_track(
                     size(px(dot_sz), px(dot_sz)),
                 ),
                 Corners::all(px(dot_sz * 0.5)),
-                level_fg.opacity(if is_off { 0.45 } else { 0.92 }),
+                accent_hue.opacity(0.42 + 0.50 * fill_alpha),
                 Edges::default(),
                 Hsla::transparent_black(),
                 BorderStyle::Solid,

@@ -15,6 +15,7 @@ driver = ["gpui-kit/driver"]
 [dependencies]
 term_core = { path = "../term_core" }
 serde_json.workspace = true
+uuid.workspace = true
 gpui-kit.workspace = true
 alacritty_terminal.workspace = true
 parking_lot.workspace = true

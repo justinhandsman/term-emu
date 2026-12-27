@@ -8,7 +8,7 @@ use gpui_kit::{
 use term_core::{
     AccentPreset, AppSettings, AppearanceMode, ColorAdjustments, DEFAULT_APP_ZOOM,
     DEFAULT_CHROME_CONTRAST, LayoutMode, MAX_APP_ZOOM, MAX_CHROME_CONTRAST, MIN_APP_ZOOM,
-    MIN_CHROME_CONTRAST, UiDensity, WindowMaterial,
+    MIN_CHROME_CONTRAST, RailSide, UiDensity, WindowMaterial,
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -82,6 +82,56 @@ pub fn floating_shadows() -> Vec<BoxShadow> {
         },
         BoxShadow {
             color: Hsla::black().opacity(0.18),
+            offset: point(gpui_kit::px(0.0), gpui_kit::px(2.0)),
+            blur_radius: gpui_kit::px(6.0),
+            spread_radius: gpui_kit::px(0.0),
+            inset: false,
+        },
+    ]
+}
+
+/// Upward-casting drop shadow for full-extended edge-to-edge bottom chat bars.
+pub fn top_dock_shadows(is_dark: bool) -> Vec<BoxShadow> {
+    let (ambient_a, contact_a) = if is_dark {
+        (0.46, 0.24)
+    } else {
+        (0.14, 0.08)
+    };
+    vec![
+        BoxShadow {
+            color: Hsla::black().opacity(ambient_a),
+            offset: point(gpui_kit::px(0.0), gpui_kit::px(-10.0)),
+            blur_radius: gpui_kit::px(28.0),
+            spread_radius: gpui_kit::px(-2.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: Hsla::black().opacity(contact_a),
+            offset: point(gpui_kit::px(0.0), gpui_kit::px(-2.0)),
+            blur_radius: gpui_kit::px(8.0),
+            spread_radius: gpui_kit::px(0.0),
+            inset: false,
+        },
+    ]
+}
+
+/// Soft pillowy elevation for conversational chat-bubble composer containers.
+pub fn bubble_composer_shadows(is_dark: bool) -> Vec<BoxShadow> {
+    let (ambient_a, contact_a) = if is_dark {
+        (0.32, 0.16)
+    } else {
+        (0.12, 0.06)
+    };
+    vec![
+        BoxShadow {
+            color: Hsla::black().opacity(ambient_a),
+            offset: point(gpui_kit::px(0.0), gpui_kit::px(8.0)),
+            blur_radius: gpui_kit::px(24.0),
+            spread_radius: gpui_kit::px(-4.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: Hsla::black().opacity(contact_a),
             offset: point(gpui_kit::px(0.0), gpui_kit::px(2.0)),
             blur_radius: gpui_kit::px(6.0),
             spread_radius: gpui_kit::px(0.0),
@@ -712,6 +762,7 @@ pub struct DesignSchema {
     pub name: &'static str,
     pub tagline: &'static str,
     pub layout: LayoutMode,
+    pub rail_side: RailSide,
     pub material: WindowMaterial,
     pub appearance: AppearanceMode,
     pub theme_id: &'static str,
@@ -727,6 +778,7 @@ impl DesignSchema {
     pub fn apply_to(&self, settings: &mut AppSettings) {
         settings.design_schema_id = self.id.to_string();
         settings.layout = self.layout;
+        settings.rail_side = self.rail_side;
         settings.window_material = self.material;
         settings.appearance_mode = self.appearance;
         settings.theme_id = self.theme_id.to_string();
@@ -746,6 +798,7 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
         name: "Arc Studio",
         tagline: "Translucent left rail + neutral obsidian glass",
         layout: LayoutMode::Rail,
+        rail_side: RailSide::Left,
         material: WindowMaterial::LiquidGlass,
         appearance: AppearanceMode::Dark,
         theme_id: "obsidian-liquid",
@@ -768,6 +821,7 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
         name: "Apple Liquid Glass",
         tagline: "Floating top glass island over full-bleed obsidian",
         layout: LayoutMode::Float,
+        rail_side: RailSide::Left,
         material: WindowMaterial::LiquidGlass,
         appearance: AppearanceMode::Dark,
         theme_id: "obsidian-liquid",
@@ -790,6 +844,7 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
         name: "Ghostty Minimal",
         tagline: "Crisp Studio bar + matte Vesper canvas",
         layout: LayoutMode::Studio,
+        rail_side: RailSide::Left,
         material: WindowMaterial::Clear,
         appearance: AppearanceMode::Dark,
         theme_id: "vesper",
@@ -812,6 +867,7 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
         name: "Hyper Dock",
         tagline: "Fixed bottom glass dock + neutral obsidian",
         layout: LayoutMode::Dock,
+        rail_side: RailSide::Left,
         material: WindowMaterial::LiquidGlass,
         appearance: AppearanceMode::Dark,
         theme_id: "obsidian-liquid",
@@ -834,6 +890,7 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
         name: "Tokyo Neon Glass",
         tagline: "Indigo night glass with floating island & crisp cyan",
         layout: LayoutMode::Float,
+        rail_side: RailSide::Left,
         material: WindowMaterial::LiquidGlass,
         appearance: AppearanceMode::Dark,
         theme_id: "tokyo-night",
@@ -856,6 +913,7 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
         name: "Nordic Frost",
         tagline: "Glacial Studio frame + cool arctic slate glass",
         layout: LayoutMode::Studio,
+        rail_side: RailSide::Left,
         material: WindowMaterial::LiquidGlass,
         appearance: AppearanceMode::Dark,
         theme_id: "nord",
@@ -878,6 +936,7 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
         name: "Rosé Atelier",
         tagline: "Soho velvet rail with spacious breathing room",
         layout: LayoutMode::Rail,
+        rail_side: RailSide::Left,
         material: WindowMaterial::LiquidGlass,
         appearance: AppearanceMode::Dark,
         theme_id: "rose-pine",
@@ -900,6 +959,7 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
         name: "Gruvbox Craft",
         tagline: "Warm retro espresso + fixed bottom dock",
         layout: LayoutMode::Dock,
+        rail_side: RailSide::Left,
         material: WindowMaterial::Clear,
         appearance: AppearanceMode::Dark,
         theme_id: "gruvbox-dark",
@@ -919,9 +979,10 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
     },
     DesignSchema {
         id: "zen-monochrome",
-        name: "Zen Monochrome",
-        tagline: "Zero-distraction solid ink rail & sharp corners",
+        name: "Mono Ink Rail",
+        tagline: "Solid ink rail & razor-sharp corners",
         layout: LayoutMode::Rail,
+        rail_side: RailSide::Left,
         material: WindowMaterial::Solid,
         appearance: AppearanceMode::Dark,
         theme_id: "mono-ink",
@@ -944,6 +1005,7 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
         name: "Editorial Paper",
         tagline: "Crisp daylight Studio workspace on warm white paper",
         layout: LayoutMode::Studio,
+        rail_side: RailSide::Left,
         material: WindowMaterial::Solid,
         appearance: AppearanceMode::Light,
         theme_id: "alabaster-paper",
@@ -962,54 +1024,11 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
         },
     },
     DesignSchema {
-        id: "zen-obsidian",
-        name: "Zen Obsidian",
-        tagline: "Chromeless edge-to-edge canvas with hover ribbon",
-        layout: LayoutMode::Zen,
-        material: WindowMaterial::LiquidGlass,
-        appearance: AppearanceMode::Dark,
-        theme_id: "obsidian-liquid",
-        window_opacity: 0.84,
-        pane_opacity: 0.90,
-        pane_radius: 0.0,
-        pane_padding: 14.0,
-        density: UiDensity::Comfortable,
-        adjustments: ColorAdjustments {
-            brightness: 0.0,
-            contrast: 0.0,
-            gamma: 1.0,
-            saturation: 0.0,
-            vibrance: 0.0,
-            warmth: 0.0,
-        },
-    },
-    DesignSchema {
-        id: "agent-deck",
-        name: "Agent Deck",
-        tagline: "Live multi-workspace bento wall on frosted slate",
-        layout: LayoutMode::Deck,
-        material: WindowMaterial::Clear,
-        appearance: AppearanceMode::Dark,
-        theme_id: "slate-glass",
-        window_opacity: 0.86,
-        pane_opacity: 0.92,
-        pane_radius: 10.0,
-        pane_padding: 11.0,
-        density: UiDensity::Compact,
-        adjustments: ColorAdjustments {
-            brightness: 0.0,
-            contrast: 0.03,
-            gamma: 1.0,
-            saturation: 0.0,
-            vibrance: 0.0,
-            warmth: 0.0,
-        },
-    },
-    DesignSchema {
         id: "tmux-focus",
         name: "Tmux Focus",
         tagline: "26px monochrome statusline & razor-sharp ink",
         layout: LayoutMode::Focus,
+        rail_side: RailSide::Left,
         material: WindowMaterial::Solid,
         appearance: AppearanceMode::Dark,
         theme_id: "mono-ink",
@@ -1028,10 +1047,11 @@ pub const DESIGN_SCHEMAS: &[DesignSchema] = &[
         },
     },
     DesignSchema {
-        id: "right-edge",
-        name: "Right Edge",
-        tagline: "Flush-left terminal with right workspace & alert rail",
-        layout: LayoutMode::Edge,
+        id: "right-rail",
+        name: "Right Rail",
+        tagline: "Flush-left terminal with translucent right rail",
+        layout: LayoutMode::Rail,
+        rail_side: RailSide::Right,
         material: WindowMaterial::LiquidGlass,
         appearance: AppearanceMode::Dark,
         theme_id: "graphite-velvet",
@@ -1319,10 +1339,22 @@ pub fn sync_kit_theme(settings: &AppSettings, cx: &mut App) {
             Hsla::black().opacity(0.30)
         };
 
-        // Keep the built-in gpui-kit Code Editor transparent and syntax-colored
-        // directly from the active ThemePack's ANSI palette + color adjustments.
+        // Keep charts & built-in gpui-kit Code Editor colored directly from the
+        // active ThemePack's ANSI palette + accent + color adjustments.
         let pack_matches = pack.appearance == settings.appearance_mode;
         let ansi = |idx: usize| adjust_hsla(rgb_hex(pack.ansi[idx]), adj);
+        c.chart_1 = primary;
+        c.chart_2 = ansi(6);
+        c.chart_3 = ansi(2);
+        c.chart_4 = ansi(3);
+        c.chart_5 = ansi(5);
+        c.chart_bullish = ansi(2);
+        c.chart_bearish = ansi(1);
+        c.chart_grid = if is_dark {
+            Hsla::white().opacity(0.10)
+        } else {
+            Hsla::black().opacity(0.10)
+        };
         let editor_fg = if pack_matches { ansi(7).opacity(1.0) } else { fg };
         let editor_fg = if pack_matches {
             adjust_hsla(rgb_hex(pack.term_fg), adj)
@@ -1630,6 +1662,38 @@ impl ThemeTokens {
             ui_mono: SharedString::from(UI_FONT_MONO),
             is_dark,
         }
+    }
+
+    /// 6 harmonious, theme-derived series colors for inline charts and diagrams,
+    /// adapting automatically across all 26 TermEmu themes and light/dark modes.
+    pub fn chart_palette(&self) -> [Hsla; 6] {
+        // Pick distinct hues from the active theme's accent and ANSI palette:
+        // [accent, cyan, green, amber/yellow, magenta/violet, coral/red].
+        let tune = |c: Hsla| -> Hsla {
+            if self.is_dark {
+                Hsla {
+                    h: c.h,
+                    s: c.s.clamp(0.32, 0.86),
+                    l: c.l.clamp(0.56, 0.74),
+                    a: 1.0,
+                }
+            } else {
+                Hsla {
+                    h: c.h,
+                    s: c.s.clamp(0.38, 0.85),
+                    l: c.l.clamp(0.34, 0.50),
+                    a: 1.0,
+                }
+            }
+        };
+        [
+            tune(self.accent),
+            tune(self.ansi_palette[6]),
+            tune(self.ansi_palette[2]),
+            tune(self.ansi_palette[3]),
+            tune(self.ansi_palette[5]),
+            tune(self.ansi_palette[1]),
+        ]
     }
 
     pub fn resolve_color(&self, color: Color, flags: Flags, is_fg: bool) -> Option<Hsla> {
