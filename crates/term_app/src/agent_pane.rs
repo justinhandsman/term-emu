@@ -1,7 +1,13 @@
 use crate::agent_canvas::{
-    render_ambient_agent_backdrop, render_dot_matrix_wordmark, render_mini_telemetry_bar,
-    render_progress_ring, render_sailry_effort_track, render_working_ring, thinking_effort_colors,
+    effort_index_for_ratio, effort_slider_ratio_from_x, render_ambient_agent_backdrop,
+    render_dot_matrix_wordmark, render_mini_telemetry_bar, render_progress_ring,
+    render_sailry_effort_track, render_working_ring, thinking_effort_colors,
 };
+use crate::motion::{
+    nav_spring, popover_transition, progress_spring, sample_enter, sample_presence, slider_spring,
+    smooth_reveal, spring_f32,
+};
+use crate::provider_assets::render_provider_svg;
 use crate::theme::{AppThemeState, ThemeTokens, floating_shadows, popover_shadows, px, rgb_hex};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -9,35 +15,48 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::TextView;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, div, relative,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, CursorStyle, DragMoveEvent,
+    EmptyView, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement, Render, ScrollDelta,
+    ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    Task, Window, canvas, div, relative,
 };
 use serde_json::{Map, Value, json};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 use term_core::{
     AcpAgentSession, AgentChatStyle, AgentComposerShape, AgentConfigOption, AgentDiffViewStyle,
     AgentElicitationPrompt, AgentHeroStyle, AgentInlineDiff, AgentIsolationMode,
     AgentPendingAlert, AgentPermissionPrompt, AgentRunStatus, AgentSlashCommand,
     AgentSubagentWorker, AgentToolCall, AgentToolCategory, AgentToolDisplay, AgentToolStatus,
-    AgentTranscriptItem, AgentTranscriptState, AgentUserBubbleStyle, CustomMcpServer,
-    EPHEMERAL_SANDBOX_INSTALL_CMD, IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo,
-    McpServerEntry, PaneId, build_isolation_mcp_servers, collect_git_modified_paths,
-    compute_word_diff, default_notify_socket_path, detect_git_context, detect_isolation_infra,
-    discover_mcp_servers, ensure_ephemeral_sandbox_gateway, ensure_layerfs_home_ready,
-    isolation_env_vars, layerfs_branch_publish, layerfs_mount_isolated_workspace,
-    layerfs_workspace_commit, layerfs_workspace_status, layerfs_workspace_unmount, now_unix_ms,
+    AgentTranscriptItem, AgentTranscriptState, AgentUserBubbleStyle, ContextSliceRole,
+    CustomMcpServer, EPHEMERAL_SANDBOX_INSTALL_CMD, IsolationInfraStatus, LAYERFS_INSTALL_CMD,
+    LayerFsWorkspaceInfo, McpServerEntry, PaneId, build_isolation_mcp_servers,
+    collect_git_modified_paths, compute_context_breakdown, compute_word_diff,
+    default_notify_socket_path, detect_git_context, detect_isolation_infra, discover_mcp_servers,
+    ensure_ephemeral_sandbox_gateway, ensure_layerfs_home_ready, isolation_env_vars,
+    layerfs_branch_publish, layerfs_mount_isolated_workspace, layerfs_workspace_commit,
+    layerfs_workspace_status, layerfs_workspace_unmount, load_omp_live_config, now_unix_ms,
 };
+
+#[derive(Clone, Copy)]
+struct ThinkingSliderDrag {
+    pane_key: u64,
+}
 
 #[derive(Debug, Clone)]
 pub enum AgentPaneEvent {
     Focused(PaneId),
+    ReturnToTerminal {
+        pane_id: PaneId,
+    },
     SwitchToCli {
         pane_id: PaneId,
         session_id: Option<String>,
@@ -72,6 +91,7 @@ enum ActiveOverlay {
     None,
     ModelAndProvider,
     ContextBreakdown,
+    TodoPane,
     McpDrawer,
     WorkspacePopover,
 }
@@ -124,6 +144,11 @@ pub struct AgentPaneView {
     snapshot: AgentTranscriptState,
     last_revision: u64,
     last_content_fingerprint: (usize, usize),
+    auto_follow: bool,
+    last_scroll_top: f32,
+    last_scroll_max_y: f32,
+    pinned_start_turn: Option<usize>,
+    active_rail_turn: Option<usize>,
     force_scroll_to_bottom: bool,
     last_emitted_sid: Option<String>,
     composer: Entity<TextareaState>,
@@ -133,13 +158,16 @@ pub struct AgentPaneView {
     transcript_scroll: ScrollHandle,
     worker_scroll: ScrollHandle,
     overlay: ActiveOverlay,
+    thinking_slider_bounds: Rc<Cell<(f32, f32)>>,
+    thinking_drag_ratio: Option<f32>,
+    local_thinking_override: Option<String>,
+    omp_compaction_cfg: (bool, u32, u32),
     model_search_input: Entity<InputState>,
     selected_provider_filter: Option<String>,
     mcp_add_open: bool,
     mcp_name_input: Entity<InputState>,
     mcp_target_input: Entity<InputState>,
     mcp_new_transport: NewMcpTransportKind,
-    plan_expanded: bool,
     workers_dock_expanded: bool,
     queue_expanded: bool,
     inspecting_worker_id: Option<String>,
@@ -157,6 +185,8 @@ pub struct AgentPaneView {
     layerfs_feedback: Option<(String, bool)>,
     anim_phase: f32,
     anim_tick: u64,
+    last_anim_frame: Instant,
+    stream_reveal_bytes: HashMap<String, f32>,
     _poll_task: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -270,14 +300,21 @@ impl AgentPaneView {
             }
         };
 
-        // Automatic background bootstrap for LayerFS & Ephemeral Sandbox (never blocks UI startup!)
+        // Automatic background bootstrap for LayerFS, Ephemeral Sandbox & OMP compaction thresholds
         let is_driver = std::env::var_os("GPUI_KIT_DRIVER").is_some();
         let auto_cwd = cwd.clone();
+        let omp_override_bg = omp_override.clone();
         if !is_driver {
             cx.spawn(async move |this, cx| {
-                let (infra_after, mounted_ws, feedback) = cx
+                let (infra_after, mounted_ws, feedback, omp_comp) = cx
                     .background_executor()
                     .spawn(async move {
+                        let omp_cfg = load_omp_live_config(omp_override_bg.as_deref());
+                        let omp_comp = (
+                            omp_cfg.compaction_enabled,
+                            omp_cfg.compaction_threshold_percent,
+                            omp_cfg.compaction_reserve_tokens,
+                        );
                         let _ = ensure_layerfs_home_ready();
                         let _ = ensure_ephemeral_sandbox_gateway();
                         let infra = detect_isolation_infra();
@@ -293,19 +330,22 @@ impl AgentPaneView {
                                     detect_isolation_infra(),
                                     Some(ws),
                                     Some((format!("Auto-mounted LayerFS branch {}", branch), false)),
+                                    omp_comp,
                                 ),
                                 Err(err) => (
                                     detect_isolation_infra(),
                                     None,
                                     Some((format!("LayerFS auto-mount skipped: {err}"), false)),
+                                    omp_comp,
                                 ),
                             }
                         } else {
-                            (infra, None, None)
+                            (infra, None, None, omp_comp)
                         }
                     })
                     .await;
                 let _ = this.update(cx, |view, cx| {
+                    view.omp_compaction_cfg = omp_comp;
                     view.isolation_infra = infra_after;
                     if let Some(ws) = mounted_ws
                         && view.layerfs_workspace.is_none()
@@ -332,10 +372,26 @@ impl AgentPaneView {
 
         let last_revision = snapshot.revision;
         let last_content_fingerprint = transcript_content_fingerprint(&snapshot);
+        let mut initial_stream_bytes = HashMap::new();
+        for it in &snapshot.items {
+            match it {
+                AgentTranscriptItem::Assistant { id, text }
+                | AgentTranscriptItem::Thinking { id, text, .. } => {
+                    initial_stream_bytes.insert(id.clone(), text.len() as f32);
+                }
+                _ => {}
+            }
+        }
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
+                let fast_poll = this
+                    .read_with(cx, |view, _| {
+                        view.snapshot.status.is_busy()
+                            || view.snapshot.active_subagent_count() > 0
+                    })
+                    .unwrap_or(false);
                 cx.background_executor()
-                    .timer(Duration::from_millis(50))
+                    .timer(Duration::from_millis(if fast_poll { 16 } else { 55 }))
                     .await;
                 let keep_going = this
                     .update(cx, |view, cx| {
@@ -360,6 +416,11 @@ impl AgentPaneView {
             snapshot,
             last_revision,
             last_content_fingerprint,
+            auto_follow: true,
+            last_scroll_top: 0.0,
+            last_scroll_max_y: 0.0,
+            pinned_start_turn: None,
+            active_rail_turn: None,
             force_scroll_to_bottom: false,
             last_emitted_sid: None,
             composer,
@@ -369,13 +430,16 @@ impl AgentPaneView {
             transcript_scroll: ScrollHandle::new(),
             worker_scroll: ScrollHandle::new(),
             overlay: ActiveOverlay::None,
+            thinking_slider_bounds: Rc::new(Cell::new((0.0, 1.0))),
+            thinking_drag_ratio: None,
+            local_thinking_override: None,
+            omp_compaction_cfg: (true, 40, 16_384),
             model_search_input,
             selected_provider_filter: None,
             mcp_add_open: false,
             mcp_name_input,
             mcp_target_input,
             mcp_new_transport: NewMcpTransportKind::Stdio,
-            plan_expanded: true,
             workers_dock_expanded: true,
             queue_expanded: false,
             inspecting_worker_id: None,
@@ -393,6 +457,8 @@ impl AgentPaneView {
             layerfs_feedback: None,
             anim_phase: 0.0,
             anim_tick: 0,
+            last_anim_frame: Instant::now(),
+            stream_reveal_bytes: initial_stream_bytes,
             _poll_task: poll_task,
             _subs: subs,
         }
@@ -418,12 +484,62 @@ impl AgentPaneView {
     fn is_transcript_near_bottom(&self) -> bool {
         let max_y = f32::from(self.transcript_scroll.max_offset().y).abs();
         let cur_y = (-f32::from(self.transcript_scroll.offset().y)).max(0.0);
-        (max_y - cur_y) <= 64.0
+        (max_y - cur_y) <= 40.0
     }
 
     fn show_jump_to_latest(&self) -> bool {
         let max_y = f32::from(self.transcript_scroll.max_offset().y).abs();
-        max_y > 90.0 && !self.is_transcript_near_bottom()
+        !self.auto_follow && max_y > 60.0 && !self.is_transcript_near_bottom()
+    }
+
+    /// Original TermEmu `TranscriptWindow` scroll-wheel behavior: scrolling up immediately
+    /// pauses `auto_follow` and pins the visible history window so streaming never yanks
+    /// what the user is reading; scrolling back within 28px of the end resumes following.
+    fn handle_transcript_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delta_y_px = match event.delta {
+            ScrollDelta::Lines(delta) => delta.y * 28.0,
+            ScrollDelta::Pixels(delta) => f32::from(delta.y),
+        };
+        if delta_y_px.abs() < f32::EPSILON {
+            return;
+        }
+        let max_scroll_y = f32::from(self.transcript_scroll.max_offset().y).abs();
+        let scroll_top = (-f32::from(self.transcript_scroll.offset().y)).max(0.0);
+        if delta_y_px > 0.0 {
+            if max_scroll_y > 4.0 && self.auto_follow {
+                self.auto_follow = false;
+                cx.notify();
+            }
+        } else if !self.auto_follow && scroll_top - delta_y_px >= max_scroll_y - 28.0 {
+            self.auto_follow = true;
+            self.pinned_start_turn = None;
+            self.active_rail_turn = None;
+            self.transcript_scroll.scroll_to_bottom();
+            cx.notify();
+        }
+    }
+
+    fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.auto_follow = true;
+        self.pinned_start_turn = None;
+        self.active_rail_turn = None;
+        self.force_scroll_to_bottom = true;
+        self.transcript_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn apply_thinking_level(&mut self, think_id: &str, value: &str, cx: &mut Context<Self>) {
+        self.local_thinking_override = Some(value.to_string());
+        if let Some(sess) = &self.session {
+            sess.set_config_option(think_id, value);
+            self.poll_session(cx);
+        }
+        cx.notify();
     }
 
     fn copy_text_with_feedback(&mut self, key: impl Into<String>, text: String, cx: &mut Context<Self>) {
@@ -438,7 +554,10 @@ impl AgentPaneView {
             .is_some_and(|(k, _)| k == key)
     }
 
-    fn poll_session(&mut self, cx: &mut Context<Self>) {
+    /// Pulls any newer session snapshot immediately (used by both the adaptive background poll
+    /// loop and the 120Hz render pass so streamed tokens enter the smooth reveal buffer without
+    /// waiting for a coarse polling tick).
+    fn sync_session_snapshot(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
 
         if let Some(sess) = &self.session {
@@ -450,9 +569,13 @@ impl AgentPaneView {
             }
             let rev = sess.revision();
             if rev != self.last_revision {
-                let was_near_bottom = self.is_transcript_near_bottom();
                 self.last_revision = rev;
                 self.snapshot = sess.snapshot();
+                if self.snapshot.config_option("thought_level").is_some()
+                    || self.snapshot.config_option("thinking").is_some()
+                {
+                    self.local_thinking_override = None;
+                }
                 if self.snapshot.session_id != self.last_emitted_sid {
                     self.last_emitted_sid = self.snapshot.session_id.clone();
                     cx.emit(AgentPaneEvent::SessionIdChanged {
@@ -464,13 +587,18 @@ impl AgentPaneView {
                 let content_grew = new_fp.0 > self.last_content_fingerprint.0
                     || new_fp.1 > self.last_content_fingerprint.1;
                 self.last_content_fingerprint = new_fp;
-                if self.force_scroll_to_bottom || (content_grew && was_near_bottom) {
+                if self.force_scroll_to_bottom || (content_grew && self.auto_follow) {
                     self.transcript_scroll.scroll_to_bottom();
                     self.force_scroll_to_bottom = false;
                 }
                 changed = true;
             }
         }
+        changed
+    }
+
+    fn poll_session(&mut self, cx: &mut Context<Self>) {
+        let mut changed = self.sync_session_snapshot(cx);
 
         self.anim_tick = self.anim_tick.wrapping_add(1);
         if let Some((_, expire_tick)) = self.copied_item
@@ -479,23 +607,60 @@ impl AgentPaneView {
             self.copied_item = None;
             changed = true;
         }
-        let is_hero = !self.has_conversation();
-        let is_busy = self.snapshot.status.is_busy()
-            || self.snapshot.active_subagent_count() > 0
-            || self.layerfs_busy;
-        if is_busy {
-            self.anim_phase = (self.anim_phase + 0.07) % (std::f32::consts::TAU * 16.0);
-            changed = true;
-        } else if (is_hero || self.overlay == ActiveOverlay::ModelAndProvider)
-            && self.anim_tick % 2 == 0
-        {
-            self.anim_phase = (self.anim_phase + 0.03) % (std::f32::consts::TAU * 16.0);
-            changed = true;
-        }
 
         if changed {
             cx.notify();
         }
+    }
+
+    /// Advances the 120Hz smooth streaming reveal cursors for all live Assistant & Thinking
+    /// blocks so chunky provider bursts glide word-by-word instead of popping in blocks.
+    /// Returns `true` while any item is still catching up to its full text.
+    fn advance_smooth_stream(&mut self, dt: f32, reduce_motion: bool) -> bool {
+        let is_streaming = self.snapshot.status.is_busy();
+        let mut catching_up = false;
+
+        for item in &self.snapshot.items {
+            let (id, full_len) = match item {
+                AgentTranscriptItem::Assistant { id, text }
+                | AgentTranscriptItem::Thinking { id, text, .. } => (id, text.len()),
+                _ => continue,
+            };
+            let target = full_len as f32;
+            if reduce_motion {
+                self.stream_reveal_bytes.insert(id.clone(), target);
+                continue;
+            }
+            let cur = self
+                .stream_reveal_bytes
+                .entry(id.clone())
+                .or_insert_with(|| if is_streaming { 0.0 } else { target });
+            if *cur > target {
+                *cur = target;
+            } else if *cur < target {
+                let lag = target - *cur;
+                let rate = (125.0 + lag * 7.5).clamp(125.0, 2400.0);
+                *cur = (*cur + rate * dt).min(target);
+                if target - *cur <= 1.0 {
+                    *cur = target;
+                } else {
+                    catching_up = true;
+                }
+            }
+        }
+
+        catching_up
+    }
+
+    fn visible_stream_text<'a>(&self, id: &str, full: &'a str) -> (&'a str, bool) {
+        let Some(&cur) = self.stream_reveal_bytes.get(id) else {
+            return (full, false);
+        };
+        let cap = cur.floor() as usize;
+        if cap >= full.len() {
+            return (full, false);
+        }
+        (smooth_stream_prefix(full, cap), true)
     }
 
     fn has_conversation(&self) -> bool {
@@ -540,7 +705,11 @@ impl AgentPaneView {
     fn send_prompt_text(&mut self, text: &str, cx: &mut Context<Self>) {
         if let Some(sess) = &self.session {
             self.overlay = ActiveOverlay::None;
+            self.thinking_drag_ratio = None;
             self.inspecting_worker_id = None;
+            self.auto_follow = true;
+            self.pinned_start_turn = None;
+            self.active_rail_turn = None;
             self.force_scroll_to_bottom = true;
             sess.send_prompt(text);
             self.poll_session(cx);
@@ -553,6 +722,7 @@ impl AgentPaneView {
         let (omp_override, servers) = collect_effective_mcp_servers(&self.cwd, cx);
         self.inspecting_worker_id = None;
         self.overlay = ActiveOverlay::None;
+        self.stream_reveal_bytes.clear();
         if let Some(sess) = &self.session {
             sess.reset_with_workspace(self.cwd.clone(), servers);
             self.poll_session(cx);
@@ -835,9 +1005,26 @@ impl AgentPaneView {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.modifiers.control
+            && !ev.keystroke.modifiers.platform
+            && !ev.keystroke.modifiers.alt
+            && ev.keystroke.key.eq_ignore_ascii_case("c")
+        {
+            if self.snapshot.status.is_busy()
+                && let Some(sess) = &self.session
+            {
+                sess.cancel_turn();
+            }
+            cx.emit(AgentPaneEvent::ReturnToTerminal {
+                pane_id: self.pane_id,
+            });
+            cx.stop_propagation();
+            return;
+        }
         if ev.keystroke.key == "escape" {
             if self.overlay != ActiveOverlay::None {
                 self.overlay = ActiveOverlay::None;
+                self.thinking_drag_ratio = None;
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -1198,7 +1385,7 @@ impl AgentPaneView {
             .into_any_element()
     }
 
-    // ── Sailry-Style Dot-Matrix Welcome Hero + 4 Color-Coded Quick Cards ────
+    // ── Clean Dot-Matrix Welcome Hero Floating Over the Animated Pixel Field ──
 
     fn render_hero_stage(
         &self,
@@ -1206,51 +1393,16 @@ impl AgentPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_dark = tokens.is_dark;
         let settings = cx.global::<AppThemeState>().settings.clone();
         let hero_style = settings.agent_hero_style;
         let col_max_w = settings.agent_transcript_width.max_width_px().unwrap_or(920.0);
-        let quick_cards: &[(&str, &str, IconName, u32, u32, &str)] = &[
-            (
-                "Explore project",
-                "Understand structure and entry points",
-                IconName::Compass,
-                0x1B2B40,
-                0x60A5FA,
-                "Explore this repository and explain its architecture, key modules, and entry points.",
-            ),
-            (
-                "Build an idea",
-                "Bring a feature or fix to life",
-                IconName::SquareTerminal,
-                0x173125,
-                0x4ADE80,
-                "Help me design and implement a new feature in this project. Ask clarifying questions first if needed.",
-            ),
-            (
-                "Review changes",
-                "Check diffs and potential issues",
-                IconName::FileDiff,
-                0x362C14,
-                0xFBBF24,
-                "Review my current git diff and recent commits for bugs, regressions, or missing edge cases.",
-            ),
-            (
-                "Make a plan",
-                "Clarify goals and steps",
-                IconName::ListTodo,
-                0x2B1E3E,
-                0xC084FC,
-                "Inspect the repository and draft a crisp step-by-step plan before making edits.",
-            ),
-        ];
 
         div()
             .flex_1()
             .min_h_0()
             .w_full()
             .px(px(28.0))
-            .pb(px(24.0))
+            .pb(px(36.0))
             .flex()
             .flex_col()
             .items_center()
@@ -1258,29 +1410,29 @@ impl AgentPaneView {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(col_max_w.min(760.0)))
+                    .max_w(px(col_max_w.min(720.0)))
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(16.0))
+                    .gap(px(18.0))
                     .when(hero_style == AgentHeroStyle::DotMatrixCards, |el| {
                         el.child(
                             div()
-                                .pb(px(4.0))
+                                .pb(px(2.0))
                                 .flex()
                                 .flex_col()
                                 .items_center()
-                                .gap(px(14.0))
+                                .gap(px(12.0))
                                 .child(render_dot_matrix_wordmark(
                                     "TermEmu",
                                     self.anim_phase,
-                                    is_dark,
+                                    tokens,
                                 ))
                                 .child(
                                     div()
-                                        .text_size(px(15.5))
+                                        .text_size(px(14.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(tokens.text.opacity(0.92))
+                                        .text_color(tokens.text.opacity(0.88))
                                         .child("What would you like to work on today?"),
                                 ),
                         )
@@ -1294,7 +1446,7 @@ impl AgentPaneView {
                             .to_string();
                         el.child(
                             div()
-                                .pb(px(6.0))
+                                .pb(px(4.0))
                                 .flex()
                                 .flex_col()
                                 .items_center()
@@ -1350,102 +1502,20 @@ impl AgentPaneView {
                                 ),
                         )
                     })
-                    // Sleek integrated Sailry × TermEmu composer
-                    .child(self.render_composer_dock(tokens, true, window, cx))
-                    // Four Color-Coded Tactile Translucent Quick-Action Bento Cards
-                    .when(hero_style == AgentHeroStyle::DotMatrixCards, |el| {
-                        el.child(
-                            div()
-                                .pt(px(8.0))
-                                .w_full()
-                                .flex()
-                                .items_stretch()
-                                .gap(px(10.0))
-                                .children(quick_cards.iter().enumerate().map(
-                                    |(idx, &(title, subtitle, icon, tint_hex, icon_hex, prompt))| {
-                                        let prompt_owned = prompt.to_string();
-                                        let card_bg = if is_dark {
-                                            rgb_hex(tint_hex).opacity(0.56)
-                                        } else {
-                                            rgb_hex(icon_hex).opacity(0.12)
-                                        };
-                                        let card_hover = if is_dark {
-                                            rgb_hex(tint_hex).opacity(0.78)
-                                        } else {
-                                            rgb_hex(icon_hex).opacity(0.20)
-                                        };
-                                        let card_border = rgb_hex(icon_hex).opacity(if is_dark {
-                                            0.20
-                                        } else {
-                                            0.28
-                                        });
-                                        let accent = rgb_hex(icon_hex);
-
-                                        div()
-                                            .id(("sailry-quick-card", idx))
-                                            .cursor_pointer()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .p(px(13.0))
-                                            .rounded(px(12.0))
-                                            .bg(card_bg)
-                                            .border_1()
-                                            .border_color(card_border)
-                                            .hover(move |s| s.bg(card_hover))
-                                            .flex()
-                                            .flex_col()
-                                            .justify_between()
-                                            .gap(px(14.0))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.send_prompt_text(&prompt_owned, cx);
-                                            }))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .child(
-                                                        Icon::new(icon)
-                                                            .size(px(16.0))
-                                                            .text_color(accent),
-                                                    )
-                                                    .child(
-                                                        Icon::new(IconName::ArrowRight)
-                                                            .size(px(13.0))
-                                                            .text_color(accent.opacity(0.70)),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(3.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(tokens.text)
-                                                            .child(title),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.0))
-                                                            .line_height(px(15.0))
-                                                            .text_color(tokens.text_muted)
-                                                            .child(subtitle),
-                                                    ),
-                                            )
-                                    },
-                                )),
-                        )
-                    }),
+                    // Sleek integrated Sailry × TermEmu composer floating cleanly over the animated pixel field
+                    .child(self.render_composer_dock(tokens, true, window, cx)),
             )
             .into_any_element()
     }
 
     // ── Editorial Transcript (Reader | Spine | Console + Folded Work + Windowed Turns + Positional User Jump Rail) ───
 
-    fn render_transcript(&mut self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_transcript(
+        &mut self,
+        tokens: &ThemeTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let settings = cx.global::<AppThemeState>().settings.clone();
         let group_reads = settings.agent_group_file_reads;
         let show_rail = settings.agent_show_prompt_rail;
@@ -1456,6 +1526,29 @@ impl AgentPaneView {
         let item_gap = settings.agent_density.item_gap_px();
         let base_visible_turns = settings.agent_visible_turns.clamp(2, 100) as usize;
         let max_visible_turns = base_visible_turns.saturating_add(self.extra_visible_turns);
+        // Detect explicit scrollbar-thumb drags up or back to bottom without losing auto-follow
+        // when streaming content grows or collapses.
+        let cur_top = (-f32::from(self.transcript_scroll.offset().y)).max(0.0);
+        let cur_max = f32::from(self.transcript_scroll.max_offset().y).abs();
+        if self.auto_follow
+            && self.last_scroll_max_y > 4.0
+            && cur_max >= self.last_scroll_max_y - 2.0
+            && cur_top + 6.0 < self.last_scroll_top
+        {
+            self.auto_follow = false;
+        } else if !self.auto_follow
+            && self.pending_scroll_to_user_turn.is_none()
+            && cur_max > 4.0
+            && cur_top > self.last_scroll_top + 4.0
+            && (cur_max - cur_top) <= 10.0
+        {
+            self.auto_follow = true;
+            self.pinned_start_turn = None;
+            self.active_rail_turn = None;
+        }
+        self.last_scroll_top = cur_top;
+        self.last_scroll_max_y = cur_max;
+
         let show_jump = self.show_jump_to_latest();
 
         let items = &self.snapshot.items;
@@ -1470,7 +1563,16 @@ impl AgentPaneView {
             }
         }
         let total_turns = user_turns.len();
-        let hidden_turns = total_turns.saturating_sub(max_visible_turns);
+        let default_hidden = total_turns.saturating_sub(max_visible_turns);
+        // Original TermEmu `TranscriptWindow` pinning: while scrolled up reading history,
+        // keep the oldest rendered turn pinned so incoming turns never shift the viewport.
+        let hidden_turns = if !self.auto_follow {
+            let pinned = *self.pinned_start_turn.get_or_insert(default_hidden);
+            pinned.min(total_turns.saturating_sub(1))
+        } else {
+            self.pinned_start_turn = None;
+            default_hidden
+        };
         let render_start_idx = if hidden_turns > 0 {
             user_turns[hidden_turns].0
         } else {
@@ -1636,42 +1738,21 @@ impl AgentPaneView {
             push_centered_block(&mut blocks, banner);
         }
 
-        // Compact Sailry top inline Task Progress Tree when plan has entries
-        if !self.snapshot.plan.is_empty() && self.plan_expanded {
-            let el = self.render_inline_plan_tree(tokens, cx);
-            push_centered_block(&mut blocks, el);
-        }
-
         let wrap_for_chat_style = |el: AnyElement, dot_color: Hsla, is_user: bool| -> AnyElement {
             match chat_style {
                 AgentChatStyle::Reader => el,
                 AgentChatStyle::Spine => div()
                     .relative()
-                    .pl(px(20.0))
+                    .pl(px(18.0))
                     .child(
                         div()
                             .absolute()
-                            .left(px(5.5))
-                            .top(px(0.0))
-                            .bottom(px(-item_gap))
-                            .w(px(1.5))
-                            .bg(if tokens.is_dark {
-                                Hsla::white().opacity(0.10)
-                            } else {
-                                Hsla::black().opacity(0.11)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(2.5))
+                            .left(px(3.0))
                             .top(px(if is_user { 14.0 } else { 7.0 }))
-                            .w(px(7.5))
-                            .h(px(7.5))
+                            .w(px(6.5))
+                            .h(px(6.5))
                             .rounded_full()
-                            .bg(dot_color)
-                            .border_1()
-                            .border_color(tokens.pane_bg),
+                            .bg(dot_color.opacity(0.85)),
                     )
                     .child(el)
                     .into_any_element(),
@@ -1710,6 +1791,7 @@ impl AgentPaneView {
                         fold_finished,
                         group_reads,
                         tokens,
+                        window,
                         cx,
                     );
                     let dot = if has_running {
@@ -1747,13 +1829,13 @@ impl AgentPaneView {
                     })
                     .collect();
                 if run.len() >= 2 {
-                    let el = self.render_grouped_reads(&run, tokens, cx);
+                    let el = self.render_grouped_reads(&run, tokens, window, cx);
                     push_centered_block(
                         &mut blocks,
                         wrap_for_chat_style(el, rgb_hex(0x8AC5BD), false),
                     );
                 } else if let Some(single) = run.first() {
-                    let el = self.render_tool_item(single, tokens, cx);
+                    let el = self.render_tool_item(single, tokens, window, cx);
                     push_centered_block(
                         &mut blocks,
                         wrap_for_chat_style(el, tool_category_visual(single.category).1, false),
@@ -1787,25 +1869,31 @@ impl AgentPaneView {
                     );
                 }
                 AgentTranscriptItem::Tool(tc) => {
-                    let el = self.render_tool_item(tc, tokens, cx);
+                    let el = self.render_tool_item(tc, tokens, window, cx);
                     push_centered_block(
                         &mut blocks,
                         wrap_for_chat_style(el, tool_category_visual(tc.category).1, false),
                     );
                 }
                 AgentTranscriptItem::Permission(p) => {
-                    let el = self.render_permission_callout(p, tokens, cx);
-                    push_centered_block(
-                        &mut blocks,
-                        wrap_for_chat_style(el, rgb_hex(0xEAB308), false),
-                    );
+                    // Unresolved approvals render in the dedicated oldest-first approval queue
+                    // docked above the composer so bursts never bury the conversation.
+                    if p.resolved.is_some() {
+                        let el = self.render_permission_callout(p, tokens, cx);
+                        push_centered_block(
+                            &mut blocks,
+                            wrap_for_chat_style(el, rgb_hex(0xEAB308), false),
+                        );
+                    }
                 }
                 AgentTranscriptItem::Elicitation(e) => {
-                    let el = self.render_elicitation_callout(e, tokens, cx);
-                    push_centered_block(
-                        &mut blocks,
-                        wrap_for_chat_style(el, rgb_hex(0x60A5FA), false),
-                    );
+                    if e.resolved.is_some() {
+                        let el = self.render_elicitation_callout(e, tokens, cx);
+                        push_centered_block(
+                            &mut blocks,
+                            wrap_for_chat_style(el, rgb_hex(0x60A5FA), false),
+                        );
+                    }
                 }
                 AgentTranscriptItem::Notice { id, text, is_error } => {
                     let el = self.render_notice_pill(id, text, *is_error, tokens);
@@ -1828,13 +1916,52 @@ impl AgentPaneView {
         // Bottom breathing pad
         blocks.push(div().w_full().h(px(14.0)).into_any_element());
 
-        // Fulfill any deferred jump to an older turn that was just revealed
+        // Fulfill any deferred jump to an older turn that was just revealed; otherwise lock to
+        // the bottom on EVERY frame while `auto_follow` is true so newly generated tokens,
+        // expanded markdown, or resized panes are ALWAYS followed until the user scrolls up!
         if let Some(target_turn) = self.pending_scroll_to_user_turn.take()
             && let Some(&b_idx) = user_turn_block_indices.get(&target_turn)
         {
+            self.auto_follow = false;
             self.force_scroll_to_bottom = false;
             self.transcript_scroll.scroll_to_item(b_idx);
+        } else if self.auto_follow || self.force_scroll_to_bottom {
+            self.transcript_scroll.scroll_to_bottom();
+            self.force_scroll_to_bottom = false;
         }
+
+        let pane_key = self.pane_id.0.as_u128() as u64;
+        let jump_pres = sample_presence(
+            ("agent-jump-latest-pres", pane_key),
+            show_jump,
+            popover_transition(),
+            window,
+            cx,
+        );
+        let jump_t = jump_pres.progress.clamp(0.0, 1.0);
+
+        // Pre-sample smooth spring widths for every positional prompt-rail tick
+        let active_turn = self
+            .active_rail_turn
+            .unwrap_or_else(|| total_turns.saturating_sub(1));
+        let rail_widths: Vec<f32> = if show_rail && !user_turns.is_empty() {
+            (0..total_turns)
+                .map(|ti| {
+                    spring_f32(
+                        (
+                            "agent-rail-w",
+                            pane_key.wrapping_mul(31).wrapping_add(ti as u64),
+                        ),
+                        if ti == active_turn { 14.0 } else { 9.0 },
+                        nav_spring(),
+                        window,
+                        cx,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         div()
             .relative()
@@ -1847,21 +1974,23 @@ impl AgentPaneView {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.transcript_scroll)
+                    .on_scroll(cx.listener(Self::handle_transcript_scroll))
                     .pt(px(14.0))
                     .flex()
                     .flex_col()
                     .children(blocks),
             )
             .vertical_scrollbar(&self.transcript_scroll)
-            // Floating `Jump to latest` pill whenever the user has scrolled up!
-            .when(show_jump, |el| {
+            // Floating `Jump to latest` pill smoothly emerges when scrolled up and glides down on return
+            .when(jump_pres.should_render(), |el| {
                 el.child(
                     div()
                         .id("agent-jump-latest")
                         .cursor_pointer()
                         .absolute()
                         .right(px(28.0))
-                        .bottom(px(12.0))
+                        .bottom(px(12.0 - (1.0 - jump_t) * 10.0))
+                        .opacity(jump_t)
                         .h(px(28.0))
                         .px(px(11.0))
                         .rounded_full()
@@ -1878,9 +2007,7 @@ impl AgentPaneView {
                         .text_color(tokens.text)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.force_scroll_to_bottom = true;
-                            this.transcript_scroll.scroll_to_bottom();
-                            cx.notify();
+                            this.jump_to_latest(cx);
                         }))
                         .child(
                             Icon::new(IconName::ArrowDown)
@@ -1891,7 +2018,7 @@ impl AgentPaneView {
                 )
             })
             // Positional Right-Edge User-Message Sidebar: each `-` represents ONE user message,
-            // spaced positionally matching where that chat lives vertically; click to jump!
+            // spaced positionally matching where that chat lives vertically; hover previews `#N · text`, click jumps!
             .when(show_rail && !user_turns.is_empty(), |el| {
                 let is_dark = tokens.is_dark;
                 el.child(
@@ -1900,19 +2027,20 @@ impl AgentPaneView {
                         .right(px(4.0))
                         .top(px(20.0))
                         .bottom(px(20.0))
-                        .w(px(18.0))
+                        .w(px(22.0))
                         .children(user_turns.into_iter().enumerate().map(|(ti, (_, text))| {
                             let pos_frac = user_positions.get(ti).copied().unwrap_or(0.05);
-                            let is_last = ti + 1 == total_turns;
+                            let is_active = ti == active_turn;
+                            let tick_w = rail_widths.get(ti).copied().unwrap_or(9.0);
                             let is_hidden = ti < hidden_turns;
                             let maybe_block_idx = user_turn_block_indices.get(&ti).copied();
-                            let bar_c = if is_last {
+                            let bar_c = if is_active {
                                 rgb_hex(0xE8B968)
                             } else if is_hidden {
                                 if is_dark {
-                                    Hsla::white().opacity(0.20)
+                                    Hsla::white().opacity(0.22)
                                 } else {
-                                    Hsla::black().opacity(0.20)
+                                    Hsla::black().opacity(0.22)
                                 }
                             } else if is_dark {
                                 Hsla::white().opacity(0.50)
@@ -1925,9 +2053,13 @@ impl AgentPaneView {
                                 .unwrap_or("")
                                 .trim()
                                 .chars()
-                                .take(44)
+                                .take(56)
                                 .collect();
-                            let _ = snippet;
+                            let tip = if snippet.is_empty() {
+                                format!("Chat #{}", ti + 1)
+                            } else {
+                                format!("#{} · {snippet}", ti + 1)
+                            };
 
                             div()
                                 .id(("user-jump-tick", ti))
@@ -1935,15 +2067,18 @@ impl AgentPaneView {
                                 .absolute()
                                 .right_0()
                                 .top(relative(pos_frac))
-                                .w(px(18.0))
-                                .h(px(10.0))
+                                .w(px(22.0))
+                                .h(px(11.0))
                                 .flex()
                                 .items_center()
                                 .justify_end()
                                 .pr(px(3.0))
+                                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.auto_follow = false;
                                     this.force_scroll_to_bottom = false;
+                                    this.active_rail_turn = Some(ti);
                                     if let Some(b_idx) = maybe_block_idx {
                                         this.transcript_scroll.scroll_to_item(b_idx);
                                     } else {
@@ -1953,17 +2088,22 @@ impl AgentPaneView {
                                             needed_total.saturating_sub(base_visible_turns);
                                         this.extra_visible_turns =
                                             this.extra_visible_turns.max(needed_extra);
+                                        this.pinned_start_turn = Some(ti);
                                         this.pending_scroll_to_user_turn = Some(ti);
                                     }
                                     cx.notify();
                                 }))
                                 .child(
                                     div()
-                                        .w(px(if is_last { 10.0 } else { 8.0 }))
-                                        .h(px(2.0))
+                                        .w(px(tick_w))
+                                        .h(px(if is_active { 2.5 } else { 2.0 }))
                                         .rounded_full()
                                         .bg(bar_c)
-                                        .hover(|s| s.w(px(12.0)).bg(rgb_hex(0x8AC5BD))),
+                                        .hover(|s| {
+                                            s.w(px(15.0))
+                                                .h(px(2.5))
+                                                .bg(rgb_hex(0x8AC5BD))
+                                        }),
                                 )
                         })),
                 )
@@ -1982,6 +2122,7 @@ impl AgentPaneView {
         fold_finished: bool,
         group_reads: bool,
         tokens: &ThemeTokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group_key = match run.first() {
@@ -2042,52 +2183,67 @@ impl AgentPaneView {
         };
 
         let key_click = group_key.clone();
-        let mut inner_steps: Vec<AnyElement> = Vec::new();
-        if is_open {
-            let mut i = 0;
-            while i < run.len() {
-                if group_reads
-                    && let AgentTranscriptItem::Tool(tc) = &run[i]
-                    && tc.category == AgentToolCategory::Read
-                    && tc.status == AgentToolStatus::Completed
-                {
-                    let s = i;
-                    while i < run.len() {
-                        if let AgentTranscriptItem::Tool(t) = &run[i]
-                            && t.category == AgentToolCategory::Read
-                            && t.status == AgentToolStatus::Completed
-                        {
-                            i += 1;
-                        } else {
-                            break;
+        let revealed_body = smooth_reveal(
+            SharedString::from(format!("work-grp-reveal-{group_key}")),
+            is_open,
+            window,
+            cx,
+            |window, cx| {
+                let mut inner_steps: Vec<AnyElement> = Vec::new();
+                let mut i = 0;
+                while i < run.len() {
+                    if group_reads
+                        && let AgentTranscriptItem::Tool(tc) = &run[i]
+                        && tc.category == AgentToolCategory::Read
+                        && tc.status == AgentToolStatus::Completed
+                    {
+                        let s = i;
+                        while i < run.len() {
+                            if let AgentTranscriptItem::Tool(t) = &run[i]
+                                && t.category == AgentToolCategory::Read
+                                && t.status == AgentToolStatus::Completed
+                            {
+                                i += 1;
+                            } else {
+                                break;
+                            }
                         }
+                        let reads: Vec<&AgentToolCall> = run[s..i]
+                            .iter()
+                            .filter_map(|it| match it {
+                                AgentTranscriptItem::Tool(t) => Some(t),
+                                _ => None,
+                            })
+                            .collect();
+                        if reads.len() >= 2 {
+                            inner_steps.push(self.render_grouped_reads(&reads, tokens, window, cx));
+                        } else if let Some(single) = reads.first() {
+                            inner_steps.push(self.render_tool_item(single, tokens, window, cx));
+                        }
+                        continue;
                     }
-                    let reads: Vec<&AgentToolCall> = run[s..i]
-                        .iter()
-                        .filter_map(|it| match it {
-                            AgentTranscriptItem::Tool(t) => Some(t),
-                            _ => None,
-                        })
-                        .collect();
-                    if reads.len() >= 2 {
-                        inner_steps.push(self.render_grouped_reads(&reads, tokens, cx));
-                    } else if let Some(single) = reads.first() {
-                        inner_steps.push(self.render_tool_item(single, tokens, cx));
+                    match &run[i] {
+                        AgentTranscriptItem::Thinking { id, text, collapsed } => {
+                            inner_steps.push(self.render_thinking_narrative(
+                                id, text, *collapsed, tokens, cx,
+                            ));
+                        }
+                        AgentTranscriptItem::Tool(tc) => {
+                            inner_steps.push(self.render_tool_item(tc, tokens, window, cx));
+                        }
+                        _ => {}
                     }
-                    continue;
+                    i += 1;
                 }
-                match &run[i] {
-                    AgentTranscriptItem::Thinking { id, text, collapsed } => {
-                        inner_steps.push(self.render_thinking_narrative(id, text, *collapsed, tokens, cx));
-                    }
-                    AgentTranscriptItem::Tool(tc) => {
-                        inner_steps.push(self.render_tool_item(tc, tokens, cx));
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-        }
+                div()
+                    .pl(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .children(inner_steps)
+                    .into_any_element()
+            },
+        );
 
         div()
             .id(SharedString::from(format!("work-grp-{group_key}")))
@@ -2148,104 +2304,419 @@ impl AgentPaneView {
                         .text_color(tokens.text_faint),
                     ),
             )
-            .when(is_open, |el| {
-                el.child(
-                    div()
-                        .ml(px(6.0))
-                        .pl(px(12.0))
-                        .border_l_1()
-                        .border_color(if tokens.is_dark {
-                            Hsla::white().opacity(0.09)
-                        } else {
-                            Hsla::black().opacity(0.09)
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .children(inner_steps),
-                )
-            })
+            .when_some(revealed_body, |el, body| el.child(body))
             .into_any_element()
     }
 
-    /// Sailry-style inline `Task progress 1/4` tree directly in the editorial stream.
-    fn render_inline_plan_tree(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
-        let total = self.snapshot.plan.len();
-        let done = self
-            .snapshot
-            .plan
-            .iter()
-            .filter(|p| p.status == "completed" || p.status == "done")
-            .count();
+    /// Original TermEmu quiet inline Todo trigger (`render_composer_todo_button`):
+    /// sits right-aligned on the slim status row above the composer (no heavy full-width box!),
+    /// showing a 14×14 emerald progress ring, truncated active/next task label, `done/total`,
+    /// and an up/down chevron. Clicking toggles the right-anchored `Tasks` popover above it.
+    fn render_composer_todo_button(
+        &self,
+        tokens: &ThemeTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dark = tokens.is_dark;
+        let plan = &self.snapshot.plan;
+        let total = plan.len();
+        let completed = plan.iter().filter(|p| p.is_completed()).count();
+        let skipped = plan.iter().filter(|p| p.is_skipped()).count();
+        let active_step = plan.iter().find(|p| p.is_in_progress());
+        let next_pending = plan.iter().find(|p| !p.is_completed() && !p.is_skipped());
+        let all_done = total > 0 && completed + skipped == total && completed > 0;
+        let ratio = (completed as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+        let smooth_ratio = spring_f32(
+            ("agent-todo-ratio", self.pane_id.0.as_u128() as u64),
+            ratio,
+            progress_spring(),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        let is_open = self.overlay == ActiveOverlay::TodoPane;
+
+        let done_col = if is_dark {
+            rgb_hex(0x67DF9F)
+        } else {
+            rgb_hex(0x16A34A)
+        };
+        let hover_bg = if is_dark {
+            Hsla::white().opacity(0.08)
+        } else {
+            Hsla::black().opacity(0.06)
+        };
+
+        let preview_label = if let Some(step) = active_step {
+            step.phase_and_label().1.to_string()
+        } else if all_done && skipped > 0 {
+            format!("{completed} completed, {skipped} skipped")
+        } else if all_done {
+            "All tasks completed".to_string()
+        } else if let Some(step) = next_pending {
+            step.phase_and_label().1.to_string()
+        } else {
+            "Tasks".to_string()
+        };
+
+        let action = if is_open { "Close tasks" } else { "View tasks" };
+        let tooltip = format!("{action} · {preview_label}");
 
         div()
-            .py(px(4.0))
+            .id("composer-todo-trigger")
+            .min_w_0()
+            .max_w_full()
+            .h(px(28.0))
+            .px(px(6.0))
+            .rounded(px(6.0))
+            .when(is_open, |el| el.bg(hover_bg))
+            .when(!is_open, |el| el.hover(move |s| s.bg(hover_bg)))
+            .cursor_pointer()
             .flex()
-            .flex_col()
-            .gap(px(5.0))
+            .items_center()
+            .gap(px(6.0))
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.overlay = if this.overlay == ActiveOverlay::TodoPane {
+                    ActiveOverlay::None
+                } else {
+                    ActiveOverlay::TodoPane
+                };
+                cx.notify();
+            }))
+            .child(render_progress_ring(
+                smooth_ratio,
+                14.0,
+                2.0,
+                done_col,
+                done_col.opacity(0.24),
+            ))
             .child(
                 div()
-                    .id("inline-plan-hdr")
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .text_size(px(12.0))
-                    .text_color(tokens.text_muted)
-                    .hover(|s| s.text_color(tokens.text))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.plan_expanded = false;
-                        cx.notify();
-                    }))
-                    .child(
-                        Icon::new(IconName::CircleCheck)
-                            .size(px(13.0))
-                            .text_color(rgb_hex(0x5EB878)),
-                    )
-                    .child(div().font_weight(FontWeight::MEDIUM).child("Task progress"))
-                    .child(div().text_color(tokens.text_faint).child(format!("{done}/{total}"))),
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.2))
+                    .text_color(if active_step.is_some() {
+                        tokens.text
+                    } else {
+                        tokens.text_muted
+                    })
+                    .child(preview_label),
             )
             .child(
                 div()
-                    .ml(px(6.0))
-                    .pl(px(12.0))
-                    .border_l_1()
-                    .border_color(Hsla::white().opacity(0.10))
+                    .flex_shrink_0()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if all_done {
+                        done_col
+                    } else {
+                        tokens.text_muted
+                    })
+                    .child(format!("{completed}/{total}")),
+            )
+            .child(
+                Icon::new(if is_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronUp
+                })
+                .size(px(12.0))
+                .text_color(tokens.text_faint),
+            )
+            .into_any_element()
+    }
+
+    /// Original TermEmu right-anchored `Tasks` popover (`render_composer_todo_popover`):
+    /// compact warm matte card (`w: 420px`, `rounded(14px)`), quiet single-line header
+    /// (`[ring] Tasks  done/total  ×`), scrollable phase-grouped rows, violet bullseye dot
+    /// for `in_progress`, solid emerald check circle + strikethrough for `completed`, hollow
+    /// circle for `pending`, and minus + strikethrough for `skipped`/`abandoned`.
+    fn render_todo_pane_popover(
+        &self,
+        tokens: &ThemeTokens,
+        open_t: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dark = tokens.is_dark;
+        let plan = &self.snapshot.plan;
+        let total = plan.len();
+        let completed = plan.iter().filter(|p| p.is_completed()).count();
+        let skipped = plan.iter().filter(|p| p.is_skipped()).count();
+        let all_done = total > 0 && completed + skipped == total && completed > 0;
+        let done_ratio = (completed as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+        let smooth_done_ratio = spring_f32(
+            ("agent-todo-pop-ratio", self.pane_id.0.as_u128() as u64),
+            done_ratio,
+            progress_spring(),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+
+        let active_accent = if is_dark {
+            rgb_hex(0x8B7CF6)
+        } else {
+            tokens.accent
+        };
+        let active_text_col = if is_dark {
+            rgb_hex(0xE6E9EF)
+        } else {
+            tokens.text
+        };
+        let muted_text_col = tokens.text_muted;
+        let faint_col = if is_dark {
+            rgb_hex(0x99948C)
+        } else {
+            tokens.text_faint
+        };
+        let done_col = if is_dark {
+            rgb_hex(0x67DF9F)
+        } else {
+            rgb_hex(0x16A34A)
+        };
+        let card_bg = if is_dark {
+            rgb_hex(0x232220)
+        } else {
+            cx.theme().popover
+        };
+        let border_subtle = if is_dark {
+            Hsla::white().opacity(0.08)
+        } else {
+            Hsla::black().opacity(0.09)
+        };
+
+        let mut body_rows: Vec<AnyElement> = Vec::with_capacity(plan.len() + 4);
+        let mut last_phase: Option<String> = None;
+
+        for (idx, entry) in plan.iter().enumerate() {
+            let (phase, label) = entry.phase_and_label();
+            if let Some(ph) = phase
+                && last_phase.as_deref() != Some(ph)
+            {
+                last_phase = Some(ph.to_string());
+                body_rows.push(
+                    div()
+                        .w_full()
+                        .pt(if body_rows.is_empty() { px(2.0) } else { px(8.0) })
+                        .pb(px(2.0))
+                        .px(px(6.0))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(faint_col)
+                        .child(ph.to_uppercase())
+                        .into_any_element(),
+                );
+            }
+
+            let is_done = entry.is_completed();
+            let is_active = entry.is_in_progress();
+            let is_skip = entry.is_skipped();
+
+            let icon_el: AnyElement = if is_active {
+                div()
+                    .w(px(13.0))
+                    .h(px(13.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(active_accent)
                     .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .children(self.snapshot.plan.iter().map(|entry| {
-                        let completed = entry.status == "completed" || entry.status == "done";
-                        let running = entry.status == "in_progress";
+                    .items_center()
+                    .justify_center()
+                    .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(active_accent))
+                    .into_any_element()
+            } else if is_done {
+                div()
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .rounded_full()
+                    .bg(done_col)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(IconName::Check)
+                            .size(px(10.0))
+                            .text_color(if is_dark {
+                                rgb_hex(0x161614)
+                            } else {
+                                Hsla::white()
+                            }),
+                    )
+                    .into_any_element()
+            } else if is_skip {
+                Icon::new(IconName::Minus)
+                    .size(px(11.0))
+                    .text_color(faint_col)
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(13.0))
+                    .h(px(13.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(faint_col)
+                    .into_any_element()
+            };
+
+            let fg = if is_active {
+                active_text_col
+            } else if is_done {
+                muted_text_col.opacity(0.82)
+            } else if is_skip {
+                faint_col
+            } else {
+                muted_text_col
+            };
+
+            body_rows.push(
+                div()
+                    .id(SharedString::from(format!("todo-row-{}-{idx}", entry.id)))
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(7.0))
+                    .when(is_active, |row| row.bg(active_accent.opacity(0.10)))
+                    .flex()
+                    .items_start()
+                    .gap(px(9.0))
+                    .child(
                         div()
+                            .w(px(15.0))
+                            .h(px(15.0))
+                            .mt(px(1.5))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .text_size(px(12.2))
-                            .text_color(if completed {
-                                tokens.text_faint
-                            } else {
-                                tokens.text
-                            })
+                            .justify_center()
+                            .child(icon_el),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
                             .child(
-                                Icon::new(if completed {
-                                    IconName::CircleCheck
-                                } else if running {
-                                    IconName::Sparkles
-                                } else {
-                                    IconName::Circle
-                                })
-                                .size(px(12.5))
-                                .text_color(if completed {
-                                    rgb_hex(0x5EB878)
-                                } else if running {
-                                    rgb_hex(0x8AC5BD)
-                                } else {
-                                    tokens.text_faint
-                                }),
+                                div()
+                                    .text_size(px(12.5))
+                                    .line_height(px(18.0))
+                                    .when(is_active, |d| d.font_weight(FontWeight::MEDIUM))
+                                    .when(is_done || is_skip, |d| d.line_through())
+                                    .text_color(fg)
+                                    .child(label.to_string()),
                             )
-                            .child(entry.content.clone())
-                    })),
+                            .when_some(entry.notes.clone(), |d, note| {
+                                d.child(
+                                    div()
+                                        .text_size(px(10.8))
+                                        .line_height(px(15.0))
+                                        .text_color(faint_col)
+                                        .child(note),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        let col_max_w = cx
+            .global::<AppThemeState>()
+            .settings
+            .agent_transcript_width
+            .max_width_px();
+
+        let card = div()
+            .id("agent-todo-pane-popover")
+            .w(px(420.0))
+            .rounded(px(14.0))
+            .bg(card_bg)
+            .border_1()
+            .border_color(tokens.border_strong)
+            .shadow(popover_shadows(is_dark))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .pt(px(10.0))
+                    .pb(px(9.0))
+                    .border_b_1()
+                    .border_color(border_subtle)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(render_progress_ring(
+                        smooth_done_ratio,
+                        14.0,
+                        2.0,
+                        done_col,
+                        done_col.opacity(0.24),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(active_text_col)
+                            .child("Tasks"),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.0))
+                            .text_color(if all_done { done_col } else { muted_text_col })
+                            .child(format!("{completed}/{total}")),
+                    )
+                    .child(
+                        Button::new("todo-pane-close")
+                            .icon(IconName::X)
+                            .ghost()
+                            .xsmall()
+                            .tooltip("Close tasks (Esc)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.overlay = ActiveOverlay::None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("todo-pane-list")
+                    .w_full()
+                    .max_h(px(320.0))
+                    .overflow_y_scrollbar()
+                    .px(px(6.0))
+                    .py(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.5))
+                    .children(body_rows),
+            );
+
+        div()
+            .absolute()
+            .bottom(px(174.0 - (1.0 - open_t) * 10.0))
+            .left_0()
+            .right_0()
+            .px(px(22.0))
+            .opacity(open_t)
+            .child(
+                div()
+                    .w_full()
+                    .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
+                    .mx_auto()
+                    .flex()
+                    .justify_end()
+                    .child(card),
             )
             .into_any_element()
     }
@@ -2281,7 +2752,8 @@ impl AgentPaneView {
                 .justify_end()
                 .child(
                     div()
-                        .max_w(px(580.0))
+                        .min_w_0()
+                        .max_w(relative(0.88))
                         .px(px(14.0))
                         .py(px(8.5))
                         .rounded(px(13.0))
@@ -2351,7 +2823,9 @@ impl AgentPaneView {
         } else {
             rgb_hex(0x5B554E)
         };
-        let clean_text = strip_markdown_emphasis(text);
+        let (visible_text, is_catching_up) = self.visible_stream_text(id, text);
+        let (heading, body_raw) = split_thinking_heading(visible_text);
+        let clean_text = strip_markdown_emphasis(&body_raw);
         let all_lines: Vec<&str> = clean_text.lines().collect();
         let line_count = all_lines.len().max(1);
         let effectively_folded = fold_thinking && collapsed;
@@ -2373,6 +2847,15 @@ impl AgentPaneView {
             }
         } else {
             clean_text
+        };
+        let use_stream_fade = !truncated && (self.snapshot.status.is_busy() || is_catching_up);
+        let header_label = match (heading, truncated, effectively_folded) {
+            (Some(h), true, _) => format!("Thought · {h} ({line_count} lines)"),
+            (Some(h), false, true) => format!("Thought · {h}"),
+            (Some(h), false, false) => format!("Thinking · {h}"),
+            (None, true, _) => format!("Thought ({line_count} lines)"),
+            (None, false, true) => "Thought".to_string(),
+            (None, false, false) => "Thinking…".to_string(),
         };
         let id_owned = id.to_string();
 
@@ -2405,13 +2888,7 @@ impl AgentPaneView {
                             .size(px(12.5))
                             .text_color(rgb_hex(0xD4A263)),
                     )
-                    .child(if truncated {
-                        format!("Thought ({line_count} lines)")
-                    } else if effectively_folded {
-                        "Thought".to_string()
-                    } else {
-                        "Thinking…".to_string()
-                    })
+                    .child(header_label)
                     .child(
                         Icon::new(if effectively_folded {
                             IconName::ChevronRight
@@ -2429,7 +2906,13 @@ impl AgentPaneView {
                     .line_height(px(font_sz * 1.52))
                     .italic()
                     .text_color(ink)
-                    .child(preview),
+                    .child(
+                        TextView::markdown(
+                            SharedString::from(format!("think-md-{id}")),
+                            preview,
+                        )
+                        .stream_fade(use_stream_fade),
+                    ),
             )
             .into_any_element()
     }
@@ -2445,6 +2928,10 @@ impl AgentPaneView {
         let copy_key = format!("asst-{id}");
         let copied = self.is_copied(&copy_key);
         let text_for_copy = text.to_string();
+        let (visible_text, is_catching_up) = self.visible_stream_text(id, text);
+        let use_stream_fade = self.snapshot.status.is_busy() || is_catching_up;
+        let weak_self = cx.entity().downgrade();
+        let cwd_for_links = self.cwd.clone();
 
         div()
             .id(SharedString::from(format!("asst-{id}")))
@@ -2458,8 +2945,25 @@ impl AgentPaneView {
                     .line_height(px(font_sz * 1.56))
                     .text_color(tokens.text)
                     .child(
-                        TextView::markdown(SharedString::from(format!("md-{id}")), text.to_string())
-                            .selectable(true),
+                        TextView::markdown(
+                            SharedString::from(format!("md-{id}")),
+                            visible_text.to_string(),
+                        )
+                        .selectable(true)
+                        .stream_fade(use_stream_fade)
+                        .on_link_click(move |url, _ev, _window, cx| {
+                            let raw = url.as_ref().trim();
+                            if raw.starts_with("http://") || raw.starts_with("https://") {
+                                cx.open_url(raw);
+                                return;
+                            }
+                            let resolved = resolve_agent_path(&cwd_for_links, raw);
+                            if resolved.is_file() || resolved.is_dir() {
+                                let _ = weak_self.update(cx, |_, cx| {
+                                    cx.emit(AgentPaneEvent::OpenFile { path: resolved });
+                                });
+                            }
+                        }),
                     ),
             )
             .when(text.trim().len() >= 12, |el| {
@@ -2519,6 +3023,7 @@ impl AgentPaneView {
         &self,
         calls: &[&AgentToolCall],
         tokens: &ThemeTokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group_key = calls
@@ -2528,15 +3033,88 @@ impl AgentPaneView {
         let expanded = self.expanded_read_groups.contains(&group_key);
         let key_click = group_key.clone();
 
-        let paths: Vec<(String, Option<PathBuf>)> = calls
+        let paths: Vec<(String, Option<(PathBuf, bool)>)> = calls
             .iter()
             .map(|tc| {
+                let target = self.tool_preview_target(tc);
                 let raw = tc.file_path.clone().unwrap_or_else(|| tc.title.clone());
                 let rel = self.relative_display_path(&raw);
-                let full = tc.file_path.as_ref().map(|p| self.resolve_path(p));
-                (rel, full)
+                (rel, target)
             })
             .collect();
+        let dir_count = paths
+            .iter()
+            .filter(|(_, t)| t.as_ref().is_some_and(|(_, is_d)| *is_d))
+            .count();
+        let file_count = paths.len().saturating_sub(dir_count);
+        let group_summary = match (file_count, dir_count) {
+            (0, d) => format!("Read {d} folder{}", if d == 1 { "" } else { "s" }),
+            (f, 0) => format!("Read {f} file{}", if f == 1 { "" } else { "s" }),
+            (f, d) => format!(
+                "Read {f} file{} & {d} folder{}",
+                if f == 1 { "" } else { "s" },
+                if d == 1 { "" } else { "s" }
+            ),
+        };
+        let hover_bg = if tokens.is_dark {
+            Hsla::white().opacity(0.06)
+        } else {
+            Hsla::black().opacity(0.05)
+        };
+
+        let revealed_paths = smooth_reveal(
+            SharedString::from(format!("read-grp-reveal-{group_key}")),
+            expanded,
+            window,
+            cx,
+            |_window, cx| {
+                div()
+                    .pl(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(paths.into_iter().enumerate().map(|(i, (rel, target))| {
+                        let is_dir = target.as_ref().is_some_and(|(_, d)| *d);
+                        let path_for_click = target.map(|(p, _)| p);
+                        div()
+                            .id(SharedString::from(format!("read-grp-row-{group_key}-{i}")))
+                            .when(path_for_click.is_some(), |r| {
+                                r.cursor_pointer()
+                                    .rounded(px(5.0))
+                                    .px(px(5.0))
+                                    .py(px(1.5))
+                                    .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(6.5))
+                            .text_size(px(11.5))
+                            .text_color(tokens.text_muted)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if let Some(p) = &path_for_click {
+                                    cx.emit(AgentPaneEvent::OpenFile { path: p.clone() });
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .child(
+                                Icon::new(if is_dir {
+                                    IconName::Folder
+                                } else {
+                                    IconName::FileText
+                                })
+                                .size(px(11.5))
+                                .text_color(if is_dir {
+                                    rgb_hex(0xE8B968)
+                                } else {
+                                    rgb_hex(0x8AC5BD).opacity(0.85)
+                                }),
+                            )
+                            .child(div().font_family(tokens.ui_mono.clone()).child(rel))
+                    }))
+                    .into_any_element()
+            },
+        );
 
         div()
             .id(SharedString::from(format!("read-grp-{group_key}")))
@@ -2561,7 +3139,7 @@ impl AgentPaneView {
                         cx.notify();
                     }))
                     .child(Icon::new(IconName::FileText).size(px(12.5)))
-                    .child(format!("Read {} files", calls.len()))
+                    .child(group_summary)
                     .child(
                         div()
                             .text_size(px(11.0))
@@ -2569,41 +3147,7 @@ impl AgentPaneView {
                             .child(format!("+{}", calls.len())),
                     ),
             )
-            .when(expanded, |el| {
-                let len = paths.len();
-                el.child(
-                    div()
-                        .pl(px(18.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .children(paths.into_iter().enumerate().map(|(i, (rel, full_path))| {
-                            let branch = if i + 1 == len { "└─" } else { "├─" };
-                            let path_for_click = full_path.clone();
-                            div()
-                                .id(SharedString::from(format!("read-grp-row-{group_key}-{i}")))
-                                .when(path_for_click.is_some(), |r| r.cursor_pointer())
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px(11.5))
-                                .text_color(tokens.text_muted)
-                                .hover(|s| s.text_color(tokens.text))
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    if let Some(p) = &path_for_click {
-                                        cx.emit(AgentPaneEvent::OpenFile { path: p.clone() });
-                                    }
-                                }))
-                                .child(
-                                    div()
-                                        .font_family("Menlo")
-                                        .text_color(tokens.text_faint)
-                                        .child(branch),
-                                )
-                                .child(div().font_family("Menlo").child(rel))
-                        })),
-                )
-            })
+            .when_some(revealed_paths, |el, body| el.child(body))
             .into_any_element()
     }
 
@@ -2613,15 +3157,18 @@ impl AgentPaneView {
         &self,
         tc: &AgentToolCall,
         tokens: &ThemeTokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match tc.category {
             AgentToolCategory::Shell => self.render_shell_block(tc, tokens, cx),
-            AgentToolCategory::Edit if tc.diff.is_some() => self.render_diff_card(tc, tokens, cx),
+            AgentToolCategory::Edit if tc.diff.is_some() => {
+                self.render_diff_card(tc, tokens, window, cx)
+            }
             AgentToolCategory::Subagent => self.render_subagent_inline_row(tc, tokens, cx),
-            AgentToolCategory::Mcp => self.render_mcp_tool_row(tc, tokens, cx),
-            AgentToolCategory::Web => self.render_web_tool_row(tc, tokens, cx),
-            _ => self.render_borderless_tool_row(tc, tokens, cx),
+            AgentToolCategory::Mcp => self.render_mcp_tool_row(tc, tokens, window, cx),
+            AgentToolCategory::Web => self.render_web_tool_row(tc, tokens, window, cx),
+            _ => self.render_borderless_tool_row(tc, tokens, window, cx),
         }
     }
 
@@ -2962,10 +3509,11 @@ impl AgentPaneView {
         &self,
         tc: &AgentToolCall,
         tokens: &ThemeTokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(diff) = tc.diff.as_ref() else {
-            return self.render_borderless_tool_row(tc, tokens, cx);
+            return self.render_borderless_tool_row(tc, tokens, window, cx);
         };
         let style = self.effective_diff_style(cx);
         let (added, removed) = diff.line_stats();
@@ -3104,9 +3652,16 @@ impl AgentPaneView {
                             ),
                     ),
             )
-            .when(style != AgentDiffViewStyle::Compact || tc.expanded, |el| {
-                el.child(render_inline_diff_body(diff, style, tc.expanded, tokens))
-            })
+            .when_some(
+                smooth_reveal(
+                    SharedString::from(format!("diff-reveal-{}", tc.call_id)),
+                    style != AgentDiffViewStyle::Compact || tc.expanded,
+                    window,
+                    cx,
+                    |_window, _cx| render_inline_diff_body(diff, style, tc.expanded, tokens),
+                ),
+                |el, body| el.child(body),
+            )
             .into_any_element()
     }
 
@@ -3174,6 +3729,7 @@ impl AgentPaneView {
         &self,
         tc: &AgentToolCall,
         tokens: &ThemeTokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let server = tc.mcp_server.as_deref().unwrap_or("mcp");
@@ -3303,7 +3859,16 @@ impl AgentPaneView {
                             ),
                     ),
             )
-            .when(tc.expanded, |el| el.child(self.render_tool_io_drawer(tc, tokens, cx)))
+            .when_some(
+                smooth_reveal(
+                    SharedString::from(format!("mcp-io-reveal-{}", tc.call_id)),
+                    tc.expanded,
+                    window,
+                    cx,
+                    |_window, cx| self.render_tool_io_drawer(tc, tokens, cx),
+                ),
+                |el, body| el.child(body),
+            )
             .into_any_element()
     }
 
@@ -3311,9 +3876,10 @@ impl AgentPaneView {
         &self,
         tc: &AgentToolCall,
         tokens: &ThemeTokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let base = self.render_borderless_tool_row(tc, tokens, cx);
+        let base = self.render_borderless_tool_row(tc, tokens, window, cx);
         if tc.sources.is_empty() {
             return base;
         }
@@ -3351,27 +3917,39 @@ impl AgentPaneView {
     }
 
     /// Crisp borderless single-line (or framed card) tool row matching Screenshot 11.18.57 PM.
+    /// Clicking any file or folder read/listed/searched by the agent opens a preview pane right
+    /// beside the Agent; the chevron toggle expands the raw tool I/O drawer independently.
     fn render_borderless_tool_row(
         &self,
         tc: &AgentToolCall,
         tokens: &ThemeTokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (icon, accent) = tool_category_visual(tc.category);
-        let call_id = tc.call_id.clone();
+        let (mut icon, mut accent) = tool_category_visual(tc.category);
+        let call_id_row = tc.call_id.clone();
+        let call_id_chevron = tc.call_id.clone();
         let detailed_cards =
             cx.global::<AppThemeState>().settings.agent_tool_display == AgentToolDisplay::DetailedCards;
         let is_dark = tokens.is_dark;
+        let hover_bg = if is_dark {
+            Hsla::white().opacity(0.055)
+        } else {
+            Hsla::black().opacity(0.045)
+        };
         let subtitle = tc
             .intent
             .clone()
             .or_else(|| tc.file_path.as_ref().map(|p| self.relative_display_path(p)))
             .unwrap_or_else(|| tc.title.clone());
-        let open_file = tc
-            .file_path
-            .as_ref()
-            .map(|p| self.resolve_path(p))
-            .filter(|p| p.is_file());
+        let preview_target = self.tool_preview_target(tc);
+        let is_dir_target = preview_target.as_ref().is_some_and(|(_, is_dir)| *is_dir);
+        if is_dir_target {
+            icon = IconName::Folder;
+            accent = rgb_hex(0xE8B968);
+        }
+        let row_open_path = preview_target.as_ref().map(|(p, _)| p.clone());
+        let badge_open_path = row_open_path.clone();
 
         div()
             .id(SharedString::from(format!("tool-row-{}", tc.call_id)))
@@ -3398,18 +3976,24 @@ impl AgentPaneView {
                 div()
                     .id(SharedString::from(format!("tool-hdr-{}", tc.call_id)))
                     .cursor_pointer()
-                    .py(px(1.5))
+                    .px(px(4.0))
+                    .mx(px(-4.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .text_size(px(12.2))
                     .text_color(tokens.text_muted)
-                    .hover(|s| s.text_color(tokens.text))
+                    .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(sess) = &this.session {
-                            sess.toggle_item_expanded(&call_id);
+                        if let Some(p) = &row_open_path {
+                            cx.emit(AgentPaneEvent::OpenFile { path: p.clone() });
+                            cx.stop_propagation();
+                        } else if let Some(sess) = &this.session {
+                            sess.toggle_item_expanded(&call_id_row);
                             this.poll_session(cx);
                         }
                     }))
@@ -3449,7 +4033,7 @@ impl AgentPaneView {
                                         .child(format_duration_ms(d)),
                                 )
                             })
-                            .when_some(open_file, |el, p| {
+                            .when_some(badge_open_path, |el, p| {
                                 el.child(
                                     div()
                                         .id(SharedString::from(format!("tool-open-{}", tc.call_id)))
@@ -3464,21 +4048,52 @@ impl AgentPaneView {
                                             cx.emit(AgentPaneEvent::OpenFile { path: p.clone() });
                                             cx.stop_propagation();
                                         }))
-                                        .child("Open"),
+                                        .child(if is_dir_target { "Browse" } else { "Preview" }),
                                 )
                             })
                             .child(
-                                Icon::new(if tc.expanded {
-                                    IconName::ChevronDown
-                                } else {
-                                    IconName::ChevronRight
-                                })
-                                .size(px(10.5))
-                                .text_color(tokens.text_faint),
+                                div()
+                                    .id(SharedString::from(format!("tool-exp-{}", tc.call_id)))
+                                    .cursor_pointer()
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.5))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(sess) = &this.session {
+                                            sess.toggle_item_expanded(&call_id_chevron);
+                                            this.poll_session(cx);
+                                        }
+                                        cx.stop_propagation();
+                                    }))
+                                    .child(
+                                        Icon::new(if tc.expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .size(px(10.5))
+                                        .text_color(tokens.text_faint),
+                                    ),
                             ),
                     ),
             )
-            .when(tc.expanded, |el| el.child(self.render_tool_io_drawer(tc, tokens, cx)))
+            .when_some(
+                smooth_reveal(
+                    SharedString::from(format!("tool-io-reveal-{}", tc.call_id)),
+                    tc.expanded,
+                    window,
+                    cx,
+                    |_window, cx| self.render_tool_io_drawer(tc, tokens, cx),
+                ),
+                |el, body| el.child(body),
+            )
             .into_any_element()
     }
 
@@ -4192,7 +4807,7 @@ impl AgentPaneView {
         &self,
         tokens: &ThemeTokens,
         hero_mode: bool,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
@@ -4232,9 +4847,11 @@ impl AgentPaneView {
         let model_label = model_opt
             .map(|o| shorten_model_label(o.current_label()))
             .unwrap_or_else(|| "Gemini 4 Neon".to_string());
-        let (_, _, prov_mono, prov_col) = infer_provider_meta(&model_raw_id);
-        let thinking_val = thinking_opt
-            .map(|o| o.current_value.clone())
+        let (_, _, _, prov_col) = infer_provider_meta(&model_raw_id);
+        let thinking_val = self
+            .local_thinking_override
+            .clone()
+            .or_else(|| thinking_opt.map(|o| o.current_value.clone()))
             .unwrap_or_else(|| "high".to_string());
         let mode_label = mode_opt
             .map(|o| o.current_label().to_string())
@@ -4322,6 +4939,23 @@ impl AgentPaneView {
             .unwrap_or("workspace")
             .to_string();
         let ratio = self.snapshot.usage.context_ratio();
+        let pane_key = self.pane_id.0.as_u128() as u64;
+        let smooth_ctx_ratio = spring_f32(
+            ("agent-ctx-ratio", pane_key),
+            ratio,
+            progress_spring(),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        let slash_pres = sample_presence(
+            ("agent-slash-pres", pane_key),
+            !slash_matches.is_empty(),
+            popover_transition(),
+            window,
+            cx,
+        );
+        let slash_t = slash_pres.progress.clamp(0.0, 1.0);
         let ctx_window_label = if self.snapshot.usage.context_window > 0 {
             format_tokens(self.snapshot.usage.context_window)
         } else {
@@ -4342,6 +4976,66 @@ impl AgentPaneView {
             .filter(|w| w.status == AgentToolStatus::Completed)
             .count();
         let workers_total = self.snapshot.subagents.len();
+        let total_pending_approvals = pending_perms + pending_asks;
+        let oldest_pending_approval = self.snapshot.items.iter().find(|it| match it {
+            AgentTranscriptItem::Permission(p) => p.resolved.is_none(),
+            AgentTranscriptItem::Elicitation(e) => e.resolved.is_none(),
+            _ => false,
+        });
+
+        let workers_dock_reveal = if has_workers {
+            smooth_reveal(
+                ("agent-workers-dock-reveal", pane_key),
+                self.workers_dock_expanded,
+                window,
+                cx,
+                |window, cx| self.render_subagent_dock_above_composer(tokens, window, cx),
+            )
+        } else {
+            None
+        };
+        let queue_reveal = if !self.snapshot.queued_messages.is_empty() {
+            smooth_reveal(
+                ("agent-queue-reveal", pane_key),
+                self.queue_expanded,
+                window,
+                cx,
+                |_window, _cx| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .children(self.snapshot.queued_messages.iter().map(|q| {
+                            div()
+                                .pl(px(17.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.0))
+                                .child(
+                                    div()
+                                        .text_color(if q.is_steering {
+                                            rgb_hex(0xE8B968)
+                                        } else {
+                                            rgb_hex(0x8AC5BD)
+                                        })
+                                        .child(if q.is_steering { "Steer" } else { "Next" }),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_color(tokens.text_muted)
+                                        .child(q.text.clone()),
+                                )
+                        }))
+                        .into_any_element()
+                },
+            )
+        } else {
+            None
+        };
+        let todo_trigger_el = (!hero_mode && !self.snapshot.plan.is_empty())
+            .then(|| self.render_composer_todo_button(tokens, window, cx));
 
         div()
             .relative()
@@ -4351,7 +5045,7 @@ impl AgentPaneView {
             .gap(px(5.0))
             // Anchored `/` Slash Command Completion Popover
             .when(!slash_matches.is_empty(), |el| {
-                el.child(self.render_slash_popover(&slash_matches, tokens, cx))
+                el.child(self.render_slash_popover(&slash_matches, tokens, slash_t, cx))
             })
             // 1. Live Status Line + Sailry Activity Capsules (active conversation only)
             .when(!hero_mode, |el| {
@@ -4407,40 +5101,6 @@ impl AgentPaneView {
                                                     .text_color(rgb_hex(0xF27983))
                                                     .child(format!("−{diff_del}")),
                                             ),
-                                    )
-                                })
-                                .when(!self.snapshot.plan.is_empty(), |r| {
-                                    let done = self
-                                        .snapshot
-                                        .plan
-                                        .iter()
-                                        .filter(|p| {
-                                            p.status == "completed" || p.status == "done"
-                                        })
-                                        .count();
-                                    let total = self.snapshot.plan.len();
-                                    r.child(
-                                        div()
-                                            .id("capsule-tasks")
-                                            .cursor_pointer()
-                                            .h(px(22.0))
-                                            .px(px(8.0))
-                                            .rounded_full()
-                                            .bg(Hsla::white().opacity(0.05))
-                                            .border_1()
-                                            .border_color(Hsla::white().opacity(0.09))
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .text_size(px(10.5))
-                                            .text_color(tokens.text_muted)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.plan_expanded = !this.plan_expanded;
-                                                cx.notify();
-                                            }))
-                                            .child(Icon::new(IconName::Check).size(px(10.5)))
-                                            .child(format!("{done}/{total} tasks")),
                                     )
                                 })
                                 .when(pending_perms > 0, |r| {
@@ -4531,34 +5191,46 @@ impl AgentPaneView {
                                     )
                                 }),
                         )
-                        // Right: collapsed worker count toggle (`✓ 2`) when dock is collapsed
-                        .when(has_workers && !self.workers_dock_expanded, |r| {
-                            r.child(
-                                div()
-                                    .id("workers-expand-pill")
-                                    .cursor_pointer()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .text_size(px(11.0))
-                                    .text_color(rgb_hex(0x5EB878))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.workers_dock_expanded = true;
-                                        cx.notify();
-                                    }))
-                                    .child(format!("✓ {workers_done}/{workers_total}")),
-                            )
-                        }),
+                        // Right: OG TermEmu inline Todo trigger (`[ring] active task  done/total ^`)
+                        // + collapsed worker count toggle (`✓ 2`) when dock is collapsed
+                        .child(
+                            div()
+                                .ml_auto()
+                                .min_w_0()
+                                .max_w(relative(0.55))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(6.0))
+                                .when_some(todo_trigger_el, |r, el| r.child(el))
+                                .when(has_workers && !self.workers_dock_expanded, |r| {
+                                    r.child(
+                                        div()
+                                            .id("workers-expand-pill")
+                                            .cursor_pointer()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(px(11.0))
+                                            .text_color(rgb_hex(0x5EB878))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.workers_dock_expanded = true;
+                                                cx.notify();
+                                            }))
+                                            .child(format!("✓ {workers_done}/{workers_total}")),
+                                    )
+                                }),
+                        ),
                 )
             })
             // 2. Clickable thin Context Line (`30% ────── 1M`) directly above subagents/composer
             //    (matching Reference Screenshots 11.18.57, 11.19.21 & 11.33.18 PM!)
             .when(show_ctx_line && !hero_mode && self.snapshot.usage.context_window > 0, |el| {
-                let pct_f = ratio.clamp(0.02, 1.0);
+                let pct_f = smooth_ctx_ratio.clamp(0.02, 1.0);
                 el.child(
                     div()
                         .id("composer-context-line")
@@ -4617,8 +5289,66 @@ impl AgentPaneView {
             })
             // 3. SUBAGENTS & BACKGROUND JOBS DOCK RIGHT ABOVE THE COMPOSER
             //    (EXACT layout from Reference Screenshot 11.19.21 PM — click any card to inspect!)
-            .when(has_workers && self.workers_dock_expanded, |el| {
-                el.child(self.render_subagent_dock_above_composer(tokens, cx))
+            .when_some(workers_dock_reveal, |el, dock| el.child(dock))
+            // 3b. OLDEST-FIRST PENDING APPROVAL / QUESTION QUEUE (`docs/emu-acp-audit.md`)
+            //     Shows exactly ONE request at a time with `1 of N pending` badge so approvals
+            //     never flood or hide the conversation!
+            .when_some(oldest_pending_approval, |el, item| {
+                let body = match item {
+                    AgentTranscriptItem::Permission(p) => {
+                        self.render_permission_callout(p, tokens, cx)
+                    }
+                    AgentTranscriptItem::Elicitation(e) => {
+                        self.render_elicitation_callout(e, tokens, cx)
+                    }
+                    _ => div().into_any_element(),
+                };
+                el.child(
+                    div()
+                        .rounded(px(11.0))
+                        .bg(if is_dark {
+                            rgb_hex(0x1C1810).opacity(0.92)
+                        } else {
+                            rgb_hex(0xFFFBEB)
+                        })
+                        .border_1()
+                        .border_color(rgb_hex(0xEAB308).opacity(0.45))
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .max_h(px(210.0))
+                        .overflow_y_scrollbar()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .when(total_pending_approvals > 1, |c| {
+                            c.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .px(px(6.5))
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(rgb_hex(0xEAB308).opacity(0.20))
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb_hex(0xFACC15))
+                                            .child(format!(
+                                                "1 of {total_pending_approvals} pending"
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(tokens.text_faint)
+                                            .child("Each choice resolves only this request"),
+                                    ),
+                            )
+                        })
+                        .child(body),
+                )
             })
             // 4. Collapsible Queued Steering / Follow-up Messages Tray fused to top of composer
             .when(!self.snapshot.queued_messages.is_empty(), |el| {
@@ -4661,31 +5391,7 @@ impl AgentPaneView {
                                 )
                                 .child(format!("{q_count} queued message(s)")),
                         )
-                        .when(self.queue_expanded, |qel| {
-                            qel.children(self.snapshot.queued_messages.iter().map(|q| {
-                                div()
-                                    .pl(px(17.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .text_size(px(11.0))
-                                    .child(
-                                        div()
-                                            .text_color(if q.is_steering {
-                                                rgb_hex(0xE8B968)
-                                            } else {
-                                                rgb_hex(0x8AC5BD)
-                                            })
-                                            .child(if q.is_steering { "Steer" } else { "Next" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_color(tokens.text_muted)
-                                            .child(q.text.clone()),
-                                    )
-                            }))
-                        }),
+                        .when_some(queue_reveal, |qel, body| qel.child(body)),
                 )
             })
             // 5. MAIN ELEVATED COMPOSER BOX (honors FloatingCard vs DockedFlat + Provider Badge!)
@@ -4766,19 +5472,20 @@ impl AgentPaneView {
                                                     render_working_ring(self.anim_phase, 15.0)
                                                 } else {
                                                     div()
-                                                        .w(px(18.0))
-                                                        .h(px(18.0))
+                                                        .w(px(19.0))
+                                                        .h(px(19.0))
                                                         .rounded_full()
-                                                        .bg(prov_col.opacity(0.22))
+                                                        .bg(prov_col.opacity(0.18))
                                                         .border_1()
-                                                        .border_color(prov_col.opacity(0.50))
+                                                        .border_color(prov_col.opacity(0.44))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .text_size(px(9.5))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(prov_col)
-                                                        .child(prov_mono)
+                                                        .child(render_provider_svg(
+                                                            &model_raw_id,
+                                                            11.5,
+                                                            prov_col,
+                                                        ))
                                                         .into_any_element()
                                                 })
                                             })
@@ -4992,7 +5699,7 @@ impl AgentPaneView {
                                                         cx.notify();
                                                     }))
                                                     .child(render_progress_ring(
-                                                        ratio,
+                                                        smooth_ctx_ratio,
                                                         15.0,
                                                         2.0,
                                                         context_ring_color(ratio),
@@ -5076,6 +5783,7 @@ impl AgentPaneView {
     fn render_subagent_dock_above_composer(
         &self,
         tokens: &ThemeTokens,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
@@ -5086,6 +5794,14 @@ impl AgentPaneView {
             .filter(|w| w.status == AgentToolStatus::Completed)
             .count();
         let prog_ratio = done as f32 / total.max(1) as f32;
+        let smooth_prog_ratio = spring_f32(
+            ("agent-sub-prog", self.pane_id.0.as_u128() as u64),
+            prog_ratio,
+            progress_spring(),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
 
         div()
             .rounded(px(11.0))
@@ -5257,7 +5973,7 @@ impl AgentPaneView {
                             .child(
                                 div()
                                     .h_full()
-                                    .w(relative(prog_ratio.max(0.08)))
+                                    .w(relative(smooth_prog_ratio.max(0.08)))
                                     .rounded_full()
                                     .bg(if done == total {
                                         rgb_hex(0x5EB878)
@@ -5299,6 +6015,8 @@ impl AgentPaneView {
         active_prov_name: &'static str,
         hero_mode: bool,
         tokens: &ThemeTokens,
+        open_t: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
@@ -5320,9 +6038,11 @@ impl AgentPaneView {
             });
         let think_id = thinking_opt
             .map(|o| o.id.clone())
-            .unwrap_or_else(|| "thought_level".to_string());
-        let cur_think = thinking_opt
-            .map(|o| o.current_value.clone())
+            .unwrap_or_else(|| "thinking".to_string());
+        let cur_think = self
+            .local_thinking_override
+            .clone()
+            .or_else(|| thinking_opt.map(|o| o.current_value.clone()))
             .unwrap_or_else(|| "high".to_string());
         let step_idx = effort_choices
             .iter()
@@ -5334,6 +6054,33 @@ impl AgentPaneView {
             .map(|(v, _)| v.clone())
             .unwrap_or_else(|| "medium".to_string());
         let tid_reset = think_id.clone();
+        let pane_key = self.pane_id.0.as_u128() as u64;
+        let step_ratio = if effort_choices.len() <= 1 {
+            0.0
+        } else {
+            step_idx as f32 / (effort_choices.len() - 1) as f32
+        };
+        let target_ratio = self.thinking_drag_ratio.unwrap_or(step_ratio);
+        let is_dragging_effort = self.thinking_drag_ratio.is_some();
+        let visual_ratio = spring_f32(
+            ("agent-think-ratio", pane_key),
+            target_ratio,
+            slider_spring(is_dragging_effort),
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        let filter_key = self
+            .selected_provider_filter
+            .as_deref()
+            .unwrap_or("all");
+        let list_enter_t = sample_enter(
+            SharedString::from(format!("agent-mdl-list-{pane_key}-{filter_key}")),
+            135,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
 
         let query = self.model_search_input.read(cx).value().trim().to_ascii_lowercase();
         let active_provider_filter = self.selected_provider_filter.as_deref();
@@ -5352,7 +6099,6 @@ impl AgentPaneView {
             slug: String,
             prov_key: String,
             prov_name: &'static str,
-            prov_mono: &'static str,
             prov_col: Hsla,
             badges: Vec<String>,
             active: bool,
@@ -5396,7 +6142,6 @@ impl AgentPaneView {
                     slug,
                     prov_key: pkey,
                     prov_name: pname,
-                    prov_mono: pmono,
                     prov_col: pcol,
                     badges,
                     active: choice.value == cur_model_val,
@@ -5487,20 +6232,17 @@ impl AgentPaneView {
                                 .gap(px(8.5))
                                 .child(
                                     div()
-                                        .w(px(22.0))
-                                        .h(px(22.0))
-                                        .rounded(px(6.0))
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded(px(6.5))
                                         .flex_shrink_0()
-                                        .bg(m.prov_col.opacity(0.18))
+                                        .bg(m.prov_col.opacity(0.16))
                                         .border_1()
-                                        .border_color(m.prov_col.opacity(0.38))
+                                        .border_color(m.prov_col.opacity(0.36))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(m.prov_col)
-                                        .child(m.prov_mono),
+                                        .child(render_provider_svg(&m.value, 13.5, m.prov_col)),
                                 )
                                 .child(
                                     div()
@@ -5712,49 +6454,108 @@ impl AgentPaneView {
                                     .text_size(px(10.0))
                                     .text_color(tokens.text_faint)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(sess) = &this.session {
-                                            sess.set_config_option(&tid_reset, &default_effort);
-                                            this.poll_session(cx);
-                                        }
+                                        this.thinking_drag_ratio = None;
+                                        this.apply_thinking_level(&tid_reset, &default_effort, cx);
                                     }))
                                     .child(Icon::new(IconName::RotateCcw).size(px(10.5)))
                                     .child("Reset"),
                             ),
                     )
-                    .child(
+                    .child({
+                        let bounds_measure = Rc::clone(&self.thinking_slider_bounds);
+                        let bounds_click = Rc::clone(&self.thinking_slider_bounds);
+                        let bounds_tracker = canvas(
+                            move |bounds, _window, _cx| {
+                                let w = f32::from(bounds.size.width);
+                                if w > 1.0 {
+                                    bounds_measure.set((f32::from(bounds.origin.x), w));
+                                }
+                            },
+                            |_bounds, _, _window, _cx| {},
+                        )
+                        .size_full()
+                        .absolute()
+                        .top_0()
+                        .left_0();
+
+                        let levels_down: Vec<String> =
+                            effort_choices.iter().map(|(v, _)| v.clone()).collect();
+                        let levels_drag = levels_down.clone();
+                        let tid_down = think_id.clone();
+                        let tid_drag = think_id.clone();
+
                         div()
+                            .id(("thinking-effort-slider", pane_key))
                             .relative()
                             .w_full()
                             .h(px(34.0))
+                            .cursor(CursorStyle::ResizeLeftRight)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    let (ox, w) = bounds_click.get();
+                                    if w > 1.0 && !levels_down.is_empty() {
+                                        let ratio = effort_slider_ratio_from_x(
+                                            f32::from(ev.position.x),
+                                            ox,
+                                            w,
+                                        );
+                                        this.thinking_drag_ratio = Some(ratio);
+                                        let idx =
+                                            effort_index_for_ratio(ratio, levels_down.len());
+                                        if let Some(next_val) = levels_down.get(idx) {
+                                            this.apply_thinking_level(&tid_down, next_val, cx);
+                                        }
+                                    }
+                                }),
+                            )
+                            .on_drag(ThinkingSliderDrag { pane_key }, |_, _, _, cx| {
+                                cx.new(|_| EmptyView)
+                            })
+                            .on_drag_move::<ThinkingSliderDrag>(cx.listener(
+                                move |this, ev: &DragMoveEvent<ThinkingSliderDrag>, _, cx| {
+                                    if ev.drag(cx).pane_key != pane_key || levels_drag.is_empty() {
+                                        return;
+                                    }
+                                    let ratio = effort_slider_ratio_from_x(
+                                        f32::from(ev.event.position.x),
+                                        f32::from(ev.bounds.origin.x),
+                                        f32::from(ev.bounds.size.width),
+                                    );
+                                    this.thinking_drag_ratio = Some(ratio);
+                                    let idx = effort_index_for_ratio(ratio, levels_drag.len());
+                                    if let Some(next_val) = levels_drag.get(idx) {
+                                        this.apply_thinking_level(&tid_drag, next_val, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.thinking_drag_ratio = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.thinking_drag_ratio = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(bounds_tracker)
                             .child(render_sailry_effort_track(
                                 step_idx,
                                 effort_choices.len(),
+                                visual_ratio,
+                                is_dragging_effort,
+                                &cur_think,
                                 self.anim_phase,
                                 is_dark,
                             ))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_stretch()
-                                    .children(effort_choices.iter().enumerate().map(|(i, (val, _))| {
-                                        let tid = think_id.clone();
-                                        let v_click = val.clone();
-                                        div()
-                                            .id(("effort-step-hit", i))
-                                            .cursor_pointer()
-                                            .flex_1()
-                                            .h_full()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Some(sess) = &this.session {
-                                                    sess.set_config_option(&tid, &v_click);
-                                                    this.poll_session(cx);
-                                                }
-                                            }))
-                                    })),
-                            ),
-                    )
+                    })
                     .child(
                         div()
                             .px(px(6.0))
@@ -5768,6 +6569,9 @@ impl AgentPaneView {
                                 div()
                                     .id(("effort-lbl", i))
                                     .cursor_pointer()
+                                    .px(px(3.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
                                     .text_size(px(10.0))
                                     .font_weight(if active {
                                         FontWeight::SEMIBOLD
@@ -5780,10 +6584,8 @@ impl AgentPaneView {
                                         tokens.text_faint
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(sess) = &this.session {
-                                            sess.set_config_option(&tid, &v_click);
-                                            this.poll_session(cx);
-                                        }
+                                        this.thinking_drag_ratio = None;
+                                        this.apply_thinking_level(&tid, &v_click, cx);
                                     }))
                                     .child(val)
                             })),
@@ -5865,7 +6667,7 @@ impl AgentPaneView {
                                 ),
                         )
                         .children(provider_counts.into_iter().map(
-                            |(pkey, (pname, pmono, pcol, count))| {
+                            |(pkey, (pname, _pmono, pcol, count))| {
                                 let active = active_provider_filter
                                     .is_some_and(|pf| pf.eq_ignore_ascii_case(&pkey));
                                 let pk_click = pkey.clone();
@@ -5916,17 +6718,14 @@ impl AgentPaneView {
                                     }))
                                     .child(
                                         div()
-                                            .w(px(16.0))
-                                            .h(px(16.0))
+                                            .w(px(17.0))
+                                            .h(px(17.0))
                                             .rounded(px(4.5))
-                                            .bg(pcol.opacity(0.22))
+                                            .bg(pcol.opacity(0.18))
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_size(px(9.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(pcol)
-                                            .child(pmono),
+                                            .child(render_provider_svg(&pkey, 10.5, pcol)),
                                     )
                                     .child(pname)
                                     .child(
@@ -5948,6 +6747,7 @@ impl AgentPaneView {
                     .min_h(px(110.0))
                     .max_h(px(230.0))
                     .overflow_y_scrollbar()
+                    .opacity(list_enter_t)
                     .flex()
                     .flex_col()
                     .gap(px(7.0))
@@ -6022,10 +6822,11 @@ impl AgentPaneView {
         if hero_mode {
             div()
                 .absolute()
-                .top(px(68.0))
+                .top(px(68.0 - (1.0 - open_t) * 10.0))
                 .left_0()
                 .right_0()
                 .px(px(24.0))
+                .opacity(open_t)
                 .flex()
                 .justify_center()
                 .child(card)
@@ -6038,10 +6839,11 @@ impl AgentPaneView {
                 .max_width_px();
             div()
                 .absolute()
-                .bottom(px(116.0))
+                .bottom(px(116.0 - (1.0 - open_t) * 10.0))
                 .left_0()
                 .right_0()
                 .px(px(22.0))
+                .opacity(open_t)
                 .child(
                     div()
                         .w_full()
@@ -6055,35 +6857,67 @@ impl AgentPaneView {
         }
     }
 
-    /// Clickable Context Line Breakdown Popover (matching `Screenshot 11.33.18 PM` description!)
+    /// Stacked multi-color OMP Context Breakdown Popover modeled directly on original TermEmu's
+    /// `ContextBreakdown` modal (hero token readout, live auto-compaction headroom, and
+    /// itemized color-coded slices).
     fn render_context_breakdown_popover(
         &self,
         tokens: &ThemeTokens,
+        open_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
         let pop_bg = cx.theme().popover;
         let u = &self.snapshot.usage;
         let ratio = u.context_ratio();
+        let (comp_en, comp_pct, comp_res) = self.omp_compaction_cfg;
+        let breakdown = compute_context_breakdown(&self.snapshot, comp_en, comp_pct, comp_res);
         let border_subtle = if is_dark {
             Hsla::white().opacity(0.08)
         } else {
             Hsla::black().opacity(0.09)
         };
-        let stat_row = |label: &'static str, value: String| {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(11.2))
-                .child(div().text_color(tokens.text_muted).child(label))
-                .child(
-                    div()
-                        .font_family(tokens.ui_mono.clone())
-                        .text_color(tokens.text)
-                        .child(value),
-                )
+        let slice_color = |role: ContextSliceRole| -> Hsla {
+            match role {
+                ContextSliceRole::SystemAndCache => rgb_hex(0x38BDF8),
+                ContextSliceRole::Conversation => rgb_hex(0x5EB878),
+                ContextSliceRole::Reasoning => rgb_hex(0xC084FC),
+                ContextSliceRole::Tools => rgb_hex(0xF59E0B),
+                ContextSliceRole::CompactionReserve => rgb_hex(0xF27983).opacity(0.75),
+                ContextSliceRole::FreeSpace => {
+                    if is_dark {
+                        Hsla::white().opacity(0.14)
+                    } else {
+                        Hsla::black().opacity(0.12)
+                    }
+                }
+            }
         };
+
+        let bar_segments: Vec<AnyElement> = breakdown
+            .slices
+            .iter()
+            .filter(|s| s.role != ContextSliceRole::FreeSpace && s.tokens > 0)
+            .map(|s| {
+                let frac = (s.percent / 100.0).clamp(0.008, 1.0);
+                div()
+                    .h_full()
+                    .w(relative(frac))
+                    .bg(slice_color(s.role))
+                    .into_any_element()
+            })
+            .collect();
+
+        let auto_compact_line = match (
+            breakdown.tokens_before_auto_compact,
+            breakdown.auto_compact_label.as_ref(),
+        ) {
+            (Some(left), Some(lbl)) => {
+                format!("{} left before auto-compaction at {lbl}", format_tokens(left))
+            }
+            _ => "Auto-compaction off".to_string(),
+        };
+        let subagent_tokens: u64 = self.snapshot.subagents.iter().map(|w| w.tokens).sum();
 
         let col_max_w = cx
             .global::<AppThemeState>()
@@ -6092,16 +6926,16 @@ impl AgentPaneView {
             .max_width_px();
         let card = div()
             .id("agent-context-popover")
-            .w(px(310.0))
+            .w(px(356.0))
             .rounded(px(13.0))
             .bg(pop_bg)
             .border_1()
             .border_color(tokens.border_strong)
             .shadow(popover_shadows(is_dark))
-            .p(px(12.0))
+            .p(px(13.0))
             .flex()
             .flex_col()
-            .gap(px(9.0))
+            .gap(px(10.0))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
@@ -6115,18 +6949,15 @@ impl AgentPaneView {
                             .gap(px(6.0))
                             .child(
                                 Icon::new(IconName::Gauge)
-                                    .size(px(13.0))
+                                    .size(px(13.5))
                                     .text_color(context_ring_color(ratio)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(12.2))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(tokens.text)
-                                    .child(format!(
-                                        "OMP Context · {}",
-                                        format_context_percent(u)
-                                    )),
+                                    .child("Context Window"),
                             ),
                     )
                     .child(
@@ -6140,76 +6971,153 @@ impl AgentPaneView {
                             })),
                     ),
             )
+            // Hero token readout + auto-compaction headroom + 8px multi-color stacked bar
             .child(
                 div()
-                    .w_full()
-                    .h(px(5.0))
-                    .rounded_full()
-                    .bg(Hsla::white().opacity(0.08))
-                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .h_full()
-                            .w(relative(ratio.clamp(0.03, 1.0)))
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(12.2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text)
+                                    .child(format!(
+                                        "{} of {} · {}",
+                                        format_tokens(breakdown.used_tokens),
+                                        format_tokens(breakdown.context_window),
+                                        format_context_percent(u),
+                                    )),
+                            )
+                            .when(u.cost_usd > 0.0, |el| {
+                                el.child(
+                                    div()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.8))
+                                        .text_color(rgb_hex(0x8AC5BD))
+                                        .child(format!("${:.4}", u.cost_usd)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.8))
+                            .text_color(tokens.text_muted)
+                            .child(auto_compact_line),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(8.0))
                             .rounded_full()
-                            .bg(context_ring_color(ratio)),
+                            .bg(if is_dark {
+                                Hsla::white().opacity(0.08)
+                            } else {
+                                Hsla::black().opacity(0.08)
+                            })
+                            .border_1()
+                            .border_color(border_subtle)
+                            .overflow_hidden()
+                            .flex()
+                            .flex_row()
+                            .children(bar_segments),
                     ),
             )
-            .child({
-                let remaining = u.context_window.saturating_sub(u.context_tokens);
-                let tool_calls = self
-                    .snapshot
-                    .items
-                    .iter()
-                    .filter(|i| matches!(i, AgentTranscriptItem::Tool(_)))
-                    .count();
-                let turns = self
-                    .snapshot
-                    .items
-                    .iter()
-                    .filter(|i| matches!(i, AgentTranscriptItem::User { .. }))
-                    .count();
-                let subagent_tokens: u64 = self.snapshot.subagents.iter().map(|w| w.tokens).sum();
+            // Itemized color-coded slice rows
+            .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.5))
-                    .child(stat_row(
-                        "Context used",
-                        format!(
-                            "{} / {}",
-                            format_tokens(u.context_tokens),
-                            format_tokens(u.context_window)
-                        ),
-                    ))
-                    .child(stat_row("Remaining headroom", format_tokens(remaining)))
-                    .when(u.input_tokens > 0 || u.output_tokens > 0, |el| {
-                        el.child(stat_row(
-                            "Input / Output",
-                            format!(
-                                "{} in · {} out",
+                    .children(breakdown.slices.iter().map(|s| {
+                        let is_free = s.role == ContextSliceRole::FreeSpace;
+                        let pct_txt = if s.percent > 0.0 && s.percent < 1.0 {
+                            format!("{:.1}%", s.percent)
+                        } else {
+                            format!("{:.0}%", s.percent)
+                        };
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .text_size(px(11.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.5))
+                                    .child(
+                                        div()
+                                            .w(px(7.5))
+                                            .h(px(7.5))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(slice_color(s.role)),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(if is_free {
+                                                tokens.text_faint
+                                            } else {
+                                                tokens.text_muted
+                                            })
+                                            .child(s.label.clone()),
+                                    )
+                                    .when_some(s.detail.clone(), |el, det| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(9.8))
+                                                .text_color(tokens.text_faint)
+                                                .child(format!("({det})")),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.8))
+                                    .text_color(if is_free {
+                                        tokens.text_faint
+                                    } else {
+                                        tokens.text
+                                    })
+                                    .child(format!("{} · {pct_txt}", format_tokens(s.tokens))),
+                            )
+                    }))
+                    .when(u.input_tokens > 0 || u.output_tokens > 0 || subagent_tokens > 0, |el| {
+                        let mut parts = Vec::new();
+                        if u.input_tokens > 0 || u.output_tokens > 0 {
+                            parts.push(format!(
+                                "Total {} in · {} out",
                                 format_tokens(u.input_tokens),
                                 format_tokens(u.output_tokens)
-                            ),
-                        ))
-                    })
-                    .when(u.cache_read_tokens > 0, |el| {
-                        el.child(stat_row("Cache read", format_tokens(u.cache_read_tokens)))
-                    })
-                    .when(u.reasoning_tokens > 0, |el| {
-                        el.child(stat_row("Reasoning", format_tokens(u.reasoning_tokens)))
-                    })
-                    .child(stat_row(
-                        "Conversation",
-                        format!("{turns} chats · {tool_calls} tools"),
-                    ))
-                    .when(subagent_tokens > 0, |el| {
-                        el.child(stat_row("Subagent tokens", format_tokens(subagent_tokens)))
-                    })
-                    .when(u.cost_usd > 0.0, |el| {
-                        el.child(stat_row("OMP session cost", format!("${:.4}", u.cost_usd)))
-                    })
-            })
+                            ));
+                        }
+                        if subagent_tokens > 0 {
+                            parts.push(format!("Subagents {}", format_tokens(subagent_tokens)));
+                        }
+                        el.child(
+                            div()
+                                .pt(px(3.0))
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.0))
+                                .text_color(tokens.text_faint)
+                                .child(parts.join(" · ")),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .pt(px(6.0))
@@ -6242,10 +7150,11 @@ impl AgentPaneView {
 
         div()
             .absolute()
-            .bottom(px(142.0))
+            .bottom(px(142.0 - (1.0 - open_t) * 10.0))
             .left_0()
             .right_0()
             .px(px(22.0))
+            .opacity(open_t)
             .child(
                 div()
                     .w_full()
@@ -6262,6 +7171,7 @@ impl AgentPaneView {
         &self,
         commands: &[AgentSlashCommand],
         tokens: &ThemeTokens,
+        open_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pop_bg = cx.theme().popover;
@@ -6269,7 +7179,8 @@ impl AgentPaneView {
             .id("agent-slash-popover")
             .absolute()
             .left_0()
-            .bottom(px(108.0))
+            .bottom(px(108.0 - (1.0 - open_t) * 8.0))
+            .opacity(open_t)
             .w(px(340.0))
             .max_h(px(210.0))
             .overflow_y_scrollbar()
@@ -6329,15 +7240,21 @@ impl AgentPaneView {
 
     // ── Floating Opaque LayerFS & Ephemeral Sandbox Workspace Popover ────────
 
-    fn render_workspace_popover(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_workspace_popover(
+        &self,
+        tokens: &ThemeTokens,
+        open_t: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pop_bg = cx.theme().popover;
         let infra = &self.isolation_infra;
 
         div()
             .id("agent-workspace-popover")
             .absolute()
-            .top(px(40.0))
+            .top(px(40.0 - (1.0 - open_t) * 8.0))
             .right(px(14.0))
+            .opacity(open_t)
             .w(px(360.0))
             .rounded(px(13.0))
             .bg(pop_bg)
@@ -6563,16 +7480,96 @@ impl AgentPaneView {
 
     // ── Floating Opaque MCP Drawer ───────────────────────────────────────────
 
-    fn render_mcp_drawer(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> AnyElement {
+    fn render_mcp_drawer(
+        &self,
+        tokens: &ThemeTokens,
+        open_t: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pop_bg = cx.theme().popover;
         let servers: Vec<McpServerEntry> = self.snapshot.active_mcp_servers.clone();
         let mcp_warn_count = self.snapshot.startup_warnings.len();
+        let pane_key = self.pane_id.0.as_u128() as u64;
+        let add_form_reveal = smooth_reveal(
+            ("agent-mcp-add-reveal", pane_key),
+            self.mcp_add_open,
+            window,
+            cx,
+            |_window, cx| {
+                div()
+                    .p(px(9.0))
+                    .rounded(px(9.0))
+                    .bg(if tokens.is_dark {
+                        Hsla::white().opacity(0.05)
+                    } else {
+                        Hsla::black().opacity(0.04)
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(
+                                [
+                                    NewMcpTransportKind::Stdio,
+                                    NewMcpTransportKind::Http,
+                                    NewMcpTransportKind::Sse,
+                                ]
+                                .into_iter()
+                                .map(|k| {
+                                    let active = self.mcp_new_transport == k;
+                                    div()
+                                        .id(SharedString::from(format!("mcp-t-{}", k.wire_str())))
+                                        .cursor_pointer()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .bg(if active {
+                                            tokens.accent.opacity(0.24)
+                                        } else {
+                                            Hsla::transparent_black()
+                                        })
+                                        .text_size(px(10.5))
+                                        .text_color(if active {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_muted
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.mcp_new_transport = k;
+                                            cx.notify();
+                                        }))
+                                        .child(k.label())
+                                }),
+                            ),
+                    )
+                    .child(Input::new(&self.mcp_name_input).xsmall())
+                    .child(Input::new(&self.mcp_target_input).xsmall())
+                    .child(
+                        div().flex().justify_end().child(
+                            Button::new("mcp-save-btn")
+                                .label("Save & Attach")
+                                .xsmall()
+                                .primary()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.submit_new_mcp(window, cx);
+                                })),
+                        ),
+                    )
+                    .into_any_element()
+            },
+        );
 
         div()
             .id("agent-mcp-drawer")
             .absolute()
-            .top(px(40.0))
+            .top(px(40.0 - (1.0 - open_t) * 8.0))
             .right(px(14.0))
+            .opacity(open_t)
             .w(px(360.0))
             .max_h(px(420.0))
             .rounded(px(13.0))
@@ -6652,71 +7649,7 @@ impl AgentPaneView {
                         .child(first),
                 )
             })
-            .when(self.mcp_add_open, |el| {
-                el.child(
-                    div()
-                        .p(px(9.0))
-                        .rounded(px(9.0))
-                        .bg(if tokens.is_dark {
-                            Hsla::white().opacity(0.05)
-                        } else {
-                            Hsla::black().opacity(0.04)
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .children([
-                                    NewMcpTransportKind::Stdio,
-                                    NewMcpTransportKind::Http,
-                                    NewMcpTransportKind::Sse,
-                                ]
-                                .into_iter()
-                                .map(|k| {
-                                    let active = self.mcp_new_transport == k;
-                                    div()
-                                        .id(SharedString::from(format!("mcp-t-{}", k.wire_str())))
-                                        .cursor_pointer()
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(6.0))
-                                        .bg(if active {
-                                            tokens.accent.opacity(0.24)
-                                        } else {
-                                            Hsla::transparent_black()
-                                        })
-                                        .text_size(px(10.5))
-                                        .text_color(if active {
-                                            tokens.text
-                                        } else {
-                                            tokens.text_muted
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.mcp_new_transport = k;
-                                            cx.notify();
-                                        }))
-                                        .child(k.label())
-                                })),
-                        )
-                        .child(Input::new(&self.mcp_name_input).xsmall())
-                        .child(Input::new(&self.mcp_target_input).xsmall())
-                        .child(
-                            div().flex().justify_end().child(
-                                Button::new("mcp-save-btn")
-                                    .label("Save & Attach")
-                                    .xsmall()
-                                    .primary()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_new_mcp(window, cx);
-                                    })),
-                            ),
-                        ),
-                )
-            })
+            .when_some(add_form_reveal, |el, form| el.child(form))
             .child(
                 div()
                     .id("mcp-list-scroll")
@@ -6859,29 +7792,99 @@ impl AgentPaneView {
     }
 
     fn relative_display_path(&self, raw: &str) -> String {
-        let p = PathBuf::from(raw);
+        let cleaned = strip_path_line_suffix(raw);
+        let p = PathBuf::from(&cleaned);
         p.strip_prefix(&self.cwd)
-            .map(|r| r.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| raw.to_string())
+            .map(|r| {
+                let s = r.to_string_lossy().into_owned();
+                if s.is_empty() { ".".to_string() } else { s }
+            })
+            .unwrap_or(cleaned)
     }
 
     fn resolve_path(&self, raw: &str) -> PathBuf {
-        let p = PathBuf::from(raw);
-        if p.is_absolute() {
-            p
-        } else {
-            self.cwd.join(p)
+        resolve_agent_path(&self.cwd, raw)
+    }
+
+    fn tool_preview_target(&self, tc: &AgentToolCall) -> Option<(PathBuf, bool)> {
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(fp) = &tc.file_path {
+            candidates.push(fp.clone());
         }
+        if !tc.input_json.trim().is_empty()
+            && let Ok(parsed) = serde_json::from_str::<Value>(&tc.input_json)
+        {
+            for key in ["path", "file_path", "file", "dir", "directory", "folder", "root", "cwd"] {
+                if let Some(v) = parsed
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    candidates.push(v.to_string());
+                }
+            }
+        }
+        if candidates.is_empty() {
+            // Try trailing path token in tool titles like "Read Cargo.toml" or "List crates/term_app"
+            for tok in tc.title.split_whitespace().rev() {
+                if tok.contains('/') || tok.contains('.') {
+                    candidates.push(tok.to_string());
+                    break;
+                }
+            }
+        }
+        for raw in candidates {
+            let resolved = self.resolve_path(&raw);
+            if resolved.is_file() {
+                return Some((resolved, false));
+            }
+            if resolved.is_dir() {
+                return Some((resolved, true));
+            }
+        }
+        None
     }
 }
 
 impl Render for AgentPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Pull any freshly-arrived ACP streaming deltas directly on the 120Hz frame boundary.
+        let _ = self.sync_session_snapshot(cx);
+
         let theme_state = cx.global::<AppThemeState>();
         let tokens = theme_state.tokens.clone();
         let backdrop_style = theme_state.settings.agent_backdrop_style;
         let is_hero = !self.has_conversation() && self.inspecting_worker_id.is_none();
         let is_streaming = self.snapshot.status.is_busy();
+        let has_running_workers = self.snapshot.active_subagent_count() > 0;
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_anim_frame)
+            .as_secs_f32()
+            .min(0.05);
+        self.last_anim_frame = now;
+
+        let stream_catching_up = self.advance_smooth_stream(dt, cx.reduce_motion());
+
+        // Native 120Hz ProMotion frame-clock for smooth streaming output reveal, top shimmer,
+        // working ring, animated pixelated start-page backdrop, and effort slider sheen.
+        let needs_clock = is_streaming
+            || stream_catching_up
+            || has_running_workers
+            || self.layerfs_busy
+            || is_hero
+            || self.overlay == ActiveOverlay::ModelAndProvider;
+        if needs_clock && !cx.reduce_motion() {
+            let speed = if is_streaming || has_running_workers || self.layerfs_busy {
+                1.4
+            } else {
+                0.75
+            };
+            self.anim_phase =
+                (self.anim_phase + dt * speed) % (std::f32::consts::TAU * 16.0);
+            window.request_animation_frame();
+        }
 
         let inspected_worker = self.inspecting_worker_id.as_deref().and_then(|wid| {
             self.snapshot
@@ -6889,6 +7892,143 @@ impl Render for AgentPaneView {
                 .iter()
                 .find(|w| w.id == wid)
                 .cloned()
+        });
+
+        let pane_key = self.pane_id.0.as_u128() as u64;
+        let stage_id = if is_hero {
+            "hero".to_string()
+        } else if let Some(w) = inspected_worker.as_ref() {
+            format!("worker-{}", w.id)
+        } else {
+            "main".to_string()
+        };
+        let stage_t = sample_enter(
+            SharedString::from(format!("agent-stage-{pane_key}-{stage_id}")),
+            175,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+
+        let model_pres = sample_presence(
+            ("agent-ov-model", pane_key),
+            self.overlay == ActiveOverlay::ModelAndProvider,
+            popover_transition(),
+            window,
+            cx,
+        );
+        let ctx_pres = sample_presence(
+            ("agent-ov-ctx", pane_key),
+            self.overlay == ActiveOverlay::ContextBreakdown,
+            popover_transition(),
+            window,
+            cx,
+        );
+        let todo_pres = sample_presence(
+            ("agent-ov-todo", pane_key),
+            self.overlay == ActiveOverlay::TodoPane && !self.snapshot.plan.is_empty(),
+            popover_transition(),
+            window,
+            cx,
+        );
+        let mcp_pres = sample_presence(
+            ("agent-ov-mcp", pane_key),
+            self.overlay == ActiveOverlay::McpDrawer,
+            popover_transition(),
+            window,
+            cx,
+        );
+        let ws_pres = sample_presence(
+            ("agent-ov-ws", pane_key),
+            self.overlay == ActiveOverlay::WorkspacePopover,
+            popover_transition(),
+            window,
+            cx,
+        );
+
+        let stage_el = if is_hero {
+            self.render_hero_stage(&tokens, window, cx)
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(if let Some(worker) = inspected_worker.as_ref() {
+                    self.render_worker_inspector(worker, &tokens, cx)
+                } else {
+                    self.render_transcript(&tokens, window, cx)
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(22.0))
+                        .pb(px(14.0))
+                        .pt(px(4.0))
+                        .child(
+                            div()
+                                .w_full()
+                                .when_some(
+                                    cx.global::<AppThemeState>()
+                                        .settings
+                                        .agent_transcript_width
+                                        .max_width_px(),
+                                    |d, mw| d.max_w(px(mw)),
+                                )
+                                .mx_auto()
+                                .child(self.render_composer_dock(&tokens, false, window, cx)),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let model_overlay = model_pres.should_render().then(|| {
+            let model_opt = self.snapshot.config_option("model");
+            let thinking_opt = self
+                .snapshot
+                .config_option("thought_level")
+                .or_else(|| self.snapshot.config_option("thinking"));
+            let model_raw_id = model_opt
+                .map(|o| o.current_value.clone())
+                .unwrap_or_else(|| "google-ai-ultra/gemini-4-neon".to_string());
+            let model_label = model_opt
+                .map(|o| shorten_model_label(o.current_label()))
+                .unwrap_or_else(|| "Gemini 4 Neon".to_string());
+            let (_, prov_name, _, _) = infer_provider_meta(&model_raw_id);
+            self.render_model_and_provider_popover(
+                model_opt,
+                thinking_opt,
+                &model_raw_id,
+                &model_label,
+                prov_name,
+                is_hero,
+                &tokens,
+                model_pres.progress.clamp(0.0, 1.0),
+                window,
+                cx,
+            )
+        });
+        let ctx_overlay = ctx_pres.should_render().then(|| {
+            self.render_context_breakdown_popover(
+                &tokens,
+                ctx_pres.progress.clamp(0.0, 1.0),
+                cx,
+            )
+        });
+        let todo_overlay = (todo_pres.should_render() && !self.snapshot.plan.is_empty()).then(|| {
+            self.render_todo_pane_popover(
+                &tokens,
+                todo_pres.progress.clamp(0.0, 1.0),
+                window,
+                cx,
+            )
+        });
+        let mcp_overlay = mcp_pres.should_render().then(|| {
+            self.render_mcp_drawer(&tokens, mcp_pres.progress.clamp(0.0, 1.0), window, cx)
+        });
+        let ws_overlay = ws_pres.should_render().then(|| {
+            self.render_workspace_popover(&tokens, ws_pres.progress.clamp(0.0, 1.0), cx)
         });
 
         div()
@@ -6902,15 +8042,19 @@ impl Render for AgentPaneView {
             .flex_col()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     cx.emit(AgentPaneEvent::Focused(this.pane_id));
+                    if !this.composer.read(cx).focus_handle(cx).is_focused(window) {
+                        this.focus_handle.focus(window, cx);
+                    }
                     if this.overlay != ActiveOverlay::None {
                         this.overlay = ActiveOverlay::None;
+                        this.thinking_drag_ratio = None;
                         cx.notify();
                     }
                 }),
             )
-            // Restrained translucent glass + animated Teal-Sky whisper backdrop
+            // Theme-matched translucent glass + animated pixelated atmospheric backdrop
             .child(
                 div()
                     .absolute()
@@ -6918,7 +8062,7 @@ impl Render for AgentPaneView {
                     .child(render_ambient_agent_backdrop(
                         self.anim_phase,
                         is_streaming,
-                        tokens.is_dark,
+                        &tokens,
                         backdrop_style,
                         is_hero,
                     )),
@@ -6930,78 +8074,23 @@ impl Render for AgentPaneView {
                     .flex()
                     .flex_col()
                     .child(self.render_header(&tokens, cx))
-                    .child(if is_hero {
-                        self.render_hero_stage(&tokens, window, cx)
-                    } else {
+                    .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .w_full()
                             .flex()
                             .flex_col()
-                            .child(if let Some(worker) = inspected_worker.as_ref() {
-                                self.render_worker_inspector(worker, &tokens, cx)
-                            } else {
-                                self.render_transcript(&tokens, cx)
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(22.0))
-                                    .pb(px(14.0))
-                                    .pt(px(4.0))
-                                    .child(
-                                        div()
-                                            .w_full()
-                                            .when_some(
-                                                cx.global::<AppThemeState>()
-                                                    .settings
-                                                    .agent_transcript_width
-                                                    .max_width_px(),
-                                                |d, mw| d.max_w(px(mw)),
-                                            )
-                                            .mx_auto()
-                                            .child(self.render_composer_dock(
-                                                &tokens, false, window, cx,
-                                            )),
-                                    ),
-                            )
-                            .into_any_element()
-                    }),
+                            .opacity(stage_t)
+                            .pt(px((1.0 - stage_t) * 4.0))
+                            .child(stage_el),
+                    ),
             )
-            .when(self.overlay == ActiveOverlay::ModelAndProvider, |el| {
-                let model_opt = self.snapshot.config_option("model");
-                let thinking_opt = self
-                    .snapshot
-                    .config_option("thought_level")
-                    .or_else(|| self.snapshot.config_option("thinking"));
-                let model_raw_id = model_opt
-                    .map(|o| o.current_value.clone())
-                    .unwrap_or_else(|| "google-ai-ultra/gemini-4-neon".to_string());
-                let model_label = model_opt
-                    .map(|o| shorten_model_label(o.current_label()))
-                    .unwrap_or_else(|| "Gemini 4 Neon".to_string());
-                let (_, prov_name, _, _) = infer_provider_meta(&model_raw_id);
-                el.child(self.render_model_and_provider_popover(
-                    model_opt,
-                    thinking_opt,
-                    &model_raw_id,
-                    &model_label,
-                    prov_name,
-                    is_hero,
-                    &tokens,
-                    cx,
-                ))
-            })
-            .when(self.overlay == ActiveOverlay::ContextBreakdown, |el| {
-                el.child(self.render_context_breakdown_popover(&tokens, cx))
-            })
-            .when(self.overlay == ActiveOverlay::McpDrawer, |el| {
-                el.child(self.render_mcp_drawer(&tokens, cx))
-            })
-            .when(self.overlay == ActiveOverlay::WorkspacePopover, |el| {
-                el.child(self.render_workspace_popover(&tokens, cx))
-            })
+            .when_some(model_overlay, |el, ov| el.child(ov))
+            .when_some(ctx_overlay, |el, ov| el.child(ov))
+            .when_some(todo_overlay, |el, ov| el.child(ov))
+            .when_some(mcp_overlay, |el, ov| el.child(ov))
+            .when_some(ws_overlay, |el, ov| el.child(ov))
     }
 }
 
@@ -7469,6 +8558,25 @@ fn extract_command_preview(input_json: &str, fallback: &str) -> String {
     fallback.to_string()
 }
 
+fn split_thinking_heading(text: &str) -> (Option<String>, String) {
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return (None, String::new());
+    };
+    let rest: String = lines.collect::<Vec<_>>().join("\n").trim().to_string();
+    let f = first.trim();
+    if let Some(inner) = f.strip_prefix("**").and_then(|s| s.strip_suffix("**")) {
+        let trimmed = inner.trim();
+        if !trimmed.is_empty() && trimmed.len() <= 72 {
+            return (Some(trimmed.to_string()), rest);
+        }
+    }
+    if !rest.is_empty() && !f.is_empty() && f.len() <= 64 && !f.ends_with('.') {
+        return (Some(f.trim_start_matches('#').trim().to_string()), rest);
+    }
+    (None, text.to_string())
+}
+
 fn strip_markdown_emphasis(input: &str) -> String {
     input
         .lines()
@@ -7536,5 +8644,120 @@ fn format_tokens(n: u64) -> String {
         format!("{:.0}k", n as f64 / 1_000.0)
     } else {
         n.to_string()
+    }
+}
+
+/// Strips quotes, backticks, `file://` prefix, and trailing `:line` / `:start-end` / `#L10`
+/// line-range suffixes so agent tool paths resolve reliably to files and folders on disk.
+fn strip_path_line_suffix(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '(' | ')'));
+    if let Some(rest) = s.strip_prefix("file://") {
+        s = rest;
+    }
+    if let Some((base, _)) = s.split_once("#L") {
+        s = base;
+    }
+    // Strip trailing `:123` or `:10-45` or `:10:4`
+    if let Some(idx) = s.rfind(':') {
+        let suffix = &s[idx + 1..];
+        if !suffix.is_empty()
+            && suffix
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | ','))
+        {
+            let before = &s[..idx];
+            if !before.is_empty() {
+                s = before;
+            }
+        }
+    }
+    s.to_string()
+}
+
+fn resolve_agent_path(cwd: &PathBuf, raw: &str) -> PathBuf {
+    let cleaned = strip_path_line_suffix(raw);
+    if let Some(rest) = cleaned.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    if cleaned == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
+    }
+    let p = PathBuf::from(&cleaned);
+    if p.is_absolute() {
+        p
+    } else {
+        cwd.join(p)
+    }
+}
+
+/// Returns a smooth, UTF-8-safe prefix of `text` up to `target_bytes`, snapping gently at nearby
+/// whitespace so words flow smoothly without flickering raw incomplete markdown link URLs.
+fn smooth_stream_prefix(text: &str, target_bytes: usize) -> &str {
+    if target_bytes >= text.len() {
+        return text;
+    }
+    let mut end = text.floor_char_boundary(target_bytes);
+    if end == 0 {
+        return "";
+    }
+    let bytes = text.as_bytes();
+    // If cutting inside an ASCII alphanumeric word, back up slightly to the nearest word boundary
+    // (within 14 bytes) so words glide in intact while long code tokens still stream smoothly.
+    if end < bytes.len()
+        && bytes[end - 1].is_ascii_alphanumeric()
+        && bytes[end].is_ascii_alphanumeric()
+    {
+        let floor_bound = end.saturating_sub(14);
+        let mut scan = end;
+        while scan > floor_bound {
+            if !bytes[scan - 1].is_ascii_alphanumeric() {
+                end = scan;
+                break;
+            }
+            scan -= 1;
+        }
+    }
+    // Avoid exposing an unclosed markdown link destination like `[shell.rs](file:///...`
+    if let Some(open_link) = text[..end].rfind("](") {
+        let after = &text[open_link + 2..end];
+        if !after.contains(')')
+            && !after.contains('\n')
+            && let Some(bracket) = text[..open_link].rfind('[')
+        {
+            end = bracket;
+        }
+    }
+    &text[..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_path_line_suffix_cleans_lines_ranges_and_uris() {
+        assert_eq!(
+            strip_path_line_suffix("crates/term_app/src/shell.rs:10-45"),
+            "crates/term_app/src/shell.rs"
+        );
+        assert_eq!(
+            strip_path_line_suffix("file:///Users/demo/src/main.rs#L42"),
+            "/Users/demo/src/main.rs"
+        );
+        assert_eq!(strip_path_line_suffix("`crates/term_app`"), "crates/term_app");
+    }
+
+    #[test]
+    fn smooth_stream_prefix_respects_utf8_words_and_markdown_links() {
+        let sample = "Hello world from [shell.rs](file:///tmp/shell.rs) — smooth!";
+        assert_eq!(smooth_stream_prefix(sample, 8), "Hello ");
+        assert_eq!(smooth_stream_prefix(sample, 32), "Hello world from ");
+        assert_eq!(smooth_stream_prefix(sample, sample.len()), sample);
     }
 }

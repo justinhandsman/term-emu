@@ -1,4 +1,4 @@
-use crate::theme::{px as zpx, rgb_hex};
+use crate::theme::{ThemeTokens, mix_hsla, px as zpx, rgb_hex};
 use gpui_kit::{
     AnyElement, BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, IntoElement, ParentElement,
     PathBuilder, Pixels, Styled, canvas, div, fill, linear_color_stop, linear_gradient, point, px,
@@ -21,15 +21,73 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
     }
 }
 
-/// GPU-painted dot-matrix pixel wordmark (`TermEmu`) modeled after Sailry's
-/// `workspace.webp` dot-matrix hero, with a silky animated Teal-Sky-to-Warm-Peach
+/// Harmonious pixel-art palette derived directly from the active TermEmu color scheme
+/// and accent preset (`ThemeTokens`), so pixelation, dot-matrix wordmark shimmer, and
+/// streaming beam always match whichever of the 26 themes is active.
+#[derive(Clone, Copy)]
+struct PixelThemePalette {
+    veil: Hsla,
+    primary: Hsla,
+    primary_deep: Hsla,
+    secondary: Hsla,
+    tertiary: Hsla,
+    sparkle_warm: Hsla,
+    sparkle_crest: Hsla,
+    hill_far: Hsla,
+    hill_near: Hsla,
+    wordmark_base: Hsla,
+}
+
+impl PixelThemePalette {
+    fn from_tokens(tokens: &ThemeTokens) -> Self {
+        let is_dark = tokens.is_dark;
+        let bg = tokens.term_bg;
+        let accent = tokens.accent;
+        let red = tokens.ansi_palette[1];
+        let green = tokens.ansi_palette[2];
+        let yellow = tokens.ansi_palette[3];
+        let blue = tokens.ansi_palette[4];
+        let magenta = tokens.ansi_palette[5];
+        let cyan = tokens.ansi_palette[6];
+
+        let primary = accent;
+        let primary_deep = mix_hsla(accent, bg, if is_dark { 0.34 } else { 0.22 });
+        let secondary = mix_hsla(cyan, accent, 0.32);
+        let tertiary = mix_hsla(magenta, accent, 0.24);
+        let sparkle_warm = mix_hsla(yellow, tokens.text, if is_dark { 0.24 } else { 0.06 });
+        let sparkle_crest = mix_hsla(red, yellow, 0.55);
+        let hill_far = mix_hsla(blue, bg, if is_dark { 0.40 } else { 0.22 });
+        let hill_near = mix_hsla(green, bg, if is_dark { 0.44 } else { 0.24 });
+        let wordmark_base = mix_hsla(tokens.text, tokens.text_muted, 0.22);
+
+        Self {
+            veil: bg,
+            primary,
+            primary_deep,
+            secondary,
+            tertiary,
+            sparkle_warm,
+            sparkle_crest,
+            hill_far,
+            hill_near,
+            wordmark_base,
+        }
+    }
+}
+
+/// GPU-painted dot-matrix pixel wordmark (`TermEmu`) with a silky theme-matched
 /// light shimmer gliding gently across the lit pixel grid.
-pub fn render_dot_matrix_wordmark(word: &'static str, phase: f32, is_dark: bool) -> AnyElement {
+pub fn render_dot_matrix_wordmark(
+    word: &'static str,
+    phase: f32,
+    tokens: &ThemeTokens,
+) -> AnyElement {
     let chars: Vec<char> = word.chars().collect();
     let total_cols = chars.len() * 6 - 1;
     let cell = 6.5_f32;
     let width = total_cols as f32 * cell;
     let height = 7.0 * cell;
+    let pal = PixelThemePalette::from_tokens(tokens);
 
     canvas(
         move |_bounds, _window, _cx| (),
@@ -38,16 +96,8 @@ pub fn render_dot_matrix_wordmark(word: &'static str, phase: f32, is_dark: bool)
             let oy: f32 = bounds.origin.y.into();
             let dot_sz = 4.6_f32;
 
-            let base_lit = if is_dark {
-                rgb_hex(0xD8D8D4)
-            } else {
-                rgb_hex(0x22262A)
-            };
-            let teal_tint = rgb_hex(0x8AC5BD);
-            let peach_tint = rgb_hex(0xF0C2AE);
-
             // Sweeping horizontal specular shimmer (0..1 across the wordmark)
-            let wave_u = (phase * 0.28).sin() * 0.5 + 0.5;
+            let wave_u = (phase * 0.25).sin() * 0.5 + 0.5;
 
             for (ci, ch) in chars.iter().enumerate() {
                 let rows = glyph_5x7(*ch);
@@ -61,16 +111,20 @@ pub fn render_dot_matrix_wordmark(word: &'static str, phase: f32, is_dark: bool)
                         let x = ox + gx as f32 * cell;
                         let y = oy + r as f32 * cell;
 
-                        // Gentle Sailry-style left-to-right gradient opacity + animated teal/peach sheen
+                        // Gentle left-to-right gradient opacity + animated theme-accent sheen
                         let dist = (u - wave_u).abs();
                         let glow = (1.0 - (dist / 0.28)).clamp(0.0, 1.0);
                         let edge_fade = 1.0 - (u - 0.5).abs() * 0.42;
                         let alpha = (0.48 * edge_fade + 0.48 * glow).clamp(0.24, 0.96);
 
                         let color = if glow > 0.35 {
-                            if u < 0.52 { teal_tint } else { peach_tint }
+                            if u < 0.52 {
+                                pal.primary
+                            } else {
+                                pal.sparkle_warm
+                            }
                         } else {
-                            base_lit
+                            pal.wordmark_base
                         };
 
                         window.paint_quad(quad(
@@ -92,16 +146,27 @@ pub fn render_dot_matrix_wordmark(word: &'static str, phase: f32, is_dark: bool)
     .into_any_element()
 }
 
-/// Restrained, translucent atmospheric backdrop inspired by Sailry Harness's calm architectural
-/// dark glass paired with a whisper of `Teal Sky Glow.svg` (animated translucent teal-to-peach
-/// ambient glow & subtle halftone micro-dots) that NEVER obscures or competes with the workspace.
+/// Translucent, 120Hz animated pixelated atmospheric background matched dynamically to the
+/// active TermEmu color theme (`ThemeTokens`): Bayer-dithered luminous pixel waves, rolling
+/// horizon bands, glimmering highlight pixels, and a quiet radial readability halo behind
+/// the centered composer — painted softly over macOS Liquid Glass.
 pub fn render_ambient_agent_backdrop(
     phase: f32,
     is_streaming: bool,
-    is_dark: bool,
+    tokens: &ThemeTokens,
     style: AgentBackdropStyle,
     is_hero: bool,
 ) -> AnyElement {
+    // Classic 4×4 Bayer ordered-dithering threshold matrix (values in 0.0..1.0)
+    const BAYER4: [[f32; 4]; 4] = [
+        [0.0 / 16.0, 8.0 / 16.0, 2.0 / 16.0, 10.0 / 16.0],
+        [12.0 / 16.0, 4.0 / 16.0, 14.0 / 16.0, 6.0 / 16.0],
+        [3.0 / 16.0, 11.0 / 16.0, 1.0 / 16.0, 9.0 / 16.0],
+        [15.0 / 16.0, 7.0 / 16.0, 13.0 / 16.0, 5.0 / 16.0],
+    ];
+    let is_dark = tokens.is_dark;
+    let pal = PixelThemePalette::from_tokens(tokens);
+
     canvas(
         move |_bounds, _window, _cx| (),
         move |bounds: Bounds<Pixels>, (), window, _cx| {
@@ -113,114 +178,251 @@ pub fn render_ambient_agent_backdrop(
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
 
-            let teal = rgb_hex(0x4C847E);
-            let teal_hi = rgb_hex(0x8AC5BD);
-            let peach = rgb_hex(0xF0C2AE);
-            let dark_tint = if is_dark {
-                rgb_hex(0x0E1113)
-            } else {
-                rgb_hex(0xF4F5F6)
-            };
+            let alpha_scale = if is_dark { 1.0 } else { 0.72 };
 
-            let alpha_scale = if is_dark { 1.0 } else { 0.65 };
-
-            // Subtle uniform frosted glass veil so desktop vibrancy breathes softly underneath
+            // Subtle theme-tinted frosted glass veil so desktop vibrancy breathes softly underneath
             window.paint_quad(fill(
                 bounds,
-                dark_tint.opacity(if is_dark { 0.24 } else { 0.30 }),
+                pal.veil.opacity(if is_dark { 0.24 } else { 0.30 }),
             ));
 
             if style != AgentBackdropStyle::MinimalGlass {
-                // Single full-width seamless vertical wash dissolving cleanly to 0.0 (zero seams!)
+                // Soft vertical atmospheric glow wash matched to the active theme
                 let wash_h = if is_hero {
-                    (h * 0.54).clamp(180.0, 420.0)
+                    (h * 0.62).clamp(220.0, 520.0)
                 } else {
-                    (h * 0.24).clamp(100.0, 200.0)
+                    (h * 0.22).clamp(96.0, 180.0)
                 };
-                let hero_mult = if is_hero { 1.0 } else { 0.42 };
-                let breath = (phase * 0.55).sin() * 0.015;
+                let hero_mult = if is_hero { 1.0 } else { 0.38 };
+                let breath = (phase * 0.5).sin() * 0.018;
 
                 window.paint_quad(fill(
                     Bounds::new(point(px(ox), px(oy)), size(px(w), px(wash_h))),
                     linear_gradient(
                         180.0,
                         linear_color_stop(
-                            teal.opacity((0.20 + breath) * alpha_scale * hero_mult),
+                            pal.primary_deep.opacity((0.24 + breath) * alpha_scale * hero_mult),
                             0.0,
                         ),
-                        linear_color_stop(teal.opacity(0.0), 1.0),
+                        linear_color_stop(pal.primary_deep.opacity(0.0), 1.0),
                     ),
                 ));
                 window.paint_quad(fill(
-                    Bounds::new(point(px(ox), px(oy)), size(px(w), px(wash_h * 0.65))),
+                    Bounds::new(point(px(ox), px(oy)), size(px(w), px(wash_h * 0.55))),
                     linear_gradient(
                         180.0,
                         linear_color_stop(
-                            peach.opacity((0.06 - breath * 0.4) * alpha_scale * hero_mult),
+                            pal.sparkle_crest.opacity((0.065 - breath * 0.35) * alpha_scale * hero_mult),
                             0.0,
                         ),
-                        linear_color_stop(peach.opacity(0.0), 1.0),
+                        linear_color_stop(pal.sparkle_crest.opacity(0.0), 1.0),
                     ),
                 ));
 
-                // Fine subtle halftone shimmer dots across top sky on Hero when `TealSkyGlow` is selected
-                if is_hero && style == AgentBackdropStyle::TealSkyGlow {
-                    let spacing = 14.0_f32;
-                    let max_y = (oy + h * 0.44).min(oy + h);
-                    let cols = ((w / spacing).ceil() as usize).min(110);
-                    let rows = (((max_y - oy) / spacing).ceil() as usize).min(42);
-                    let dot_c = if is_dark {
-                        teal_hi
-                    } else {
-                        rgb_hex(0x2B4C48)
-                    };
+                // Full-bleed animated theme-matched pixelated background on the start page (and a quiet
+                // top pixel whisper during active chat so the transcript stays razor-clear).
+                let is_rich = style == AgentBackdropStyle::TealSkyGlow;
+                let cell = if is_hero {
+                    if is_rich { 18.0_f32 } else { 22.0_f32 }
+                } else {
+                    20.0_f32
+                };
+                let tile = if is_hero {
+                    if is_rich { 13.5_f32 } else { 15.5_f32 }
+                } else {
+                    12.0_f32
+                };
+                let tile_radius = if is_rich { 2.4_f32 } else { 3.0_f32 };
+                let inset = (cell - tile) * 0.5;
 
+                let max_h = if is_hero { h } else { (h * 0.24).min(170.0) };
+                let cols = ((w / cell).ceil() as usize).min(120);
+                let rows = ((max_h / cell).ceil() as usize).min(76);
+                let grid_w = cols as f32 * cell;
+                let grid_h = rows as f32 * cell;
+                let pad_x = (w - grid_w) * 0.5;
+                let pad_y = if is_hero { (h - grid_h) * 0.5 } else { 4.0 };
+
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     for r in 0..rows {
-                        let v = r as f32 / rows.max(1) as f32;
-                        let vfade = (1.0 - v).powf(1.5);
-                        if vfade <= 0.03 {
+                        let v = (r as f32 + 0.5) / rows.max(1) as f32;
+                        let py = oy + pad_y + r as f32 * cell + inset;
+
+                        // Active chat mode: gently fade pixels away beneath the slim header
+                        let chat_fade = if is_hero {
+                            1.0
+                        } else {
+                            (1.0 - v).powf(1.8) * 0.36
+                        };
+                        if chat_fade <= 0.02 {
                             continue;
                         }
-                        let y = oy + r as f32 * spacing + 6.0;
+
                         for c in 0..cols {
-                            let x = ox + c as f32 * spacing + 6.0;
-                            let shimmer = ((c as f32 * 0.22 + r as f32 * 0.18 - phase * 0.9).sin()
-                                * 0.5
-                                + 0.5)
-                                * 0.55
-                                + 0.45;
-                            let a = 0.095 * vfade * shimmer * alpha_scale;
+                            let u = (c as f32 + 0.5) / cols.max(1) as f32;
+                            let px_x = ox + pad_x + c as f32 * cell + inset;
+
+                            // Deterministic per-cell hash in [0, 1) for organic twinkle
+                            let h_raw = ((c as u32).wrapping_mul(374_761_393)
+                                ^ (r as u32).wrapping_mul(668_265_263))
+                            .wrapping_mul(1_274_126_177);
+                            let cell_hash = ((h_raw ^ (h_raw >> 16)) & 0xFFFF) as f32 / 65535.0;
+
+                            // Flowing multi-harmonic sky waves (all phase multipliers are multiples of 0.25
+                            // so wraparound at TAU * 16 is mathematically seamless forever)
+                            let w1 = (u * 5.2 + v * 2.4 - phase * 0.5).sin();
+                            let w2 = (u * 3.4 - v * 4.5 + phase * 0.25 + w1 * 0.65).cos();
+                            let ripple =
+                                ((u - 0.5).hypot((v - 0.44) * 1.15) * 8.0 - phase * 0.75).sin();
+                            let cloud_field =
+                                ((w1 * 0.44 + w2 * 0.36 + ripple * 0.20) * 0.5 + 0.5)
+                                    .clamp(0.0, 1.0);
+
+                            // Rolling pixelated horizon waves in the lower third
+                            let ridge_far = 0.67
+                                + 0.055 * (u * 4.2 + phase * 0.25).sin()
+                                + 0.030 * (u * 8.5 - phase * 0.5).cos();
+                            let ridge_near = 0.78
+                                + 0.045 * (u * 3.5 - phase * 0.25 + 1.4).sin()
+                                + 0.025 * (u * 7.2 + phase * 0.5).cos();
+                            let in_near_hill = is_hero && v >= ridge_near;
+                            let in_far_hill = is_hero && !in_near_hill && v >= ridge_far;
+
+                            // Quiet radial breathing room right behind the center wordmark & composer
+                            let center_atten = if is_hero {
+                                let dx = (u - 0.5) * 1.45;
+                                let dy = (v - 0.47) * 2.15;
+                                let d = (dx * dx + dy * dy).sqrt();
+                                (0.34 + 0.66 * ((d - 0.16) / 0.46).clamp(0.0, 1.0)).clamp(0.34, 1.0)
+                            } else {
+                                1.0
+                            };
+
+                            // Ordered 4×4 Bayer dithering gives unmistakable tactile pixel-art bands
+                            let bayer = BAYER4[r & 3][c & 3];
+                            let twinkle =
+                                ((cell_hash * TAU + phase * 1.0).sin() * 0.5 + 0.5).powf(2.0);
+
+                            let (color, raw_alpha) = if in_near_hill {
+                                let depth = ((v - ridge_near) / (1.0 - ridge_near).max(0.08))
+                                    .clamp(0.0, 1.0);
+                                let density = (0.38 + depth * 0.52 + cloud_field * 0.22).clamp(0.0, 1.0);
+                                if density < bayer * 0.72 {
+                                    continue;
+                                }
+                                let col = if (v - ridge_near) < 0.045 && twinkle > 0.45 {
+                                    pal.primary
+                                } else if cloud_field > 0.64 {
+                                    pal.primary_deep
+                                } else {
+                                    pal.hill_near
+                                };
+                                (col, (0.15 + depth * 0.24 + twinkle * 0.06) * if is_rich { 1.0 } else { 0.7 })
+                            } else if in_far_hill {
+                                let depth = ((v - ridge_far) / (ridge_near - ridge_far).max(0.08))
+                                    .clamp(0.0, 1.0);
+                                let density = (0.32 + depth * 0.48 + cloud_field * 0.20).clamp(0.0, 1.0);
+                                if density < bayer * 0.80 {
+                                    continue;
+                                }
+                                let col = if (v - ridge_far) < 0.035 && cloud_field > 0.52 {
+                                    pal.secondary
+                                } else {
+                                    pal.hill_far
+                                };
+                                (col, (0.13 + depth * 0.20 + twinkle * 0.05) * if is_rich { 1.0 } else { 0.7 })
+                            } else {
+                                // Animated sky & drifting cloud pixel field
+                                let sky_boost = (1.0 - v * 0.45).clamp(0.4, 1.0);
+                                let density = (cloud_field * 0.86 + twinkle * 0.22) * sky_boost;
+                                let threshold = if is_rich {
+                                    0.22 + bayer * 0.54
+                                } else {
+                                    0.34 + bayer * 0.54
+                                };
+                                if density < threshold {
+                                    // Faint structural mosaic pixel in rich mode for crisp pixel-grid depth
+                                    if is_rich && is_hero && ((r + c) & 1 == 0) && cloud_field > 0.24 {
+                                        let base_a = 0.036 * center_atten * alpha_scale;
+                                        window.paint_quad(quad(
+                                            Bounds::new(
+                                                point(px(px_x), px(py)),
+                                                size(px(tile), px(tile)),
+                                            ),
+                                            Corners::all(px(tile_radius)),
+                                            pal.primary.opacity(base_a),
+                                            Edges::default(),
+                                            Hsla::transparent_black(),
+                                            BorderStyle::Solid,
+                                        ));
+                                    }
+                                    continue;
+                                }
+                                let excess = ((density - threshold) / (1.0 - threshold).max(0.1))
+                                    .clamp(0.0, 1.0);
+                                let hue_wave =
+                                    (u * 3.0 - v * 2.2 + phase * 0.25).sin() * 0.5 + 0.5;
+                                let col = if is_rich && twinkle > 0.86 && cloud_field > 0.56 {
+                                    // Warm glowing pixel sparkles drifting across wave crests
+                                    if cell_hash > 0.52 {
+                                        pal.sparkle_crest
+                                    } else {
+                                        pal.sparkle_warm
+                                    }
+                                } else if hue_wave > 0.72 && v < 0.56 {
+                                    pal.sparkle_crest
+                                } else if hue_wave < 0.24 && v < 0.52 {
+                                    pal.tertiary
+                                } else if cloud_field > 0.62 {
+                                    pal.primary
+                                } else if u > 0.48 {
+                                    pal.secondary
+                                } else {
+                                    pal.primary_deep
+                                };
+                                let a = (0.07 + excess * 0.24 + twinkle * 0.075)
+                                    * if is_rich { 1.0 } else { 0.68 };
+                                (col, a)
+                            };
+
+                            let final_alpha =
+                                (raw_alpha * 1.18 * center_atten * chat_fade * alpha_scale)
+                                    .clamp(0.0, 0.52);
+                            if final_alpha <= 0.008 {
+                                continue;
+                            }
+
                             window.paint_quad(quad(
-                                Bounds::new(point(px(x), px(y)), size(px(1.6), px(1.6))),
-                                Corners::all(px(0.8)),
-                                dot_c.opacity(a),
+                                Bounds::new(point(px(px_x), px(py)), size(px(tile), px(tile))),
+                                Corners::all(px(tile_radius)),
+                                color.opacity(final_alpha),
                                 Edges::default(),
                                 Hsla::transparent_black(),
                                 BorderStyle::Solid,
                             ));
                         }
                     }
-                }
+                });
             }
 
-            // Continuous left-to-right streaming shimmer beam (feathered on both ends, never reverses)
+            // Continuous left-to-right theme-matched streaming shimmer beam (never reverses)
             if is_streaming {
                 let pulse_w = (w * 0.34).clamp(140.0, 380.0);
                 let half_w = pulse_w * 0.5;
                 let t = (phase * (32.0 / (TAU * 16.0))).rem_euclid(1.0);
                 let start_x = ox - pulse_w + t * (w + pulse_w);
-                let peak = peach.opacity(0.68);
+                let peak = pal.primary.opacity(0.74);
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    // Left half: transparent teal -> warm peach center peak
+                    // Left half: transparent secondary -> active theme accent center peak
                     window.paint_quad(fill(
                         Bounds::new(point(px(start_x), px(oy)), size(px(half_w), px(2.0))),
                         linear_gradient(
                             90.0,
-                            linear_color_stop(teal_hi.opacity(0.0), 0.0),
+                            linear_color_stop(pal.secondary.opacity(0.0), 0.0),
                             linear_color_stop(peak, 1.0),
                         ),
                     ));
-                    // Right half: warm peach center peak -> transparent tail
+                    // Right half: active theme accent peak -> transparent warm tail
                     window.paint_quad(fill(
                         Bounds::new(
                             point(px(start_x + half_w), px(oy)),
@@ -229,7 +431,7 @@ pub fn render_ambient_agent_backdrop(
                         linear_gradient(
                             90.0,
                             linear_color_stop(peak, 0.0),
-                            linear_color_stop(peach.opacity(0.0), 1.0),
+                            linear_color_stop(pal.sparkle_warm.opacity(0.0), 1.0),
                         ),
                     ));
                 });
@@ -240,19 +442,43 @@ pub fn render_ambient_agent_backdrop(
     .into_any_element()
 }
 
-/// Sailry `composer/track.go`-style tactile 26px rounded Thinking Effort Slider track!
-/// Renders crisp step dots, primary fill (or animated fiery ember→amber gradient with
-/// moving sheen on the highest effort level), and an opaque 30px floating thumb.
+/// Maps pointer X inside a thinking effort slider container to normalized `[0.0, 1.0]`
+/// matching the exact inner rail padding painted by [`render_sailry_effort_track`].
+pub fn effort_slider_ratio_from_x(pos_x: f32, origin_x: f32, width: f32) -> f32 {
+    let inner_inset = 18.0_f32;
+    let inner_x = origin_x + inner_inset;
+    let inner_w = (width - inner_inset * 2.0).max(1.0);
+    ((pos_x - inner_x) / inner_w).clamp(0.0, 1.0)
+}
+
+/// Converts a normalized `[0.0, 1.0]` slider ratio into the nearest discrete effort step index.
+pub fn effort_index_for_ratio(ratio: f32, total_steps: usize) -> usize {
+    if total_steps <= 1 {
+        return 0;
+    }
+    ((ratio.clamp(0.0, 1.0)) * (total_steps - 1) as f32).round() as usize
+}
+
+/// Sailry `composer/track.go` × original TermEmu fiery Thinking Effort Slider track!
+/// Supports smooth pixel-level dragging via `drag_ratio`, escalating effort colors
+/// (slate → indigo → purple → amber → fiery ember orange-red with warm sheen),
+/// discrete notch ticks, and a crisp floating thumb with color halo.
 pub fn render_sailry_effort_track(
     step_idx: usize,
     total_steps: usize,
+    visual_ratio: f32,
+    is_dragging: bool,
+    level_name: &str,
     phase: f32,
     is_dark: bool,
 ) -> AnyElement {
     let steps = total_steps.max(2);
     let idx = step_idx.min(steps - 1);
-    let highest = idx + 1 == steps;
-    let frac = idx as f32 / (steps - 1) as f32;
+    let frac = visual_ratio.clamp(0.0, 1.0);
+    let lower = level_name.trim().to_ascii_lowercase();
+    let is_ember = lower == "xhigh" || lower == "max" || (idx + 1 == steps && lower != "off");
+    let is_off = lower == "off" || lower == "none";
+    let (level_fg, _) = thinking_effort_colors(&lower);
 
     canvas(
         move |_bounds, _window, _cx| (),
@@ -274,42 +500,62 @@ pub fn render_sailry_effort_track(
             let inner_w = (track_w - inner_pad * 2.0).max(1.0);
             let thumb_cx = inner_x + inner_w * frac;
 
-            // Base rounded track
+            // Base rounded track with subtle border matching original TermEmu's fiery slider
             let track_bg = if is_dark {
                 Hsla::white().opacity(0.08)
             } else {
                 Hsla::black().opacity(0.08)
             };
+            let track_border = if is_ember {
+                rgb_hex(0xFB923C).opacity(0.65)
+            } else if !is_off && frac > 0.01 {
+                level_fg.opacity(0.42)
+            } else if is_dark {
+                Hsla::white().opacity(0.10)
+            } else {
+                Hsla::black().opacity(0.12)
+            };
             window.paint_quad(quad(
                 Bounds::new(point(px(track_x), px(track_y)), size(px(track_w), px(track_h))),
                 Corners::all(px(track_h * 0.5)),
                 track_bg,
-                Edges::default(),
-                Hsla::transparent_black(),
+                Edges::all(px(1.0)),
+                track_border,
                 BorderStyle::Solid,
             ));
 
-            // Filled portion up to thumb center
-            let fill_w = (thumb_cx - track_x).clamp(track_h * 0.5, track_w);
+            // Filled escalating glow bar up to thumb center
+            let fill_w = (thumb_cx - track_x + track_h * 0.45).clamp(track_h * 0.5, track_w);
             let fill_bounds = Bounds::new(
                 point(px(track_x), px(track_y)),
                 size(px(fill_w), px(track_h)),
             );
-            if highest {
-                // Fiery danger→amber gradient with gentle moving sheen (Sailry `track.go`!)
+            if is_ember {
+                // Fiery ember→amber gradient with gentle top sheen & specular sweep
                 window.paint_quad(quad(
                     fill_bounds,
                     Corners::all(px(track_h * 0.5)),
                     linear_gradient(
                         90.0,
-                        linear_color_stop(rgb_hex(0xEF4444), 0.0),
+                        linear_color_stop(rgb_hex(0xEA580C), 0.0),
                         linear_color_stop(rgb_hex(0xF59E0B), 1.0),
                     ),
                     Edges::default(),
                     Hsla::transparent_black(),
                     BorderStyle::Solid,
                 ));
-                let sheen_w = (fill_w * 0.36).max(20.0);
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(px(track_x + 2.0), px(track_y + 1.0)),
+                        size(px((fill_w - 4.0).max(4.0)), px(8.0)),
+                    ),
+                    Corners::all(px(4.0)),
+                    rgb_hex(0xFEF08A).opacity(0.32),
+                    Edges::default(),
+                    Hsla::transparent_black(),
+                    BorderStyle::Solid,
+                ));
+                let sheen_w = (fill_w * 0.34).max(22.0);
                 let sweep = ((phase * 0.55).sin() * 0.5 + 0.5) * (fill_w - sheen_w).max(0.0);
                 window.paint_quad(quad(
                     Bounds::new(
@@ -326,32 +572,50 @@ pub fn render_sailry_effort_track(
                     Hsla::transparent_black(),
                     BorderStyle::Solid,
                 ));
-            } else if idx > 0 {
-                let fill_color = match idx {
-                    1 => rgb_hex(0x7AB7B0),
-                    2 => rgb_hex(0x7CC4FA),
-                    _ => rgb_hex(0x93C5FD),
+            } else if !is_off && (idx > 0 || frac > 0.02) {
+                let (c0, c1) = match lower.as_str() {
+                    "minimal" => (rgb_hex(0x3B82F6), rgb_hex(0x60A5FA)),
+                    "low" => (rgb_hex(0x4F46E5), rgb_hex(0x818CF8)),
+                    "medium" => (rgb_hex(0x7C3AED), rgb_hex(0xA855F7)),
+                    "high" => (rgb_hex(0xD97706), rgb_hex(0xF59E0B)),
+                    _ => (rgb_hex(0x4C847E), rgb_hex(0x8AC5BD)),
                 };
                 window.paint_quad(quad(
                     fill_bounds,
                     Corners::all(px(track_h * 0.5)),
-                    fill_color.opacity(0.88),
+                    linear_gradient(
+                        90.0,
+                        linear_color_stop(c0.opacity(0.92), 0.0),
+                        linear_color_stop(c1.opacity(0.92), 1.0),
+                    ),
+                    Edges::default(),
+                    Hsla::transparent_black(),
+                    BorderStyle::Solid,
+                ));
+                window.paint_quad(quad(
+                    Bounds::new(
+                        point(px(track_x + 2.0), px(track_y + 1.0)),
+                        size(px((fill_w - 4.0).max(4.0)), px(7.0)),
+                    ),
+                    Corners::all(px(3.5)),
+                    Hsla::white().opacity(0.18),
                     Edges::default(),
                     Hsla::transparent_black(),
                     BorderStyle::Solid,
                 ));
             }
 
-            // Step dots along the track
+            // Discrete notch ticks along the track
             for i in 0..steps {
                 let dx = inner_x + inner_w * (i as f32 / (steps - 1) as f32);
                 let dy = track_y + track_h * 0.5;
-                let dot_c = if i <= idx {
+                let filled = dx <= thumb_cx + 1.0 && !is_off;
+                let dot_c = if filled {
                     Hsla::white().opacity(0.75)
                 } else if is_dark {
                     Hsla::white().opacity(0.32)
                 } else {
-                    Hsla::black().opacity(0.30)
+                    Hsla::black().opacity(0.28)
                 };
                 window.paint_quad(quad(
                     Bounds::new(point(px(dx - 2.0), px(dy - 2.0)), size(px(4.0), px(4.0))),
@@ -363,21 +627,39 @@ pub fn render_sailry_effort_track(
                 ));
             }
 
-            // Opaque tactile thumb covering the track end cleanly
-            let thumb_sz = 28.0_f32;
+            // Tactile floating thumb centered cleanly on `thumb_cx`
+            let thumb_sz = if is_dragging { 29.0_f32 } else { 27.0_f32 };
             let thumb_x = thumb_cx - thumb_sz * 0.5;
             let thumb_y = track_y + (track_h - thumb_sz) * 0.5;
             let thumb_bg = if is_dark {
-                rgb_hex(0xEDEDEB)
+                rgb_hex(0xF4F4F2)
             } else {
                 Hsla::white()
+            };
+            let thumb_border = if is_dragging {
+                level_fg.opacity(0.85)
+            } else {
+                Hsla::black().opacity(0.24)
             };
             window.paint_quad(quad(
                 Bounds::new(point(px(thumb_x), px(thumb_y)), size(px(thumb_sz), px(thumb_sz))),
                 Corners::all(px(thumb_sz * 0.5)),
                 thumb_bg,
-                Edges::all(px(1.0)),
-                Hsla::black().opacity(0.24),
+                Edges::all(px(if is_dragging { 1.5 } else { 1.0 })),
+                thumb_border,
+                BorderStyle::Solid,
+            ));
+            // Inner center dot matching the active effort hue
+            let dot_sz = 6.0_f32;
+            window.paint_quad(quad(
+                Bounds::new(
+                    point(px(thumb_cx - dot_sz * 0.5), px(track_y + track_h * 0.5 - dot_sz * 0.5)),
+                    size(px(dot_sz), px(dot_sz)),
+                ),
+                Corners::all(px(dot_sz * 0.5)),
+                level_fg.opacity(if is_off { 0.45 } else { 0.92 }),
+                Edges::default(),
+                Hsla::transparent_black(),
                 BorderStyle::Solid,
             ));
         },
@@ -503,12 +785,12 @@ pub fn render_progress_ring(
 /// Escalating fiery effort color palette shared by Sailry's track & legacy TermEmu's `ThinkingSlider`.
 pub fn thinking_effort_colors(level: &str) -> (Hsla, Hsla) {
     match level.to_ascii_lowercase().as_str() {
-        "off" | "none" => (rgb_hex(0x7C8594), rgb_hex(0x7C8594).opacity(0.16)),
-        "minimal" => (rgb_hex(0x6FA8C8), rgb_hex(0x6FA8C8).opacity(0.20)),
+        "off" | "none" => (rgb_hex(0x94A3B8), rgb_hex(0x94A3B8).opacity(0.16)),
+        "minimal" => (rgb_hex(0x60A5FA), rgb_hex(0x60A5FA).opacity(0.20)),
         "low" => (rgb_hex(0x818CF8), rgb_hex(0x818CF8).opacity(0.22)),
-        "medium" => (rgb_hex(0x7CC4FA), rgb_hex(0x7CC4FA).opacity(0.22)),
-        "high" => (rgb_hex(0xF59E0B), rgb_hex(0xF59E0B).opacity(0.24)),
-        "xhigh" | "max" => (rgb_hex(0xF97316), rgb_hex(0xEF4444).opacity(0.28)),
+        "medium" => (rgb_hex(0xC084FC), rgb_hex(0xA855F7).opacity(0.22)),
+        "high" => (rgb_hex(0xFBBF24), rgb_hex(0xF59E0B).opacity(0.24)),
+        "xhigh" | "max" => (rgb_hex(0xFB923C), rgb_hex(0xEA580C).opacity(0.28)),
         _ => (rgb_hex(0x8AC5BD), rgb_hex(0x8AC5BD).opacity(0.20)),
     }
 }
@@ -550,4 +832,25 @@ pub fn render_mini_telemetry_bar(ratio: f32, is_dark: bool) -> AnyElement {
                 .bg(bar_bg),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effort_slider_maps_pointer_x_and_indices_cleanly() {
+        // Track starts at x=100, width=400 => inner rail runs from 118..482 (span=364).
+        assert_eq!(effort_slider_ratio_from_x(100.0, 100.0, 400.0), 0.0);
+        assert_eq!(effort_slider_ratio_from_x(118.0, 100.0, 400.0), 0.0);
+        assert!((effort_slider_ratio_from_x(300.0, 100.0, 400.0) - 0.5).abs() < 1e-4);
+        assert_eq!(effort_slider_ratio_from_x(482.0, 100.0, 400.0), 1.0);
+        assert_eq!(effort_slider_ratio_from_x(600.0, 100.0, 400.0), 1.0);
+
+        assert_eq!(effort_index_for_ratio(0.0, 5), 0);
+        assert_eq!(effort_index_for_ratio(0.24, 5), 1);
+        assert_eq!(effort_index_for_ratio(0.5, 5), 2);
+        assert_eq!(effort_index_for_ratio(0.75, 5), 3);
+        assert_eq!(effort_index_for_ratio(1.0, 5), 4);
+    }
 }

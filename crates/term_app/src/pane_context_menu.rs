@@ -1,4 +1,4 @@
-use crate::motion::{modal_spring, spring_f32, tray_spring};
+use crate::motion::sample_enter;
 use crate::shell::ShellView;
 use crate::theme::{AppThemeState, mix_hsla, popover_shadows, px, rgb_hex};
 use gpui_kit::assets::IconName;
@@ -124,7 +124,13 @@ pub fn render_pane_context_menu(
     cx: &mut Context<ShellView>,
 ) -> Option<AnyElement> {
     let menu = shell.pane_menu.as_ref()?.clone();
-    let open_t = spring_f32("pane-ctx-menu-t", 1.0, tray_spring(), window, cx).clamp(0.0, 1.0);
+    let open_t = sample_enter(
+        SharedString::from(format!("pane-ctx-menu-{}", menu.pane_id.0)),
+        150,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
     let settings = &cx.global::<AppThemeState>().settings;
     let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
     let is_solid = settings.window_material == WindowMaterial::Solid;
@@ -569,7 +575,13 @@ pub fn render_tab_context_menu(
         .position(|t| t.id == menu.tab_id)
         .unwrap_or(0);
 
-    let open_t = spring_f32("tab-ctx-menu-t", 1.0, tray_spring(), window, cx).clamp(0.0, 1.0);
+    let open_t = sample_enter(
+        SharedString::from(format!("tab-ctx-menu-{}", menu.tab_id.0)),
+        150,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
     let settings = &cx.global::<AppThemeState>().settings;
     let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
     let is_solid = settings.window_material == WindowMaterial::Solid;
@@ -1007,7 +1019,13 @@ pub fn render_rename_tab_modal(
     let Some(modal_tid) = shell.rename_tab.tab_id else {
         return None;
     };
-    let open_t = spring_f32("rename-tab-modal-t", 1.0, modal_spring(), window, cx).clamp(0.0, 1.0);
+    let open_t = sample_enter(
+        SharedString::from(format!("rename-tab-modal-{}", modal_tid.0)),
+        175,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
     let settings = &cx.global::<AppThemeState>().settings;
     let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
     let is_solid = settings.window_material == WindowMaterial::Solid;

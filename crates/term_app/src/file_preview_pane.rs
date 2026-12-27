@@ -7,6 +7,7 @@ use gpui_kit::component::input::{
     MoveRight, MoveToEnd, MoveToNextWord, MoveToPreviousWord, MoveToStart, MoveUp, Outdent, Paste,
     Position, Redo, Search, SelectAll, TabSize, Undo,
 };
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Rope};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -19,7 +20,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
-use term_core::{EditorKeymap, FileViewerContent, PaneId, load_file_for_viewer};
+use term_core::{
+    EditorKeymap, FileViewerContent, PaneId, load_directory_for_viewer, load_file_for_viewer,
+};
 
 #[derive(Debug, Clone)]
 pub enum FilePreviewEvent {
@@ -28,6 +31,8 @@ pub enum FilePreviewEvent {
     SaveError { message: String },
     CloseRequested(PaneId),
     CycleKeymap,
+    OpenPath(PathBuf),
+    PathChanged { pane_id: PaneId, path: PathBuf },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +228,7 @@ pub struct FilePreviewPaneView {
     pub is_dirty: bool,
     pub is_truncated: bool,
     pub copied_feedback: bool,
+    dir_show_hidden: bool,
     pub focus_handle: FocusHandle,
     keymap_rt: EditorKeymapRuntime,
     consumed_keystroke: bool,
@@ -254,8 +260,7 @@ impl FilePreviewPaneView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        let loaded = load_file_for_viewer(&path).map_err(|e| e.to_string());
-        let (show_nums, word_wrap, tab_size, insert_spaces, initial_keymap) = {
+        let (show_nums, word_wrap, tab_size, insert_spaces, initial_keymap, show_hidden) = {
             let s = &cx.global::<AppThemeState>().settings;
             (
                 s.viewer_line_numbers,
@@ -263,7 +268,13 @@ impl FilePreviewPaneView {
                 s.editor_tab_size,
                 s.editor_insert_spaces,
                 s.editor_keymap,
+                s.show_hidden_files,
             )
+        };
+        let loaded = if path.is_dir() {
+            load_directory_for_viewer(&path, show_hidden).map_err(|e| e.to_string())
+        } else {
+            load_file_for_viewer(&path).map_err(|e| e.to_string())
         };
         let ext = path
             .extension()
@@ -377,6 +388,7 @@ impl FilePreviewPaneView {
             }
             other => {
                 let (label, bytes) = match &other {
+                    Ok(FileViewerContent::Directory { .. }) => ("Folder".into(), 0),
                     Ok(FileViewerContent::Binary { size_bytes, .. }) => ("Binary".into(), *size_bytes),
                     Err(_) => ("Error".into(), 0),
                     _ => ("Plain Text".into(), 0),
@@ -401,6 +413,7 @@ impl FilePreviewPaneView {
             is_dirty: false,
             is_truncated,
             copied_feedback: false,
+            dir_show_hidden: show_hidden,
             focus_handle,
             keymap_rt: EditorKeymapRuntime::new(initial_keymap),
             consumed_keystroke: false,
@@ -411,6 +424,26 @@ impl FilePreviewPaneView {
             _copy_task: None,
             _subs: subs,
         }
+    }
+
+    pub fn navigate_directory(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if !dir.is_dir() {
+            return;
+        }
+        self.path = dir.clone();
+        self.editor = None;
+        self.fallback = Some(
+            load_directory_for_viewer(&dir, self.dir_show_hidden).map_err(|e| e.to_string()),
+        );
+        self.language_label = "Folder".to_string();
+        self.size_bytes = 0;
+        self.is_dirty = false;
+        self.is_truncated = false;
+        cx.emit(FilePreviewEvent::PathChanged {
+            pane_id: self.pane_id,
+            path: dir,
+        });
+        cx.notify();
     }
 
     pub fn filename(&self) -> String {
@@ -2163,6 +2196,319 @@ impl Render for FilePreviewPaneView {
             )
         } else {
             let el = match &self.fallback {
+                Some(Ok(FileViewerContent::Directory {
+                    entries,
+                    total_dirs,
+                    total_files,
+                })) => {
+                    let entries_owned = entries.clone();
+                    let dirs_n = *total_dirs;
+                    let files_n = *total_files;
+                    let parent_dir = self.path.parent().map(Path::to_path_buf);
+                    let show_hidden = self.dir_show_hidden;
+                    let hover_bg = tokens.hover_bg;
+                    let path_display = self.path.display().to_string();
+                    let pane_id = self.pane_id;
+                    let mut crumbs: Vec<(String, PathBuf)> = Vec::new();
+                    let mut acc = PathBuf::new();
+                    for comp in self.path.components() {
+                        acc.push(comp.as_os_str());
+                        let seg = comp.as_os_str().to_string_lossy().into_owned();
+                        crumbs.push((if seg == "/" { "/".to_string() } else { seg }, acc.clone()));
+                    }
+                    let crumb_start = crumbs.len().saturating_sub(3);
+                    let visible_crumbs = crumbs[crumb_start..].to_vec();
+
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        // Quiet Folder Breadcrumb & Controls Bar
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(12.0))
+                                .py(px(7.0))
+                                .border_b_1()
+                                .border_color(tokens.border_subtle.opacity(0.7))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .when_some(parent_dir, |d, parent| {
+                                            d.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "dir-up-{}",
+                                                        pane_id.0
+                                                    )))
+                                                    .cursor_pointer()
+                                                    .w(px(22.0))
+                                                    .h(px(22.0))
+                                                    .rounded(px(5.0))
+                                                    .hover(move |s| s.bg(hover_bg))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.navigate_directory(parent.clone(), cx);
+                                                    }))
+                                                    .child(
+                                                        Icon::new(IconName::ArrowUp)
+                                                            .size(px(12.0))
+                                                            .text_color(tokens.text_muted),
+                                                    ),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(2.0))
+                                                .children(visible_crumbs.into_iter().enumerate().map(
+                                                    |(ci, (seg, seg_path))| {
+                                                        let is_last = seg_path == self.path;
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "dir-crumb-{}-{ci}",
+                                                                pane_id.0
+                                                            )))
+                                                            .cursor_pointer()
+                                                            .px(px(5.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(4.5))
+                                                            .hover(move |s| s.bg(hover_bg))
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(3.0))
+                                                            .text_size(px(11.5))
+                                                            .font_weight(if is_last {
+                                                                FontWeight::MEDIUM
+                                                            } else {
+                                                                FontWeight::NORMAL
+                                                            })
+                                                            .text_color(if is_last {
+                                                                tokens.text
+                                                            } else {
+                                                                tokens.text_muted
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.navigate_directory(
+                                                                        seg_path.clone(),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .when(ci > 0, |d| {
+                                                                d.child(
+                                                                    Icon::new(
+                                                                        IconName::ChevronRight,
+                                                                    )
+                                                                    .size(px(10.0))
+                                                                    .text_color(tokens.text_faint),
+                                                                )
+                                                            })
+                                                            .child(seg)
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "dir-hidden-{}",
+                                                    pane_id.0
+                                                )))
+                                                .cursor_pointer()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .bg(if show_hidden {
+                                                    tokens.accent.opacity(0.16)
+                                                } else {
+                                                    Hsla::transparent_black()
+                                                })
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .text_size(px(10.5))
+                                                .text_color(if show_hidden {
+                                                    tokens.text
+                                                } else {
+                                                    tokens.text_faint
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.dir_show_hidden = !this.dir_show_hidden;
+                                                    let p = this.path.clone();
+                                                    this.navigate_directory(p, cx);
+                                                }))
+                                                .child(if show_hidden {
+                                                    "Hidden: On"
+                                                } else {
+                                                    "Hidden"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(tokens.ui_mono.clone())
+                                                .text_size(px(10.5))
+                                                .text_color(tokens.text_faint)
+                                                .child(format!(
+                                                    "{dirs_n} dir{} · {files_n} file{}",
+                                                    if dirs_n == 1 { "" } else { "s" },
+                                                    if files_n == 1 { "" } else { "s" }
+                                                )),
+                                        ),
+                                ),
+                        )
+                        // Scrollable Folder Entries List
+                        .child(if entries_owned.is_empty() {
+                            div()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .child(
+                                    Icon::new(IconName::FolderOpen)
+                                        .size(px(26.0))
+                                        .text_color(tokens.text_faint),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(tokens.text_muted)
+                                        .child("Empty folder"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.5))
+                                        .text_color(tokens.text_faint)
+                                        .child(path_display),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id(SharedString::from(format!("dir-scroll-{}", pane_id.0)))
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scrollbar()
+                                .p(px(8.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .children(entries_owned.into_iter().enumerate().map(|(idx, ent)| {
+                                    let is_dir = ent.is_dir;
+                                    let entry_path = ent.path.clone();
+                                    let (ico, col) = if is_dir {
+                                        (IconName::Folder, tokens.ansi_palette[3])
+                                    } else {
+                                        language_icon_and_color(&ent.name, &tokens)
+                                    };
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "dir-ent-{}-{idx}",
+                                            pane_id.0
+                                        )))
+                                        .cursor_pointer()
+                                        .w_full()
+                                        .h(px(30.0))
+                                        .px(px(10.0))
+                                        .rounded(px(7.0))
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.0))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if is_dir {
+                                                this.navigate_directory(entry_path.clone(), cx);
+                                            } else {
+                                                cx.emit(FilePreviewEvent::OpenPath(
+                                                    entry_path.clone(),
+                                                ));
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    Icon::new(ico).size(px(14.0)).text_color(col),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(12.2))
+                                                        .font_weight(if is_dir {
+                                                            FontWeight::MEDIUM
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(tokens.text)
+                                                        .child(ent.name),
+                                                )
+                                                .when(ent.git_modified, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .w(px(5.5))
+                                                            .h(px(5.5))
+                                                            .rounded_full()
+                                                            .flex_shrink_0()
+                                                            .bg(kt.warning),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .font_family(tokens.ui_mono.clone())
+                                                .text_size(px(10.5))
+                                                .text_color(tokens.text_faint)
+                                                .child(if is_dir {
+                                                    "Folder".to_string()
+                                                } else {
+                                                    format_bytes(ent.size_bytes)
+                                                })
+                                                .when(is_dir, |d| {
+                                                    d.child(
+                                                        Icon::new(IconName::ChevronRight)
+                                                            .size(px(11.0))
+                                                            .text_color(tokens.text_faint),
+                                                    )
+                                                }),
+                                        )
+                                }))
+                                .into_any_element()
+                        })
+                        .into_any_element()
+                }
                 Some(Ok(FileViewerContent::Binary { size_bytes, hint })) => div()
                     .flex_1()
                     .flex()
@@ -2197,6 +2543,22 @@ impl Render for FilePreviewPaneView {
             (0, 0, 0, el)
         };
 
+        let is_dir_view = matches!(
+            self.fallback,
+            Some(Ok(FileViewerContent::Directory { .. }))
+        );
+        let dir_summary = match &self.fallback {
+            Some(Ok(FileViewerContent::Directory {
+                total_dirs,
+                total_files,
+                ..
+            })) => Some(format!(
+                "{total_dirs} folder{}, {total_files} file{}",
+                if *total_dirs == 1 { "" } else { "s" },
+                if *total_files == 1 { "" } else { "s" }
+            )),
+            _ => None,
+        };
         let is_dirty = self.is_dirty;
         let is_truncated = self.is_truncated;
         let size_bytes = self.size_bytes;
@@ -2312,6 +2674,7 @@ impl Render for FilePreviewPaneView {
                             .when_some(status_hint.filter(|_| !in_cmd_bar), |d, hint| {
                                 d.child(div().text_color(tokens.text_muted).child(hint))
                             })
+                            .when_some(dir_summary, |d, summary| d.child(summary))
                             .when(!in_cmd_bar && line_count > 0, |d| {
                                 d.child(format!("Ln {cursor_ln}, Col {cursor_col}"))
                             })
@@ -2334,8 +2697,16 @@ impl Render for FilePreviewPaneView {
                             .flex()
                             .items_center()
                             .gap(px(12.0))
-                            .child("UTF-8")
-                            .child(div().text_color(file_icon_color.opacity(0.90)).child(lang_label)),
+                            .when(!is_dir_view, |d| d.child("UTF-8"))
+                            .child(
+                                div()
+                                    .text_color(if is_dir_view {
+                                        tokens.ansi_palette[3]
+                                    } else {
+                                        file_icon_color.opacity(0.90)
+                                    })
+                                    .child(lang_label),
+                            ),
                     ),
             )
     }

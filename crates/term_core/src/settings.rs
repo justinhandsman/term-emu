@@ -407,8 +407,8 @@ impl AgentBackdropStyle {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::TealSkyGlow => "Teal Sky Glow",
-            Self::SoftHorizon => "Soft Horizon",
+            Self::TealSkyGlow => "Pixelated Glow",
+            Self::SoftHorizon => "Soft Pixels",
             Self::MinimalGlass => "Minimal Glass",
         }
     }
@@ -454,7 +454,7 @@ impl AgentHeroStyle {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::DotMatrixCards => "Wordmark & Cards",
+            Self::DotMatrixCards => "Pixel Wordmark",
             Self::EditorialMinimal => "Editorial Minimal",
             Self::Blank => "Clean Blank",
         }

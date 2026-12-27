@@ -1,7 +1,11 @@
 use crate::actions::{SHORTCUT_DEFS, effective_binding, format_keystroke_display};
-use crate::agent_canvas::thinking_effort_colors;
+use crate::agent_canvas::{
+    effort_index_for_ratio, effort_slider_ratio_from_x, render_sailry_effort_track,
+    thinking_effort_colors,
+};
 use crate::agent_pane::infer_provider_meta;
-use crate::motion::{fade_transition, nav_spring, spring_f32, transition_f32};
+use crate::motion::{nav_spring, sample_enter, slider_spring, spring_f32};
+use crate::provider_assets::render_provider_svg;
 use crate::shell::{ShellView, UpdateState};
 use crate::theme::{
     AppThemeState, DESIGN_SCHEMAS, DesignSchema, THEME_PACKS, ThemeCategory, ThemePack, mix_hsla,
@@ -16,11 +20,16 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, div,
+    AnyElement, AppContext as _, Context, CursorStyle, DragMoveEvent, EmptyView, Entity,
+    FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, canvas,
+    div,
 };
 use std::collections::HashMap;
+use std::rc::Rc;
+
+#[derive(Clone, Copy)]
+struct SettingsThinkingSliderDrag;
 use term_core::{
     AccentPreset, AgentBackdropStyle, AgentChatStyle, AgentComposerShape, AgentDensity,
     AgentDiffViewStyle, AgentHeroStyle, AgentInterfaceMode, AgentIsolationMode, AgentOpenPlacement,
@@ -547,9 +556,9 @@ pub fn render_settings_pane(
         cx,
     );
 
-    // Subtle crossfade on category switches.
+    // True 0 -> 1 eased crossfade + subtle vertical settle on every category switch.
     let page_key = SharedString::from(format!("settings-page-{}", shell.settings_category.index()));
-    let page_fade = transition_f32(page_key, 1.0, fade_transition(150), window, cx);
+    let page_fade = sample_enter(page_key, 165, window, cx).clamp(0.0, 1.0);
 
     let query = shell.settings_search_query.trim().to_lowercase();
     let is_searching = !query.is_empty();
@@ -956,7 +965,7 @@ pub fn render_settings_pane(
                 render_appearance_page(shell, &settings, &tokens, cx)
             }
             SettingsCategory::Terminal => render_terminal_page(shell, &settings, &tokens, cx),
-            SettingsCategory::Agent => render_agent_page(shell, &settings, &tokens, cx),
+            SettingsCategory::Agent => render_agent_page(shell, &settings, &tokens, window, cx),
             SettingsCategory::FilesAndViewer => render_files_page(shell, &settings, &tokens, cx),
             SettingsCategory::Notifications => {
                 render_notifications_page(shell, &settings, &tokens, cx)
@@ -4172,18 +4181,10 @@ fn render_agent_appearance_preview(
     let is_dark = tokens.is_dark;
     let base_bg = match settings.agent_backdrop_style {
         AgentBackdropStyle::TealSkyGlow => {
-            if is_dark {
-                rgb_hex(0x132224)
-            } else {
-                rgb_hex(0xE6F1F0)
-            }
+            mix_hsla(tokens.term_bg, tokens.accent, if is_dark { 0.16 } else { 0.10 })
         }
         AgentBackdropStyle::SoftHorizon => {
-            if is_dark {
-                rgb_hex(0x151B1F)
-            } else {
-                rgb_hex(0xECEFF2)
-            }
+            mix_hsla(tokens.term_bg, tokens.accent, if is_dark { 0.08 } else { 0.05 })
         }
         AgentBackdropStyle::MinimalGlass => tokens.term_bg.opacity(0.85),
     };
@@ -4413,17 +4414,18 @@ fn render_agent_appearance_preview(
                                         .when(settings.agent_show_provider_icon, |p| {
                                             p.child(
                                                 div()
-                                                    .w(px(14.0))
-                                                    .h(px(14.0))
+                                                    .w(px(16.0))
+                                                    .h(px(16.0))
                                                     .rounded_full()
-                                                    .bg(rgb_hex(0x38BDF8).opacity(0.24))
+                                                    .bg(rgb_hex(0x38BDF8).opacity(0.20))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .text_size(px(8.5))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(rgb_hex(0x38BDF8))
-                                                    .child("G"),
+                                                    .child(render_provider_svg(
+                                                        "google",
+                                                        10.0,
+                                                        rgb_hex(0x38BDF8),
+                                                    )),
                                             )
                                         })
                                         .child(
@@ -4473,6 +4475,7 @@ fn render_agent_page(
     shell: &ShellView,
     settings: &AppSettings,
     tokens: &crate::theme::ThemeTokens,
+    window: &mut Window,
     cx: &mut Context<ShellView>,
 ) -> AnyElement {
     let kt = cx.theme().clone();
@@ -4917,17 +4920,17 @@ fn render_agent_page(
                     .gap(px(4.0))
                     .child(setting_row(
                         "Atmospheric backdrop",
-                        Some("Translucent animated sky & horizon canvas painted over macOS Liquid Glass."),
+                        Some("Animated pixelated sky & horizon canvas painted over macOS Liquid Glass."),
                         tokens,
                         segmented_control(
                             "agent-backdrop-style",
                             [
                                 (
-                                    "Teal Sky Glow",
+                                    "Pixelated Glow",
                                     settings.agent_backdrop_style == AgentBackdropStyle::TealSkyGlow,
                                 ),
                                 (
-                                    "Soft Horizon",
+                                    "Soft Pixels",
                                     settings.agent_backdrop_style == AgentBackdropStyle::SoftHorizon,
                                 ),
                                 (
@@ -4951,13 +4954,13 @@ fn render_agent_page(
                     .child(card_divider(tokens))
                     .child(setting_row(
                         "Welcome hero",
-                        Some("Empty-state presentation before the first prompt turn."),
+                        Some("Empty-state wordmark above the composer over the animated pixel field."),
                         tokens,
                         segmented_control(
                             "agent-hero-style",
                             [
                                 (
-                                    "Wordmark & Cards",
+                                    "Pixel Wordmark",
                                     settings.agent_hero_style == AgentHeroStyle::DotMatrixCards,
                                 ),
                                 (
@@ -4981,7 +4984,7 @@ fn render_agent_page(
                     .child(card_divider(tokens))
                     .child(setting_row(
                         "Provider badge in composer",
-                        Some("Lead the active model pill with a colored provider monogram badge."),
+                        Some("Lead the active model pill with a crisp provider brand icon."),
                         tokens,
                         Switch::new("agent-provider-icon")
                             .checked(settings.agent_show_provider_icon)
@@ -5268,7 +5271,7 @@ fn render_agent_page(
         // ── TAB 3: Models, Providers & Reasoning ─────────────────────────
         AgentSettingsTab::Providers => {
             let provider_tier_card = |id: &'static str,
-                                      mono: &'static str,
+                                      provider_slug: &'static str,
                                       name: &'static str,
                                       subtitle: &'static str,
                                       accent: Hsla,
@@ -5294,19 +5297,16 @@ fn render_agent_page(
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .w(px(26.0))
-                                    .h(px(26.0))
-                                    .rounded(px(7.0))
-                                    .bg(accent.opacity(0.18))
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(7.5))
+                                    .bg(accent.opacity(0.16))
                                     .border_1()
-                                    .border_color(accent.opacity(0.42))
+                                    .border_color(accent.opacity(0.38))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(accent)
-                                    .child(mono),
+                                    .child(render_provider_svg(provider_slug, 15.0, accent)),
                             )
                             .child(
                                 div()
@@ -5359,7 +5359,7 @@ fn render_agent_page(
                                         .gap(px(10.0))
                                         .child(provider_tier_card(
                                             "tier-google",
-                                            "G",
+                                            "google",
                                             "Google",
                                             "Gemini / Vertex / AI Ultra",
                                             rgb_hex(0x38BDF8),
@@ -5374,7 +5374,7 @@ fn render_agent_page(
                                         ))
                                         .child(provider_tier_card(
                                             "tier-anthropic",
-                                            "A",
+                                            "anthropic",
                                             "Anthropic",
                                             "Claude API & Subscriptions",
                                             rgb_hex(0xE89B6C),
@@ -5395,7 +5395,7 @@ fn render_agent_page(
                                         .gap(px(10.0))
                                         .child(provider_tier_card(
                                             "tier-openai",
-                                            "O",
+                                            "openai",
                                             "OpenAI",
                                             "GPT & Codex Responses",
                                             rgb_hex(0x34D399),
@@ -5410,7 +5410,7 @@ fn render_agent_page(
                                         ))
                                         .child(provider_tier_card(
                                             "tier-fireworks",
-                                            "F",
+                                            "openrouter",
                                             "Fireworks",
                                             "Fireworks & Nexus serving lane",
                                             rgb_hex(0xFB923C),
@@ -5485,46 +5485,231 @@ fn render_agent_page(
                         .flex()
                         .flex_col()
                         .gap(px(5.0))
-                        .child(setting_row(
-                            "Default thinking effort",
-                            Some("Initial reasoning depth for new OMP sessions (`defaultThinkingLevel`)."),
-                            tokens,
+                        .child({
+                            const THINK_LEVELS: &[&str] =
+                                &["off", "minimal", "low", "medium", "high", "xhigh"];
+                            let cur_idx = THINK_LEVELS
+                                .iter()
+                                .position(|l| omp.default_thinking_level.eq_ignore_ascii_case(l))
+                                .unwrap_or(4);
+                            let active_lvl = THINK_LEVELS[cur_idx];
+                            let (effort_fg, effort_bg) = thinking_effort_colors(active_lvl);
+                            let target_ratio = shell
+                                .settings_thinking_drag_ratio
+                                .unwrap_or_else(|| {
+                                    cur_idx as f32 / (THINK_LEVELS.len() - 1) as f32
+                                });
+                            let visual_ratio = spring_f32(
+                                "settings-thinking-slider-ratio",
+                                target_ratio,
+                                slider_spring(shell.settings_thinking_drag_ratio.is_some()),
+                                window,
+                                cx,
+                            );
+                            let bounds_measure = Rc::clone(&shell.settings_thinking_slider_bounds);
+                            let bounds_click = Rc::clone(&shell.settings_thinking_slider_bounds);
+                            let bounds_tracker = canvas(
+                                move |bounds, _window, _cx| {
+                                    let w = f32::from(bounds.size.width);
+                                    if w > 1.0 {
+                                        bounds_measure.set((f32::from(bounds.origin.x), w));
+                                    }
+                                },
+                                |_bounds, _, _window, _cx| {},
+                            )
+                            .size_full()
+                            .absolute()
+                            .top_0()
+                            .left_0();
+
                             div()
+                                .py(px(6.0))
                                 .flex()
-                                .flex_wrap()
-                                .gap(px(4.0))
-                                .children(
-                                    ["off", "minimal", "low", "medium", "high", "xhigh"]
-                                        .into_iter()
-                                        .map(|lvl| {
-                                            let active = omp
-                                                .default_thinking_level
-                                                .eq_ignore_ascii_case(lvl);
-                                            let (fg, bg) = thinking_effort_colors(lvl);
+                                .flex_col()
+                                .gap(px(7.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(1.5))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(tokens.text)
+                                                        .child("Default thinking effort"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(tokens.text_muted)
+                                                        .child("Drag or click to set initial reasoning depth for new OMP sessions (`defaultThinkingLevel`)."),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(2.5))
+                                                .rounded(px(6.0))
+                                                .bg(effort_bg)
+                                                .border_1()
+                                                .border_color(effort_fg.opacity(0.45))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.5))
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(effort_fg)
+                                                .child(
+                                                    Icon::new(
+                                                        if active_lvl == "xhigh" {
+                                                            IconName::Flame
+                                                        } else {
+                                                            IconName::Zap
+                                                        },
+                                                    )
+                                                    .size(px(11.0))
+                                                    .text_color(effort_fg),
+                                                )
+                                                .child(active_lvl),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-thinking-effort-slider")
+                                        .relative()
+                                        .w_full()
+                                        .h(px(34.0))
+                                        .cursor(CursorStyle::ResizeLeftRight)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                let (ox, w) = bounds_click.get();
+                                                if w > 1.0 {
+                                                    let ratio = effort_slider_ratio_from_x(
+                                                        f32::from(ev.position.x),
+                                                        ox,
+                                                        w,
+                                                    );
+                                                    this.settings_thinking_drag_ratio = Some(ratio);
+                                                    let idx = effort_index_for_ratio(
+                                                        ratio,
+                                                        THINK_LEVELS.len(),
+                                                    );
+                                                    let next = THINK_LEVELS[idx];
+                                                    if omp_ok
+                                                        && !this
+                                                            .omp_live_config
+                                                            .default_thinking_level
+                                                            .eq_ignore_ascii_case(next)
+                                                    {
+                                                        this.set_omp_setting(
+                                                            "defaultThinkingLevel",
+                                                            next.to_string(),
+                                                            "Default thinking",
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            }),
+                                        )
+                                        .on_drag(SettingsThinkingSliderDrag, |_, _, _, cx| {
+                                            cx.new(|_| EmptyView)
+                                        })
+                                        .on_drag_move::<SettingsThinkingSliderDrag>(cx.listener(
+                                            move |this,
+                                                  ev: &DragMoveEvent<SettingsThinkingSliderDrag>,
+                                                  _,
+                                                  cx| {
+                                                let ratio = effort_slider_ratio_from_x(
+                                                    f32::from(ev.event.position.x),
+                                                    f32::from(ev.bounds.origin.x),
+                                                    f32::from(ev.bounds.size.width),
+                                                );
+                                                this.settings_thinking_drag_ratio = Some(ratio);
+                                                let idx = effort_index_for_ratio(
+                                                    ratio,
+                                                    THINK_LEVELS.len(),
+                                                );
+                                                let next = THINK_LEVELS[idx];
+                                                if omp_ok
+                                                    && !this
+                                                        .omp_live_config
+                                                        .default_thinking_level
+                                                        .eq_ignore_ascii_case(next)
+                                                {
+                                                    this.set_omp_setting(
+                                                        "defaultThinkingLevel",
+                                                        next.to_string(),
+                                                        "Default thinking",
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    cx.notify();
+                                                }
+                                            },
+                                        ))
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.settings_thinking_drag_ratio = None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .on_mouse_up_out(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.settings_thinking_drag_ratio = None;
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(bounds_tracker)
+                                        .child(render_sailry_effort_track(
+                                            cur_idx,
+                                            THINK_LEVELS.len(),
+                                            visual_ratio,
+                                            shell.settings_thinking_drag_ratio.is_some(),
+                                            active_lvl,
+                                            0.0,
+                                            tokens.is_dark,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .children(THINK_LEVELS.iter().enumerate().map(|(i, &lvl)| {
+                                            let active = i == cur_idx;
+                                            let (fg, _) = thinking_effort_colors(lvl);
                                             div()
                                                 .id(SharedString::from(format!("omp-think-{lvl}")))
                                                 .cursor_pointer()
-                                                .h(px(25.0))
-                                                .px(px(9.0))
-                                                .rounded(px(6.5))
-                                                .border_1()
-                                                .border_color(if active {
-                                                    fg.opacity(0.68)
-                                                } else {
-                                                    tokens.border_subtle
-                                                })
-                                                .bg(if active { bg } else { Hsla::transparent_black() })
-                                                .hover(|s| s.bg(bg.opacity(0.55)))
-                                                .flex()
-                                                .items_center()
-                                                .text_size(px(11.0))
+                                                .px(px(4.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.5))
+                                                .text_size(px(10.5))
                                                 .font_weight(if active {
                                                     FontWeight::SEMIBOLD
                                                 } else {
                                                     FontWeight::NORMAL
                                                 })
-                                                .text_color(if active { fg } else { tokens.text_muted })
+                                                .text_color(if active {
+                                                    fg
+                                                } else {
+                                                    tokens.text_faint
+                                                })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.settings_thinking_drag_ratio = None;
                                                     if omp_ok {
                                                         this.set_omp_setting(
                                                             "defaultThinkingLevel",
@@ -5535,10 +5720,9 @@ fn render_agent_page(
                                                     }
                                                 }))
                                                 .child(lvl)
-                                        }),
+                                        })),
                                 )
-                                .into_any_element(),
-                        ))
+                        })
                         .child(card_divider(tokens))
                         .child(setting_row(
                             "Auto-thinking max effort",
@@ -5686,7 +5870,7 @@ fn render_agent_page(
                                             .flex_wrap()
                                             .gap(px(6.0))
                                             .children(omp.model_roles.iter().map(|(role, model)| {
-                                                let (_, _, mono, col) = infer_provider_meta(model);
+                                                let (_, _, _, col) = infer_provider_meta(model);
                                                 let short = model.rsplit('/').next().unwrap_or(model);
                                                 div()
                                                     .px(px(8.0))
@@ -5700,17 +5884,16 @@ fn render_agent_page(
                                                     .gap(px(6.0))
                                                     .child(
                                                         div()
-                                                            .w(px(16.0))
-                                                            .h(px(16.0))
+                                                            .w(px(18.0))
+                                                            .h(px(18.0))
                                                             .rounded(px(4.5))
-                                                            .bg(col.opacity(0.20))
+                                                            .bg(col.opacity(0.18))
                                                             .flex()
                                                             .items_center()
                                                             .justify_center()
-                                                            .text_size(px(9.0))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(col)
-                                                            .child(mono),
+                                                            .child(render_provider_svg(
+                                                                model, 11.0, col,
+                                                            )),
                                                     )
                                                     .child(
                                                         div()
@@ -6366,6 +6549,14 @@ fn render_agent_page(
             .into_any_element(),
     };
 
+    let subtab_fade = sample_enter(
+        SharedString::from(format!("agent-subtab-page-{}", active_tab.label())),
+        155,
+        window,
+        cx,
+    )
+    .clamp(0.0, 1.0);
+
     div()
         .w_full()
         .flex()
@@ -6395,7 +6586,13 @@ fn render_agent_page(
                     .child(msg),
             )
         })
-        .child(tab_body)
+        .child(
+            div()
+                .w_full()
+                .pt(px((1.0 - subtab_fade) * 4.0))
+                .opacity(subtab_fade)
+                .child(tab_body),
+        )
         .into_any_element()
 }
 

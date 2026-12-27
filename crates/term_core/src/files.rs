@@ -24,6 +24,11 @@ pub enum FileViewerContent {
         size_bytes: u64,
         truncated: bool,
     },
+    Directory {
+        entries: Vec<FileEntry>,
+        total_dirs: usize,
+        total_files: usize,
+    },
     Binary {
         size_bytes: u64,
         hint: String,
@@ -136,9 +141,29 @@ pub fn language_for_extension(path: &Path) -> Option<&'static str> {
     }
 }
 
+pub fn load_directory_for_viewer(path: &Path, show_hidden: bool) -> Result<FileViewerContent> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("failed to stat {}", path.display()))?;
+    if !meta.is_dir() {
+        return load_file_for_viewer(path);
+    }
+    let modified = collect_git_modified_paths(path);
+    let entries = list_directory(path, show_hidden, &modified);
+    let total_dirs = entries.iter().filter(|e| e.is_dir).count();
+    let total_files = entries.len().saturating_sub(total_dirs);
+    Ok(FileViewerContent::Directory {
+        entries,
+        total_dirs,
+        total_files,
+    })
+}
+
 pub fn load_file_for_viewer(path: &Path) -> Result<FileViewerContent> {
     let meta = fs::metadata(path)
         .with_context(|| format!("failed to stat {}", path.display()))?;
+    if meta.is_dir() {
+        return load_directory_for_viewer(path, false);
+    }
     let size_bytes = meta.len();
     let raw = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     let truncated = raw.len() > MAX_VIEWER_BYTES;
@@ -212,6 +237,17 @@ mod tests {
         assert!(matches!(
             load_file_for_viewer(&bin_file).unwrap(),
             FileViewerContent::Binary { .. }
+        ));
+
+        fs::create_dir(dir.path().join("nested")).unwrap();
+        let dir_loaded = load_file_for_viewer(dir.path()).unwrap();
+        assert!(matches!(
+            dir_loaded,
+            FileViewerContent::Directory {
+                total_dirs: 1,
+                total_files: 2,
+                ..
+            }
         ));
     }
 }

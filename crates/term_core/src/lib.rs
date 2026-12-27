@@ -19,14 +19,15 @@ pub use agent::{
     AgentPermissionOption, AgentPermissionPrompt, AgentPlanEntry, AgentQueuedMessage,
     AgentRetryStatus, AgentRunStatus, AgentSlashCommand, AgentSubagentWorker, AgentToolCall,
     AgentToolCategory, AgentToolStatus, AgentTranscriptItem, AgentTranscriptState,
-    AgentUsageMetrics, McpConfigScope, McpServerEntry, McpTransport, OmpShellLaunch, WordDiffSpan,
-    WorkerRecentTool, apply_acp_method, build_omp_cli_command, compute_word_diff,
+    AgentUsageMetrics, ContextBreakdown, ContextSlice, ContextSliceRole, McpConfigScope,
+    McpServerEntry, McpTransport, OmpShellLaunch, WordDiffSpan, WorkerRecentTool,
+    apply_acp_method, build_omp_cli_command, compute_context_breakdown, compute_word_diff,
     discover_mcp_servers, encode_acp_mcp_servers, extract_subagent_workers, parse_mcp_config_json,
     parse_omp_shell_invocation, resolve_omp_binary,
 };
 pub use files::{
     FileEntry, FileViewerContent, collect_git_modified_paths, language_for_extension,
-    list_directory, load_file_for_viewer,
+    list_directory, load_directory_for_viewer, load_file_for_viewer,
 };
 pub use input::{
     KeyInput, KeyModifiers, MouseAction, MouseButton, encode_key, encode_mouse, encode_paste,

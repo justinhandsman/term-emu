@@ -17,7 +17,10 @@ use crate::file_preview_pane::{FilePreviewEvent, FilePreviewPaneView, language_i
 use crate::files_panel::{
     FilesAndViewerState, SidePanelResizeTarget, render_file_explorer_panel,
 };
-use crate::motion::{panel_spring, spring_f32, tray_spring};
+use crate::motion::{
+    nav_spring, panel_spring, popover_transition, sample_enter, sample_presence, spring_f32,
+    tray_spring,
+};
 use crate::notifications_view::{
     kind_color, kind_icon, render_notification_center, render_notification_toasts,
 };
@@ -258,6 +261,9 @@ pub struct ShellView {
     pub omp_live_config: OmpLiveConfig,
     pub omp_config_loading: bool,
     pub omp_config_status: Option<(String, bool)>,
+    omp_config_write_seq: u64,
+    pub settings_thinking_slider_bounds: Rc<Cell<(f32, f32)>>,
+    pub settings_thinking_drag_ratio: Option<f32>,
     pub isolation_infra: IsolationInfraStatus,
     pub recording_shortcut_id: Option<&'static str>,
     pub shortcut_search_query: String,
@@ -375,6 +381,9 @@ impl ShellView {
             omp_live_config: OmpLiveConfig::default(),
             omp_config_loading: false,
             omp_config_status: None,
+            omp_config_write_seq: 0,
+            settings_thinking_slider_bounds: Rc::new(Cell::new((0.0, 1.0))),
+            settings_thinking_drag_ratio: None,
             isolation_infra: IsolationInfraStatus::default(),
             recording_shortcut_id: None,
             shortcut_search_query: String::new(),
@@ -598,6 +607,16 @@ impl ShellView {
                 this.mutate_settings(|s| s.editor_keymap = next, cx);
                 this.show_toast(format!("Editor bindings: {}", next.label()), cx);
             }
+            FilePreviewEvent::OpenPath(path) => {
+                if path.is_file() || path.is_dir() {
+                    this.open_file_in_viewer(path.clone(), window, cx);
+                }
+            }
+            FilePreviewEvent::PathChanged { pane_id, path } => {
+                this.workspace.update_file_preview_path(*pane_id, path.clone());
+                this.schedule_session_save(cx);
+                cx.notify();
+            }
         });
         self.preview_subs.insert(pane_id, sub);
         self.preview_panes.insert(pane_id, entity.clone());
@@ -626,6 +645,9 @@ impl ShellView {
                         cx.notify();
                     }
                 }
+                AgentPaneEvent::ReturnToTerminal { pane_id } => {
+                    this.return_agent_pane_to_terminal(*pane_id, window, cx);
+                }
                 AgentPaneEvent::SwitchToCli {
                     pane_id,
                     session_id,
@@ -641,7 +663,7 @@ impl ShellView {
                     this.schedule_session_save(cx);
                 }
                 AgentPaneEvent::OpenFile { path } => {
-                    if path.is_file() {
+                    if path.is_file() || path.is_dir() {
                         this.open_file_in_viewer(path.clone(), window, cx);
                     }
                 }
@@ -873,6 +895,22 @@ impl ShellView {
         self.focus_active_pane(window, cx);
         self.schedule_session_save(cx);
         cx.notify();
+    }
+
+    pub fn return_agent_pane_to_terminal(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((new_pid, _cwd)) = self.workspace.convert_pane_to_terminal(pane_id) {
+            self.agent_panes.remove(&pane_id);
+            self.agent_subs.remove(&pane_id);
+            self.ensure_pane_spawned(new_pid, window, cx);
+            self.focus_active_pane(window, cx);
+            self.schedule_session_save(cx);
+            cx.notify();
+        }
     }
 
     pub fn switch_agent_pane_to_cli(
@@ -1513,6 +1551,12 @@ impl ShellView {
             .settings
             .agent_omp_binary
             .clone();
+        self.omp_config_write_seq = self.omp_config_write_seq.wrapping_add(1);
+        let write_seq = self.omp_config_write_seq;
+        // Optimistic immediate UI sync for smooth dragging & click feedback
+        if key == "defaultThinkingLevel" {
+            self.omp_live_config.default_thinking_level = value.clone();
+        }
         self.omp_config_loading = true;
         self.omp_config_status = Some((format!("Saving {label}…"), false));
         cx.notify();
@@ -1528,6 +1572,9 @@ impl ShellView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                if view.omp_config_write_seq != write_seq {
+                    return;
+                }
                 let (res, fresh) = result;
                 view.omp_live_config = fresh;
                 view.omp_config_loading = false;
@@ -3154,7 +3201,11 @@ impl ShellView {
         let (hdr_icon, hdr_icon_color, editor_meta) = match self.pane_kind(pane_id) {
             PaneKind::FilePreview { path } => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                let (ico, col) = language_icon_and_color(name, &tokens);
+                let (ico, col) = if path.is_dir() {
+                    (IconName::Folder, tokens.ansi_palette[3])
+                } else {
+                    language_icon_and_color(name, &tokens)
+                };
                 let rel_parent = path
                     .parent()
                     .map(|parent| {
@@ -3465,6 +3516,19 @@ impl ShellView {
                 let kind = self.pane_kind(pane_id);
                 let is_file_preview = matches!(kind, PaneKind::FilePreview { .. });
                 let is_settings_pane = matches!(kind, PaneKind::Settings);
+                let kind_tag = match &kind {
+                    PaneKind::Terminal => "term",
+                    PaneKind::FilePreview { .. } => "file",
+                    PaneKind::Agent { .. } => "agent",
+                    PaneKind::Settings => "settings",
+                };
+                let kind_t = sample_enter(
+                    SharedString::from(format!("pane-kind-{}-{kind_tag}", pane_id.0)),
+                    160,
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
                 let view_el: AnyElement = match kind {
                     PaneKind::Terminal => {
                         self.ensure_pane_spawned(pane_id, window, cx).into_any_element()
@@ -3483,6 +3547,18 @@ impl ShellView {
                     }
                 };
                 let is_focused = focused_pane == Some(pane_id);
+                let focus_opacity = spring_f32(
+                    ("pane-focus-op", pane_id.0.as_u128() as u64),
+                    if is_focused || pane_count <= 1 {
+                        1.0
+                    } else {
+                        tokens.unfocused_pane_opacity
+                    },
+                    nav_spring(),
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
                 let show_hdr =
                     !is_settings_pane && (pane_count > 1 || is_maximized || is_file_preview);
                 let drop_zone = self
@@ -3519,9 +3595,7 @@ impl ShellView {
                     .when(show_chrome && rounded_cards, |d| {
                         d.border_1().border_color(border_color)
                     })
-                    .when(!is_focused && pane_count > 1, |d| {
-                        d.opacity(tokens.unfocused_pane_opacity)
-                    })
+                    .when(focus_opacity < 0.999, |d| d.opacity(focus_opacity))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -3586,7 +3660,14 @@ impl ShellView {
                             cx,
                         ))
                     })
-                    .child(div().flex_1().min_h_0().w_full().child(view_el))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .opacity((0.35 + 0.65 * kind_t).clamp(0.0, 1.0))
+                            .child(view_el),
+                    )
                     .when_some(drop_zone, |d, z| {
                         d.child(Self::render_drop_zone_preview(z, tokens.accent))
                     })
@@ -3728,7 +3809,26 @@ impl ShellView {
         let Some(tab) = self.workspace.active_tab().cloned() else {
             return div().flex_1().into_any_element();
         };
-        self.render_tab_stage(&tab, true, show_chrome, top_row_traffic_lights, window, cx)
+        let tab_t = sample_enter(
+            SharedString::from(format!("tab-stage-{}", tab.id.0)),
+            125,
+            window,
+            cx,
+        )
+        .clamp(0.0, 1.0);
+        let stage = self.render_tab_stage(
+            &tab,
+            true,
+            show_chrome,
+            top_row_traffic_lights,
+            window,
+            cx,
+        );
+        div()
+            .size_full()
+            .opacity((0.60 + 0.40 * tab_t).clamp(0.0, 1.0))
+            .child(stage)
+            .into_any_element()
     }
 
     fn render_tab_stage(
@@ -7330,6 +7430,19 @@ impl Render for ShellView {
             .as_ref()
             .filter(|(_, exp)| Instant::now() < *exp)
             .map(|(msg, _)| msg.clone());
+        let toast_pres = sample_presence(
+            "shell-layout-toast-pres",
+            toast_text.is_some(),
+            popover_transition(),
+            window,
+            cx,
+        );
+        let toast_display_msg = toast_text.clone().or_else(|| {
+            toast_pres
+                .should_render()
+                .then(|| self.layout_toast.as_ref().map(|(m, _)| m.clone()))
+                .flatten()
+        });
 
         div()
             .id("termemu-root")
@@ -7593,20 +7706,23 @@ impl Render for ShellView {
                     )
                 },
             )
-            .when_some(toast_text, |d, msg| {
+            .when_some(toast_display_msg, |d, msg| {
+                let t = toast_pres.progress.clamp(0.0, 1.0);
+                let base_bottom = match settings.layout {
+                    LayoutMode::Dock => 58.0,
+                    LayoutMode::Focus => 38.0,
+                    _ => 16.0,
+                };
                 d.child(
                     div()
                         .absolute()
-                        .bottom(px(match settings.layout {
-                            LayoutMode::Dock => 58.0,
-                            LayoutMode::Focus => 38.0,
-                            _ => 16.0,
-                        }))
+                        .bottom(px(base_bottom - (1.0 - t) * 8.0))
                         .right(px(if settings.layout == LayoutMode::Edge {
                             244.0
                         } else {
                             16.0
                         }))
+                        .opacity(t)
                         .px(px(11.0))
                         .h(px(28.0))
                         .rounded_full()

@@ -647,6 +647,50 @@ pub struct AgentPlanEntry {
     pub id: String,
     pub content: String,
     pub status: String,
+    pub phase: Option<String>,
+    pub notes: Option<String>,
+}
+
+impl AgentPlanEntry {
+    pub fn is_completed(&self) -> bool {
+        matches!(
+            self.status.to_ascii_lowercase().as_str(),
+            "completed" | "done"
+        )
+    }
+
+    pub fn is_in_progress(&self) -> bool {
+        matches!(
+            self.status.to_ascii_lowercase().as_str(),
+            "in_progress" | "in-progress" | "running" | "active"
+        )
+    }
+
+    pub fn is_skipped(&self) -> bool {
+        matches!(
+            self.status.to_ascii_lowercase().as_str(),
+            "abandoned" | "skipped" | "cancelled" | "canceled"
+        )
+    }
+
+    /// Returns `(phase, task_label)` honoring either an explicit `phase` field or
+    /// a `[Phase Name] Task label` prefix in `content`.
+    pub fn phase_and_label(&self) -> (Option<&str>, &str) {
+        if let Some(p) = self.phase.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return (Some(p), self.content.trim());
+        }
+        let trimmed = self.content.trim();
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && let Some((phase, body)) = rest.split_once(']')
+        {
+            let phase = phase.trim();
+            let body = body.trim();
+            if !phase.is_empty() && !body.is_empty() {
+                return (Some(phase), body);
+            }
+        }
+        (None, trimmed)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1176,6 +1220,10 @@ struct AcpWire {
     tried_load_session: bool,
     active_prompt_id: Option<u64>,
     pending_prompts: VecDeque<String>,
+    /// Tracks in-flight `session/set_config_option` RPC ids -> config key so stale
+    /// responses from rapid slider drags never overwrite a newer selection.
+    pending_config_reqs: HashMap<u64, String>,
+    latest_config_req_by_key: HashMap<String, u64>,
     cwd: PathBuf,
     mcp_servers: Vec<McpServerEntry>,
     resume_session_id: Option<String>,
@@ -1293,6 +1341,9 @@ impl AcpWire {
 
     fn send_set_config(&mut self, session_id: &str, config_id: &str, value: &str) -> bool {
         let id = self.alloc_id();
+        self.pending_config_reqs.insert(id, config_id.to_string());
+        self.latest_config_req_by_key
+            .insert(config_id.to_string(), id);
         self.send_json(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -1388,6 +1439,8 @@ impl AcpAgentSession {
             tried_load_session: false,
             active_prompt_id: None,
             pending_prompts: VecDeque::new(),
+            pending_config_reqs: HashMap::new(),
+            latest_config_req_by_key: HashMap::new(),
             cwd,
             mcp_servers,
             resume_session_id,
@@ -1657,22 +1710,29 @@ impl AcpAgentSession {
     }
 
     pub fn set_config_option(&self, config_id: &str, value: &str) {
-        let sid = {
+        let (sid, wire_config_id) = {
             let mut st = self.state.lock();
             if let Some(opt) = st
                 .config_options
                 .iter_mut()
                 .find(|c| c.id == config_id || c.category == config_id)
             {
+                if opt.current_value.eq_ignore_ascii_case(value) {
+                    return;
+                }
+                let actual_id = opt.id.clone();
                 opt.current_value = value.to_string();
+                st.sync_context_window_from_model();
                 st.bump();
+                (st.session_id.clone(), actual_id)
+            } else {
+                (st.session_id.clone(), config_id.to_string())
             }
-            st.session_id.clone()
         };
         if let Some(sid) = sid {
             let mut wire_guard = self.wire.lock();
             if let Some(wire) = wire_guard.as_mut() {
-                let _ = wire.send_set_config(&sid, config_id, value);
+                let _ = wire.send_set_config(&sid, &wire_config_id, value);
             }
         }
     }
@@ -1991,6 +2051,31 @@ fn process_acp_line(
         return;
     }
 
+    if let Some(cfg_key) = wire.pending_config_reqs.remove(&resp_id) {
+        // Ignore stale in-flight config responses when a newer drag/click request is already active.
+        let is_latest = wire
+            .latest_config_req_by_key
+            .get(&cfg_key)
+            .copied()
+            == Some(resp_id);
+        if !is_latest {
+            return;
+        }
+        wire.latest_config_req_by_key.remove(&cfg_key);
+        if let Some(err) = json.get("error") {
+            // Non-fatal config option error (e.g. model/effort rejected): keep session alive.
+            let msg = extract_rpc_error(err);
+            let mut st = state_lock.lock();
+            st.items.push(AgentTranscriptItem::Notice {
+                id: Uuid::new_v4().to_string(),
+                text: format!("Config option `{cfg_key}`: {msg}"),
+                is_error: false,
+            });
+            st.bump();
+            return;
+        }
+    }
+
     if let Some(opts_val) = json.pointer("/result/configOptions") {
         let parsed = parse_config_options(Some(opts_val));
         if !parsed.is_empty() {
@@ -2271,10 +2356,25 @@ pub fn apply_acp_method(
                                     .and_then(Value::as_str)
                                     .unwrap_or("pending")
                                     .to_string();
+                                let phase = e
+                                    .get("phase")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                                let notes = e
+                                    .get("notes")
+                                    .or_else(|| e.get("details"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
                                 Some(AgentPlanEntry {
                                     id,
                                     content,
                                     status,
+                                    phase,
+                                    notes,
                                 })
                             })
                             .collect();
@@ -2391,8 +2491,35 @@ pub fn apply_acp_method(
                                 .get("path")
                                 .or_else(|| raw_input.get("file_path"))
                                 .or_else(|| raw_input.get("file"))
+                                .or_else(|| raw_input.get("dir"))
+                                .or_else(|| raw_input.get("directory"))
+                                .or_else(|| raw_input.get("folder"))
+                                .or_else(|| raw_input.get("root"))
+                                .or_else(|| raw_input.get("cwd"))
                                 .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
                                 .map(str::to_string)
+                        })
+                        .or_else(|| {
+                            raw_output
+                                .and_then(|o| {
+                                    o.pointer("/details/path")
+                                        .or_else(|| o.pointer("/details/directory"))
+                                        .or_else(|| o.pointer("/details/dir"))
+                                        .and_then(Value::as_str)
+                                })
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .or_else(|| {
+                            let lower = raw_name.trim().to_ascii_lowercase();
+                            matches!(
+                                lower.as_str(),
+                                "ls" | "list_dir" | "find" | "glob" | "tree" | "grep" | "search"
+                            )
+                            .then(|| ".".to_string())
                         });
 
                     let terminal_output = update
@@ -2434,6 +2561,13 @@ pub fn apply_acp_method(
                     if category == AgentToolCategory::Subagent {
                         let workers = extract_subagent_workers(&call_id, &raw_input, raw_output);
                         st.upsert_subagents(workers);
+                    }
+                    // Extract structured phases/tasks from OMP `todo` / `todo_write` tool calls!
+                    if category == AgentToolCategory::Todo {
+                        let extracted = extract_plan_entries_from_todo_tool(&raw_input, raw_output);
+                        if !extracted.is_empty() {
+                            st.plan = extracted;
+                        }
                     }
 
                     st.upsert_tool(AgentToolCall {
@@ -2542,6 +2676,124 @@ fn parse_elicitation_prompt(params: &Value, rpc_id: Option<&Value>) -> AgentElic
         fields,
         resolved: None,
     }
+}
+
+/// Extracts structured phase-grouped todo checklist entries from OMP `todo` / `todo_write`
+/// tool payloads (`rawOutput.details.phases[]` or `rawInput.phases[]` / `rawInput.todos[]`).
+pub fn extract_plan_entries_from_todo_tool(
+    raw_input: &Value,
+    raw_output: Option<&Value>,
+) -> Vec<AgentPlanEntry> {
+    let mut entries = Vec::new();
+    let phases_arr = raw_output
+        .and_then(|o| o.pointer("/details/phases").or_else(|| o.get("phases")))
+        .and_then(Value::as_array)
+        .or_else(|| raw_input.get("phases").and_then(Value::as_array));
+
+    if let Some(phases) = phases_arr {
+        for (pi, phase_val) in phases.iter().enumerate() {
+            let phase_name = phase_val
+                .get("name")
+                .or_else(|| phase_val.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let tasks = phase_val
+                .get("tasks")
+                .or_else(|| phase_val.get("items"))
+                .and_then(Value::as_array);
+            if let Some(tasks) = tasks {
+                for (ti, t) in tasks.iter().enumerate() {
+                    let Some(content) = t
+                        .get("content")
+                        .or_else(|| t.get("title"))
+                        .or_else(|| t.get("label"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let id = t
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("p{pi}-t{ti}"));
+                    let status = t
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("pending")
+                        .to_string();
+                    let notes = t
+                        .get("notes")
+                        .or_else(|| t.get("details"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    entries.push(AgentPlanEntry {
+                        id,
+                        content: content.to_string(),
+                        status,
+                        phase: phase_name.clone(),
+                        notes,
+                    });
+                }
+            }
+        }
+        return entries;
+    }
+
+    if let Some(todos) = raw_input
+        .get("todos")
+        .or_else(|| raw_input.get("entries"))
+        .and_then(Value::as_array)
+    {
+        for (i, t) in todos.iter().enumerate() {
+            let Some(content) = t
+                .get("content")
+                .or_else(|| t.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let id = t
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("todo-{i}"));
+            let status = t
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .to_string();
+            let phase = t
+                .get("phase")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let notes = t
+                .get("notes")
+                .or_else(|| t.get("details"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            entries.push(AgentPlanEntry {
+                id,
+                content: content.to_string(),
+                status,
+                phase,
+                notes,
+            });
+        }
+    }
+
+    entries
 }
 
 pub fn extract_subagent_workers(
@@ -3043,7 +3295,9 @@ fn classify_tool_category(kind: Option<&str>, name: &str, title: &str) -> AgentT
         "web_search" | "fetch" | "web" => return AgentToolCategory::Web,
         "lsp" => return AgentToolCategory::Lsp,
         "debug" => return AgentToolCategory::Debug,
-        "todo_write" | "exit_plan_mode" | "plan" => return AgentToolCategory::Todo,
+        "todo" | "todos" | "todo_write" | "todo_read" | "exit_plan_mode" | "plan" => {
+            return AgentToolCategory::Todo;
+        }
         "ask" => return AgentToolCategory::Ask,
         "github" | "gitlab" => return AgentToolCategory::GitHub,
         "checkpoint" | "rewind" => return AgentToolCategory::Checkpoint,
@@ -3309,6 +3563,201 @@ pub fn parse_omp_session_jsonl_usage_str(raw: &str) -> AgentUsageMetrics {
     out
 }
 
+/// Color/semantic role for a single slice inside the stacked Context Breakdown bar
+/// (modeled directly on original TermEmu's `ContextBreakdown` modal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextSliceRole {
+    SystemAndCache,
+    Conversation,
+    Reasoning,
+    Tools,
+    CompactionReserve,
+    FreeSpace,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextSlice {
+    pub label: String,
+    pub detail: Option<String>,
+    pub tokens: u64,
+    pub percent: f32,
+    pub role: ContextSliceRole,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextBreakdown {
+    pub used_tokens: u64,
+    pub context_window: u64,
+    pub used_percent: f32,
+    pub tokens_before_auto_compact: Option<u64>,
+    pub auto_compact_label: Option<String>,
+    pub slices: Vec<ContextSlice>,
+}
+
+/// Computes an itemized, stacked context-window breakdown directly from live OMP telemetry,
+/// transcript items, and `~/.omp/agent/config.yml` compaction thresholds.
+pub fn compute_context_breakdown(
+    snap: &AgentTranscriptState,
+    compaction_enabled: bool,
+    threshold_percent: u32,
+    reserve_tokens: u32,
+) -> ContextBreakdown {
+    let window = snap.usage.context_window.max(1);
+    let used = snap.usage.context_tokens.min(window);
+    let used_pct = (used as f64 / window as f64 * 100.0).clamp(0.0, 100.0) as f32;
+
+    let (tokens_before_auto_compact, auto_compact_label) = if compaction_enabled {
+        let pct_cap = ((window as u128) * (threshold_percent.clamp(10, 98) as u128) / 100) as u64;
+        let reserve_cap = window.saturating_sub(reserve_tokens as u64);
+        let trigger = pct_cap.min(reserve_cap).max(1);
+        let left = trigger.saturating_sub(used);
+        (Some(left), Some(format!("{}%", threshold_percent.clamp(10, 98))))
+    } else {
+        (None, None)
+    };
+
+    // Estimate category shares from live OMP usage + transcript byte weights, then scale so
+    // non-free slices sum faithfully to OMP's authoritative `used` context tokens.
+    let mut raw_conv_chars = 0u64;
+    let mut raw_think_chars = 0u64;
+    let mut raw_tool_chars = 0u64;
+    let mut tool_count = 0usize;
+    let mut turn_count = 0usize;
+    for item in &snap.items {
+        match item {
+            AgentTranscriptItem::User { text, .. } => {
+                turn_count += 1;
+                raw_conv_chars = raw_conv_chars.saturating_add(text.len() as u64);
+            }
+            AgentTranscriptItem::Assistant { text, .. } => {
+                raw_conv_chars = raw_conv_chars.saturating_add(text.len() as u64);
+            }
+            AgentTranscriptItem::Thinking { text, .. } => {
+                raw_think_chars = raw_think_chars.saturating_add(text.len() as u64);
+            }
+            AgentTranscriptItem::Tool(tc) => {
+                tool_count += 1;
+                raw_tool_chars = raw_tool_chars
+                    .saturating_add(tc.input_json.len() as u64)
+                    .saturating_add(tc.output_text.len() as u64)
+                    .saturating_add(tc.terminal_output.len() as u64);
+            }
+            _ => {}
+        }
+    }
+
+    let est_conv = raw_conv_chars / 4;
+    let est_think = (raw_think_chars / 4).max(snap.usage.reasoning_tokens);
+    let est_tools = raw_tool_chars / 4;
+    let est_sys_base = if snap.usage.cache_read_tokens > 0 {
+        snap.usage.cache_read_tokens.min(used)
+    } else {
+        // Baseline system prompt + tool schemas when OMP cacheRead isn't reported yet
+        3_200u64.saturating_add((snap.active_mcp_servers.iter().filter(|m| m.enabled).count() as u64) * 350)
+    };
+
+    let (sys_tok, conv_tok, think_tok, tool_tok) = if used == 0 {
+        (0, 0, 0, 0)
+    } else {
+        let raw_sum = est_sys_base
+            .saturating_add(est_conv)
+            .saturating_add(est_think)
+            .saturating_add(est_tools)
+            .max(1);
+        let scale = |v: u64| ((v as u128 * used as u128) / raw_sum as u128) as u64;
+        let conv = scale(est_conv);
+        let think = scale(est_think);
+        let tools = scale(est_tools);
+        let sys = used.saturating_sub(conv.saturating_add(think).saturating_add(tools));
+        (sys, conv, think, tools)
+    };
+
+    let remaining = window.saturating_sub(used);
+    let reserve_vis = if compaction_enabled {
+        (reserve_tokens as u64).min(remaining)
+    } else {
+        0
+    };
+    let free_tok = remaining.saturating_sub(reserve_vis);
+
+    let pct_of = |t: u64| (t as f64 / window as f64 * 100.0).clamp(0.0, 100.0) as f32;
+    let mut slices = Vec::with_capacity(6);
+    if sys_tok > 0 || used == 0 {
+        let cached_detail = if snap.usage.cache_read_tokens >= 1_000_000 {
+            Some(format!(
+                "{:.1}M cached",
+                snap.usage.cache_read_tokens as f64 / 1_000_000.0
+            ))
+        } else if snap.usage.cache_read_tokens >= 1_000 {
+            Some(format!(
+                "{:.0}k cached",
+                snap.usage.cache_read_tokens as f64 / 1_000.0
+            ))
+        } else if snap.usage.cache_read_tokens > 0 {
+            Some(format!("{} cached", snap.usage.cache_read_tokens))
+        } else {
+            None
+        };
+        slices.push(ContextSlice {
+            label: "System, instructions & cache".to_string(),
+            detail: cached_detail,
+            tokens: sys_tok,
+            percent: pct_of(sys_tok),
+            role: ContextSliceRole::SystemAndCache,
+        });
+    }
+    slices.push(ContextSlice {
+        label: "Conversation messages".to_string(),
+        detail: Some(format!("{turn_count} turn{}", if turn_count == 1 { "" } else { "s" })),
+        tokens: conv_tok,
+        percent: pct_of(conv_tok),
+        role: ContextSliceRole::Conversation,
+    });
+    if think_tok > 0 {
+        slices.push(ContextSlice {
+            label: "Reasoning & thoughts".to_string(),
+            detail: None,
+            tokens: think_tok,
+            percent: pct_of(think_tok),
+            role: ContextSliceRole::Reasoning,
+        });
+    }
+    if tool_tok > 0 || tool_count > 0 {
+        slices.push(ContextSlice {
+            label: "Tool calls & output".to_string(),
+            detail: Some(format!("{tool_count} call{}", if tool_count == 1 { "" } else { "s" })),
+            tokens: tool_tok,
+            percent: pct_of(tool_tok),
+            role: ContextSliceRole::Tools,
+        });
+    }
+    if reserve_vis > 0 {
+        slices.push(ContextSlice {
+            label: "Compaction output reserve".to_string(),
+            detail: None,
+            tokens: reserve_vis,
+            percent: pct_of(reserve_vis),
+            role: ContextSliceRole::CompactionReserve,
+        });
+    }
+    slices.push(ContextSlice {
+        label: "Free headroom".to_string(),
+        detail: None,
+        tokens: free_tok,
+        percent: pct_of(free_tok),
+        role: ContextSliceRole::FreeSpace,
+    });
+
+    ContextBreakdown {
+        used_tokens: used,
+        context_window: window,
+        used_percent: used_pct,
+        tokens_before_auto_compact,
+        auto_compact_label,
+        slices,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3509,5 +3958,77 @@ mod tests {
         assert_eq!(parse_omp_shell_invocation("omp agents unpack"), None);
         assert_eq!(parse_omp_shell_invocation("omp | cat"), None);
         assert_eq!(parse_omp_shell_invocation("which omp"), None);
+    }
+
+    #[test]
+    fn computes_stacked_context_breakdown_with_auto_compact_headroom() {
+        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp/demo"), Vec::new());
+        st.usage.context_window = 1_000_000;
+        st.usage.context_tokens = 120_000;
+        st.usage.cache_read_tokens = 40_000;
+        st.usage.reasoning_tokens = 15_000;
+        st.items.push(AgentTranscriptItem::User {
+            id: "u1".into(),
+            text: "Explain the architecture of this crate.".into(),
+            timestamp_ms: 1,
+        });
+        st.items.push(AgentTranscriptItem::Assistant {
+            id: "a1".into(),
+            text: "Here is a complete overview of the crate modules.".repeat(80),
+        });
+
+        let bd = compute_context_breakdown(&st, true, 40, 16_384);
+        assert_eq!(bd.used_tokens, 120_000);
+        assert_eq!(bd.context_window, 1_000_000);
+        assert!((bd.used_percent - 12.0).abs() < 0.01);
+        assert_eq!(bd.auto_compact_label.as_deref(), Some("40%"));
+        assert_eq!(bd.tokens_before_auto_compact, Some(280_000));
+        let sum_all: u64 = bd.slices.iter().map(|s| s.tokens).sum();
+        assert_eq!(sum_all, 1_000_000);
+        assert!(bd.slices.iter().any(|s| s.role == ContextSliceRole::SystemAndCache));
+        assert!(bd.slices.iter().any(|s| s.role == ContextSliceRole::CompactionReserve));
+        assert!(bd.slices.iter().any(|s| s.role == ContextSliceRole::FreeSpace));
+    }
+
+    #[test]
+    fn extracts_phase_grouped_plan_entries_from_omp_todo_tool() {
+        let mut st = AgentTranscriptState::new(PathBuf::from("/tmp/demo"), Vec::new());
+        let update = json!({
+            "sessionId": "s-todo",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-todo-1",
+                "toolName": "todo_write",
+                "title": "Update todo list",
+                "status": "completed",
+                "rawOutput": {
+                    "details": {
+                        "phases": [
+                            {
+                                "name": "Investigation",
+                                "tasks": [
+                                    {"id": "task-1", "content": "Inspect scroll handle", "status": "completed"},
+                                    {"id": "task-2", "content": "Trace OMP todo schema", "status": "in_progress", "notes": "Checking details.phases"}
+                                ]
+                            },
+                            {
+                                "name": "Verification",
+                                "tasks": [
+                                    {"id": "task-3", "content": "Run cargo test", "status": "pending"},
+                                    {"id": "task-4", "content": "Old workaround", "status": "abandoned"}
+                                ]
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        apply_acp_method(&mut st, "session/update", &update, None);
+        assert_eq!(st.plan.len(), 4);
+        assert_eq!(st.plan[0].phase_and_label(), (Some("Investigation"), "Inspect scroll handle"));
+        assert!(st.plan[0].is_completed());
+        assert!(st.plan[1].is_in_progress());
+        assert_eq!(st.plan[1].notes.as_deref(), Some("Checking details.phases"));
+        assert!(st.plan[3].is_skipped());
     }
 }

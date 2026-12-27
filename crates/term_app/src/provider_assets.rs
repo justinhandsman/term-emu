@@ -1,0 +1,197 @@
+use gpui_kit::{
+    AnyElement, AssetSource, Hsla, IntoElement, Result, SharedString, Styled, px, svg,
+};
+use std::borrow::Cow;
+
+/// Unified TermEmu asset source: serves original TermEmu's 13 handcrafted monochrome
+/// AI provider SVG brand marks (`icons/provider-*.svg`) alongside GPUI Kit's full
+/// Lucide icon catalog (`gpui_kit::assets::AllAssets`).
+pub struct TermEmuAssets;
+
+impl AssetSource for TermEmuAssets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some(svg_src) = load_provider_svg(path) {
+            return Ok(Some(Cow::Borrowed(svg_src.as_bytes())));
+        }
+        gpui_kit::assets::AllAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::AllAssets.list(path)?;
+        if path.is_empty() || path == "icons" || path == "icons/" {
+            for name in PROVIDER_SVG_PATHS {
+                paths.push(SharedString::from(*name));
+            }
+            paths.sort();
+            paths.dedup();
+        }
+        Ok(paths)
+    }
+}
+
+/// Resolves an AI provider slug or model identifier (`anthropic/claude-opus-4-6`,
+/// `openai/gpt-5`, `openai-codex`, `google-ai-ultra/gemini-4-neon`, `deepseek`,
+/// `xai/grok`, `github-copilot`, `amazon-bedrock`, `openrouter`, `ollama`,
+/// `mistral`, `kimi`/`moonshot`) to its embedded monochrome SVG asset path.
+pub fn provider_icon_path(provider_or_model: &str) -> &'static str {
+    let lower = provider_or_model.trim().to_ascii_lowercase();
+    if lower.contains("anthropic") || lower.contains("claude") {
+        "icons/provider-anthropic.svg"
+    } else if lower.contains("codex") {
+        "icons/provider-codex.svg"
+    } else if lower.contains("openai")
+        || lower.contains("gpt-")
+        || lower.contains("/o1")
+        || lower.contains("/o3")
+        || lower.contains("/o4")
+    {
+        "icons/provider-openai.svg"
+    } else if lower.contains("google")
+        || lower.contains("vertex")
+        || lower.contains("gemini")
+    {
+        "icons/provider-google.svg"
+    } else if lower.contains("deepseek") {
+        "icons/provider-deepseek.svg"
+    } else if lower.contains("xai") || lower.contains("grok") {
+        "icons/provider-xai.svg"
+    } else if lower.contains("copilot") || lower.contains("github") {
+        "icons/provider-copilot.svg"
+    } else if lower.contains("bedrock") || lower.contains("amazon") || lower.contains("aws") {
+        "icons/provider-bedrock.svg"
+    } else if lower.contains("openrouter") {
+        "icons/provider-openrouter.svg"
+    } else if lower.contains("ollama")
+        || lower.contains("lmstudio")
+        || lower.contains("local")
+        || lower.contains("mlx")
+    {
+        "icons/provider-ollama.svg"
+    } else if lower.contains("mistral") {
+        "icons/provider-mistral.svg"
+    } else if lower.contains("kimi") || lower.contains("moonshot") {
+        "icons/provider-moonshot.svg"
+    } else {
+        "icons/provider-generic.svg"
+    }
+}
+
+/// Renders a crisp monochrome vector brand mark for the given provider/model id.
+pub fn render_provider_svg(provider_or_model: &str, size_px: f32, color: Hsla) -> AnyElement {
+    svg()
+        .path(provider_icon_path(provider_or_model))
+        .size(px(size_px))
+        .text_color(color)
+        .flex_shrink_0()
+        .into_any_element()
+}
+
+const PROVIDER_SVG_PATHS: &[&str] = &[
+    "icons/provider-anthropic.svg",
+    "icons/provider-openai.svg",
+    "icons/provider-codex.svg",
+    "icons/provider-google.svg",
+    "icons/provider-deepseek.svg",
+    "icons/provider-xai.svg",
+    "icons/provider-copilot.svg",
+    "icons/provider-bedrock.svg",
+    "icons/provider-openrouter.svg",
+    "icons/provider-ollama.svg",
+    "icons/provider-mistral.svg",
+    "icons/provider-moonshot.svg",
+    "icons/provider-generic.svg",
+];
+
+fn load_provider_svg(path: &str) -> Option<&'static str> {
+    match path {
+        "icons/provider-anthropic.svg" => Some(ICON_PROVIDER_ANTHROPIC),
+        "icons/provider-openai.svg" => Some(ICON_PROVIDER_OPENAI),
+        "icons/provider-codex.svg" => Some(ICON_PROVIDER_CODEX),
+        "icons/provider-google.svg" => Some(ICON_PROVIDER_GOOGLE),
+        "icons/provider-deepseek.svg" => Some(ICON_PROVIDER_DEEPSEEK),
+        "icons/provider-xai.svg" => Some(ICON_PROVIDER_XAI),
+        "icons/provider-copilot.svg" => Some(ICON_PROVIDER_COPILOT),
+        "icons/provider-bedrock.svg" => Some(ICON_PROVIDER_BEDROCK),
+        "icons/provider-openrouter.svg" => Some(ICON_PROVIDER_OPENROUTER),
+        "icons/provider-ollama.svg" => Some(ICON_PROVIDER_OLLAMA),
+        "icons/provider-mistral.svg" => Some(ICON_PROVIDER_MISTRAL),
+        "icons/provider-moonshot.svg" => Some(ICON_PROVIDER_MOONSHOT),
+        "icons/provider-generic.svg" => Some(ICON_PROVIDER_GENERIC),
+        _ => None,
+    }
+}
+
+// Claude / Anthropic starburst spark mark (24x24)
+const ICON_PROVIDER_ANTHROPIC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M12 2.2l1.15 6.45 4.45-4.75-2.65 5.95 6.35-1.45-5.65 3.3 5.95 2.6-6.45-.5 3.65 5.4-5.15-3.95.65 6.5L12 15.6l-2.3 6.15.65-6.5-5.15 3.95 3.65-5.4-6.45.5 5.95-2.6-5.65-3.3 6.35 1.45-2.65-5.95 4.45 4.75z"/></svg>"##;
+
+// OpenAI interlocking 6-petal blossom knot (24x24)
+const ICON_PROVIDER_OPENAI: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M21.2 10.1a5.4 5.4 0 0 0-.47-4.46 5.5 5.5 0 0 0-5.92-2.64A5.44 5.44 0 0 0 10.7 1.2a5.5 5.5 0 0 0-5.24 3.81 5.44 5.44 0 0 0-3.64 2.64 5.5 5.5 0 0 0 .68 6.45 5.4 5.4 0 0 0 .47 4.46 5.5 5.5 0 0 0 5.92 2.64 5.44 5.44 0 0 0 4.11 1.8 5.5 5.5 0 0 0 5.24-3.81 5.44 5.44 0 0 0 3.64-2.64 5.5 5.5 0 0 0-.68-6.45zm-8.2 11.4a4.08 4.08 0 0 1-2.63-.95l.13-.07 4.37-2.52a.72.72 0 0 0 .36-.62v-6.16l1.85 1.07a.07.07 0 0 1 .04.05v5.1a4.11 4.11 0 0 1-4.12 4.1zm-8.84-3.78a4.08 4.08 0 0 1-.49-2.75l.13.08 4.37 2.52a.72.72 0 0 0 .72 0l5.34-3.08v2.13a.07.07 0 0 1-.03.06l-4.42 2.55a4.11 4.11 0 0 1-5.62-1.51zM3 8.15a4.08 4.08 0 0 1 2.14-1.8v5.2a.72.72 0 0 0 .36.62l5.34 3.08-1.85 1.07a.07.07 0 0 1-.07 0L4.5 13.77A4.11 4.11 0 0 1 3 8.15zm15.17 3.53-5.34-3.08 1.85-1.07a.07.07 0 0 1 .07 0l4.42 2.55a4.11 4.11 0 0 1-.64 7.42v-5.2a.72.72 0 0 0-.36-.62zm1.84-2.77-.13-.08-4.37-2.52a.72.72 0 0 0-.72 0L9.45 9.39V7.26a.07.07 0 0 1 .03-.06l4.42-2.55a4.11 4.11 0 0 1 6.11 4.26zm-11.55 3.8L6.61 11.64a.07.07 0 0 1-.04-.05V6.49a4.11 4.11 0 0 1 6.75-3.15l-.13.07-4.37 2.52a.72.72 0 0 0-.36.62v6.16zm1-2.16L12 9.18l2.54 1.46v2.92L12 15.02l-2.54-1.46v-2.92z"/></svg>"##;
+
+// OpenAI Codex circular ring + inner terminal chevron (24x24)
+const ICON_PROVIDER_CODEX: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.2"/><path d="M8.5 9.5L11.3 12L8.5 14.5"/><line x1="12.7" y1="14.5" x2="15.8" y2="14.5"/></svg>"##;
+
+// Google Gemini / Vertex 4-point curved diamond star (24x24)
+const ICON_PROVIDER_GOOGLE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M12 2C12.75 7.45 16.55 11.25 22 12C16.55 12.75 12.75 16.55 12 22C11.25 16.55 7.45 12.75 2 12C7.45 11.25 11.25 7.45 12 2Z"/></svg>"##;
+
+// DeepSeek leaping whale silhouette (24x24)
+const ICON_PROVIDER_DEEPSEEK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M21.2 8.2c-.8 1.5-2.1 2.2-3.4 2.4-.5-2.7-2.9-4.7-6.1-4.7-3.9 0-7.2 2.8-8.1 6.7-.5 2.2.3 4.8 2.4 6 2.5 1.5 6.4 1.4 9.5-.5 2.4-1.5 3.9-3.9 4.5-6.4 1-.4 1.9-1.4 2.1-2.7-.3-.4-.6-.7-.9-.8zM9.6 12.4a1.15 1.15 0 1 1 0-2.3 1.15 1.15 0 0 1 0 2.3z"/></svg>"##;
+
+// xAI / Grok bold geometric diagonal slash-X mark (24x24)
+const ICON_PROVIDER_XAI: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M3.2 20.5L10.3 10.6L3.8 3.5H7.2L12.1 9L16.3 3.5H19.4L13.7 11.1L20.8 20.5H17.4L11.9 13.4L6.5 20.5H3.2Z"/></svg>"##;
+
+// GitHub Copilot visor/goggles mark (24x24)
+const ICON_PROVIDER_COPILOT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10.5C5 7.4 7.8 5.2 12 5.2C16.2 5.2 19 7.4 19 10.5V14.2C19 16.4 17.2 18 15 18H9C6.8 18 5 16.4 5 14.2V10.5Z"/><rect x="7.5" y="10.2" width="3.6" height="4.2" rx="1.6"/><rect x="12.9" y="10.2" width="3.6" height="4.2" rx="1.6"/><path d="M2.5 12.5V14.5"/><path d="M21.5 12.5V14.5"/></svg>"##;
+
+// Amazon Bedrock isometric cube mark (24x24)
+const ICON_PROVIDER_BEDROCK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2.8 20.2 7.4 20.2 16.6 12 21.2 3.8 16.6 3.8 7.4 12 2.8"/><polyline points="3.8 7.4 12 12 20.2 7.4"/><line x1="12" y1="12" x2="12" y2="21.2"/></svg>"##;
+
+// OpenRouter branching arrows mark (24x24)
+const ICON_PROVIDER_OPENROUTER: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12H8.5C10.5 12 11.5 10.8 12.8 8.8L14.5 6.5H20"/><polyline points="17 3.8 20.2 6.5 17 9.2"/><path d="M8.5 12C10.5 12 11.5 13.2 12.8 15.2L14.5 17.5H20"/><polyline points="17 14.8 20.2 17.5 17 20.2"/></svg>"##;
+
+// Ollama llama head mark (24x24)
+const ICON_PROVIDER_OLLAMA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.5 9.5V4.5C7.5 3.6 8.6 3.3 9.2 4L10.8 6.5H13.2L14.8 4C15.4 3.3 16.5 3.6 16.5 4.5V9.5C17.9 10.6 18.8 12.3 18.8 14.2C18.8 17.6 15.8 20 12 20C8.2 20 5.2 17.6 5.2 14.2C5.2 12.3 6.1 10.6 7.5 9.5Z"/><circle cx="9.6" cy="13.2" r="0.9" fill="#000000"/><circle cx="14.4" cy="13.2" r="0.9" fill="#000000"/><path d="M10.8 16.1C11.4 16.7 12.6 16.7 13.2 16.1"/></svg>"##;
+
+// Mistral geometric pixel-M mark (24x24)
+const ICON_PROVIDER_MISTRAL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><rect x="3" y="4" width="3.6" height="3.2"/><rect x="17.4" y="4" width="3.6" height="3.2"/><rect x="3" y="7.6" width="7.2" height="3.2"/><rect x="13.8" y="7.6" width="7.2" height="3.2"/><rect x="3" y="11.2" width="18" height="3.2"/><rect x="3" y="14.8" width="3.6" height="3.2"/><rect x="10.2" y="14.8" width="3.6" height="3.2"/><rect x="17.4" y="14.8" width="3.6" height="3.2"/><rect x="3" y="18.4" width="5.4" height="2.6"/><rect x="15.6" y="18.4" width="5.4" height="2.6"/></svg>"##;
+
+// Moonshot / Kimi crescent moon + star mark (24x24)
+const ICON_PROVIDER_MOONSHOT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M19.5 14.7A7.8 7.8 0 0 1 9.3 4.5a7.8 7.8 0 1 0 10.2 10.2z"/><circle cx="17.5" cy="6.5" r="1.6"/></svg>"##;
+
+// Generic AI provider stacked layers mark (24x24)
+const ICON_PROVIDER_GENERIC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 21 7.8 12 12.6 3 7.8 12 3"/><polyline points="3 12.5 12 17.3 21 12.5"/><polyline points="3 17 12 21.8 21 17"/></svg>"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_provider_brand_svgs_load_cleanly() {
+        let samples = [
+            "anthropic/claude-opus-4-6",
+            "openai/gpt-5",
+            "openai-codex",
+            "google-ai-ultra/gemini-4-neon",
+            "deepseek/deepseek-r1",
+            "xai/grok-4",
+            "github-copilot",
+            "amazon-bedrock",
+            "openrouter/auto",
+            "ollama/qwen3",
+            "mistral/large",
+            "kimi/k2",
+            "fireworks/custom",
+        ];
+        for sample in samples {
+            let path = provider_icon_path(sample);
+            let bytes = TermEmuAssets
+                .load(path)
+                .expect("asset load")
+                .expect("provider svg present");
+            let text = std::str::from_utf8(&bytes).expect("utf8 svg");
+            assert!(
+                text.starts_with("<svg") && text.ends_with("</svg>"),
+                "invalid svg for {sample} at {path}"
+            );
+        }
+    }
+}

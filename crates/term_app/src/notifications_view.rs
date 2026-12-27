@@ -1,4 +1,4 @@
-use crate::motion::{modal_spring, spring_f32, tray_spring};
+use crate::motion::{popover_transition, sample_presence, sheet_transition};
 use crate::shell::ShellView;
 use crate::theme::{AppThemeState, ThemeTokens, mix_hsla, popover_shadows, px, rgb_hex};
 use gpui_kit::assets::IconName;
@@ -42,11 +42,18 @@ pub fn render_notification_toasts(
     window: &mut Window,
     cx: &mut Context<ShellView>,
 ) -> Option<AnyElement> {
-    let settings = &cx.global::<AppThemeState>().settings;
+    let settings = cx.global::<AppThemeState>().settings.clone();
     if !settings.notifications.enabled
         || settings.notifications.do_not_disturb
         || !settings.notifications.in_app_toasts
     {
+        let _ = sample_presence(
+            "notif-toast-stack-presence",
+            false,
+            popover_transition(),
+            window,
+            cx,
+        );
         return None;
     }
 
@@ -56,6 +63,15 @@ pub fn render_notification_toasts(
         settings.notifications.sticky_needs_input,
         3,
     );
+    let slide_t = sample_presence(
+        "notif-toast-stack-presence",
+        !toasts.is_empty(),
+        popover_transition(),
+        window,
+        cx,
+    )
+    .progress
+    .clamp(0.0, 1.0);
     if toasts.is_empty() {
         return None;
     }
@@ -103,8 +119,6 @@ pub fn render_notification_toasts(
     } else {
         14.0
     };
-
-    let slide_t = spring_f32("notif-toast-stack-t", 1.0, tray_spring(), window, cx).clamp(0.0, 1.0);
 
     let cards: Vec<AnyElement> = toasts
         .into_iter()
@@ -297,12 +311,19 @@ pub fn render_notification_center(
     window: &mut Window,
     cx: &mut Context<ShellView>,
 ) -> Option<AnyElement> {
-    if !open {
+    let pres = sample_presence(
+        "notif-center-presence",
+        open,
+        sheet_transition(),
+        window,
+        cx,
+    );
+    if !pres.should_render() {
         return None;
     }
 
-    let open_t = spring_f32("notif-center-t", 1.0, modal_spring(), window, cx).clamp(0.0, 1.0);
-    let settings = &cx.global::<AppThemeState>().settings;
+    let open_t = pres.progress.clamp(0.0, 1.0);
+    let settings = cx.global::<AppThemeState>().settings.clone();
     let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
     let is_solid = settings.window_material == WindowMaterial::Solid;
     let dnd = settings.notifications.do_not_disturb;
@@ -820,12 +841,13 @@ pub fn render_notification_center(
                 .child("esc close"),
         );
 
+    let slide_px = (1.0 - open_t) * 10.0;
     let positioned = match layout {
         LayoutMode::Dock | LayoutMode::Focus => div()
             .id("notif-center-backdrop")
             .absolute()
             .inset_0()
-            .pb(px(if layout == LayoutMode::Focus { 34.0 } else { 56.0 }))
+            .pb(px((if layout == LayoutMode::Focus { 34.0 } else { 56.0 } - slide_px).max(4.0)))
             .pr(px(14.0))
             .flex()
             .items_end()
@@ -841,7 +863,7 @@ pub fn render_notification_center(
                 .id("notif-center-backdrop")
                 .absolute()
                 .inset_0()
-                .pt(px(14.0))
+                .pt(px((14.0 - slide_px).max(2.0)))
                 .pl(px(rail_inset))
                 .flex()
                 .items_start()
@@ -856,7 +878,7 @@ pub fn render_notification_center(
             .id("notif-center-backdrop")
             .absolute()
             .inset_0()
-            .pt(px(14.0))
+            .pt(px((14.0 - slide_px).max(2.0)))
             .pr(px(242.0))
             .flex()
             .items_start()
@@ -870,7 +892,7 @@ pub fn render_notification_center(
             .id("notif-center-backdrop")
             .absolute()
             .inset_0()
-            .pt(px(match layout {
+            .pt(px((match layout {
                 LayoutMode::Float => 56.0,
                 LayoutMode::Studio => 46.0,
                 LayoutMode::Deck => 42.0,
@@ -882,7 +904,7 @@ pub fn render_notification_center(
                     }
                 }
                 _ => 46.0,
-            }))
+            } - slide_px).max(4.0)))
             .pr(px(14.0))
             .flex()
             .items_start()

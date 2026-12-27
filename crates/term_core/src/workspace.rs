@@ -355,10 +355,13 @@ impl WorkspaceState {
             tab.focused_pane = existing_id;
             return Some((existing_id, false));
         }
-        let cwd = path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| tab.focused_cwd());
+        let cwd = if path.is_dir() {
+            path.clone()
+        } else {
+            path.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| tab.focused_cwd())
+        };
         let new_pane = PaneId::new();
         if tab.root.split_pane(tab.focused_pane, axis, new_pane) {
             tab.panes.insert(
@@ -392,10 +395,13 @@ impl WorkspaceState {
         if !matches!(tab.panes.get(&old_id)?.kind, PaneKind::Terminal) {
             return None;
         }
-        let cwd = path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| tab.focused_cwd());
+        let cwd = if path.is_dir() {
+            path.clone()
+        } else {
+            path.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| tab.focused_cwd())
+        };
         let new_id = PaneId::new();
         tab.panes.remove(&old_id);
         tab.panes.insert(
@@ -411,6 +417,27 @@ impl WorkspaceState {
         tab.focused_pane = new_id;
         tab.maximized_pane = None;
         Some((old_id, new_id))
+    }
+
+    /// Updates a `FilePreview` pane's path in-place (e.g. navigating folders inside a folder preview pane).
+    pub fn update_file_preview_path(&mut self, pane_id: PaneId, path: PathBuf) -> bool {
+        for tab in &mut self.tabs {
+            if let Some(info) = tab.panes.get_mut(&pane_id)
+                && matches!(info.kind, PaneKind::FilePreview { .. })
+            {
+                let cwd = if path.is_dir() {
+                    path.clone()
+                } else {
+                    path.parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| info.cwd.clone())
+                };
+                info.cwd = cwd;
+                info.kind = PaneKind::FilePreview { path };
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns `(tab_id, pane_id)` of any open `PaneKind::Settings` pane across tabs.

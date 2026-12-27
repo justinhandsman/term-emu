@@ -7,6 +7,7 @@ mod files_panel;
 mod motion;
 mod notifications_view;
 mod pane_context_menu;
+mod provider_assets;
 mod settings_view;
 mod shell;
 mod terminal_element;
@@ -47,7 +48,7 @@ fn main() {
         )
         .init();
 
-    let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    let app = gpui_kit::application().with_assets(provider_assets::TermEmuAssets);
 
     app.on_reopen(|cx: &mut App| {
         if cx.windows().is_empty() {
