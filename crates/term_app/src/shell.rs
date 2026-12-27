@@ -5788,20 +5788,6 @@ impl ShellView {
                             cx,
                         ))
                         .child(rail_header_btn(
-                            "rail-top-automations-btn",
-                            IconName::Workflow,
-                            "Automations & Workflows (⌥⌘A)",
-                            self.is_automations_open(),
-                            Box::new(|this, w, cx| this.toggle_automations(w, cx)),
-                        ))
-                        .child(rail_header_btn(
-                            "rail-top-usage-btn",
-                            IconName::ChartSpline,
-                            "Usage Insights (⇧⌘U)",
-                            self.is_usage_insights_open(),
-                            Box::new(|this, w, cx| this.toggle_usage_insights(w, cx)),
-                        ))
-                        .child(rail_header_btn(
                             "rail-top-settings-btn",
                             IconName::Settings,
                             "Settings (⌘,)",
@@ -5865,20 +5851,6 @@ impl ShellView {
                         Box::new(|this, _, cx| this.toggle_files_panel(cx)),
                     ))
                     .child(self.notif_trigger_btn("rail-ico-notif-btn", 32.0, 8.0, &tokens, cx))
-                    .child(compact_icon_btn(
-                        "rail-ico-automations-btn",
-                        IconName::Workflow,
-                        "Automations & Workflows (⌥⌘A)",
-                        self.is_automations_open(),
-                        Box::new(|this, w, cx| this.toggle_automations(w, cx)),
-                    ))
-                    .child(compact_icon_btn(
-                        "rail-ico-usage-btn",
-                        IconName::ChartSpline,
-                        "Usage Insights (⇧⌘U)",
-                        self.is_usage_insights_open(),
-                        Box::new(|this, w, cx| this.toggle_usage_insights(w, cx)),
-                    ))
                     .child(compact_icon_btn(
                         "rail-ico-settings-btn",
                         IconName::Settings,
@@ -6213,22 +6185,6 @@ impl ShellView {
                         cx.listener(|this, _, _, cx| this.toggle_files_panel(cx)),
                     ))
                     .child(self.notif_trigger_btn("studio-notif-btn", 24.0, 6.0, &tokens, cx))
-                    .child(self.icon_pill_btn(
-                        "studio-automations-btn",
-                        IconName::Workflow,
-                        "Automations & Workflows (⌥⌘A)",
-                        self.is_automations_open(),
-                        &tokens,
-                        cx.listener(|this, _, window, cx| this.toggle_automations(window, cx)),
-                    ))
-                    .child(self.icon_pill_btn(
-                        "studio-usage-btn",
-                        IconName::ChartSpline,
-                        "Usage Insights (⇧⌘U)",
-                        self.is_usage_insights_open(),
-                        &tokens,
-                        cx.listener(|this, _, window, cx| this.toggle_usage_insights(window, cx)),
-                    ))
                     .child(self.icon_pill_btn(
                         "studio-settings-btn",
                         IconName::Settings,
@@ -6697,20 +6653,6 @@ impl ShellView {
                     ))
                     .child(self.notif_trigger_btn("taskbar-notif-btn", 32.0, 7.0, &tokens, cx))
                     .child(tray_icon_btn(
-                        "taskbar-automations-btn",
-                        IconName::Workflow,
-                        "Automations & Workflows (⌥⌘A)",
-                        self.is_automations_open(),
-                        Box::new(|this, w, cx| this.toggle_automations(w, cx)),
-                    ))
-                    .child(tray_icon_btn(
-                        "taskbar-usage-btn",
-                        IconName::ChartSpline,
-                        "Usage Insights (⇧⌘U)",
-                        self.is_usage_insights_open(),
-                        Box::new(|this, w, cx| this.toggle_usage_insights(w, cx)),
-                    ))
-                    .child(tray_icon_btn(
                         "taskbar-settings-btn",
                         IconName::Settings,
                         "Settings (⌘,)",
@@ -6927,22 +6869,6 @@ impl ShellView {
                 cx.listener(|this, _, _, cx| this.toggle_files_panel(cx)),
             ))
             .child(self.notif_trigger_btn("float-notif-btn", 24.0, 12.0, &tokens, cx))
-            .child(self.icon_pill_btn(
-                "float-automations-btn",
-                IconName::Workflow,
-                "Automations & Workflows (⌥⌘A)",
-                self.is_automations_open(),
-                &tokens,
-                cx.listener(|this, _, window, cx| this.toggle_automations(window, cx)),
-            ))
-            .child(self.icon_pill_btn(
-                "float-usage-btn",
-                IconName::ChartSpline,
-                "Usage Insights (⇧⌘U)",
-                self.is_usage_insights_open(),
-                &tokens,
-                cx.listener(|this, _, window, cx| this.toggle_usage_insights(window, cx)),
-            ))
             .child(self.icon_pill_btn(
                 "float-settings-btn",
                 IconName::Settings,
@@ -7271,18 +7197,6 @@ impl ShellView {
                         "files",
                         self.files_open,
                         Box::new(|this, _, cx| this.toggle_files_panel(cx)),
-                    ))
-                    .child(status_btn(
-                        "focus-automations-btn",
-                        "auto",
-                        self.is_automations_open(),
-                        Box::new(|this, w, cx| this.toggle_automations(w, cx)),
-                    ))
-                    .child(status_btn(
-                        "focus-usage-btn",
-                        "usage",
-                        self.is_usage_insights_open(),
-                        Box::new(|this, w, cx| this.toggle_usage_insights(w, cx)),
                     ))
                     .child(status_btn(
                         "focus-settings-btn",
