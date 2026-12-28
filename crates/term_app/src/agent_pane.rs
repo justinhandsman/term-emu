@@ -11758,9 +11758,7 @@ impl AgentPaneView {
                 || pending_perms > 0
                 || pending_asks > 0
                 || self.snapshot.compaction.is_some()
-                || self.snapshot.retry.is_some()
-                || todo_trigger_el.is_some()
-                || show_ctx_chip);
+                || self.snapshot.retry.is_some());
 
         let ctx_pct_str = format_context_percent(&self.snapshot.usage);
         let ctx_used_str = format_tokens(self.snapshot.usage.context_tokens);
@@ -11782,13 +11780,16 @@ impl AgentPaneView {
         let ctx_chip_el = show_ctx_chip.then(|| {
             let tip = ctx_tip.clone();
             let pct_str = ctx_pct_str.clone();
+            let ctx_open = self.overlay == ActiveOverlay::ContextBreakdown;
             div()
                 .id("composer-context-line")
+                .flex_shrink_0()
                 .cursor_pointer()
                 .h(px(22.0))
                 .px(px(6.0))
                 .rounded_full()
-                .hover(move |s| s.bg(hover_bg))
+                .when(ctx_open, |el| el.bg(hover_bg))
+                .when(!ctx_open, |el| el.hover(move |s| s.bg(hover_bg)))
                 .flex()
                 .items_center()
                 .gap(px(4.5))
@@ -11818,6 +11819,18 @@ impl AgentPaneView {
                 )
                 .into_any_element()
         });
+
+        let bubble_status_pills: Option<AnyElement> =
+            (todo_trigger_el.is_some() || ctx_chip_el.is_some()).then(|| {
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .when_some(todo_trigger_el, |r, el| r.child(el))
+                    .when_some(ctx_chip_el, |r, el| r.child(el))
+                    .into_any_element()
+            });
 
         let activity_ticker_el = show_activity_ticker.then(|| {
             let elapsed_str = self
@@ -12058,15 +12071,6 @@ impl AgentPaneView {
                                             )),
                                     )
                                 }),
-                        )
-                        .child(
-                            div()
-                                .ml_auto()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .when_some(todo_trigger_el, |r, el| r.child(el))
-                                .when_some(ctx_chip_el, |r, el| r.child(el)),
                         ),
                 )
             })
@@ -13422,8 +13426,7 @@ impl AgentPaneView {
                 },
             );
 
-        let view_toggle_and_customize =
-            self.render_view_toggle_and_customize_controls(&settings, tokens, cx);
+        let customize_btn = self.render_customize_button(tokens, cx);
 
         // Assemble composer body according to selected AgentStatusBarStyle & AgentComposerLayout
         let (composer_body, bubble_footer_model): (AnyElement, Option<AnyElement>) =
@@ -13460,6 +13463,7 @@ impl AgentPaneView {
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
+                                        .when_some(bubble_status_pills, |el, pills| el.child(pills))
                                         .child(attach_btn)
                                         .child(queue_and_send_controls),
                                 ),
@@ -13484,7 +13488,15 @@ impl AgentPaneView {
                                 .gap(px(8.0))
                                 .child(attach_btn)
                                 .child(div().flex_1().min_w_0().child(textarea_el))
-                                .child(queue_and_send_controls),
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .when_some(bubble_status_pills, |el, pills| el.child(pills))
+                                        .child(queue_and_send_controls),
+                                ),
                         )
                         .into_any_element(),
                     Some(model_and_mode_controls.into_any_element()),
@@ -13521,7 +13533,10 @@ impl AgentPaneView {
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
-                                            .gap(px(8.0))
+                                            .gap(px(7.0))
+                                            .when_some(bubble_status_pills, |el, pills| {
+                                                el.child(pills)
+                                            })
                                             .when_some(inline_telemetry_el, |el, tel| el.child(tel))
                                             .child(queue_and_send_controls),
                                     ),
@@ -13551,6 +13566,9 @@ impl AgentPaneView {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
+                                            .when_some(bubble_status_pills, |el, pills| {
+                                                el.child(pills)
+                                            })
                                             .when_some(inline_telemetry_el, |el, tel| el.child(tel))
                                             .child(queue_and_send_controls),
                                     ),
@@ -13574,7 +13592,19 @@ impl AgentPaneView {
                                     .justify_between()
                                     .gap(px(8.0))
                                     .child(div().flex_1().min_w_0().child(model_and_mode_controls))
-                                    .when_some(inline_telemetry_el, |el, tel| el.child(tel)),
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .when_some(bubble_status_pills, |el, pills| {
+                                                el.child(pills)
+                                            })
+                                            .when_some(inline_telemetry_el, |el, tel| {
+                                                el.child(tel)
+                                            }),
+                                    ),
                             )
                             .when_some(attachments_tray, |el, tray| el.child(tray))
                             .when_some(attachment_notice_el, |el, note| el.child(note))
@@ -13596,7 +13626,7 @@ impl AgentPaneView {
 
         let footer_strip: Option<AnyElement> = match status_bar_style {
             AgentStatusBarStyle::DockedFooter => {
-                let _ = (sandbox_and_repo_controls, view_toggle_and_customize, bubble_footer_model);
+                let _ = (sandbox_and_repo_controls, customize_btn, bubble_footer_model);
                 None
             }
             AgentStatusBarStyle::Minimal => {
@@ -13636,7 +13666,7 @@ impl AgentPaneView {
                                             .child(format!("${cost_usd:.2}")),
                                     )
                                 })
-                                .child(view_toggle_and_customize),
+                                .child(customize_btn),
                         )
                         .into_any_element(),
                 )
@@ -13689,7 +13719,7 @@ impl AgentPaneView {
                                         .child("Applies after turn"),
                                 )
                             })
-                            .child(view_toggle_and_customize),
+                            .child(customize_btn),
                     )
                     .into_any_element(),
             ),
@@ -14125,148 +14155,50 @@ impl AgentPaneView {
             .into_any_element()
     }
 
-    fn render_view_toggle_and_customize_controls(
+    fn render_customize_button(
         &self,
-        settings: &AppSettings,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
         let hover_bg = tokens.hover_bg;
-        let pill_bg = if is_dark {
-            Hsla::white().opacity(0.05)
-        } else {
-            Hsla::black().opacity(0.045)
-        };
         let active_bg = tokens.accent.opacity(if is_dark { 0.22 } else { 0.16 });
-        let is_reader = settings.agent_chat_style == AgentChatStyle::Reader;
-        let is_console = settings.agent_chat_style == AgentChatStyle::Console;
         let customize_open = self.overlay == ActiveOverlay::CustomizePanel;
 
         div()
+            .id("composer-customize-btn")
             .flex_shrink_0()
+            .cursor_pointer()
+            .h(px(22.0))
+            .px(px(6.5))
+            .rounded(px(6.0))
+            .when(customize_open, |d| {
+                d.bg(active_bg)
+                    .border_1()
+                    .border_color(tokens.accent.opacity(0.45))
+            })
+            .when(!customize_open, |d| d.hover(move |s| s.bg(hover_bg)))
             .flex()
             .items_center()
-            .gap(px(5.0))
-            .when(settings.agent_show_view_toggle, |row| {
-                row.child(
-                    div()
-                        .h(px(22.0))
-                        .p(px(2.0))
-                        .rounded(px(6.5))
-                        .bg(pill_bg)
-                        .border_1()
-                        .border_color(tokens.border_subtle.opacity(0.85))
-                        .flex()
-                        .items_center()
-                        .gap(px(1.5))
-                        .child(
-                            div()
-                                .id("quick-view-reader")
-                                .cursor_pointer()
-                                .h_full()
-                                .px(px(6.5))
-                                .rounded(px(4.5))
-                                .when(is_reader, |d| d.bg(active_bg))
-                                .when(!is_reader, |d| d.hover(move |s| s.bg(hover_bg)))
-                                .flex()
-                                .items_center()
-                                .text_size(px(10.2))
-                                .font_weight(if is_reader {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if is_reader {
-                                    tokens.accent
-                                } else {
-                                    tokens.text_muted
-                                })
-                                .tooltip(|w, cx| {
-                                    Tooltip::new("Switch to Reader View (/reader)").build(w, cx)
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_agent_settings(
-                                        |s| AgentChatStyle::Reader.apply_preset_to(s),
-                                        cx,
-                                    );
-                                }))
-                                .child("Reader"),
-                        )
-                        .child(
-                            div()
-                                .id("quick-view-console")
-                                .cursor_pointer()
-                                .h_full()
-                                .px(px(6.5))
-                                .rounded(px(4.5))
-                                .when(is_console, |d| d.bg(active_bg))
-                                .when(!is_console, |d| d.hover(move |s| s.bg(hover_bg)))
-                                .flex()
-                                .items_center()
-                                .text_size(px(10.2))
-                                .font_weight(if is_console {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(if is_console {
-                                    tokens.accent
-                                } else {
-                                    tokens.text_muted
-                                })
-                                .tooltip(|w, cx| {
-                                    Tooltip::new("Switch to Console View (/console)").build(w, cx)
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_agent_settings(
-                                        |s| AgentChatStyle::Console.apply_preset_to(s),
-                                        cx,
-                                    );
-                                }))
-                                .child("Console"),
-                        ),
-                )
+            .gap(px(4.0))
+            .text_size(px(10.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if customize_open {
+                tokens.accent
+            } else {
+                tokens.text_muted
             })
-            .child(
-                div()
-                    .id("composer-customize-btn")
-                    .cursor_pointer()
-                    .h(px(22.0))
-                    .px(px(6.5))
-                    .rounded(px(6.0))
-                    .when(customize_open, |d| {
-                        d.bg(active_bg)
-                            .border_1()
-                            .border_color(tokens.accent.opacity(0.45))
-                    })
-                    .when(!customize_open, |d| d.hover(move |s| s.bg(hover_bg)))
-                    .flex()
-                    .items_center()
-                    .gap(px(4.0))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if customize_open {
-                        tokens.accent
-                    } else {
-                        tokens.text_muted
-                    })
-                    .tooltip(|w, cx| {
-                        Tooltip::new("Customize Agent View (/customize)").build(w, cx)
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.overlay = if this.overlay == ActiveOverlay::CustomizePanel {
-                            ActiveOverlay::None
-                        } else {
-                            ActiveOverlay::CustomizePanel
-                        };
-                        cx.notify();
-                    }))
-                    .child(Icon::new(IconName::Palette).size(px(11.5))),
-            )
+            .tooltip(|w, cx| Tooltip::new("Customize Agent View (/customize)").build(w, cx))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.overlay = if this.overlay == ActiveOverlay::CustomizePanel {
+                    ActiveOverlay::None
+                } else {
+                    ActiveOverlay::CustomizePanel
+                };
+                cx.notify();
+            }))
+            .child(Icon::new(IconName::Palette).size(px(11.5)))
             .into_any_element()
     }
 
@@ -14689,7 +14621,7 @@ impl AgentPaneView {
                                 .child(format!("${cost_usd:.2}")),
                         )
                     })
-                    .child(self.render_view_toggle_and_customize_controls(&settings, tokens, cx)),
+                    .child(self.render_customize_button(tokens, cx)),
             )
             .into_any_element()
     }

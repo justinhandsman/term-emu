@@ -2164,8 +2164,6 @@ pub struct AppSettings {
     pub agent_show_inline_git_chips: bool,
     #[serde(default)]
     pub agent_show_heading_hashes: bool,
-    #[serde(default = "default_true")]
-    pub agent_show_view_toggle: bool,
     #[serde(default)]
     pub agent_permission_mode: AgentPermissionMode,
     #[serde(default)]
@@ -2318,7 +2316,6 @@ impl Default for AppSettings {
             agent_show_tool_timings: true,
             agent_show_inline_git_chips: true,
             agent_show_heading_hashes: false,
-            agent_show_view_toggle: true,
             agent_permission_mode: AgentPermissionMode::FullAccess,
             agent_sandbox_mode: AgentSandboxMode::WorkspaceWrite,
             agent_sandbox_network_access: true,
@@ -2390,7 +2387,6 @@ impl AppSettings {
         self.agent_show_tool_timings = d.agent_show_tool_timings;
         self.agent_show_inline_git_chips = d.agent_show_inline_git_chips;
         self.agent_show_heading_hashes = d.agent_show_heading_hashes;
-        self.agent_show_view_toggle = d.agent_show_view_toggle;
     }
 
     pub fn agent_binary_override(&self, kind: crate::agent::AgentKind) -> Option<&str> {

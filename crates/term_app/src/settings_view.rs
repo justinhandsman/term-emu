@@ -8856,19 +8856,6 @@ fn render_agent_page(
                             }))
                             .into_any_element(),
                     ))
-                    .child(card_divider(tokens))
-                    .child(setting_row(
-                        "Quick Reader/Console & Customize controls",
-                        Some("Show quick Reader/Console view toggle and live Customize drawer buttons in the Agent header."),
-                        tokens,
-                        Switch::new("agent-view-toggle")
-                            .checked(settings.agent_show_view_toggle)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                let val = *v;
-                                this.mutate_settings(|s| s.agent_show_view_toggle = val, cx);
-                            }))
-                            .into_any_element(),
-                    ))
                     .into_any_element(),
             ))
             .child(section_block(
