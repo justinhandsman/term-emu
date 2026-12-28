@@ -28,9 +28,21 @@ use gpui_kit::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::LazyLock;
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 struct SettingsThinkingSliderDrag;
+
+fn settings_slider_anim_phase(window: &mut Window, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 0.0;
+    }
+    static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+    let elapsed = EPOCH.elapsed().as_secs_f32();
+    window.request_animation_frame();
+    (elapsed * 1.1) % (std::f32::consts::TAU * 16.0)
+}
 use term_core::{
     AccentPreset, AgentBackdropStyle, AgentChatStyle, AgentComposerLayout, AgentComposerShape,
     AgentDensity,
@@ -8731,7 +8743,9 @@ fn render_agent_page(
                                 .position(|l| omp.default_thinking_level.eq_ignore_ascii_case(l))
                                 .unwrap_or(4);
                             let active_lvl = THINK_LEVELS[cur_idx];
-                            let (effort_fg, effort_bg) = thinking_effort_colors(active_lvl);
+                            let (effort_fg, effort_bg) = thinking_effort_colors(active_lvl, tokens);
+                            let slider_phase =
+                                settings_slider_anim_phase(window, cx.reduce_motion());
                             let target_ratio = shell
                                 .settings_thinking_drag_ratio
                                 .unwrap_or_else(|| {
@@ -8922,8 +8936,9 @@ fn render_agent_page(
                                             visual_ratio,
                                             shell.settings_thinking_drag_ratio.is_some(),
                                             active_lvl,
-                                            0.0,
-                                            tokens.is_dark,
+                                            slider_phase,
+                                            tokens,
+                                            cx.reduce_motion(),
                                         )),
                                 )
                                 .child(
@@ -8934,7 +8949,7 @@ fn render_agent_page(
                                         .justify_between()
                                         .children(THINK_LEVELS.iter().enumerate().map(|(i, &lvl)| {
                                             let active = i == cur_idx;
-                                            let (fg, _) = thinking_effort_colors(lvl);
+                                            let (fg, _) = thinking_effort_colors(lvl, tokens);
                                             div()
                                                 .id(SharedString::from(format!("omp-think-{lvl}")))
                                                 .cursor_pointer()

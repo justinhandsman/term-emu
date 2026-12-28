@@ -611,7 +611,7 @@ fn render_chart_block(
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .child(render_working_ring(view.anim_phase_val(), 14.0))
+                .child(render_working_ring(view.anim_phase_val(), 14.0, tokens))
                 .child(
                     div()
                         .text_size(px(12.0))
@@ -1423,7 +1423,7 @@ fn render_diagram_block(
             .flex()
             .items_center()
             .gap(px(10.0))
-            .child(render_working_ring(view.anim_phase_val(), 14.0))
+            .child(render_working_ring(view.anim_phase_val(), 14.0, tokens))
             .child(
                 div()
                     .text_size(px(12.0))
@@ -2696,7 +2696,7 @@ pub fn render_code_script_card(
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal[3])
-                                    .child(render_working_ring(view.anim_phase_val(), 10.0))
+                                    .child(render_working_ring(view.anim_phase_val(), 10.0, tokens))
                                     .child("Running…"),
                             )
                         }),
@@ -3026,7 +3026,7 @@ pub fn render_code_script_card(
                                         .text_color(tokens.text_faint),
                                     )
                                     .child(if is_running {
-                                        render_working_ring(view.anim_phase_val(), 10.5)
+                                        render_working_ring(view.anim_phase_val(), 10.5, tokens)
                                     } else {
                                         div()
                                             .w(px(6.0))

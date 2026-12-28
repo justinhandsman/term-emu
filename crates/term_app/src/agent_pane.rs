@@ -1,8 +1,8 @@
 use crate::agent_canvas::{
     effort_index_for_ratio, effort_slider_ratio_from_x, render_ambient_agent_backdrop,
-    render_dot_matrix_wordmark, render_progress_ring, render_sailry_effort_track,
-    render_streaming_shimmer_bar, render_task_card_progress_bar, render_working_ring,
-    thinking_effort_colors,
+    render_animated_theme_gradient_line, render_dot_matrix_wordmark, render_progress_ring,
+    render_sailry_effort_track, render_streaming_shimmer_bar, render_task_card_progress_bar,
+    render_working_ring, thinking_effort_colors,
 };
 use crate::agent_rich_blocks::{
     RichBlockUiState, render_rich_markdown_body, render_tool_script_card,
@@ -3754,7 +3754,7 @@ impl AgentPaneView {
                         }
                         cx.notify();
                     }))
-                    .when(has_running, |el| el.child(render_working_ring(self.anim_phase, 12.0)))
+                    .when(has_running, |el| el.child(render_working_ring(self.anim_phase, 12.0, tokens)))
                     .child(div().font_weight(FontWeight::MEDIUM).child(heading))
                     // Distinct Lucide tool icon strip (`🧠 📄 🖥 +4` like Screenshot 11.33.18 PM!)
                     .child(
@@ -5069,7 +5069,7 @@ impl AgentPaneView {
                             .items_center()
                             .gap(px(7.0))
                             .child(if tc.status == AgentToolStatus::Running {
-                                render_working_ring(self.anim_phase, 12.0)
+                                render_working_ring(self.anim_phase, 12.0, tokens)
                             } else {
                                 Icon::new(IconName::Blocks)
                                     .size(px(12.5))
@@ -5281,7 +5281,7 @@ impl AgentPaneView {
                             .items_center()
                             .gap(px(8.0))
                             .child(if tc.status == AgentToolStatus::Running {
-                                render_working_ring(self.anim_phase, 12.0)
+                                render_working_ring(self.anim_phase, 12.0, tokens)
                             } else {
                                 Icon::new(icon)
                                     .size(px(12.5))
@@ -7321,9 +7321,8 @@ impl AgentPaneView {
                                         hdr.child(render_task_card_progress_bar(
                                             self.anim_phase,
                                             smooth_pct,
-                                            status_col,
-                                            true,
-                                            is_dark,
+                                            worker.status,
+                                            tokens,
                                             reduce_motion,
                                         ))
                                     }),
@@ -7578,11 +7577,7 @@ impl AgentPaneView {
         let is_dark = tokens.is_dark;
         let is_running = job.status == AgentToolStatus::Running;
         let reduce_motion = cx.reduce_motion();
-        let card_bg = if is_dark {
-            rgb_hex(0x131518).opacity(0.86)
-        } else {
-            cx.theme().popover
-        };
+        let card_bg = translucent_theme_surface(tokens, 0.03, 0.72);
         let border_c = tokens.border_subtle;
         let top_pad_px = content_top_clearance(&cx.global::<AppThemeState>().settings);
         let settle_px = if reduce_motion {
@@ -7661,7 +7656,7 @@ impl AgentPaneView {
                                                             .items_center()
                                                             .gap(px(7.0))
                                                             .child(if is_running {
-                                                                render_working_ring(self.anim_phase, 12.5)
+                                                                render_working_ring(self.anim_phase, 12.5, tokens)
                                                             } else {
                                                                 Icon::new(if job.status == AgentToolStatus::Failed {
                                                                     IconName::CircleX
@@ -7716,9 +7711,8 @@ impl AgentPaneView {
                                     .child(render_task_card_progress_bar(
                                         self.anim_phase,
                                         None,
-                                        status_col,
-                                        is_running,
-                                        is_dark,
+                                        job.status,
+                                        tokens,
                                         reduce_motion,
                                     )),
                             )
@@ -7764,26 +7758,10 @@ impl AgentPaneView {
         let is_chat_bubble = composer_shape == AgentComposerShape::ChatBubble;
         let is_working = self.snapshot.status.is_busy();
         let composer_bg = match composer_shape {
-            AgentComposerShape::FullExtended => {
-                if is_dark {
-                    mix_hsla(tokens.term_bg, rgb_hex(0x181A1E), 0.58).opacity(0.96)
-                } else {
-                    Hsla::white().opacity(0.96)
-                }
-            }
-            AgentComposerShape::ChatBubble => {
-                if is_dark {
-                    mix_hsla(rgb_hex(0x17191D), tokens.accent, 0.055).opacity(0.92)
-                } else {
-                    mix_hsla(Hsla::white(), tokens.accent, 0.035).opacity(0.95)
-                }
-            }
+            AgentComposerShape::FullExtended => translucent_theme_surface(tokens, 0.02, 0.78),
+            AgentComposerShape::ChatBubble => translucent_theme_surface(tokens, 0.06, 0.72),
             AgentComposerShape::FloatingCard | AgentComposerShape::DockedFlat => {
-                if is_dark {
-                    rgb_hex(0x161719).opacity(0.90)
-                } else {
-                    Hsla::white().opacity(0.92)
-                }
+                translucent_theme_surface(tokens, 0.035, 0.72)
             }
         };
         let border_c = if is_working {
@@ -8912,22 +8890,23 @@ impl AgentPaneView {
                                 .w(px(6.0))
                                 .h(px(6.0))
                                 .rounded_full()
-                                .bg(thinking_effort_colors(&thinking_val).0),
+                                .bg(thinking_effort_colors(&thinking_val, tokens).0),
                         )
                     })
                     .child(div().max_w(px(150.0)).truncate().child(model_label))
-                    .child(
+                    .child({
+                        let (eff_fg, eff_bg) = thinking_effort_colors(&thinking_val, tokens);
                         div()
                             .px(px(5.0))
                             .py(px(1.0))
                             .rounded(px(4.5))
-                            .bg(thinking_effort_colors(&thinking_val).1)
+                            .bg(eff_bg)
                             .flex()
                             .items_center()
                             .gap(px(3.0))
                             .text_size(px(10.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(thinking_effort_colors(&thinking_val).0)
+                            .text_color(eff_fg)
                             .child(
                                 Icon::new(
                                     if thinking_val.eq_ignore_ascii_case("xhigh")
@@ -8939,10 +8918,10 @@ impl AgentPaneView {
                                     },
                                 )
                                 .size(px(9.5))
-                                .text_color(thinking_effort_colors(&thinking_val).0),
+                                .text_color(eff_fg),
                             )
-                            .child(thinking_val),
-                    )
+                            .child(thinking_val)
+                    })
                     .child(
                         Icon::new(IconName::ChevronDown)
                             .size(px(10.5))
@@ -9799,7 +9778,7 @@ impl AgentPaneView {
                                 )
                                 .child(div().w(px(1.0)).h(px(14.0)).bg(tokens.border_subtle))
                                 .child(if is_live_task {
-                                    render_working_ring(self.anim_phase, 11.5)
+                                    render_working_ring(self.anim_phase, 11.5, tokens)
                                 } else {
                                     Icon::new(role_icon)
                                         .size(px(12.5))
@@ -10161,17 +10140,12 @@ impl AgentPaneView {
 
         let expanded = self.workers_dock_expanded;
         let hover_bg = tokens.hover_bg;
-        let chip_idle_bg = if is_dark {
-            Hsla::white().opacity(0.045)
-        } else {
-            Hsla::black().opacity(0.04)
-        };
-        let chip_hover_bg = if is_dark {
-            Hsla::white().opacity(0.085)
-        } else {
-            Hsla::black().opacity(0.075)
-        };
+        let chip_idle_bg = translucent_theme_surface(tokens, 0.04, 0.52);
+        let chip_hover_bg = translucent_theme_surface(tokens, 0.10, 0.68);
         let pulse_alpha = 0.50 + 0.45 * (self.anim_phase * 1.6).sin().abs();
+        let theme_run_col = tokens.accent;
+        let theme_ok_col = mix_hsla(tokens.ansi_palette[2], tokens.accent, 0.20);
+        let theme_err_col = tokens.ansi_palette[1];
 
         enum EntryItem<'a> {
             Worker(&'a AgentSubagentWorker),
@@ -10199,11 +10173,11 @@ impl AgentPaneView {
         }
 
         let status_tint = if running_count > 0 {
-            rgb_hex(0xE8B968)
+            theme_run_col
         } else if failed_count > 0 && done_count == 0 {
-            rgb_hex(0xF27983)
+            theme_err_col
         } else {
-            rgb_hex(0x5EB878)
+            theme_ok_col
         };
 
         let mut chips: Vec<AnyElement> = Vec::with_capacity(total);
@@ -10216,11 +10190,11 @@ impl AgentPaneView {
                         let is_running = w.status == AgentToolStatus::Running;
                         let is_failed = w.status == AgentToolStatus::Failed;
                         let dot_col = if is_failed {
-                            rgb_hex(0xF27983)
+                            theme_err_col
                         } else if is_running {
-                            rgb_hex(0xE8B968)
+                            theme_run_col
                         } else {
-                            rgb_hex(0x5EB878)
+                            theme_ok_col
                         };
                         let sel_t = spring_f32(
                             SharedString::from(format!("task-sel-w-{}", w.id)),
@@ -10388,7 +10362,7 @@ impl AgentPaneView {
                                         .h(px(6.0))
                                         .flex_shrink_0()
                                         .rounded_full()
-                                        .bg(rgb_hex(0xE8B968).opacity(pulse_alpha)),
+                                        .bg(theme_run_col.opacity(pulse_alpha)),
                                 )
                                 .child(
                                     div()
@@ -10527,7 +10501,7 @@ impl AgentPaneView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
-        let pop_bg = cx.theme().popover;
+        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.78);
         let border_subtle = tokens.border_subtle;
         let row_hover = tokens.hover_bg;
         let row_selected = tokens.active_bg;
@@ -11328,7 +11302,7 @@ impl AgentPaneView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
-        let pop_bg = cx.theme().popover;
+        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.78);
         let row_hover = tokens.hover_bg;
         let row_selected = tokens.active_bg;
         let border_subtle = tokens.border_subtle;
@@ -11369,7 +11343,7 @@ impl AgentPaneView {
             .get(step_idx)
             .map(|(v, _)| v.clone())
             .unwrap_or_else(|| cur_think.clone());
-        let (effort_fg, effort_bg) = thinking_effort_colors(&active_effort_val);
+        let (effort_fg, effort_bg) = thinking_effort_colors(&active_effort_val, tokens);
         let is_max_effort = active_effort_val.eq_ignore_ascii_case("xhigh")
             || active_effort_val.eq_ignore_ascii_case("max");
 
@@ -11651,6 +11625,14 @@ impl AgentPaneView {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Subtle animated translucent theme gradient rim along the top of the card
+            .child(render_animated_theme_gradient_line(
+                self.anim_phase,
+                tokens,
+                1.5,
+                0.78,
+                cx.reduce_motion(),
+            ))
             // 1. Clean top search bar
             .child(
                 div()
@@ -12137,7 +12119,8 @@ impl AgentPaneView {
                                 self.thinking_drag_ratio.is_some(),
                                 &active_effort_val,
                                 self.anim_phase,
-                                is_dark,
+                                tokens,
+                                cx.reduce_motion(),
                             )),
                     )
                     .child(
@@ -12150,7 +12133,7 @@ impl AgentPaneView {
                                 let active = i == step_idx;
                                 let tid = think_id.clone();
                                 let v_click = val.clone();
-                                let (step_fg, _) = thinking_effort_colors(&val);
+                                let (step_fg, _) = thinking_effort_colors(&val, tokens);
                                 let label = short_effort_label(&val);
                                 div()
                                     .id(("effort-step-lbl", i))
@@ -12247,7 +12230,7 @@ impl AgentPaneView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
-        let pop_bg = cx.theme().popover;
+        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.78);
         let u = &self.snapshot.usage;
         let ratio = u.context_ratio();
         let (comp_en, comp_pct, comp_res) = self.omp_compaction_cfg;
@@ -12749,7 +12732,7 @@ impl AgentPaneView {
         open_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pop_bg = cx.theme().popover;
+        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.78);
         let visible_count = commands.len().clamp(1, 9);
         let pop_h = (visible_count as f32 * 30.0 + 14.0).min(278.0);
         let slide = (1.0 - open_t) * 6.0;
@@ -12861,7 +12844,7 @@ impl AgentPaneView {
         open_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pop_bg = cx.theme().popover;
+        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.78);
         let row_hover = tokens.hover_bg;
         let row_selected = tokens.active_bg;
         let active_kind = self.agent_kind;
@@ -13050,7 +13033,7 @@ impl AgentPaneView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
-        let pop_bg = cx.theme().popover;
+        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.78);
         let hover_bg = tokens.hover_bg;
         let active_bg = tokens.active_bg;
         let filtered = self.filtered_history_sessions(cx);
@@ -13445,7 +13428,7 @@ impl AgentPaneView {
         open_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pop_bg = cx.theme().popover;
+        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.78);
         let row_hover = tokens.hover_bg;
         let row_selected = tokens.active_bg;
         let cur_perm = self.permission_mode;
@@ -13679,7 +13662,7 @@ impl AgentPaneView {
         open_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pop_bg = cx.theme().popover;
+        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.78);
         let infra = &self.isolation_infra;
 
         let card = div()
@@ -13926,7 +13909,7 @@ impl AgentPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pop_bg = cx.theme().popover;
+        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.78);
         let servers: Vec<McpServerEntry> = self.snapshot.active_mcp_servers.clone();
         let mcp_warn_count = self.snapshot.startup_warnings.len();
         let pane_key = self.pane_id.0.as_u128() as u64;
@@ -14397,12 +14380,14 @@ impl Render for AgentPaneView {
         // Native 120Hz ProMotion frame-clock for smooth streaming output reveal, top shimmer,
         // working ring, and animated pixelated start-page backdrop.
         let has_running_scripts = self.rich_ui.has_running_scripts();
+        let has_animated_backdrop = backdrop_style != term_core::AgentBackdropStyle::MinimalGlass;
         let needs_clock = is_streaming
             || stream_catching_up
             || has_running_workers
             || has_running_scripts
             || self.layerfs_busy
             || is_hero
+            || has_animated_backdrop
             || self.overlay == ActiveOverlay::ModelAndProvider;
         if needs_clock && !cx.reduce_motion() {
             let speed = if is_streaming
@@ -14755,6 +14740,7 @@ impl Render for AgentPaneView {
                         &tokens,
                         backdrop_style,
                         is_hero,
+                        cx.reduce_motion(),
                     )),
             )
             .child(
@@ -15237,6 +15223,24 @@ pub fn infer_provider_meta(model_id: &str) -> (String, &'static str, &'static st
     } else {
         ("omp".to_string(), "OMP", "M", rgb_hex(0x8AC5BD))
     }
+}
+
+/// Derives a translucent glass surface directly from the active theme's `pane_bg` / `pill_bg`
+/// and `accent` so composers, task chips, inspector cards, and popovers share the user's exact
+/// LiquidGlass / Clear / Solid translucency and theme hue.
+fn translucent_theme_surface(tokens: &ThemeTokens, tint_accent: f32, glass_alpha_floor: f32) -> Hsla {
+    let base = mix_hsla(tokens.pane_bg, tokens.pill_bg, 0.35);
+    let tinted = if tint_accent > 0.0 {
+        mix_hsla(base, tokens.accent, tint_accent)
+    } else {
+        base
+    };
+    let alpha = if tokens.pane_bg.a >= 0.99 {
+        1.0
+    } else {
+        tokens.pane_bg.a.max(glass_alpha_floor).min(0.90)
+    };
+    tinted.opacity(alpha)
 }
 
 fn short_effort_label(raw: &str) -> String {
