@@ -1,7 +1,8 @@
 use crate::actions::{
     ChangeFolder, CheckForUpdates, ClearTerminal, ClosePane, CloseTab, CycleLayout, FocusPaneDown,
     FocusPaneLeft, FocusPaneRight, FocusPaneUp, JumpToLatestNotification, MovePaneDown,
-    MovePaneLeft, MovePaneRight, MovePaneUp, NewTab, NextTab, OpenAgent, OpenBrowser,
+    MovePaneLeft, MovePaneRight, MovePaneUp, NewTab, NextTab, OpenAgent, OpenAgentHistory,
+    OpenBrowser,
     PopOutPaneToPip, PrevTab, RebalancePanes, RenameTab, ResetZoom, SHORTCUT_DEFS, SaveFile,
     SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7,
     SelectTab8, SelectTab9, SplitDown, SplitRight, ToggleAgentInterface, ToggleAutomations,
@@ -1006,6 +1007,23 @@ impl ShellView {
                         this.notifications.mark_pane_read(*pid);
                         cx.notify();
                     }
+                }
+                AgentPaneEvent::ContextMenu { pane_id, position } => {
+                    this.open_pane_context_menu(*pane_id, *position, cx);
+                }
+                AgentPaneEvent::OpenHistoryInSplit {
+                    agent,
+                    cwd,
+                    session_id,
+                } => {
+                    this.open_agent_in_split(
+                        *agent,
+                        cwd.clone(),
+                        Some(session_id.clone()),
+                        SplitAxis::Horizontal,
+                        window,
+                        cx,
+                    );
                 }
                 AgentPaneEvent::ReturnToTerminal { pane_id } => {
                     this.return_agent_pane_to_terminal(*pane_id, window, cx);
@@ -2204,6 +2222,56 @@ impl ShellView {
     pub fn open_omp_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let default_agent = cx.global::<AppThemeState>().settings.agent_default_kind;
         self.open_agent_kind(default_agent, window, cx);
+    }
+
+    pub fn open_agent_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pid) = self.workspace.focused_pane_id()
+            && let Some(agent) = self.agent_panes.get(&pid).cloned()
+        {
+            agent.update(cx, |v, cx| v.open_history_overlay(window, cx));
+            return;
+        }
+        self.dock_plus_menu_open = false;
+        self.overlay = ActiveOverlay::CommandPalette;
+        let root = self.files.root_dir.clone();
+        let show_hidden = cx.global::<AppThemeState>().settings.show_hidden_files;
+        self.command_palette.prepare_open_with_filter(
+            &root,
+            show_hidden,
+            PaletteFilter::History,
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub fn open_agent_in_split(
+        &mut self,
+        agent: AgentKind,
+        cwd: PathBuf,
+        session_id: Option<String>,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((pid, fallback_cwd)) =
+            self.workspace.open_agent_pane(axis, agent, session_id.clone())
+        {
+            let target_cwd = if cwd.is_dir() { cwd } else { fallback_cwd };
+            self.ensure_agent_spawned(
+                pid,
+                agent,
+                target_cwd,
+                session_id,
+                false,
+                None,
+                window,
+                cx,
+            );
+            self.focus_active_pane(window, cx);
+            self.schedule_session_save(cx);
+            cx.notify();
+        }
     }
 
     pub fn open_agent_kind(
@@ -3731,6 +3799,57 @@ impl ShellView {
         self.split_pane_by_id(pane_id, axis, window, cx);
     }
 
+    pub fn ctx_split_pane_with_agent(
+        &mut self,
+        pane_id: PaneId,
+        axis: SplitAxis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace.focus_pane(pane_id);
+        let agent = match self.pane_kind(pane_id) {
+            PaneKind::Agent { agent, .. } => agent,
+            _ => cx.global::<AppThemeState>().settings.agent_default_kind,
+        };
+        let cwd = self.pane_cwd(pane_id);
+        self.open_agent_in_split(agent, cwd, None, axis, window, cx);
+    }
+
+    pub fn ctx_open_agent_history(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(agent) = self.agent_panes.get(&pane_id).cloned() {
+            self.workspace.focus_pane(pane_id);
+            agent.update(cx, |v, cx| v.open_history_overlay(window, cx));
+        } else {
+            self.open_agent_history(window, cx);
+        }
+    }
+
+    pub fn ctx_new_agent_conversation(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        if let Some(agent) = self.agent_panes.get(&pane_id).cloned() {
+            agent.update(cx, |v, cx| v.start_new_conversation(cx));
+        }
+    }
+
+    pub fn ctx_switch_agent_to_cli(
+        &mut self,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(agent) = self.agent_panes.get(&pane_id).cloned() {
+            let (kind, sid) = {
+                let v = agent.read(cx);
+                (v.agent_kind, v.session_id())
+            };
+            self.switch_agent_pane_to_cli(pane_id, kind, sid, window, cx);
+        }
+    }
+
     pub fn ctx_move_pane(&mut self, pane_id: PaneId, dir: Direction, cx: &mut Context<Self>) {
         self.workspace.focus_pane(pane_id);
         if self.workspace.swap_focused_with_neighbor(dir) {
@@ -5122,6 +5241,15 @@ impl ShellView {
                 }
             }
             PaletteAction::OpenAgent => self.open_omp_agent(window, cx),
+            PaletteAction::OpenAgentHistory => self.open_agent_history(window, cx),
+            PaletteAction::ResumeAgentSession { cwd, session_id } => {
+                let target_cwd = if cwd.is_dir() {
+                    cwd
+                } else {
+                    self.workspace.focused_cwd()
+                };
+                self.open_agent_acp_pane_in_dir(Some(session_id), target_cwd, window, cx);
+            }
             PaletteAction::OpenAgentKind(kind) => self.open_agent_kind(kind, window, cx),
             PaletteAction::OpenBrowser => {
                 self.open_browser_pane(String::new(), BrowserPlacement::Pane, window, cx);
@@ -7492,6 +7620,14 @@ impl ShellView {
                         cx.listener(|this, _, window, cx| this.open_omp_agent(window, cx)),
                     ))
                     .child(self.icon_pill_btn(
+                        "studio-history-btn",
+                        IconName::Clock,
+                        "Agent session history (⇧⌘H)",
+                        false,
+                        &tokens,
+                        cx.listener(|this, _, window, cx| this.open_agent_history(window, cx)),
+                    ))
+                    .child(self.icon_pill_btn(
                         "studio-files-btn",
                         IconName::PanelLeft,
                         "Toggle Files & viewer (⌃⌘E)",
@@ -7938,6 +8074,13 @@ impl ShellView {
                             .focused_pane_id()
                             .is_some_and(|p| matches!(self.pane_kind(p), PaneKind::Agent { .. })),
                         Box::new(|this, w, cx| this.open_omp_agent(w, cx)),
+                    ))
+                    .child(tray_icon_btn(
+                        "taskbar-history-btn",
+                        IconName::Clock,
+                        "Agent session history (⇧⌘H)",
+                        false,
+                        Box::new(|this, w, cx| this.open_agent_history(w, cx)),
                     ))
                     .child(tray_icon_btn(
                         "taskbar-files-btn",
@@ -8754,6 +8897,9 @@ impl Render for ShellView {
                 cx.listener(|this, _: &ToggleCommandPalette, w, cx| this.toggle_palette(w, cx)),
             )
             .on_action(cx.listener(|this, _: &OpenAgent, w, cx| this.open_omp_agent(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenAgentHistory, w, cx| this.open_agent_history(w, cx)),
+            )
             .on_action(cx.listener(|this, _: &OpenBrowser, w, cx| {
                 this.open_browser_pane(String::new(), BrowserPlacement::Pane, w, cx);
             }))

@@ -218,6 +218,8 @@ pub fn build_macos_seatbelt_profile(cwd: &Path, policy: &AgentSandboxPolicy) -> 
     if let Some(home) = dirs::home_dir() {
         push_with_canonical(&mut writable_subpaths, &home.join(".omp"));
         push_with_canonical(&mut writable_subpaths, &home.join(".o2"));
+        push_with_canonical(&mut writable_subpaths, &home.join(".gemini"));
+        push_with_canonical(&mut writable_subpaths, &home.join(".layerfs"));
     }
 
     // Explicitly user-allowed writable folders.
@@ -379,6 +381,15 @@ mod tests {
         let ro_prof = build_macos_seatbelt_profile(&cwd, &ro).unwrap();
         assert!(!ro_prof.contains(r#"(subpath "/tmp/term-emu \"quoted\"\\proj")"#));
         assert!(ro_prof.contains("(subpath \"/var/tmp/custom-out\")"));
+
+        if let Some(home) = dirs::home_dir() {
+            let gemini = escape_sbpl_string(&home.join(".gemini").to_string_lossy());
+            let layerfs = escape_sbpl_string(&home.join(".layerfs").to_string_lossy());
+            assert!(ws_prof.contains(&format!("(subpath \"{gemini}\")")));
+            assert!(ws_prof.contains(&format!("(subpath \"{layerfs}\")")));
+            assert!(ro_prof.contains(&format!("(subpath \"{gemini}\")")));
+            assert!(ro_prof.contains(&format!("(subpath \"{layerfs}\")")));
+        }
     }
 
     #[test]

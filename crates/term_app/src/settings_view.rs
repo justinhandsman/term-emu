@@ -42,9 +42,10 @@ use term_core::{
     NOTIFICATION_SOUNDS, OMP_PROVIDERS, OmpConfigEntry, OmpProviderCategory,
     OmpProviderConnectionState, OmpValueType, PaneId, PromptClockStyle, PromptColorScheme,
     PromptDirectoryStyle, PromptFill, PromptFrame, PromptGitStyle, PromptPreset, PromptSegment,
-    PromptSeparator, PromptShape, RailSide, ScrollbarVisibility, UiDensity, WindowMaterial,
-    build_isolation_mcp_servers, default_settings_path, discover_mcp_servers_with_enabled,
-    play_notification_sound, resolve_agent_binary, resolve_notify_binary_path, resolve_omp_binary,
+    PromptSeparator, PromptShape, ProviderSupportLevel, RailSide, ScrollbarVisibility, UiDensity,
+    WindowMaterial, all_provider_settings_mappings, build_isolation_mcp_servers,
+    default_settings_path, discover_mcp_servers_with_enabled, play_notification_sound,
+    resolve_agent_binary, resolve_notify_binary_path, resolve_omp_binary,
 };
 
 const CURATED_MONO_FONTS: &[&str] = &[
@@ -3026,6 +3027,12 @@ fn render_appearance_page(
                 .into_any_element(),
         ))
         .child(section_block(
+            "Agent layout presets",
+            Some("Switch between 8 radically distinct conversation layouts, spacing rhythms, tool styles, and composer shapes."),
+            tokens,
+            render_agent_layout_preset_gallery(settings, tokens, cx),
+        ))
+        .child(section_block(
             "Color schemes",
             None,
             tokens,
@@ -4289,6 +4296,133 @@ fn omp_pill_group(
         .into_any_element()
 }
 
+fn render_provider_settings_matrix_section(
+    settings: &AppSettings,
+    tokens: &crate::theme::ThemeTokens,
+) -> AnyElement {
+    let mappings = all_provider_settings_mappings(settings);
+    let support_badge = |level: ProviderSupportLevel| {
+        let col = match level {
+            ProviderSupportLevel::Native => rgb_hex(0x34D399),
+            ProviderSupportLevel::Emulated => rgb_hex(0xE8B968),
+            ProviderSupportLevel::Unsupported => rgb_hex(0xF27983),
+        };
+        div()
+            .flex_shrink_0()
+            .px(px(5.5))
+            .py(px(1.5))
+            .rounded_full()
+            .bg(col.opacity(0.14))
+            .text_size(px(9.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(col)
+            .child(level.label())
+    };
+
+    let cards = mappings.into_iter().map(|eff| {
+        let accent = rgb_hex(eff.kind.accent_hex());
+        let rows = eff.rows();
+        div()
+            .w_full()
+            .p(px(11.0))
+            .rounded(px(10.0))
+            .bg(tokens.pane_bg.opacity(0.55))
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text)
+                                    .child(eff.kind.display_name()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.5))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
+                            .bg(accent.opacity(0.14))
+                            .font_family(tokens.ui_mono.clone())
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(accent)
+                            .child(eff.protocol),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.5))
+                    .children(rows.into_iter().map(|row| {
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(82.0))
+                                    .flex_shrink_0()
+                                    .text_size(px(10.8))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.text_muted)
+                                    .child(row.capability),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(tokens.text)
+                                    .child(row.provider_mechanism.clone()),
+                            )
+                            .child(support_badge(row.support))
+                    })),
+            )
+    });
+
+    section_block(
+        "Standardized Cross-Provider Settings Mapping",
+        Some("Live mapping of TermEmu's unified Permissions, Sandbox, Network, Thinking, Model, and MCP settings onto each agent backend."),
+        tokens,
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .children(cards)
+            .into_any_element(),
+    )
+    .into_any_element()
+}
+
 fn render_provider_onboarding_section(
     shell: &ShellView,
     omp_ok: bool,
@@ -5422,6 +5556,586 @@ fn footnote_lines(lines: &[&'static str], tokens: &crate::theme::ThemeTokens) ->
 }
 
 
+fn render_agent_layout_preset_wireframe(
+    style: AgentChatStyle,
+    tokens: &crate::theme::ThemeTokens,
+) -> AnyElement {
+    let is_dark = tokens.is_dark;
+    let bg = match style {
+        AgentChatStyle::Console => {
+            if is_dark {
+                mix_hsla(tokens.term_bg, Hsla::black(), 0.35)
+            } else {
+                mix_hsla(tokens.term_bg, tokens.text, 0.06)
+            }
+        }
+        AgentChatStyle::Zen => tokens.term_bg.opacity(0.65),
+        _ => tokens.term_bg,
+    };
+    let accent = tokens.accent;
+    let line_hi = tokens.text.opacity(if is_dark { 0.58 } else { 0.52 });
+    let line_mid = tokens.text_muted.opacity(if is_dark { 0.45 } else { 0.40 });
+    let line_lo = tokens.text_faint.opacity(if is_dark { 0.42 } else { 0.35 });
+    let surface = if is_dark {
+        mix_hsla(tokens.term_bg, Hsla::white(), 0.07)
+    } else {
+        mix_hsla(tokens.term_bg, Hsla::white(), 0.60)
+    };
+
+    let body: AnyElement = match style {
+        AgentChatStyle::Reader => div()
+            .w_full()
+            .h_full()
+            .px(px(14.0))
+            .py(px(7.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .w(gpui_kit::relative(0.84))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.5))
+                    .child(div().w_full().h(px(1.5)).bg(accent.opacity(0.75)))
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(0.72))
+                            .h(px(4.0))
+                            .rounded_full()
+                            .bg(line_hi),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(1.0))
+                            .bg(tokens.border_subtle),
+                    )
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(0.92))
+                            .h(px(3.0))
+                            .rounded_full()
+                            .bg(line_mid),
+                    )
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(0.68))
+                            .h(px(3.0))
+                            .rounded_full()
+                            .bg(line_lo),
+                    ),
+            )
+            .child(
+                div()
+                    .w(gpui_kit::relative(0.55))
+                    .h(px(3.0))
+                    .rounded_full()
+                    .bg(accent.opacity(0.32)),
+            )
+            .into_any_element(),
+        AgentChatStyle::Spine => div()
+            .w_full()
+            .h_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .flex()
+            .items_stretch()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .w(px(8.0))
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_between()
+                    .py(px(2.0))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(3.0))
+                            .bottom(px(3.0))
+                            .left(px(3.25))
+                            .w(px(1.5))
+                            .bg(accent.opacity(0.45)),
+                    )
+                    .child(
+                        div()
+                            .w(px(6.5))
+                            .h(px(6.5))
+                            .rounded_full()
+                            .bg(accent),
+                    )
+                    .child(
+                        div()
+                            .w(px(5.5))
+                            .h(px(5.5))
+                            .rounded_full()
+                            .bg(tokens.text_muted),
+                    )
+                    .child(
+                        div()
+                            .w(px(6.5))
+                            .h(px(6.5))
+                            .rounded_full()
+                            .bg(line_hi),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .py(px(2.5))
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(0.72))
+                            .h(px(4.5))
+                            .rounded(px(2.0))
+                            .bg(line_hi),
+                    )
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(0.56))
+                            .h(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(accent.opacity(0.38)),
+                    )
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(0.88))
+                            .h(px(4.0))
+                            .rounded(px(2.0))
+                            .bg(line_mid),
+                    ),
+            )
+            .into_any_element(),
+        AgentChatStyle::Console => div()
+            .w_full()
+            .h_full()
+            .px(px(8.0))
+            .py(px(6.0))
+            .font_family(tokens.ui_mono.clone())
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(8.0))
+                    .child(div().text_color(accent).child("❯"))
+                    .child(div().text_color(tokens.text).truncate().child("refactor")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(px(7.5))
+                    .child(div().text_color(accent.opacity(0.85)).child("[bash]"))
+                    .child(div().text_color(tokens.text_muted).truncate().child("cargo test")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.5))
+                    .child(div().w(gpui_kit::relative(0.90)).h(px(2.5)).bg(line_mid))
+                    .child(div().w(gpui_kit::relative(0.64)).h(px(2.5)).bg(line_lo)),
+            )
+            .into_any_element(),
+        AgentChatStyle::Messenger => div()
+            .w_full()
+            .h_full()
+            .px(px(8.0))
+            .py(px(7.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(0.56))
+                            .h(px(12.0))
+                            .rounded(px(6.0))
+                            .bg(accent.opacity(0.28))
+                            .border_1()
+                            .border_color(accent.opacity(0.45)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded_full()
+                            .bg(line_hi.opacity(0.85)),
+                    )
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(0.64))
+                            .h(px(16.0))
+                            .rounded(px(6.0))
+                            .bg(surface)
+                            .border_1()
+                            .border_color(tokens.border_subtle),
+                    ),
+            )
+            .child(
+                div()
+                    .pl(px(15.0))
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(0.42))
+                            .h(px(6.0))
+                            .rounded_full()
+                            .bg(accent.opacity(0.22)),
+                    ),
+            )
+            .into_any_element(),
+        AgentChatStyle::Studio => div()
+            .w_full()
+            .h_full()
+            .px(px(7.0))
+            .py(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(4.5))
+                    .bg(surface)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(6.0))
+                            .px(px(4.0))
+                            .border_b_1()
+                            .border_color(tokens.border_subtle)
+                            .bg(accent.opacity(0.14))
+                            .flex()
+                            .items_center()
+                            .child(div().w(px(18.0)).h(px(2.0)).rounded_full().bg(accent.opacity(0.75))),
+                    )
+                    .child(
+                        div()
+                            .p(px(4.0))
+                            .child(div().w(gpui_kit::relative(0.68)).h(px(3.0)).rounded_full().bg(line_hi)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .rounded(px(4.5))
+                    .bg(surface)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .p(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(div().w(gpui_kit::relative(0.82)).h(px(3.0)).rounded_full().bg(line_mid))
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(0.52))
+                            .h(px(6.0))
+                            .rounded(px(2.5))
+                            .border_1()
+                            .border_color(accent.opacity(0.40))
+                            .bg(accent.opacity(0.12)),
+                    ),
+            )
+            .into_any_element(),
+        AgentChatStyle::SplitColumn => div()
+            .w_full()
+            .h_full()
+            .flex()
+            .items_stretch()
+            .font_family(tokens.ui_mono.clone())
+            .child(
+                div()
+                    .w(px(28.0))
+                    .h_full()
+                    .px(px(4.0))
+                    .py(px(6.0))
+                    .border_r_1()
+                    .border_color(tokens.border_subtle)
+                    .bg(surface.opacity(0.60))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .text_size(px(6.8))
+                    .child(div().text_color(accent).child("YOU"))
+                    .child(div().text_color(tokens.text_faint).child("TOOL"))
+                    .child(div().text_color(tokens.text_muted).child("AI")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px(px(6.0))
+                    .py(px(7.0))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(div().w(gpui_kit::relative(0.76)).h(px(3.5)).rounded_full().bg(line_hi))
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(0.64))
+                            .h(px(7.0))
+                            .rounded(px(2.5))
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .bg(surface),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.5))
+                            .child(div().w(gpui_kit::relative(0.92)).h(px(3.0)).rounded_full().bg(line_mid))
+                            .child(div().w(gpui_kit::relative(0.58)).h(px(3.0)).rounded_full().bg(line_lo)),
+                    ),
+            )
+            .into_any_element(),
+        AgentChatStyle::Notebook => div()
+            .w_full()
+            .h_full()
+            .px(px(7.0))
+            .py(px(6.0))
+            .font_family(tokens.ui_mono.clone())
+            .flex()
+            .flex_col()
+            .gap(px(4.5))
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(3.0))
+                    .bg(surface)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .overflow_hidden()
+                    .flex()
+                    .items_stretch()
+                    .child(div().w(px(2.5)).bg(accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(5.0))
+                            .py(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(div().text_size(px(6.8)).text_color(accent).child("In[1]"))
+                            .child(div().flex_1().h(px(3.0)).rounded_full().bg(line_hi)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex_1()
+                    .rounded(px(3.0))
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .px(px(5.0))
+                    .py(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(div().text_size(px(6.8)).text_color(tokens.text_faint).child("Out[1]"))
+                            .child(div().flex_1().h(px(3.0)).rounded_full().bg(line_mid)),
+                    )
+                    .child(div().w(gpui_kit::relative(0.70)).h(px(2.5)).rounded_full().bg(line_lo)),
+            )
+            .into_any_element(),
+        AgentChatStyle::Zen => div()
+            .w_full()
+            .h_full()
+            .px(px(16.0))
+            .py(px(12.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .w(gpui_kit::relative(0.66))
+                    .pl(px(6.0))
+                    .border_l_1()
+                    .border_color(accent.opacity(0.55))
+                    .child(
+                        div()
+                            .w(gpui_kit::relative(0.78))
+                            .h(px(3.0))
+                            .rounded_full()
+                            .bg(line_hi.opacity(0.75)),
+                    ),
+            )
+            .child(
+                div()
+                    .w(gpui_kit::relative(0.74))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.5))
+                    .child(div().w_full().h(px(2.5)).rounded_full().bg(line_mid.opacity(0.70)))
+                    .child(div().w(gpui_kit::relative(0.58)).h(px(2.5)).rounded_full().bg(line_lo.opacity(0.60))),
+            )
+            .into_any_element(),
+    };
+
+    div()
+        .w_full()
+        .h(px(62.0))
+        .rounded(px(7.0))
+        .bg(bg)
+        .border_1()
+        .border_color(tokens.border_subtle)
+        .overflow_hidden()
+        .child(body)
+        .into_any_element()
+}
+
+fn render_agent_layout_preset_gallery(
+    settings: &AppSettings,
+    tokens: &crate::theme::ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let hover_bg = tokens.hover_bg;
+    let active_bg = tokens.active_bg;
+    let accent = tokens.accent;
+
+    let rows: Vec<AnyElement> = AgentChatStyle::ALL
+        .chunks(4)
+        .map(|chunk| {
+            div()
+                .w_full()
+                .flex()
+                .items_stretch()
+                .gap(px(8.0))
+                .children(chunk.iter().copied().map(|style| {
+                    let active = settings.agent_chat_style == style;
+                    div()
+                        .id(SharedString::from(format!("agent-preset-{:?}", style)))
+                        .flex_1()
+                        .min_w_0()
+                        .p(px(8.0))
+                        .rounded(px(10.0))
+                        .border_1()
+                        .border_color(if active {
+                            accent.opacity(0.82)
+                        } else {
+                            tokens.border_subtle
+                        })
+                        .bg(if active {
+                            active_bg
+                        } else {
+                            tokens.hover_bg.opacity(0.24)
+                        })
+                        .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .gap(px(7.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.mutate_settings(|s| style.apply_preset_to(s), cx);
+                        }))
+                        .child(render_agent_layout_preset_wireframe(style, tokens))
+                        .child(
+                            div()
+                                .px(px(1.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(if active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(if active {
+                                                    tokens.text
+                                                } else {
+                                                    tokens.text_muted
+                                                })
+                                                .truncate()
+                                                .child(style.label()),
+                                        )
+                                        .when(active, |el| {
+                                            el.child(
+                                                div()
+                                                    .w(px(15.0))
+                                                    .h(px(15.0))
+                                                    .rounded_full()
+                                                    .bg(accent.opacity(0.20))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        Icon::new(IconName::Check)
+                                                            .size(px(9.5))
+                                                            .text_color(accent),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(tokens.text_faint)
+                                        .line_height(px(13.0))
+                                        .child(style.tagline()),
+                                ),
+                        )
+                }))
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .children(rows)
+        .into_any_element()
+}
+
 fn render_agent_appearance_preview(
     settings: &AppSettings,
     tokens: &crate::theme::ThemeTokens,
@@ -5436,8 +6150,8 @@ fn render_agent_appearance_preview(
         }
         AgentBackdropStyle::MinimalGlass => tokens.term_bg.opacity(0.85),
     };
-    let is_spine = settings.agent_chat_style == AgentChatStyle::Spine;
-    let is_console = settings.agent_chat_style == AgentChatStyle::Console;
+    let chat_style = settings.agent_chat_style;
+    let is_console = chat_style == AgentChatStyle::Console;
     let font_sz = (settings.agent_font_size - 2.0).clamp(10.0, 13.5);
     let inner_max_w = match settings.agent_transcript_width {
         AgentTranscriptWidth::Focused => px(320.0),
@@ -5757,7 +6471,573 @@ fn render_agent_appearance_preview(
                 ),
         )
         // Mini transcript area
-        .child(
+        .child({
+            let user_text = "Refactor model picker & icons";
+            let work_text = if settings.agent_fold_work {
+                "Worked for 12.4s · +3"
+            } else {
+                "Read agent_pane.rs · 24ms"
+            };
+            let reply_text = "Updated the model & provider selector with colored badges and zero scroll-yank.";
+            let work_icons = div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    Icon::new(IconName::Brain)
+                        .size(px(11.0))
+                        .text_color(rgb_hex(0xD4A263)),
+                )
+                .child(
+                    Icon::new(IconName::FileText)
+                        .size(px(11.0))
+                        .text_color(rgb_hex(0x8AC5BD)),
+                )
+                .child(
+                    Icon::new(IconName::SquareTerminal)
+                        .size(px(11.0))
+                        .text_color(rgb_hex(0x8AC5BD)),
+                );
+            let card_surface = if is_dark {
+                mix_hsla(tokens.term_bg, Hsla::white(), 0.05)
+            } else {
+                mix_hsla(tokens.term_bg, Hsla::white(), 0.65)
+            };
+            let preview_turns: AnyElement = match chat_style {
+                AgentChatStyle::Reader => div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(gap_px))
+                    .child(div().w_full().h(px(1.5)).bg(tokens.accent.opacity(0.65)))
+                    .child(match settings.agent_user_bubble_style {
+                        AgentUserBubbleStyle::RightPill => div()
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(10.0))
+                                    .bg(Hsla::white().opacity(if is_dark { 0.08 } else { 0.55 }))
+                                    .border_1()
+                                    .border_color(tokens.border_subtle)
+                                    .text_size(px(font_sz))
+                                    .text_color(tokens.text)
+                                    .child(user_text),
+                            )
+                            .into_any_element(),
+                        AgentUserBubbleStyle::EditorialLeft => div()
+                            .w_full()
+                            .px(px(9.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(Hsla::white().opacity(if is_dark { 0.06 } else { 0.45 }))
+                            .border_l_2()
+                            .border_color(tokens.accent)
+                            .text_size(px(font_sz))
+                            .text_color(tokens.text)
+                            .child(user_text)
+                            .into_any_element(),
+                        AgentUserBubbleStyle::MinimalText => div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(font_sz))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.text)
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .size(px(11.0))
+                                    .text_color(tokens.accent),
+                            )
+                            .child(user_text)
+                            .into_any_element(),
+                    })
+                    .child(
+                        div()
+                            .when(framed_tools, |d| {
+                                d.px(px(8.0))
+                                    .py(px(4.5))
+                                    .rounded(px(7.0))
+                                    .bg(Hsla::black().opacity(if is_dark { 0.28 } else { 0.05 }))
+                                    .border_1()
+                                    .border_color(tokens.border_subtle)
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px((font_sz - 1.0).max(9.5)))
+                            .text_color(tokens.text_muted)
+                            .child(work_icons)
+                            .child(work_text),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(tokens.border_subtle))
+                    .child(
+                        div()
+                            .text_size(px(font_sz))
+                            .text_color(tokens.text)
+                            .child(reply_text),
+                    )
+                    .into_any_element(),
+                AgentChatStyle::Spine => div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(gap_px))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(tokens.accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(font_sz))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.text)
+                                    .child(user_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .ml(px(3.0))
+                            .pl(px(11.0))
+                            .border_l_2()
+                            .border_color(tokens.accent.opacity(0.45))
+                            .when(framed_tools, |d| {
+                                d.py(px(4.0))
+                                    .pr(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(card_surface)
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px((font_sz - 1.0).max(9.5)))
+                            .text_color(tokens.text_muted)
+                            .child(work_icons)
+                            .child(work_text),
+                    )
+                    .child(
+                        div()
+                            .ml(px(3.0))
+                            .pl(px(11.0))
+                            .border_l_2()
+                            .border_color(rgb_hex(0x5EB878).opacity(0.55))
+                            .text_size(px(font_sz))
+                            .text_color(tokens.text)
+                            .child(reply_text),
+                    )
+                    .into_any_element(),
+                AgentChatStyle::Console => div()
+                    .w_full()
+                    .rounded(px(6.0))
+                    .bg(if is_dark {
+                        mix_hsla(tokens.term_bg, Hsla::black(), 0.32)
+                    } else {
+                        mix_hsla(tokens.term_bg, tokens.text, 0.05)
+                    })
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(gap_px.min(6.0)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(font_sz - 0.5))
+                            .child(div().text_color(tokens.accent).child("❯"))
+                            .child(div().text_color(tokens.text).child(user_text)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px((font_sz - 1.2).max(9.5)))
+                            .child(div().text_color(tokens.accent.opacity(0.85)).child("[tool]"))
+                            .child(div().text_color(tokens.text_muted).child(work_text)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(font_sz - 0.5))
+                            .text_color(tokens.text)
+                            .child(reply_text),
+                    )
+                    .into_any_element(),
+                AgentChatStyle::Messenger => div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(gap_px))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .px(px(11.0))
+                                    .py(px(6.0))
+                                    .rounded(px(12.0))
+                                    .bg(tokens.accent.opacity(0.22))
+                                    .border_1()
+                                    .border_color(tokens.accent.opacity(0.45))
+                                    .text_size(px(font_sz))
+                                    .text_color(tokens.text)
+                                    .child(user_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .w(px(18.0))
+                                    .h(px(18.0))
+                                    .rounded_full()
+                                    .bg(tokens.accent.opacity(0.20))
+                                    .border_1()
+                                    .border_color(tokens.accent.opacity(0.45))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(8.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.accent)
+                                    .child("A"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.5))
+                                    .child(
+                                        div()
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(11.0))
+                                            .bg(card_surface)
+                                            .border_1()
+                                            .border_color(tokens.border_subtle)
+                                            .text_size(px(font_sz))
+                                            .text_color(tokens.text)
+                                            .child(reply_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .bg(card_surface)
+                                            .border_1()
+                                            .border_color(tokens.border_subtle)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_size(px((font_sz - 1.5).max(9.0)))
+                                            .text_color(tokens.text_muted)
+                                            .child(work_icons)
+                                            .child(work_text),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+                AgentChatStyle::Studio => div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(gap_px))
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .bg(card_surface)
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(3.5))
+                                    .border_b_1()
+                                    .border_color(tokens.border_subtle)
+                                    .bg(tokens.accent.opacity(0.10))
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.accent)
+                                    .child("PROMPT"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .text_size(px(font_sz))
+                                    .text_color(tokens.text)
+                                    .child(user_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .bg(card_surface)
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(3.5))
+                                    .border_b_1()
+                                    .border_color(tokens.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text_muted)
+                                            .child("ASSISTANT"),
+                                    )
+                                    .child(work_icons),
+                            )
+                            .child(
+                                div()
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(3.5))
+                                            .rounded(px(5.0))
+                                            .bg(tokens.active_bg)
+                                            .border_1()
+                                            .border_color(tokens.border_subtle)
+                                            .text_size(px((font_sz - 1.2).max(9.0)))
+                                            .text_color(tokens.text_muted)
+                                            .child(work_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(font_sz))
+                                            .text_color(tokens.text)
+                                            .child(reply_text),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+                AgentChatStyle::SplitColumn => div()
+                    .w_full()
+                    .rounded(px(7.0))
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_stretch()
+                            .border_b_1()
+                            .border_color(tokens.border_subtle)
+                            .child(
+                                div()
+                                    .w(px(58.0))
+                                    .px(px(7.0))
+                                    .py(px(6.0))
+                                    .border_r_1()
+                                    .border_color(tokens.border_subtle)
+                                    .bg(card_surface)
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.accent)
+                                    .child("YOU"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .text_size(px(font_sz))
+                                    .text_color(tokens.text)
+                                    .child(user_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_stretch()
+                            .child(
+                                div()
+                                    .w(px(58.0))
+                                    .px(px(7.0))
+                                    .py(px(6.0))
+                                    .border_r_1()
+                                    .border_color(tokens.border_subtle)
+                                    .bg(card_surface)
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(9.0))
+                                    .text_color(tokens.text_faint)
+                                    .child("AI"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.5))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_size(px((font_sz - 1.2).max(9.0)))
+                                            .text_color(tokens.text_muted)
+                                            .child(work_icons)
+                                            .child(work_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(font_sz))
+                                            .text_color(tokens.text)
+                                            .child(reply_text),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+                AgentChatStyle::Notebook => div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(gap_px.min(6.0)))
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(5.0))
+                            .bg(card_surface)
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .overflow_hidden()
+                            .flex()
+                            .items_stretch()
+                            .child(div().w(px(3.0)).bg(tokens.accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.accent)
+                                            .child("In [1]:"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(font_sz))
+                                            .text_color(tokens.text)
+                                            .child(user_text),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.5))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(9.5))
+                                            .text_color(tokens.text_faint)
+                                            .child("Out[1]:"),
+                                    )
+                                    .child(work_icons)
+                                    .child(
+                                        div()
+                                            .text_size(px((font_sz - 1.2).max(9.0)))
+                                            .text_color(tokens.text_muted)
+                                            .child(work_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(font_sz))
+                                    .text_color(tokens.text)
+                                    .child(reply_text),
+                            ),
+                    )
+                    .into_any_element(),
+                AgentChatStyle::Zen => div()
+                    .w_full()
+                    .py(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(gap_px + 2.0))
+                    .child(
+                        div()
+                            .pl(px(10.0))
+                            .border_l_1()
+                            .border_color(tokens.accent.opacity(0.55))
+                            .text_size(px(font_sz))
+                            .text_color(tokens.text_muted)
+                            .child(user_text),
+                    )
+                    .child(
+                        div()
+                            .text_size(px((font_sz - 1.5).max(9.0)))
+                            .text_color(tokens.text_faint)
+                            .child(work_text),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(font_sz))
+                            .text_color(tokens.text)
+                            .child(reply_text),
+                    )
+                    .into_any_element(),
+            };
+
             div()
                 .w_full()
                 .px(px(16.0))
@@ -5771,106 +7051,7 @@ fn render_agent_appearance_preview(
                         .flex()
                         .flex_col()
                         .gap(px(gap_px))
-                        // User prompt
-                        .child(match settings.agent_user_bubble_style {
-                            AgentUserBubbleStyle::RightPill => div()
-                                .w_full()
-                                .flex()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(10.0))
-                                        .bg(Hsla::white().opacity(if is_dark { 0.08 } else { 0.55 }))
-                                        .border_1()
-                                        .border_color(tokens.border_subtle)
-                                        .text_size(px(font_sz))
-                                        .text_color(tokens.text)
-                                        .child("Refactor model picker & icons"),
-                                )
-                                .into_any_element(),
-                            AgentUserBubbleStyle::EditorialLeft => div()
-                                .w_full()
-                                .px(px(9.0))
-                                .py(px(5.0))
-                                .rounded(px(6.0))
-                                .bg(Hsla::white().opacity(if is_dark { 0.06 } else { 0.45 }))
-                                .border_l_2()
-                                .border_color(rgb_hex(0x8AC5BD))
-                                .text_size(px(font_sz))
-                                .text_color(tokens.text)
-                                .child("Refactor model picker & icons")
-                                .into_any_element(),
-                            AgentUserBubbleStyle::MinimalText => div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(font_sz))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.text)
-                                .child(
-                                    Icon::new(IconName::ChevronRight)
-                                        .size(px(11.0))
-                                        .text_color(rgb_hex(0x8AC5BD)),
-                                )
-                                .child("Refactor model picker & icons")
-                                .into_any_element(),
-                        })
-                        // Work row (folded or detailed)
-                        .child(
-                            div()
-                                .when(is_spine, |d| {
-                                    d.pl(px(12.0))
-                                        .border_l_2()
-                                        .border_color(rgb_hex(0x8AC5BD).opacity(0.45))
-                                })
-                                .when(framed_tools, |d| {
-                                    d.px(px(8.0))
-                                        .py(px(4.5))
-                                        .rounded(px(7.0))
-                                        .bg(Hsla::black().opacity(if is_dark { 0.28 } else { 0.05 }))
-                                        .border_1()
-                                        .border_color(tokens.border_subtle)
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .text_size(px((font_sz - 1.0).max(9.5)))
-                                .text_color(tokens.text_muted)
-                                .child(
-                                    Icon::new(IconName::Brain)
-                                        .size(px(11.0))
-                                        .text_color(rgb_hex(0xD4A263)),
-                                )
-                                .child(
-                                    Icon::new(IconName::FileText)
-                                        .size(px(11.0))
-                                        .text_color(rgb_hex(0x8AC5BD)),
-                                )
-                                .child(
-                                    Icon::new(IconName::SquareTerminal)
-                                        .size(px(11.0))
-                                        .text_color(rgb_hex(0x8AC5BD)),
-                                )
-                                .child(if settings.agent_fold_work {
-                                    "Worked for 12.4s · +3"
-                                } else {
-                                    "Read agent_pane.rs · 24ms"
-                                }),
-                        )
-                        // Assistant reply snippet
-                        .child(
-                            div()
-                                .when(is_spine, |d| {
-                                    d.pl(px(12.0))
-                                        .border_l_2()
-                                        .border_color(rgb_hex(0x5EB878).opacity(0.55))
-                                })
-                                .text_size(px(font_sz))
-                                .text_color(tokens.text)
-                                .child("Updated the model & provider selector with colored badges and zero scroll-yank."),
-                        )
+                        .child(preview_turns)
                         // Mini Context Line
                         .when(settings.agent_show_context_line, |el| {
                             el.child(
@@ -5901,8 +7082,8 @@ fn render_agent_appearance_preview(
                                     .when_some(mini_outer_footer, |d, footer| d.child(footer)),
                             )
                         }),
-                ),
-        )
+                )
+        })
         .when_some(full_bleed_composer, |el, box_el| el.child(box_el))
         .into_any_element()
 }
@@ -6659,29 +7840,33 @@ fn render_agent_page(
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
-                            .child(setting_row(
-                                "Chat style",
-                                Some("How omp's conversation reads: Reader in a centered column, Spine as a timeline of steps, Console in omp's own terminal look."),
-                                tokens,
-                                segmented_control(
-                                    "agent-chat-style",
-                                    [
-                                        ("Reader", settings.agent_chat_style == AgentChatStyle::Reader),
-                                        ("Spine", settings.agent_chat_style == AgentChatStyle::Spine),
-                                        ("Console", settings.agent_chat_style == AgentChatStyle::Console),
-                                    ],
-                                    |this, idx, cx| {
-                                        let st = match idx {
-                                            0 => AgentChatStyle::Reader,
-                                            1 => AgentChatStyle::Spine,
-                                            _ => AgentChatStyle::Console,
-                                        };
-                                        this.mutate_settings(|s| s.agent_chat_style = st, cx);
-                                    },
-                                    tokens,
-                                    cx,
-                                ),
-                            ))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .pb(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(tokens.text)
+                                                    .child("Agent layout preset"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(tokens.text_muted)
+                                                    .child("Pick one of 8 curated conversation layouts (Editorial, Timeline, Terminal, Dialogue, Cards, Ledger, Cells, Whisper)."),
+                                            ),
+                                    )
+                                    .child(render_agent_layout_preset_gallery(settings, tokens, cx)),
+                            )
                             .child(card_divider(tokens))
                             .child(setting_row(
                                 "Fold work",
@@ -6794,6 +7979,12 @@ fn render_agent_page(
             .flex_col()
             .gap(px(20.0))
             .child(render_agent_appearance_preview(settings, tokens))
+            .child(section_block(
+                "Agent layout presets",
+                Some("Switch between 8 radically distinct conversation layouts, spacing rhythms, tool styles, and composer shapes."),
+                tokens,
+                render_agent_layout_preset_gallery(settings, tokens, cx),
+            ))
             .child(section_block(
                 "Chat Box & Layout",
                 Some("Choose the composer container silhouette and internal arrangement of controls."),
@@ -7384,6 +8575,7 @@ fn render_agent_page(
                 .flex_col()
                 .gap(px(20.0))
                 .child(render_provider_onboarding_section(shell, omp_ok, tokens, cx))
+                .child(render_provider_settings_matrix_section(settings, tokens))
                 .child(section_block(
                     "Providers & Service Tiers",
                     Some("Manage provider service tiers, prompt cache policies, and streaming transports synced with ~/.omp/agent/config.yml."),
@@ -10185,7 +11377,7 @@ fn render_search_results_page(
         ("Scrollbar visibility & scroll speed multiplier", "Terminal", SettingsCategory::Terminal),
         ("Default shell, startup directory & confirm close running pane", "Terminal", SettingsCategory::Terminal),
         ("Agent opens (Split, Replace, New tab) & Visual Agent (ACP) vs CLI Terminal", "Agent", SettingsCategory::Agent),
-        ("Chat style (Reader, Spine, Console), Fold work, Fold thinking, Thought lines, Visible chats & Context line", "Agent", SettingsCategory::Agent),
+        ("Agent layout presets (Editorial, Timeline, Terminal, Dialogue, Cards, Ledger, Cells, Whisper), Fold work, Fold thinking, Thought lines, Visible chats & Context line", "Agent", SettingsCategory::Agent),
         ("Agent Appearance (Backdrop, Welcome hero, Transcript width, Density, Font size, User bubble, Composer shape)", "Agent", SettingsCategory::Agent),
         ("Models & Providers (Google, Anthropic, OpenAI, Fireworks tiers, Prompt cache, WebSockets, Model roles)", "Agent", SettingsCategory::Agent),
         ("OMP compaction sliders (threshold %, reserve tokens, keep recent, mid-turn, extended context) & retry backoff", "Agent", SettingsCategory::Agent),

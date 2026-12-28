@@ -2,7 +2,7 @@ use crate::agent::{McpConfigScope, McpServerEntry, McpTransport};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ pub struct LayerFsWorkspaceInfo {
     pub project: String,
     pub branch: String,
     pub mount_path: PathBuf,
+    pub source_dir: PathBuf,
     pub changed_files: Vec<LayerFsFileChange>,
 }
 
@@ -406,9 +407,11 @@ pub fn layerfs_mount_isolated_workspace(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("workspace");
-    let proj_name = sanitize_layerfs_ident(proj_raw, "workspace");
-    let project_id = format!("{store}/{proj_name}");
+    let proj_full = sanitize_layerfs_ident(proj_raw, "workspace");
+    let proj_prefix: String = proj_full.chars().take(24).collect();
+    let proj_name = sanitize_layerfs_ident(&proj_prefix, "workspace");
     let branch = sanitize_layerfs_ident(branch_name, "agent");
+    let project_id = format!("{store}/{proj_name}-{branch}");
 
     // Ensure store exists.
     let get_store = layerfs_cmd(&bin)
@@ -434,31 +437,18 @@ pub fn layerfs_mount_isolated_workspace(
         }
     }
 
-    // Init project if not yet registered.
-    let get_proj = layerfs_cmd(&bin)
-        .args([
-            "project",
-            "get",
-            &project_id,
-            "--caller",
-            LAYERFS_CALLER,
-            "--json",
-        ])
-        .output();
-    let exists = get_proj.as_ref().is_ok_and(|o| o.status.success());
-    if !exists {
-        let init = layerfs_cmd(&bin)
-            .args(["project", "init", &project_id])
-            .arg(source_dir)
-            .args(["--caller", LAYERFS_CALLER, "--json"])
-            .output()
-            .context("failed to run layerfs project init")?;
-        if !init.status.success() {
-            bail!(
-                "layerfs project init failed: {}",
-                extract_layerfs_error(&init)
-            );
-        }
+    // Always initialize a fresh per-mount project so we snapshot the live host tree.
+    let init = layerfs_cmd(&bin)
+        .args(["project", "init", &project_id])
+        .arg(source_dir)
+        .args(["--caller", LAYERFS_CALLER, "--json"])
+        .output()
+        .context("failed to run layerfs project init")?;
+    if !init.status.success() {
+        bail!(
+            "layerfs project init failed: {}",
+            extract_layerfs_error(&init)
+        );
     }
 
     // Fork branch from main (ignore if branch already exists).
@@ -521,6 +511,7 @@ pub fn layerfs_mount_isolated_workspace(
         project: project_id,
         branch,
         mount_path,
+        source_dir: source_dir.to_path_buf(),
         changed_files: Vec::new(),
     })
 }
@@ -622,6 +613,102 @@ pub fn layerfs_branch_publish(project: &str, branch: &str) -> Result<String> {
         .to_string())
 }
 
+fn apply_exported_changes(
+    staging_dir: &Path,
+    dest_dir: &Path,
+    changes: &[LayerFsFileChange],
+) -> Result<usize> {
+    let mut applied = 0usize;
+    for item in changes {
+        let rel_str = item.path.trim_start_matches('/');
+        if rel_str.is_empty() {
+            continue;
+        }
+        let rel_path = Path::new(rel_str);
+        if rel_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        }) {
+            bail!("refusing unsafe LayerFS export path: {}", item.path);
+        }
+        if rel_path
+            .components()
+            .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
+        {
+            bail!("refusing LayerFS export path inside .git: {}", item.path);
+        }
+
+        let target = dest_dir.join(rel_path);
+        let kind = item.change.to_ascii_lowercase();
+        if kind.contains("del") || kind.contains("rem") {
+            if target.is_dir() {
+                std::fs::remove_dir_all(&target)
+                    .with_context(|| format!("failed to remove {}", target.display()))?;
+                applied += 1;
+            } else if target.exists() || target.symlink_metadata().is_ok() {
+                std::fs::remove_file(&target)
+                    .with_context(|| format!("failed to remove {}", target.display()))?;
+                applied += 1;
+            }
+        } else {
+            let src = staging_dir.join(rel_path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("failed to create dir {}", parent.display()))?;
+            }
+            std::fs::copy(&src, &target).with_context(|| {
+                format!("failed to copy {} -> {}", src.display(), target.display())
+            })?;
+            applied += 1;
+        }
+    }
+    Ok(applied)
+}
+
+pub fn layerfs_publish_and_export(
+    handle: &str,
+    project: &str,
+    branch: &str,
+    dest_dir: &Path,
+) -> Result<(String, usize)> {
+    let changes = layerfs_workspace_status(handle)?;
+    if !changes.is_empty() {
+        layerfs_workspace_commit(handle, "TermEmu agent publish")?;
+    }
+    let commit_id = layerfs_branch_publish(project, branch)?;
+    let mut applied_count = 0usize;
+    if !changes.is_empty() {
+        let Some(bin) = detect_isolation_infra().layerfs_binary else {
+            bail!("layerfs binary not found");
+        };
+        let staging_dir = std::env::temp_dir()
+            .join(format!("termemu-layerfs-export-{}", uuid::Uuid::new_v4()));
+        let export = layerfs_cmd(&bin)
+            .args([
+                "project",
+                "export",
+                project,
+            ])
+            .arg(&staging_dir)
+            .args(["--branch", "main", "--caller", LAYERFS_CALLER, "--json"])
+            .output()
+            .context("failed to run layerfs project export")?;
+        if !export.status.success() {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+            bail!(
+                "layerfs project export failed: {}",
+                extract_layerfs_error(&export)
+            );
+        }
+        let apply_res = apply_exported_changes(&staging_dir, dest_dir, &changes);
+        let _ = std::fs::remove_dir_all(&staging_dir);
+        applied_count = apply_res?;
+    }
+    Ok((commit_id, applied_count))
+}
+
 pub fn layerfs_workspace_unmount(handle: &str) -> Result<()> {
     let Some(bin) = detect_isolation_infra().layerfs_binary else {
         return Ok(());
@@ -643,6 +730,18 @@ pub fn layerfs_workspace_unmount(handle: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn layerfs_workspace_cleanup(handle: &str, project: Option<&str>) -> Result<()> {
+    let unmount_res = layerfs_workspace_unmount(handle);
+    if let Some(proj) = project.map(str::trim).filter(|p| !p.is_empty())
+        && let Some(bin) = detect_isolation_infra().layerfs_binary
+    {
+        let _ = layerfs_cmd(&bin)
+            .args(["project", "delete", proj, "--caller", LAYERFS_CALLER, "--json"])
+            .output();
+    }
+    unmount_res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -654,6 +753,85 @@ mod tests {
         assert_eq!(
             sanitize_layerfs_ident("feature/auth_2", "fb"),
             "feature-auth_2"
+        );
+    }
+
+    #[test]
+    fn apply_exported_changes_handles_add_modify_delete() {
+        let staging = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+
+        std::fs::create_dir_all(staging.path().join("src")).unwrap();
+        std::fs::write(staging.path().join("src/new.rs"), "fn new_fn() {}\n").unwrap();
+        std::fs::write(staging.path().join("existing.txt"), "updated\n").unwrap();
+
+        std::fs::write(dest.path().join("existing.txt"), "old\n").unwrap();
+        std::fs::write(dest.path().join("gone.txt"), "bye\n").unwrap();
+
+        let changes = vec![
+            LayerFsFileChange {
+                path: "/src/new.rs".into(),
+                change: "added".into(),
+            },
+            LayerFsFileChange {
+                path: "existing.txt".into(),
+                change: "modified".into(),
+            },
+            LayerFsFileChange {
+                path: "gone.txt".into(),
+                change: "deleted".into(),
+            },
+        ];
+
+        let count = apply_exported_changes(staging.path(), dest.path(), &changes).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("src/new.rs")).unwrap(),
+            "fn new_fn() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join("existing.txt")).unwrap(),
+            "updated\n"
+        );
+        assert!(!dest.path().join("gone.txt").exists());
+    }
+
+    #[test]
+    fn apply_exported_changes_rejects_parent_dir_and_git_paths() {
+        let staging = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+
+        let traversal = vec![LayerFsFileChange {
+            path: "../escape.txt".into(),
+            change: "added".into(),
+        }];
+        assert!(apply_exported_changes(staging.path(), dest.path(), &traversal).is_err());
+
+        let git_root = vec![LayerFsFileChange {
+            path: ".git".into(),
+            change: "modified".into(),
+        }];
+        assert!(apply_exported_changes(staging.path(), dest.path(), &git_root).is_err());
+
+        let git_inner = vec![LayerFsFileChange {
+            path: "/.git/HEAD".into(),
+            change: "modified".into(),
+        }];
+        assert!(apply_exported_changes(staging.path(), dest.path(), &git_inner).is_err());
+
+        // Non-.git dotfiles such as .gitignore remain allowed.
+        std::fs::write(staging.path().join(".gitignore"), "target/\n").unwrap();
+        let allowed = vec![LayerFsFileChange {
+            path: ".gitignore".into(),
+            change: "added".into(),
+        }];
+        assert_eq!(
+            apply_exported_changes(staging.path(), dest.path(), &allowed).unwrap(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.path().join(".gitignore")).unwrap(),
+            "target/\n"
         );
     }
 }

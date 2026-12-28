@@ -19,8 +19,9 @@ use gpui_kit::{
 use std::fs;
 use std::path::{Path, PathBuf};
 use term_core::{
-    AgentInterfaceMode, AgentKind, AppearanceMode, Direction, EditorKeymap, LayoutMode, RailSide,
-    TabId, WindowMaterial, resolve_agent_binary,
+    AgentInterfaceMode, AgentKind, AppearanceMode, Direction, EditorKeymap, LayoutMode,
+    OmpSessionSummary, RailSide, TabId, WindowMaterial, format_relative_time, list_omp_sessions,
+    now_unix_ms, resolve_agent_binary,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,6 +29,7 @@ pub enum PaletteFilter {
     #[default]
     All,
     Panes,
+    History,
     Files,
     Commands,
     Layouts,
@@ -38,6 +40,7 @@ impl PaletteFilter {
     pub const ALL: &[Self] = &[
         Self::All,
         Self::Panes,
+        Self::History,
         Self::Files,
         Self::Commands,
         Self::Layouts,
@@ -48,6 +51,7 @@ impl PaletteFilter {
         match self {
             Self::All => "All",
             Self::Panes => "Panes",
+            Self::History => "History",
             Self::Files => "Files",
             Self::Commands => "Commands",
             Self::Layouts => "Layouts",
@@ -70,6 +74,7 @@ impl PaletteFilter {
 pub enum PaletteSection {
     Panes,
     RecentlyClosed,
+    History,
     Actions,
     Files,
     Layouts,
@@ -82,6 +87,7 @@ impl PaletteSection {
         match self {
             Self::Panes => "Panes",
             Self::RecentlyClosed => "Recently closed",
+            Self::History => "Session history",
             Self::Actions => "Commands",
             Self::Files => "Files",
             Self::Layouts => "Layouts",
@@ -108,6 +114,8 @@ pub enum PaletteAction {
     OpenFile(PathBuf),
     SaveFile,
     OpenAgent,
+    OpenAgentHistory,
+    ResumeAgentSession { cwd: PathBuf, session_id: String },
     OpenAgentKind(AgentKind),
     OpenBrowser,
     OpenBrowserPip,
@@ -159,6 +167,7 @@ pub struct CommandPaletteState {
     pub selected: usize,
     pub scroll: ScrollHandle,
     pub cached_files: Vec<PathBuf>,
+    pub cached_sessions: Vec<OmpSessionSummary>,
     _input_sub: Subscription,
 }
 
@@ -185,6 +194,7 @@ impl CommandPaletteState {
             selected: 0,
             scroll: ScrollHandle::new(),
             cached_files: Vec::new(),
+            cached_sessions: Vec::new(),
             _input_sub: sub,
         }
     }
@@ -196,11 +206,33 @@ impl CommandPaletteState {
         window: &mut Window,
         cx: &mut Context<ShellView>,
     ) {
+        self.prepare_open_with_filter(root_dir, show_hidden, PaletteFilter::All, window, cx);
+    }
+
+    pub fn prepare_open_with_filter(
+        &mut self,
+        root_dir: &Path,
+        show_hidden: bool,
+        filter: PaletteFilter,
+        window: &mut Window,
+        cx: &mut Context<ShellView>,
+    ) {
         self.query.clear();
-        self.filter = PaletteFilter::All;
+        self.filter = filter;
         self.selected = 0;
         self.scroll.scroll_to_item(0);
         self.cached_files = collect_workspace_files(root_dir, show_hidden, 4, 240);
+        let bg_sessions = cx
+            .background_executor()
+            .spawn(async move { list_omp_sessions(None, false, 120) });
+        cx.spawn(async move |this, cx| {
+            let loaded = bg_sessions.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.command_palette.cached_sessions = loaded;
+                cx.notify();
+            });
+        })
+        .detach();
         self.input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
         });
@@ -397,6 +429,36 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
         }
     }
 
+    // 2b. Saved agent session history
+    if filter == PaletteFilter::History || (filter == PaletteFilter::All && has_query) {
+        let now_ms = now_unix_ms();
+        let hist_limit = if filter == PaletteFilter::History {
+            48
+        } else {
+            12
+        };
+        for s in shell.command_palette.cached_sessions.iter().take(hist_limit) {
+            let rel = format_relative_time(s.updated_at_ms, now_ms);
+            let turns = if s.user_turns == 1 {
+                "1 turn".to_string()
+            } else {
+                format!("{} turns", s.user_turns)
+            };
+            push(PaletteItem {
+                section: PaletteSection::History,
+                label: s.display_title(),
+                detail: format!("{} · {} · {}", s.workspace_label(), turns, rel),
+                icon: PaletteIcon::Glyph(IconName::Clock),
+                shortcut: None,
+                is_active: false,
+                action: PaletteAction::ResumeAgentSession {
+                    cwd: s.cwd.clone(),
+                    session_id: s.session_id.clone(),
+                },
+            });
+        }
+    }
+
     // 3. Commands / Actions
     let sc = |id: &str| shortcut_display_for(id, &settings.keybinding_overrides);
     if matches!(filter, PaletteFilter::All | PaletteFilter::Commands) {
@@ -429,6 +491,15 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 shortcut: sc("open_agent"),
                 is_active: false,
                 action: PaletteAction::OpenAgent,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Agent Session History".into(),
+                detail: "browse & resume saved OMP sessions".into(),
+                icon: PaletteIcon::Glyph(IconName::Clock),
+                shortcut: sc("open_agent_history"),
+                is_active: false,
+                action: PaletteAction::OpenAgentHistory,
             },
             PaletteItem {
                 section: PaletteSection::Actions,

@@ -3,6 +3,7 @@ use crate::agent_backends::{
     apply_codex_response, apply_pi_rpc_line, infer_known_context_window, spawn_claude_process,
     spawn_codex_process, spawn_pi_process, spawn_stderr_watcher,
 };
+use crate::omp_usage::{parse_iso8601_unix_secs, resolve_omp_sessions_dir};
 use crate::sandbox::{
     AgentSandboxPolicy, build_omp_config_overlay_yaml, build_omp_launch_command,
 };
@@ -1585,6 +1586,37 @@ pub struct AgentElicitationPrompt {
     pub plan_review: Option<AgentPlanReviewMeta>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentIrcDirection {
+    PushbackToAgent,
+    PushForwardToMain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedIrcBlock {
+    pub from: String,
+    pub to: String,
+    pub agent_role: Option<String>,
+    pub body: String,
+    pub status: Option<String>,
+    pub is_task_result: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubagentLiveActivity {
+    pub tool_count: u32,
+    pub recent_tools: Vec<WorkerRecentTool>,
+    pub current_tool: Option<String>,
+    pub current_tool_args: Option<String>,
+    pub last_intent: Option<String>,
+    pub latest_text: Option<String>,
+    pub duration_ms: u64,
+    pub started_ms: Option<u64>,
+    pub has_error: bool,
+    pub last_error: Option<String>,
+    pub irc_messages: Vec<ParsedIrcBlock>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentTranscriptItem {
     User {
@@ -1615,6 +1647,15 @@ pub enum AgentTranscriptItem {
         id: String,
         text: String,
         is_error: bool,
+    },
+    Irc {
+        id: String,
+        direction: AgentIrcDirection,
+        from: String,
+        to: String,
+        body: String,
+        status: Option<String>,
+        timestamp_ms: u64,
     },
 }
 
@@ -1860,26 +1901,56 @@ impl AgentTranscriptState {
         self.bump();
     }
 
-    pub(crate) fn append_user_replay(&mut self, delta: &str) {
-        if let Some(AgentTranscriptItem::User { text, .. }) = self.items.last_mut() {
-            text.push_str(delta);
+    pub(crate) fn append_user_replay_with_id(&mut self, delta: &str, message_id: Option<&str>) {
+        let mid = message_id.map(str::trim).filter(|s| !s.is_empty());
+        let append_to_last = match (mid, self.items.last()) {
+            (Some(target_id), Some(AgentTranscriptItem::User { id, .. })) => id == target_id,
+            (None, Some(AgentTranscriptItem::User { .. })) => true,
+            _ => false,
+        };
+        if append_to_last {
+            if let Some(AgentTranscriptItem::User { text, .. }) = self.items.last_mut() {
+                text.push_str(delta);
+            }
         } else {
             self.items.push(AgentTranscriptItem::User {
-                id: Uuid::new_v4().to_string(),
+                id: mid
+                    .map(str::to_string)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
                 text: delta.to_string(),
                 images: Vec::new(),
                 timestamp_ms: now_unix_ms(),
             });
         }
+        if self.session_title.is_none()
+            && let Some(AgentTranscriptItem::User { text, .. }) = self.items.iter().find(|it| {
+                matches!(it, AgentTranscriptItem::User { text, .. } if !text.trim().is_empty())
+            })
+        {
+            let derived = clean_session_prompt_preview(text);
+            if !derived.is_empty() {
+                self.session_title = Some(derived);
+            }
+        }
         self.bump();
     }
 
-    fn append_user_image_replay(&mut self, img: AgentImageAttachment) {
-        if let Some(AgentTranscriptItem::User { images, .. }) = self.items.last_mut() {
-            images.push(img);
+    fn append_user_image_replay(&mut self, img: AgentImageAttachment, message_id: Option<&str>) {
+        let mid = message_id.map(str::trim).filter(|s| !s.is_empty());
+        let append_to_last = match (mid, self.items.last()) {
+            (Some(target_id), Some(AgentTranscriptItem::User { id, .. })) => id == target_id,
+            (None, Some(AgentTranscriptItem::User { .. })) => true,
+            _ => false,
+        };
+        if append_to_last {
+            if let Some(AgentTranscriptItem::User { images, .. }) = self.items.last_mut() {
+                images.push(img);
+            }
         } else {
             self.items.push(AgentTranscriptItem::User {
-                id: Uuid::new_v4().to_string(),
+                id: mid
+                    .map(str::to_string)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string()),
                 text: String::new(),
                 images: vec![img],
                 timestamp_ms: now_unix_ms(),
@@ -2044,6 +2115,125 @@ impl AgentTranscriptState {
             }
         }
         self.bump();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upsert_irc_item(
+        &mut self,
+        id: String,
+        direction: AgentIrcDirection,
+        from: String,
+        to: String,
+        body: String,
+        status: Option<String>,
+        timestamp_ms: u64,
+    ) {
+        if let Some(AgentTranscriptItem::Irc {
+            direction: existing_dir,
+            from: existing_from,
+            to: existing_to,
+            body: existing_body,
+            status: existing_status,
+            ..
+        }) = self
+            .items
+            .iter_mut()
+            .find(|it| matches!(it, AgentTranscriptItem::Irc { id: eid, .. } if eid == &id))
+        {
+            *existing_dir = direction;
+            if !from.is_empty() {
+                *existing_from = from;
+            }
+            if !to.is_empty() {
+                *existing_to = to;
+            }
+            if !body.is_empty() {
+                *existing_body = body;
+            }
+            if status.is_some() {
+                *existing_status = status;
+            }
+        } else {
+            self.items.push(AgentTranscriptItem::Irc {
+                id,
+                direction,
+                from,
+                to,
+                body,
+                status,
+                timestamp_ms,
+            });
+        }
+        self.bump();
+    }
+
+    pub(crate) fn apply_parsed_irc_blocks(&mut self, blocks: Vec<ParsedIrcBlock>) {
+        if blocks.is_empty() {
+            return;
+        }
+        let ts = now_unix_ms();
+        for block in blocks {
+            if block.is_task_result
+                && let Some(w) = self.subagents.iter_mut().find(|w| w.id == block.from)
+                && w.status == AgentToolStatus::Running
+            {
+                let st_lower = block
+                    .status
+                    .as_deref()
+                    .unwrap_or("completed")
+                    .to_ascii_lowercase();
+                w.status = if matches!(
+                    st_lower.as_str(),
+                    "failed" | "error" | "aborted" | "cancelled" | "canceled"
+                ) {
+                    AgentToolStatus::Failed
+                } else {
+                    AgentToolStatus::Completed
+                };
+                w.current_tool = None;
+                w.current_tool_args = None;
+                if w.status == AgentToolStatus::Completed {
+                    w.completion_percent = Some(100);
+                }
+                if !block.body.is_empty() && w.final_output.is_none() {
+                    if w.status == AgentToolStatus::Failed && w.error.is_none() {
+                        w.error = Some(block.body.clone());
+                    }
+                    w.final_output = Some(block.body.clone());
+                }
+                if let Some(role) = block.agent_role.as_ref()
+                    && !role.is_empty()
+                    && (w.agent_role.is_empty() || w.agent_role == "task")
+                {
+                    w.agent_role = role.clone();
+                }
+            }
+
+            let irc_id = if block.is_task_result {
+                format!("irc-result-{}", block.from)
+            } else {
+                format!(
+                    "irc-msg-{}-{:016x}",
+                    block.from,
+                    short_irc_hash(&block.body)
+                )
+            };
+            let display_from = match block.agent_role.as_deref() {
+                Some(role) if !role.is_empty() && role != block.from => {
+                    format!("{} ({role})", block.from)
+                }
+                _ => block.from,
+            };
+            self.upsert_irc_item(
+                irc_id,
+                AgentIrcDirection::PushForwardToMain,
+                display_from,
+                block.to,
+                block.body,
+                block.status,
+                ts,
+            );
+        }
     }
 }
 
@@ -2255,6 +2445,18 @@ impl AcpWire {
     }
 }
 
+pub(crate) fn should_respawn_for_workspace_change(
+    kind: AgentKind,
+    old_cwd: &Path,
+    new_cwd: &Path,
+    is_sandboxed: bool,
+) -> bool {
+    if old_cwd != new_cwd && is_sandboxed {
+        return true;
+    }
+    matches!(kind, AgentKind::ClaudeCode) || (kind == AgentKind::Pi && old_cwd != new_cwd)
+}
+
 enum SessionBackend {
     Acp(AcpWire),
     Claude(ClaudeWire),
@@ -2271,6 +2473,7 @@ pub struct AgentSession {
     binary_path: PathBuf,
     env_extra: Vec<(String, String)>,
     temp_files: Mutex<Vec<PathBuf>>,
+    subagent_tail_cache: Mutex<HashMap<String, (u64, u64)>>,
 }
 
 impl AgentSession {
@@ -2385,11 +2588,117 @@ impl AgentSession {
             binary_path,
             env_extra,
             temp_files: Mutex::new(temp_files),
+            subagent_tail_cache: Mutex::new(HashMap::new()),
         })
     }
 
     pub fn agent_kind(&self) -> AgentKind {
         self.agent_kind
+    }
+
+    /// Tails OMP subagent JSONL transcripts on disk to backfill live tool calls,
+    /// intent, duration, and output previews for running or zero-tool subagent workers.
+    pub fn refresh_live_subagents(&self) {
+        if self.agent_kind != AgentKind::Omp {
+            return;
+        }
+        let (session_id, worker_ids) = {
+            let st = self.state.lock();
+            let Some(sid) = st.session_id.clone() else {
+                return;
+            };
+            let ids: Vec<String> = st
+                .subagents
+                .iter()
+                .filter(|w| w.status == AgentToolStatus::Running || w.tool_count == 0)
+                .map(|w| w.id.clone())
+                .collect();
+            (sid, ids)
+        };
+        if worker_ids.is_empty() {
+            return;
+        }
+
+        let now = now_unix_ms();
+        let mut updates: Vec<(String, SubagentLiveActivity)> = Vec::new();
+        {
+            let mut cache = self.subagent_tail_cache.lock();
+            for worker_id in worker_ids {
+                let (last_len, last_checked_ms) =
+                    cache.get(&worker_id).copied().unwrap_or((0, 0));
+                if last_checked_ms > 0 && now.saturating_sub(last_checked_ms) < 250 {
+                    continue;
+                }
+                if let Some((new_len, activity)) =
+                    read_omp_subagent_live_activity(&session_id, &worker_id, last_len)
+                {
+                    cache.insert(worker_id.clone(), (new_len, now));
+                    updates.push((worker_id, activity));
+                } else {
+                    cache.insert(worker_id, (last_len, now));
+                }
+            }
+        }
+
+        if updates.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock();
+        let mut changed = false;
+        for (worker_id, activity) in updates {
+            let Some(w) = st.subagents.iter_mut().find(|w| w.id == worker_id) else {
+                continue;
+            };
+            if activity.tool_count > w.tool_count {
+                w.tool_count = activity.tool_count;
+                changed = true;
+            }
+            if !activity.recent_tools.is_empty() && w.recent_tools != activity.recent_tools {
+                w.recent_tools = activity.recent_tools;
+                changed = true;
+            }
+            if w.status == AgentToolStatus::Running
+                && (w.current_tool != activity.current_tool
+                    || w.current_tool_args != activity.current_tool_args)
+            {
+                w.current_tool = activity.current_tool;
+                w.current_tool_args = activity.current_tool_args;
+                changed = true;
+            }
+            if let Some(intent) = activity.last_intent
+                && w.last_intent.as_deref() != Some(intent.as_str())
+            {
+                w.last_intent = Some(intent);
+                changed = true;
+            }
+            if activity.duration_ms > w.duration_ms {
+                w.duration_ms = activity.duration_ms;
+                changed = true;
+            }
+            if w.final_output.is_none()
+                && let Some(text) = activity.latest_text
+                && !text.is_empty()
+            {
+                let preview_lines: Vec<String> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(str::to_string)
+                    .collect();
+                if !preview_lines.is_empty() && w.recent_output != preview_lines {
+                    w.recent_output = preview_lines;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            st.bump();
+        }
     }
 
     pub fn sandbox_policy(&self) -> &AgentSandboxPolicy {
@@ -2952,7 +3261,8 @@ impl AgentSession {
 
     /// Starts a fresh session with an updated MCP server set and optional new working
     /// directory (e.g. a mounted LayerFS isolated workspace). Reuses the live process
-    /// for ACP/Codex/Pi-same-cwd, or respawns cleanly for Claude Code / Pi-new-cwd.
+    /// for unsandboxed ACP/Codex/Pi-same-cwd, or respawns cleanly when required (including
+    /// any cwd change while sandboxed, since macOS Seatbelt profiles are immutable after exec).
     pub fn reset_with_workspace(&self, cwd: PathBuf, mcp_servers: Vec<McpServerEntry>) {
         let old_cwd = {
             let mut st = self.state.lock();
@@ -2975,8 +3285,13 @@ impl AgentSession {
             prev
         };
 
-        let mut needs_respawn = false;
-        {
+        let mut needs_respawn = should_respawn_for_workspace_change(
+            self.agent_kind,
+            &old_cwd,
+            &cwd,
+            self.sandbox_policy.is_sandboxed(),
+        );
+        if !needs_respawn {
             let mut guard = self.backend.lock();
             match guard.as_mut() {
                 Some(SessionBackend::Acp(wire)) => {
@@ -3000,7 +3315,7 @@ impl AgentSession {
                     wire.pending_requests.clear();
                     let _ = wire.send_thread_start(&mode);
                 }
-                Some(SessionBackend::Pi(wire)) if old_cwd == cwd => {
+                Some(SessionBackend::Pi(wire)) => {
                     wire.pending_ui.clear();
                     let _ = wire.send_new_session();
                 }
@@ -3020,6 +3335,87 @@ impl AgentSession {
                 let _ = fs::remove_file(p);
             }
             match self.agent_kind {
+                AgentKind::Omp => {
+                    let mut temp_files = Vec::new();
+                    match spawn_omp_acp_session(
+                        &self.binary_path,
+                        cwd,
+                        None,
+                        mcp_servers,
+                        &self.env_extra,
+                        &self.sandbox_policy,
+                        Arc::clone(&self.state),
+                        Arc::clone(&self.backend),
+                        &mut temp_files,
+                    ) {
+                        Ok(ch) => {
+                            if !temp_files.is_empty() {
+                                self.temp_files.lock().extend(temp_files);
+                            }
+                            *self.child.lock() = Some(ch);
+                        }
+                        Err(err) => {
+                            let mut st = self.state.lock();
+                            st.status = AgentRunStatus::Error(err.to_string());
+                            st.bump();
+                        }
+                    }
+                }
+                AgentKind::Antigravity => {
+                    match spawn_antigravity_acp_session(
+                        &self.binary_path,
+                        cwd,
+                        None,
+                        mcp_servers,
+                        &self.env_extra,
+                        &self.sandbox_policy,
+                        Arc::clone(&self.state),
+                        Arc::clone(&self.backend),
+                    ) {
+                        Ok(ch) => {
+                            *self.child.lock() = Some(ch);
+                        }
+                        Err(err) => {
+                            let mut st = self.state.lock();
+                            st.status = AgentRunStatus::Error(err.to_string());
+                            st.bump();
+                        }
+                    }
+                }
+                AgentKind::Codex => {
+                    match spawn_codex_process(
+                        &self.binary_path,
+                        &cwd,
+                        None,
+                        &self.env_extra,
+                        &self.sandbox_policy,
+                        Arc::clone(&self.state),
+                    ) {
+                        Ok((mut ch, wire)) => match ch.stdout.take() {
+                            Some(stdout) => {
+                                *self.backend.lock() = Some(SessionBackend::Codex(wire));
+                                *self.child.lock() = Some(ch);
+                                spawn_codex_reader(
+                                    stdout,
+                                    Arc::clone(&self.state),
+                                    Arc::clone(&self.backend),
+                                );
+                            }
+                            None => {
+                                let mut st = self.state.lock();
+                                st.status = AgentRunStatus::Error(
+                                    "codex app-server stdout unavailable".into(),
+                                );
+                                st.bump();
+                            }
+                        },
+                        Err(err) => {
+                            let mut st = self.state.lock();
+                            st.status = AgentRunStatus::Error(err.to_string());
+                            st.bump();
+                        }
+                    }
+                }
                 AgentKind::ClaudeCode => {
                     match spawn_claude_process(
                         &self.binary_path,
@@ -3080,7 +3476,6 @@ impl AgentSession {
                         }
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -3088,6 +3483,71 @@ impl AgentSession {
     pub fn reset_with_mcp_servers(&self, mcp_servers: Vec<McpServerEntry>) {
         let cwd = self.state.lock().cwd.clone();
         self.reset_with_workspace(cwd, mcp_servers);
+    }
+
+    /// Loads an existing session in-place on ACP backends (`session/load`).
+    /// Returns `true` when the request was dispatched over the live ACP wire,
+    /// or `false` when the active backend requires a respawn to resume.
+    pub fn load_session(
+        &self,
+        session_id: &str,
+        cwd: PathBuf,
+        title: Option<String>,
+        mcp_servers: Vec<McpServerEntry>,
+    ) -> bool {
+        let target_sid = session_id.trim();
+        if target_sid.is_empty() {
+            return false;
+        }
+        let (was_busy, active_sid) = {
+            let mut st = self.state.lock();
+            let busy = matches!(
+                st.status,
+                AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
+            );
+            let prev_sid = st.session_id.clone();
+            st.cwd = cwd.clone();
+            st.items.clear();
+            st.plan.clear();
+            st.plan_draft = AgentPlanDraft::default();
+            st.subagents.clear();
+            st.queued_messages.clear();
+            st.startup_warnings.clear();
+            st.compaction = None;
+            st.retry = None;
+            st.usage = AgentUsageMetrics::default();
+            st.session_id = Some(target_sid.to_string());
+            st.session_title = title
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty());
+            st.active_mcp_servers = mcp_servers.clone();
+            st.status = AgentRunStatus::Connecting;
+            st.bump();
+            (busy, prev_sid)
+        };
+
+        let mut guard = self.backend.lock();
+        if let Some(SessionBackend::Acp(wire)) = guard.as_mut() {
+            if was_busy
+                && let Some(prev) = active_sid.as_deref()
+            {
+                let _ = wire.send_cancel(prev);
+            }
+            wire.cwd = cwd;
+            wire.mcp_servers = mcp_servers;
+            wire.resume_session_id = Some(target_sid.to_string());
+            wire.active_prompt_id = None;
+            wire.pending_prompts.clear();
+            if !wire.send_session_load(target_sid) {
+                let mut st = self.state.lock();
+                handle_session_load_error(&mut st, "failed to write session/load request");
+                st.status = AgentRunStatus::Error("Failed to write session/load request".into());
+                st.bump();
+            }
+            true
+        } else {
+            false
+        }
     }
 
     pub fn toggle_item_expanded(&self, item_id: &str) {
@@ -3679,11 +4139,17 @@ fn process_acp_line(
     if wire.session_req_id == Some(resp_id) {
         wire.session_req_id = None;
         if let Some(err) = json.get("error") {
+            let msg = extract_rpc_error(err);
             if wire.tried_load_session {
+                wire.resume_session_id = None;
+                {
+                    let mut st = state_lock.lock();
+                    handle_session_load_error(&mut st, &msg);
+                }
                 let _ = wire.send_session_new();
             } else {
                 let mut st = state_lock.lock();
-                st.status = AgentRunStatus::Error(extract_rpc_error(err));
+                st.status = AgentRunStatus::Error(msg);
                 st.bump();
             }
             return;
@@ -4198,10 +4664,33 @@ pub fn apply_acp_method(
                 .unwrap_or("");
             match kind {
                 "user_message_chunk" => {
+                    let msg_id = update.get("messageId").and_then(Value::as_str);
                     if let Some(text) = extract_chunk_text(update) {
-                        st.append_user_replay(&text);
+                        let (cleaned, blocks) = extract_irc_and_task_results(&text);
+                        if !blocks.is_empty() {
+                            if !cleaned.is_empty() {
+                                st.append_user_replay_with_id(&cleaned, msg_id);
+                            }
+                            st.apply_parsed_irc_blocks(blocks);
+                        } else {
+                            st.append_user_replay_with_id(&text, msg_id);
+                            if (text.contains("</task-result>") || text.contains("</irc>"))
+                                && let Some(AgentTranscriptItem::User { text: last_text, .. }) =
+                                    st.items.last_mut()
+                            {
+                                let (c2, b2) = extract_irc_and_task_results(last_text);
+                                if !b2.is_empty() {
+                                    if c2.is_empty() {
+                                        st.items.pop();
+                                    } else {
+                                        *last_text = c2;
+                                    }
+                                    st.apply_parsed_irc_blocks(b2);
+                                }
+                            }
+                        }
                     } else if let Some(img) = extract_chunk_image(update) {
-                        st.append_user_image_replay(img);
+                        st.append_user_image_replay(img, msg_id);
                     }
                 }
                 "agent_thought_chunk" => {
@@ -4211,7 +4700,30 @@ pub fn apply_acp_method(
                 }
                 "agent_message_chunk" => {
                     if let Some(text) = extract_chunk_text(update) {
-                        st.append_assistant_text(&text);
+                        let (cleaned, blocks) = extract_irc_and_task_results(&text);
+                        if !blocks.is_empty() {
+                            if !cleaned.is_empty() {
+                                st.append_assistant_text(&cleaned);
+                            }
+                            st.apply_parsed_irc_blocks(blocks);
+                        } else {
+                            st.append_assistant_text(&text);
+                            if (text.contains("</task-result>") || text.contains("</irc>"))
+                                && let Some(AgentTranscriptItem::Assistant {
+                                    text: last_text, ..
+                                }) = st.items.last_mut()
+                            {
+                                let (c2, b2) = extract_irc_and_task_results(last_text);
+                                if !b2.is_empty() {
+                                    if c2.is_empty() {
+                                        st.items.pop();
+                                    } else {
+                                        *last_text = c2;
+                                    }
+                                    st.apply_parsed_irc_blocks(b2);
+                                }
+                            }
+                        }
                     }
                 }
                 "usage_update" => {
@@ -4532,6 +5044,77 @@ pub fn apply_acp_method(
                         update,
                     );
 
+                    let irc_tool_id = format!("irc-tool-{call_id}");
+                    let is_write_tool = raw_name.trim().eq_ignore_ascii_case("write");
+                    let is_send_op = raw_output
+                        .and_then(|o| o.pointer("/details/op").and_then(Value::as_str))
+                        .is_some_and(|op| op.eq_ignore_ascii_case("send"));
+                    let irc_target = raw_input
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .or_else(|| {
+                            raw_output.and_then(|o| {
+                                o.pointer("/details/path")
+                                    .or_else(|| o.pointer("/details/target"))
+                                    .or_else(|| o.pointer("/details/to"))
+                                    .and_then(Value::as_str)
+                            })
+                        })
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let irc_to = if let Some(uri) =
+                        irc_target.and_then(|u| u.strip_prefix("agent://"))
+                    {
+                        let t = uri.trim();
+                        (!t.is_empty()).then(|| t.to_string())
+                    } else if is_send_op {
+                        irc_target
+                            .or_else(|| {
+                                raw_output.and_then(|o| {
+                                    o.pointer("/details/id").and_then(Value::as_str)
+                                })
+                            })
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    } else {
+                        None
+                    };
+                    let irc_body = raw_input
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            raw_output.and_then(|o| {
+                                o.pointer("/details/message")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                            })
+                        })
+                        .unwrap_or("")
+                        .to_string();
+                    let irc_status = raw_output
+                        .and_then(|o| {
+                            o.pointer("/details/status")
+                                .or_else(|| o.pointer("/details/outcome"))
+                                .or_else(|| o.pointer("/details/receipt"))
+                                .and_then(Value::as_str)
+                        })
+                        .map(str::to_string)
+                        .or_else(|| (!status_str.is_empty()).then(|| status_str.clone()))
+                        .or_else(|| {
+                            Some(
+                                match status {
+                                    AgentToolStatus::Completed => "sent",
+                                    AgentToolStatus::Failed => "failed",
+                                    AgentToolStatus::Running => "sending",
+                                }
+                                .to_string(),
+                            )
+                        });
+                    let emit_irc_pushback =
+                        (is_write_tool || is_send_op) && irc_to.is_some();
+
                     st.upsert_tool(AgentToolCall {
                         call_id,
                         name: raw_name,
@@ -4555,6 +5138,27 @@ pub fn apply_acp_method(
                         duration_ms,
                         expanded: false,
                     });
+
+                    if emit_irc_pushback && let Some(to) = irc_to {
+                        st.upsert_irc_item(
+                            irc_tool_id,
+                            AgentIrcDirection::PushbackToAgent,
+                            "Main".to_string(),
+                            to,
+                            irc_body,
+                            irc_status,
+                            now_unix_ms(),
+                        );
+                    } else if let Some(AgentTranscriptItem::Irc {
+                        status: existing_status,
+                        ..
+                    }) = st.items.iter_mut().find(|it| {
+                        matches!(it, AgentTranscriptItem::Irc { id, .. } if id == &irc_tool_id)
+                    }) && irc_status.is_some()
+                    {
+                        *existing_status = irc_status;
+                        st.bump();
+                    }
                 }
                 _ => {}
             }
@@ -5309,16 +5913,27 @@ pub fn extract_subagent_workers(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let status = if exit_code != 0 || aborted || error.is_some() {
-                AgentToolStatus::Failed
-            } else {
-                AgentToolStatus::Completed
-            };
             let output = item
                 .get("output")
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let item_status_str = item
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            let status = if exit_code != 0 || aborted || error.is_some() {
+                AgentToolStatus::Failed
+            } else if matches!(
+                item_status_str.as_str(),
+                "pending" | "running" | "in_progress" | "queued"
+            ) || (is_async && output.is_none() && item.get("exitCode").is_none())
+            {
+                AgentToolStatus::Running
+            } else {
+                AgentToolStatus::Completed
+            };
 
             let tool_count = item.get("toolCount").and_then(Value::as_u64).unwrap_or(0) as u32;
             let last_intent = item
@@ -5962,8 +6577,483 @@ pub fn parse_omp_models_context_windows(raw: &str) -> HashMap<String, u64> {
     map
 }
 
+pub(crate) fn handle_session_load_error(st: &mut AgentTranscriptState, err_msg: &str) {
+    let clean = err_msg.trim();
+    let text = if clean.is_empty() {
+        "Failed to load saved session. Started a new session instead.".to_string()
+    } else {
+        format!("Failed to load saved session: {clean}. Started a new session instead.")
+    };
+    st.session_id = None;
+    st.session_title = None;
+    st.items.push(AgentTranscriptItem::Notice {
+        id: Uuid::new_v4().to_string(),
+        text,
+        is_error: true,
+    });
+    st.bump();
+}
+
+/// Summary metadata for a persisted OMP session `.jsonl` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmpSessionSummary {
+    pub session_id: String,
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub first_user_prompt: Option<String>,
+    pub model: Option<String>,
+    pub user_turns: usize,
+    pub message_count: usize,
+    pub updated_at_ms: u64,
+    pub file_size: u64,
+    pub jsonl_path: PathBuf,
+}
+
+impl OmpSessionSummary {
+    pub fn display_title(&self) -> String {
+        if let Some(raw) = self.title.as_deref() {
+            let stripped = strip_leading_pua_prefix(raw.trim()).trim();
+            if !stripped.is_empty() {
+                return stripped.to_string();
+            }
+        }
+        if let Some(raw) = self.first_user_prompt.as_deref() {
+            let cleaned = clean_session_prompt_preview(raw);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+        "Untitled session".to_string()
+    }
+
+    pub fn workspace_label(&self) -> String {
+        let name = self
+            .cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty());
+        match name {
+            Some(n) => n.to_string(),
+            None => {
+                let s = self.cwd.to_string_lossy();
+                if s.is_empty() {
+                    "workspace".to_string()
+                } else {
+                    s.into_owned()
+                }
+            }
+        }
+    }
+
+    pub fn matches_workspace(&self, workspace: &Path) -> bool {
+        if self.cwd == workspace {
+            return true;
+        }
+        if let (Ok(a), Ok(b)) = (fs::canonicalize(&self.cwd), fs::canonicalize(workspace)) {
+            return a == b;
+        }
+        self.cwd.to_string_lossy().trim_end_matches('/')
+            == workspace.to_string_lossy().trim_end_matches('/')
+    }
+}
+
+fn is_pua_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{E000}'..='\u{F8FF}' | '\u{F0000}'..='\u{FFFFD}' | '\u{100000}'..='\u{10FFFD}'
+    )
+}
+
+fn strip_leading_pua_prefix(raw: &str) -> &str {
+    let mut s = raw.trim_start();
+    let mut stripped_any = false;
+    while let Some(c) = s.chars().next() {
+        if is_pua_char(c) {
+            stripped_any = true;
+            s = s[c.len_utf8()..].trim_start();
+        } else if stripped_any && matches!(c, '·' | '|' | '-' | '—' | ':') {
+            s = s[c.len_utf8()..].trim_start();
+            break;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_system_reminder_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    const OPEN: &str = "<system-reminder>";
+    const CLOSE: &str = "</system-reminder>";
+    while let Some(start) = rest.find(OPEN) {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + OPEN.len()..];
+        if let Some(end) = after_open.find(CLOSE) {
+            rest = &after_open[end + CLOSE.len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clean_session_prompt_preview(raw: &str) -> String {
+    let without_reminders = strip_system_reminder_blocks(raw);
+    let stripped = strip_leading_pua_prefix(&without_reminders);
+    let mut collapsed = String::with_capacity(stripped.len().min(160));
+    let mut prev_ws = false;
+    for ch in stripped.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws && !collapsed.is_empty() {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+        if collapsed.chars().count() >= 96 {
+            break;
+        }
+    }
+    let trimmed = collapsed.trim();
+    if trimmed.chars().count() > 88 {
+        let mut s: String = trimmed.chars().take(87).collect();
+        s.push('…');
+        s
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn extract_json_str_field_fast(line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = line.find(&needle)?;
+    let rest = line[pos + needle.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = rest[1..].chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(chars.next()?);
+                    }
+                    if let Ok(code) = u32::from_str_radix(&hex, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                    }
+                }
+                other => out.push(other),
+            },
+            '"' => return Some(out),
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn extract_user_message_text(msg: &Value) -> Option<String> {
+    if let Some(s) = msg.get("content").and_then(Value::as_str) {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+        for block in arr {
+            if let Some(s) = block.get("text").and_then(Value::as_str) {
+                let cleaned = strip_system_reminder_blocks(s);
+                if !cleaned.trim().is_empty() {
+                    return Some(s.trim().to_string());
+                }
+            }
+        }
+        for block in arr {
+            if let Some(s) = block.get("text").and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                return Some(s.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_timestamp_ms(val: &Value) -> Option<u64> {
+    if let Some(s) = val.as_str() {
+        return parse_iso8601_unix_secs(s).and_then(|sec| u64::try_from(sec).ok()).map(|sec| sec * 1000);
+    }
+    val.as_u64().map(|n| if n < 10_000_000_000 { n * 1000 } else { n })
+}
+
+fn session_id_from_filename(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if let Some((_, sid)) = stem.rsplit_once('_')
+        && !sid.is_empty()
+    {
+        return Some(sid.to_string());
+    }
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
+/// Summarizes a single OMP session `.jsonl` file using fast line-by-line pre-filtering
+/// so multi-megabyte tool output lines are skipped without JSON parsing.
+pub fn summarize_omp_session_jsonl(path: &Path) -> Option<OmpSessionSummary> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_size = meta.len();
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let file = fs::File::open(path).ok()?;
+    let reader = BufReader::with_capacity(64 * 1024, file);
+
+    let mut session_id = session_id_from_filename(path).unwrap_or_default();
+    let mut cwd = PathBuf::new();
+    let mut title: Option<String> = None;
+    let mut first_user_prompt: Option<String> = None;
+    let mut model: Option<String> = None;
+    let mut user_turns = 0usize;
+    let mut message_count = 0usize;
+    let mut updated_at_ms = mtime_ms;
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            break;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Fast substring pre-filters keep large toolResult/assistant payloads unparsed.
+        let is_session_hdr =
+            trimmed.contains("\"type\":\"session\"") || trimmed.contains("\"type\": \"session\"");
+        let is_session_info = trimmed.contains("\"type\":\"session_info\"")
+            || trimmed.contains("\"type\": \"session_info\"");
+        let is_model_change = trimmed.contains("\"type\":\"model_change\"")
+            || trimmed.contains("\"type\": \"model_change\"");
+        let is_message =
+            trimmed.contains("\"type\":\"message\"") || trimmed.contains("\"type\": \"message\"");
+
+        if is_session_hdr {
+            if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    session_id = id.to_string();
+                }
+                if let Some(c) = obj.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    cwd = PathBuf::from(c);
+                }
+                if let Some(t) = obj
+                    .get("title")
+                    .or_else(|| obj.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    title = Some(t.to_string());
+                }
+                if let Some(ts) = obj.get("timestamp").and_then(parse_timestamp_ms) {
+                    updated_at_ms = updated_at_ms.max(ts);
+                }
+            }
+            continue;
+        }
+
+        if is_session_info {
+            if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(t) = obj
+                    .get("title")
+                    .or_else(|| obj.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    title = Some(t.to_string());
+                }
+                if let Some(ts) = obj.get("timestamp").and_then(parse_timestamp_ms) {
+                    updated_at_ms = updated_at_ms.max(ts);
+                }
+            }
+            continue;
+        }
+
+        if is_model_change {
+            if let Ok(obj) = serde_json::from_str::<Value>(trimmed)
+                && let Some(m) = obj
+                    .get("modelId")
+                    .or_else(|| obj.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                model = Some(m.to_string());
+            }
+            continue;
+        }
+
+        if !is_message {
+            continue;
+        }
+
+        let is_tool_result = trimmed.contains("\"role\":\"toolResult\"")
+            || trimmed.contains("\"role\": \"toolResult\"");
+        if is_tool_result {
+            message_count += 1;
+            continue;
+        }
+
+        let is_user =
+            trimmed.contains("\"role\":\"user\"") || trimmed.contains("\"role\": \"user\"");
+        if is_user {
+            user_turns += 1;
+            message_count += 1;
+            if first_user_prompt.is_none()
+                && trimmed.len() <= 256 * 1024
+                && let Ok(obj) = serde_json::from_str::<Value>(trimmed)
+            {
+                if let Some(ts) = obj.get("timestamp").and_then(parse_timestamp_ms) {
+                    updated_at_ms = updated_at_ms.max(ts);
+                }
+                if let Some(msg) = obj.get("message")
+                    && let Some(text) = extract_user_message_text(msg)
+                    && !clean_session_prompt_preview(&text).is_empty()
+                {
+                    first_user_prompt = Some(text);
+                }
+            }
+            continue;
+        }
+
+        let is_assistant = trimmed.contains("\"role\":\"assistant\"")
+            || trimmed.contains("\"role\": \"assistant\"");
+        if is_assistant {
+            message_count += 1;
+            if let Some(m) = extract_json_str_field_fast(trimmed, "model")
+                && !m.trim().is_empty()
+            {
+                model = Some(m);
+            }
+            if let Some(ts_str) = extract_json_str_field_fast(trimmed, "timestamp")
+                && let Some(sec) = parse_iso8601_unix_secs(&ts_str)
+                && let Ok(sec_u) = u64::try_from(sec)
+            {
+                updated_at_ms = updated_at_ms.max(sec_u * 1000);
+            }
+        }
+    }
+
+    if session_id.is_empty() {
+        return None;
+    }
+
+    Some(OmpSessionSummary {
+        session_id,
+        cwd,
+        title,
+        first_user_prompt,
+        model,
+        user_turns,
+        message_count,
+        updated_at_ms,
+        file_size,
+        jsonl_path: path.to_path_buf(),
+    })
+}
+
+/// Lists persisted OMP sessions from the default sessions directory, sorted newest-first.
+pub fn list_omp_sessions(
+    workspace_filter: Option<&Path>,
+    include_empty: bool,
+    limit: usize,
+) -> Vec<OmpSessionSummary> {
+    list_omp_sessions_in_dir(&resolve_omp_sessions_dir(), workspace_filter, include_empty, limit)
+}
+
+/// Lists persisted OMP sessions under `root`, sorted newest-first.
+pub fn list_omp_sessions_in_dir(
+    root: &Path,
+    workspace_filter: Option<&Path>,
+    include_empty: bool,
+    limit: usize,
+) -> Vec<OmpSessionSummary> {
+    if !root.is_dir() || limit == 0 {
+        return Vec::new();
+    }
+
+    // Collect candidate JSONL files with mtimes first so we can avoid deeply scanning
+    // stale archives when there are hundreds of files and no workspace filter.
+    let mut candidates: Vec<(u64, PathBuf)> = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                let mtime_ms = fs::metadata(&p)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                candidates.push((mtime_ms, p));
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut out = Vec::new();
+    for (_mtime, path) in candidates {
+        let Some(summary) = summarize_omp_session_jsonl(&path) else {
+            continue;
+        };
+        if !include_empty && summary.user_turns == 0 && summary.title.is_none() {
+            continue;
+        }
+        if let Some(ws) = workspace_filter
+            && !summary.matches_workspace(ws)
+        {
+            continue;
+        }
+        out.push(summary);
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+    out.truncate(limit);
+    out
+}
+
 pub fn find_omp_session_jsonl(session_id: &str) -> Option<PathBuf> {
-    let sessions_root = dirs::home_dir()?.join(".omp").join("agent").join("sessions");
+    let sessions_root = resolve_omp_sessions_dir();
     let suffix = format!("_{session_id}.jsonl");
     let exact = format!("{session_id}.jsonl");
     let entries = fs::read_dir(&sessions_root).ok()?;
@@ -5985,6 +7075,412 @@ pub fn find_omp_session_jsonl(session_id: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    out.push('…');
+    out
+}
+
+fn short_irc_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn parse_timestamp_ms_precise(val: &Value) -> Option<u64> {
+    if let Some(s) = val.as_str() {
+        let base_secs = parse_iso8601_unix_secs(s)?;
+        let base_ms = u64::try_from(base_secs).ok()? * 1000;
+        let sub_ms = s
+            .get(19..)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .map(|frac| {
+                let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).collect();
+                match digits.len() {
+                    0 => 0,
+                    1 => digits.parse::<u64>().unwrap_or(0) * 100,
+                    2 => digits.parse::<u64>().unwrap_or(0) * 10,
+                    _ => digits[..3].parse::<u64>().unwrap_or(0),
+                }
+            })
+            .unwrap_or(0);
+        return Some(base_ms + sub_ms);
+    }
+    parse_timestamp_ms(val)
+}
+
+fn extract_thinking_intent(raw: &str) -> Option<String> {
+    if let Some(start) = raw.find("**")
+        && let Some(end_rel) = raw[start + 2..].find("**")
+    {
+        let heading = raw[start + 2..start + 2 + end_rel].trim();
+        if !heading.is_empty() {
+            return Some(truncate_chars(heading, 140));
+        }
+    }
+    raw.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| truncate_chars(l, 140))
+}
+
+fn summarize_subagent_tool_args(tool_name: &str, args: Option<&Value>) -> Option<String> {
+    let raw = args?;
+    if raw.is_null() {
+        return None;
+    }
+    let parsed_owned;
+    let obj = if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+            && v.is_object()
+        {
+            parsed_owned = v;
+            &parsed_owned
+        } else {
+            let first = trimmed
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or(trimmed);
+            return Some(truncate_chars(first, 72));
+        }
+    } else {
+        raw
+    };
+
+    if let Some(label) = summarize_tool_input_label(tool_name, obj) {
+        return Some(truncate_chars(&label, 72));
+    }
+    for key in ["input", "url", "target", "description", "action", "id"] {
+        if let Some(val) = obj.get(key).and_then(Value::as_str) {
+            let first = val
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            if !first.is_empty() {
+                return Some(truncate_chars(first, 72));
+            }
+        }
+    }
+    None
+}
+
+fn extract_message_plain_text(msg: &Value) -> String {
+    match msg.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => {
+            let mut buf = String::new();
+            for item in arr {
+                if item.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(t) = item.get("text").and_then(Value::as_str)
+                {
+                    if !buf.is_empty() {
+                        buf.push('\n');
+                    }
+                    buf.push_str(t);
+                }
+            }
+            buf
+        }
+        _ => String::new(),
+    }
+}
+
+/// Parses an OMP subagent `<worker_id>.jsonl` transcript into live tool/thinking/text activity.
+pub fn parse_omp_subagent_jsonl_str(raw: &str) -> SubagentLiveActivity {
+    let mut out = SubagentLiveActivity::default();
+    let mut last_ts_ms: Option<u64> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let entry_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        match entry_type {
+            "session" => {
+                if out.started_ms.is_none() {
+                    out.started_ms = obj.get("timestamp").and_then(parse_timestamp_ms_precise);
+                }
+            }
+            "message" => {
+                let Some(msg) = obj.get("message") else {
+                    continue;
+                };
+                let ts_ms = obj
+                    .get("timestamp")
+                    .or_else(|| msg.get("timestamp"))
+                    .and_then(parse_timestamp_ms_precise);
+                if out.started_ms.is_none() {
+                    out.started_ms = ts_ms;
+                }
+                if let Some(ts) = ts_ms {
+                    last_ts_ms = Some(last_ts_ms.map_or(ts, |prev| prev.max(ts)));
+                }
+                let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+                match role {
+                    "assistant" => {
+                        let Some(content) = msg.get("content").and_then(Value::as_array) else {
+                            continue;
+                        };
+                        for block in content {
+                            match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                                "toolCall" => {
+                                    out.tool_count = out.tool_count.saturating_add(1);
+                                    let name = block
+                                        .get("name")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("tool")
+                                        .trim()
+                                        .to_string();
+                                    let short_arg = summarize_subagent_tool_args(
+                                        &name,
+                                        block.get("arguments"),
+                                    );
+                                    out.recent_tools.push(WorkerRecentTool {
+                                        tool: name.clone(),
+                                        args: short_arg.clone().unwrap_or_default(),
+                                        end_ms: ts_ms.unwrap_or(0),
+                                    });
+                                    if out.recent_tools.len() > 16 {
+                                        let excess = out.recent_tools.len() - 16;
+                                        out.recent_tools.drain(0..excess);
+                                    }
+                                    out.current_tool = Some(name);
+                                    out.current_tool_args = short_arg;
+                                }
+                                "thinking" => {
+                                    if let Some(thinking) = block
+                                        .get("thinking")
+                                        .or_else(|| block.get("text"))
+                                        .and_then(Value::as_str)
+                                        && let Some(intent) = extract_thinking_intent(thinking)
+                                    {
+                                        out.last_intent = Some(intent);
+                                    }
+                                }
+                                "text" => {
+                                    if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                        let t = text.trim();
+                                        if !t.is_empty() {
+                                            out.latest_text = Some(truncate_chars(t, 1000));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "toolResult" => {
+                        out.current_tool = None;
+                        out.current_tool_args = None;
+                        if msg.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+                            out.has_error = true;
+                            let err_text = extract_message_plain_text(msg);
+                            let trimmed_err = err_text.trim();
+                            if !trimmed_err.is_empty() {
+                                out.last_error = Some(truncate_chars(trimmed_err, 240));
+                            }
+                        }
+                    }
+                    "user" => {
+                        let text = extract_message_plain_text(msg);
+                        if text.contains("<irc") || text.contains("<task-result") {
+                            let (_, blocks) = extract_irc_and_task_results(&text);
+                            out.irc_messages.extend(blocks);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let (Some(start), Some(end)) = (out.started_ms, last_ts_ms)
+        && end >= start
+    {
+        out.duration_ms = end - start;
+    }
+
+    out
+}
+
+/// Reads `<parent_session_stem>/<worker_id>.jsonl` when its byte length differs from
+/// `last_file_len`, returning `None` immediately when unchanged.
+pub fn read_omp_subagent_live_activity(
+    session_id: &str,
+    worker_id: &str,
+    last_file_len: u64,
+) -> Option<(u64, SubagentLiveActivity)> {
+    if worker_id.is_empty()
+        || worker_id.contains('/')
+        || worker_id.contains('\\')
+        || worker_id.contains("..")
+    {
+        return None;
+    }
+    let parent = find_omp_session_jsonl(session_id)?;
+    let stem = parent.file_stem()?.to_str()?;
+    let worker_path = parent.parent()?.join(stem).join(format!("{worker_id}.jsonl"));
+    let len = fs::metadata(&worker_path).ok()?.len();
+    if len == last_file_len {
+        return None;
+    }
+    let raw = fs::read_to_string(&worker_path).ok()?;
+    Some((len, parse_omp_subagent_jsonl_str(&raw)))
+}
+
+fn parse_xml_attr(attrs: &str, name: &str) -> Option<String> {
+    let mut rest = attrs;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        let eq_pos = rest.find('=')?;
+        let key = rest[..eq_pos].trim();
+        let after_eq = rest[eq_pos + 1..].trim_start();
+        let (val, remainder) = if let Some(quoted) = after_eq.strip_prefix('"') {
+            let end = quoted.find('"')?;
+            (&quoted[..end], &quoted[end + 1..])
+        } else if let Some(quoted) = after_eq.strip_prefix('\'') {
+            let end = quoted.find('\'')?;
+            (&quoted[..end], &quoted[end + 1..])
+        } else {
+            let end = after_eq
+                .find(|c: char| c.is_whitespace())
+                .unwrap_or(after_eq.len());
+            (&after_eq[..end], &after_eq[end..])
+        };
+        if key.eq_ignore_ascii_case(name) {
+            let trimmed = val.trim();
+            return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        rest = remainder;
+    }
+    None
+}
+
+fn extract_inner_xml_tag(body: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = body.find(&open)? + open.len();
+    let end = body[start..].find(&close)? + start;
+    let inner = body[start..end].trim();
+    (!inner.is_empty()).then(|| inner.to_string())
+}
+
+/// Extracts `<task-result ...>...</task-result>` and `<irc ...>...</irc>` blocks from a text
+/// chunk, returning the stripped remaining text and all parsed IRC blocks in source order.
+pub fn extract_irc_and_task_results(text: &str) -> (String, Vec<ParsedIrcBlock>) {
+    if !text.contains("<task-result") && !text.contains("<irc") {
+        return (text.to_string(), Vec::new());
+    }
+
+    let mut remaining = String::with_capacity(text.len());
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < text.len() {
+        let tail = &text[cursor..];
+        let next_tr = tail.find("<task-result");
+        let next_irc = tail.find("<irc");
+        let (rel_start, tag_name) = match (next_tr, next_irc) {
+            (Some(a), Some(b)) if a <= b => (a, "task-result"),
+            (Some(_), Some(b)) => (b, "irc"),
+            (Some(a), None) => (a, "task-result"),
+            (None, Some(b)) => (b, "irc"),
+            (None, None) => {
+                remaining.push_str(tail);
+                break;
+            }
+        };
+
+        let abs_start = cursor + rel_start;
+        let after_name = abs_start + 1 + tag_name.len();
+        let valid_boundary = text[after_name..]
+            .chars()
+            .next()
+            .is_some_and(|c| c == '>' || c.is_whitespace());
+        if !valid_boundary {
+            remaining.push_str(&text[cursor..after_name]);
+            cursor = after_name;
+            continue;
+        }
+
+        let Some(open_end_rel) = text[after_name..].find('>') else {
+            // Incomplete opening tag (streaming chunk): preserve verbatim.
+            remaining.push_str(&text[cursor..]);
+            break;
+        };
+        let open_end = after_name + open_end_rel;
+        let attrs = &text[after_name..open_end];
+        let close_tag = format!("</{tag_name}>");
+        let content_start = open_end + 1;
+        let Some(close_rel) = text[content_start..].find(&close_tag) else {
+            // Incomplete block (streaming chunk): preserve verbatim.
+            remaining.push_str(&text[cursor..]);
+            break;
+        };
+        let content_end = content_start + close_rel;
+        let inner = &text[content_start..content_end];
+
+        remaining.push_str(&text[cursor..abs_start]);
+        if tag_name == "task-result" {
+            let id = parse_xml_attr(attrs, "id")
+                .or_else(|| parse_xml_attr(attrs, "from"))
+                .or_else(|| parse_xml_attr(attrs, "agent"))
+                .unwrap_or_else(|| "subagent".to_string());
+            let agent_role = parse_xml_attr(attrs, "agent");
+            let to = parse_xml_attr(attrs, "to").unwrap_or_else(|| "Main".to_string());
+            let status = parse_xml_attr(attrs, "status");
+            let body = extract_inner_xml_tag(inner, "output")
+                .or_else(|| extract_inner_xml_tag(inner, "error"))
+                .unwrap_or_else(|| inner.trim().to_string());
+            blocks.push(ParsedIrcBlock {
+                from: id,
+                to,
+                agent_role,
+                body,
+                status,
+                is_task_result: true,
+            });
+        } else {
+            let from = parse_xml_attr(attrs, "from")
+                .or_else(|| parse_xml_attr(attrs, "id"))
+                .or_else(|| parse_xml_attr(attrs, "sender"))
+                .unwrap_or_else(|| "subagent".to_string());
+            let to = parse_xml_attr(attrs, "to").unwrap_or_else(|| "Main".to_string());
+            let status = parse_xml_attr(attrs, "status");
+            blocks.push(ParsedIrcBlock {
+                from,
+                to,
+                agent_role: parse_xml_attr(attrs, "agent"),
+                body: inner.trim().to_string(),
+                status,
+                is_task_result: false,
+            });
+        }
+
+        cursor = content_end + close_tag.len();
+    }
+
+    (remaining.trim().to_string(), blocks)
 }
 
 pub fn parse_omp_session_jsonl_usage(path: &Path) -> Option<AgentUsageMetrics> {
@@ -6127,6 +7623,9 @@ pub fn compute_context_breakdown(
                     .saturating_add(tc.input_json.len() as u64)
                     .saturating_add(tc.output_text.len() as u64)
                     .saturating_add(tc.terminal_output.len() as u64);
+            }
+            AgentTranscriptItem::Irc { body, .. } => {
+                raw_conv_chars = raw_conv_chars.saturating_add(body.len() as u64);
             }
             _ => {}
         }
@@ -7359,5 +8858,419 @@ mod tests {
             ),
             "omp --only-mcp 'github,linear' --resume sid-1"
         );
+    }
+
+    #[test]
+    fn summarize_and_list_omp_sessions_filters_and_cleans_previews() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let proj_a = dir.path().join("proj-a");
+        let proj_b = dir.path().join("proj-b");
+        fs::create_dir_all(&proj_a).expect("mkdir proj-a");
+        fs::create_dir_all(&proj_b).expect("mkdir proj-b");
+
+        let ws_a = dir.path().join("ws-a");
+        let ws_b = dir.path().join("ws-b");
+        fs::create_dir_all(&ws_a).expect("mkdir ws-a");
+        fs::create_dir_all(&ws_b).expect("mkdir ws-b");
+
+        let p_empty = proj_a.join("2026-01-01_empty123.jsonl");
+        fs::write(
+            &p_empty,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"empty123\",\"cwd\":\"{}\",\"timestamp\":\"2026-01-01T01:00:00Z\"}}\n",
+                ws_a.display()
+            ),
+        )
+        .expect("write empty");
+
+        let p_old = proj_a.join("2026-01-02_old123.jsonl");
+        let huge_tool = "x".repeat(120_000);
+        fs::write(
+            &p_old,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"old123\",\"cwd\":\"{}\",\"timestamp\":\"2026-01-02T01:00:00Z\"}}\n\
+                 {{\"type\":\"message\",\"timestamp\":\"2026-01-02T01:01:00Z\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"<system-reminder>ignore me</system-reminder>\\nFix split pane popover\"}}]}}}}\n\
+                 {{\"type\":\"message\",\"timestamp\":\"2026-01-02T01:02:00Z\",\"message\":{{\"role\":\"toolResult\",\"content\":\"{huge_tool}\"}}}}\n\
+                 {{\"type\":\"message\",\"timestamp\":\"2026-01-02T01:03:00Z\",\"message\":{{\"role\":\"assistant\",\"model\":\"anthropic/claude-sonnet-4\",\"content\":\"Done\"}}}}\n",
+                ws_a.display()
+            ),
+        )
+        .expect("write old");
+
+        let p_new = proj_b.join("2026-01-03_new456.jsonl");
+        fs::write(
+            &p_new,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"new456\",\"cwd\":\"{}\",\"timestamp\":\"2026-01-03T01:00:00Z\"}}\n\
+                 {{\"type\":\"session_info\",\"title\":\"\u{F0123} Add History Drawer\",\"timestamp\":\"2026-01-03T02:00:00Z\"}}\n\
+                 {{\"type\":\"message\",\"timestamp\":\"2026-01-03T01:05:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n",
+                ws_b.display()
+            ),
+        )
+        .expect("write new");
+
+        let summary_old = summarize_omp_session_jsonl(&p_old).expect("old summary");
+        assert_eq!(summary_old.session_id, "old123");
+        assert_eq!(summary_old.user_turns, 1);
+        assert_eq!(summary_old.message_count, 3);
+        assert_eq!(summary_old.model.as_deref(), Some("anthropic/claude-sonnet-4"));
+        assert_eq!(summary_old.display_title(), "Fix split pane popover");
+        assert_eq!(summary_old.workspace_label(), "ws-a");
+        assert!(summary_old.matches_workspace(&ws_a));
+        assert!(!summary_old.matches_workspace(&ws_b));
+
+        let summary_new = summarize_omp_session_jsonl(&p_new).expect("new summary");
+        assert_eq!(summary_new.display_title(), "Add History Drawer");
+
+        // Empty ghost session excluded by default, newest-first order
+        let all = list_omp_sessions_in_dir(dir.path(), None, false, 10);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].session_id, "new456");
+        assert_eq!(all[1].session_id, "old123");
+
+        // include_empty includes the ghost session
+        let with_empty = list_omp_sessions_in_dir(dir.path(), None, true, 10);
+        assert_eq!(with_empty.len(), 3);
+
+        // workspace filter restricts to ws-a
+        let only_a = list_omp_sessions_in_dir(dir.path(), Some(&ws_a), false, 10);
+        assert_eq!(only_a.len(), 1);
+        assert_eq!(only_a[0].session_id, "old123");
+    }
+
+    #[test]
+    fn append_user_replay_separates_message_ids_and_derives_title() {
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp/demo"), vec![]);
+        apply_acp_method(
+            &mut st,
+            "session/update",
+            &json!({
+                "sessionId": "s-replay",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "m-1",
+                    "content": { "type": "text", "text": "<system-reminder>sys</system-reminder> First " }
+                }
+            }),
+            None,
+        );
+        apply_acp_method(
+            &mut st,
+            "session/update",
+            &json!({
+                "sessionId": "s-replay",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "m-1",
+                    "content": { "type": "text", "text": "turn" }
+                }
+            }),
+            None,
+        );
+        apply_acp_method(
+            &mut st,
+            "session/update",
+            &json!({
+                "sessionId": "s-replay",
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "m-2",
+                    "content": { "type": "text", "text": "Second turn" }
+                }
+            }),
+            None,
+        );
+        assert_eq!(st.items.len(), 2);
+        match (&st.items[0], &st.items[1]) {
+            (
+                AgentTranscriptItem::User { id: id1, text: t1, .. },
+                AgentTranscriptItem::User { id: id2, text: t2, .. },
+            ) => {
+                assert_eq!(id1, "m-1");
+                assert_eq!(t1, "<system-reminder>sys</system-reminder> First turn");
+                assert_eq!(id2, "m-2");
+                assert_eq!(t2, "Second turn");
+            }
+            _ => panic!("expected two distinct user items"),
+        }
+        assert_eq!(st.session_title.as_deref(), Some("First"));
+    }
+
+    #[test]
+    fn failed_session_load_pushes_error_notice() {
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp/demo"), vec![]);
+        st.session_id = Some("missing-sid".into());
+        st.session_title = Some("Old title".into());
+        handle_session_load_error(&mut st, "session not found");
+        assert!(st.session_id.is_none());
+        assert!(st.session_title.is_none());
+        match st.items.last() {
+            Some(AgentTranscriptItem::Notice { text, is_error, .. }) => {
+                assert!(*is_error);
+                assert!(text.contains("session not found"));
+            }
+            _ => panic!("expected error notice"),
+        }
+    }
+
+    #[test]
+    fn parse_omp_subagent_jsonl_extracts_activity_and_clears_current_tool() {
+        let jsonl = [
+            json!({
+                "type": "session",
+                "timestamp": "2026-12-27T10:00:00.000Z"
+            }),
+            json!({
+                "type": "message",
+                "timestamp": "2026-12-27T10:00:02.500Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "**Inspecting agent parser**\nChecking ACP handlers" },
+                        { "type": "toolCall", "name": "read", "arguments": { "path": "crates/term_core/src/agent.rs" } }
+                    ]
+                }
+            }),
+            json!({
+                "type": "message",
+                "timestamp": "2026-12-27T10:00:03.000Z",
+                "message": {
+                    "role": "toolResult",
+                    "isError": false,
+                    "content": [{ "type": "text", "text": "ok" }]
+                }
+            }),
+            json!({
+                "type": "message",
+                "timestamp": "2026-12-27T10:00:05.250Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "toolCall", "name": "grep", "arguments": { "pattern": "AgentTranscriptItem" } },
+                        { "type": "text", "text": "Found enum definition." }
+                    ]
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let activity = parse_omp_subagent_jsonl_str(&jsonl);
+        assert_eq!(activity.tool_count, 2);
+        assert_eq!(activity.recent_tools.len(), 2);
+        assert_eq!(activity.recent_tools[0].tool, "read");
+        assert_eq!(activity.recent_tools[0].args, "crates/term_core/src/agent.rs");
+        assert_eq!(activity.recent_tools[1].tool, "grep");
+        assert_eq!(activity.recent_tools[1].args, "AgentTranscriptItem");
+        assert_eq!(activity.current_tool.as_deref(), Some("grep"));
+        assert_eq!(
+            activity.current_tool_args.as_deref(),
+            Some("AgentTranscriptItem")
+        );
+        assert_eq!(
+            activity.last_intent.as_deref(),
+            Some("Inspecting agent parser")
+        );
+        assert_eq!(
+            activity.latest_text.as_deref(),
+            Some("Found enum definition.")
+        );
+        assert_eq!(activity.duration_ms, 5250);
+
+        // Trailing toolResult clears current_tool / current_tool_args and records isError.
+        let with_result = format!(
+            "{jsonl}\n{}",
+            json!({
+                "type": "message",
+                "timestamp": "2026-12-27T10:00:06.000Z",
+                "message": {
+                    "role": "toolResult",
+                    "isError": true,
+                    "content": [{ "type": "text", "text": "permission denied" }]
+                }
+            })
+        );
+        let after = parse_omp_subagent_jsonl_str(&with_result);
+        assert_eq!(after.tool_count, 2);
+        assert_eq!(after.current_tool, None);
+        assert_eq!(after.current_tool_args, None);
+        assert!(after.has_error);
+        assert_eq!(after.last_error.as_deref(), Some("permission denied"));
+        assert_eq!(after.duration_ms, 6000);
+    }
+
+    #[test]
+    fn irc_pushback_write_agent_uri_upserts_idempotently() {
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), vec![]);
+        apply_acp_method(
+            &mut st,
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-irc-1",
+                    "toolName": "write",
+                    "kind": "edit",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "path": "agent://BuildHistoryAndContextPopover",
+                        "content": "Focus on the popover layout only."
+                    }
+                }
+            }),
+            None,
+        );
+        apply_acp_method(
+            &mut st,
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-irc-1",
+                    "toolName": "write",
+                    "status": "completed",
+                    "rawOutput": {
+                        "details": {
+                            "op": "send",
+                            "status": "delivered",
+                            "message": "Focus on the popover layout only."
+                        }
+                    }
+                }
+            }),
+            None,
+        );
+
+        let irc_items: Vec<_> = st
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                AgentTranscriptItem::Irc {
+                    id,
+                    direction,
+                    from,
+                    to,
+                    body,
+                    status,
+                    ..
+                } => Some((id, direction, from, to, body, status)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(irc_items.len(), 1);
+        let (id, direction, from, to, body, status) = irc_items[0];
+        assert_eq!(id, "irc-tool-call-irc-1");
+        assert_eq!(*direction, AgentIrcDirection::PushbackToAgent);
+        assert_eq!(from, "Main");
+        assert_eq!(to, "BuildHistoryAndContextPopover");
+        assert_eq!(body, "Focus on the popover layout only.");
+        assert_eq!(status.as_deref(), Some("delivered"));
+    }
+
+    #[test]
+    fn irc_push_forward_extracts_task_result_and_irc_blocks_and_completes_worker() {
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), vec![]);
+        // Seed a running async worker via extract_subagent_workers and verify pending stays Running.
+        let async_workers = extract_subagent_workers(
+            "call-task-async",
+            &json!({}),
+            Some(&json!({
+                "details": {
+                    "async": { "jobId": "job-1" },
+                    "results": [{
+                        "id": "WorkerA",
+                        "agent": "task",
+                        "status": "pending"
+                    }]
+                }
+            })),
+        );
+        assert_eq!(async_workers.len(), 1);
+        assert_eq!(async_workers[0].status, AgentToolStatus::Running);
+        assert!(async_workers[0].is_async);
+        st.upsert_subagents(async_workers);
+
+        apply_acp_method(
+            &mut st,
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "messageId": "m-irc-1",
+                    "content": {
+                        "type": "text",
+                        "text": "<task-result id=\"WorkerA\" agent=\"task\" status=\"completed\"><output>Done!</output></task-result>\n<irc from=\"WorkerA\">Need clarification</irc>"
+                    }
+                }
+            }),
+            None,
+        );
+
+        assert_eq!(st.subagents[0].status, AgentToolStatus::Completed);
+        assert_eq!(st.subagents[0].final_output.as_deref(), Some("Done!"));
+        assert_eq!(st.subagents[0].completion_percent, Some(100));
+
+        let irc_items: Vec<_> = st
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                AgentTranscriptItem::Irc {
+                    direction,
+                    from,
+                    to,
+                    body,
+                    status,
+                    ..
+                } => Some((direction, from, to, body, status)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(irc_items.len(), 2);
+        assert_eq!(*irc_items[0].0, AgentIrcDirection::PushForwardToMain);
+        assert_eq!(irc_items[0].1, "WorkerA (task)");
+        assert_eq!(irc_items[0].2, "Main");
+        assert_eq!(irc_items[0].3, "Done!");
+        assert_eq!(irc_items[0].4.as_deref(), Some("completed"));
+
+        assert_eq!(*irc_items[1].0, AgentIrcDirection::PushForwardToMain);
+        assert_eq!(irc_items[1].1, "WorkerA");
+        assert_eq!(irc_items[1].2, "Main");
+        assert_eq!(irc_items[1].3, "Need clarification");
+        assert_eq!(irc_items[1].4.as_deref(), None);
+
+        // No empty User item left behind when chunk contained only IRC/task-result tags.
+        assert!(!st
+            .items
+            .iter()
+            .any(|it| matches!(it, AgentTranscriptItem::User { .. })));
+    }
+
+    #[test]
+    fn should_respawn_for_workspace_change_covers_sandbox_and_backends() {
+        let a = Path::new("/tmp/repo-a");
+        let b = Path::new("/tmp/repo-b");
+
+        // Any cwd change while sandboxed requires respawn so Seatbelt profile updates.
+        assert!(should_respawn_for_workspace_change(AgentKind::Omp, a, b, true));
+        assert!(should_respawn_for_workspace_change(AgentKind::Antigravity, a, b, true));
+        assert!(should_respawn_for_workspace_change(AgentKind::Codex, a, b, true));
+        assert!(should_respawn_for_workspace_change(AgentKind::Pi, a, b, true));
+        assert!(should_respawn_for_workspace_change(AgentKind::ClaudeCode, a, b, true));
+
+        // Same cwd only forces respawn for ClaudeCode.
+        assert!(!should_respawn_for_workspace_change(AgentKind::Omp, a, a, true));
+        assert!(!should_respawn_for_workspace_change(AgentKind::Antigravity, a, a, true));
+        assert!(!should_respawn_for_workspace_change(AgentKind::Codex, a, a, true));
+        assert!(!should_respawn_for_workspace_change(AgentKind::Pi, a, a, true));
+        assert!(should_respawn_for_workspace_change(AgentKind::ClaudeCode, a, a, true));
+
+        // Unsandboxed cwd change reuses ACP/Codex, respawns Pi/ClaudeCode.
+        assert!(!should_respawn_for_workspace_change(AgentKind::Omp, a, b, false));
+        assert!(!should_respawn_for_workspace_change(AgentKind::Antigravity, a, b, false));
+        assert!(!should_respawn_for_workspace_change(AgentKind::Codex, a, b, false));
+        assert!(should_respawn_for_workspace_change(AgentKind::Pi, a, b, false));
+        assert!(should_respawn_for_workspace_change(AgentKind::ClaudeCode, a, b, false));
     }
 }

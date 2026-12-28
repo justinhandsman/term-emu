@@ -690,23 +690,131 @@ impl AgentOpenPlacement {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentChatStyle {
-    /// Clean centered editorial column.
+    /// Clean centered editorial prose column with hairline rules and quiet tools.
     #[default]
     Reader,
     /// Vertical timeline spine of steps, thoughts, and tool milestones.
     Spine,
-    /// Monospace terminal-native console transcript look.
+    /// Full-width monospace terminal-native console transcript look.
     Console,
+    /// Asymmetric right/left chat bubbles with role avatars.
+    Messenger,
+    /// Elevated surface cards per turn with headers and framed tools.
+    Studio,
+    /// Two-column magazine ledger: left metadata rail and right content.
+    SplitColumn,
+    /// Jupyter-style `In [n]` / `Out [n]` bordered computation cells.
+    Notebook,
+    /// Ultra-minimal distraction-free focus with hairline quote bars and zero chrome.
+    Zen,
 }
 
 impl AgentChatStyle {
-    pub const ALL: &[Self] = &[Self::Reader, Self::Spine, Self::Console];
+    pub const ALL: &[Self] = &[
+        Self::Reader,
+        Self::Spine,
+        Self::Console,
+        Self::Messenger,
+        Self::Studio,
+        Self::SplitColumn,
+        Self::Notebook,
+        Self::Zen,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Reader => "Reader",
-            Self::Spine => "Spine",
-            Self::Console => "Console",
+            Self::Reader => "Editorial",
+            Self::Spine => "Timeline",
+            Self::Console => "Terminal",
+            Self::Messenger => "Dialogue",
+            Self::Studio => "Cards",
+            Self::SplitColumn => "Ledger",
+            Self::Notebook => "Cells",
+            Self::Zen => "Whisper",
+        }
+    }
+
+    pub fn tagline(self) -> &'static str {
+        match self {
+            Self::Reader => "Centered prose essay, hairline rules, quiet tools",
+            Self::Spine => "Connected vertical milestone spine & stepped nodes",
+            Self::Console => "Full-width monospace log with ❯ prompts & [tool] tags",
+            Self::Messenger => "Asymmetric right/left chat bubbles with role avatars",
+            Self::Studio => "Elevated surface cards per turn with headers & framed tools",
+            Self::SplitColumn => "Two-column magazine grid: left metadata rail + right content",
+            Self::Notebook => "Jupyter-style In [n] / Out [n] bordered computation cells",
+            Self::Zen => "Ultra-minimal distraction-free focus, hairline quote bars, zero chrome",
+        }
+    }
+
+    /// Applies the curated visual layout preset bundle for this style.
+    pub fn apply_preset_to(self, settings: &mut AppSettings) {
+        settings.agent_chat_style = self;
+        match self {
+            Self::Reader => {
+                settings.agent_transcript_width = AgentTranscriptWidth::Focused;
+                settings.agent_density = AgentDensity::Spacious;
+                settings.agent_user_bubble_style = AgentUserBubbleStyle::EditorialLeft;
+                settings.agent_tool_display = AgentToolDisplay::CompactRows;
+                settings.agent_composer_shape = AgentComposerShape::ChatBubble;
+                settings.agent_fold_work = true;
+            }
+            Self::Spine => {
+                settings.agent_transcript_width = AgentTranscriptWidth::Balanced;
+                settings.agent_density = AgentDensity::Comfortable;
+                settings.agent_user_bubble_style = AgentUserBubbleStyle::EditorialLeft;
+                settings.agent_tool_display = AgentToolDisplay::CompactRows;
+                settings.agent_composer_shape = AgentComposerShape::FloatingCard;
+                settings.agent_fold_work = false;
+            }
+            Self::Console => {
+                settings.agent_transcript_width = AgentTranscriptWidth::Full;
+                settings.agent_density = AgentDensity::Compact;
+                settings.agent_user_bubble_style = AgentUserBubbleStyle::MinimalText;
+                settings.agent_tool_display = AgentToolDisplay::CompactRows;
+                settings.agent_composer_shape = AgentComposerShape::DockedFlat;
+                settings.agent_fold_work = false;
+            }
+            Self::Messenger => {
+                settings.agent_transcript_width = AgentTranscriptWidth::Balanced;
+                settings.agent_density = AgentDensity::Comfortable;
+                settings.agent_user_bubble_style = AgentUserBubbleStyle::RightPill;
+                settings.agent_tool_display = AgentToolDisplay::DetailedCards;
+                settings.agent_composer_shape = AgentComposerShape::ChatBubble;
+                settings.agent_fold_work = true;
+            }
+            Self::Studio => {
+                settings.agent_transcript_width = AgentTranscriptWidth::Wide;
+                settings.agent_density = AgentDensity::Comfortable;
+                settings.agent_user_bubble_style = AgentUserBubbleStyle::RightPill;
+                settings.agent_tool_display = AgentToolDisplay::DetailedCards;
+                settings.agent_composer_shape = AgentComposerShape::FloatingCard;
+                settings.agent_fold_work = true;
+            }
+            Self::SplitColumn => {
+                settings.agent_transcript_width = AgentTranscriptWidth::Wide;
+                settings.agent_density = AgentDensity::Comfortable;
+                settings.agent_user_bubble_style = AgentUserBubbleStyle::MinimalText;
+                settings.agent_tool_display = AgentToolDisplay::DetailedCards;
+                settings.agent_composer_shape = AgentComposerShape::FloatingCard;
+                settings.agent_fold_work = false;
+            }
+            Self::Notebook => {
+                settings.agent_transcript_width = AgentTranscriptWidth::Wide;
+                settings.agent_density = AgentDensity::Compact;
+                settings.agent_user_bubble_style = AgentUserBubbleStyle::EditorialLeft;
+                settings.agent_tool_display = AgentToolDisplay::DetailedCards;
+                settings.agent_composer_shape = AgentComposerShape::DockedFlat;
+                settings.agent_fold_work = false;
+            }
+            Self::Zen => {
+                settings.agent_transcript_width = AgentTranscriptWidth::Focused;
+                settings.agent_density = AgentDensity::Spacious;
+                settings.agent_user_bubble_style = AgentUserBubbleStyle::MinimalText;
+                settings.agent_tool_display = AgentToolDisplay::CompactRows;
+                settings.agent_composer_shape = AgentComposerShape::ChatBubble;
+                settings.agent_fold_work = true;
+            }
         }
     }
 }
@@ -818,9 +926,9 @@ impl AgentSandboxMode {
 #[serde(rename_all = "snake_case")]
 pub enum AgentIsolationMode {
     /// Automatically initializes & mounts LayerFS and starts Ephemeral Sandbox gateway when installed.
-    #[default]
     Auto,
     /// Work directly in the current workspace folder without isolation.
+    #[default]
     DirectCheckout,
     /// Fork & mount an isolated zero-copy LayerFS host workspace per agent session.
     LayerFsHost,
@@ -1891,7 +1999,7 @@ impl Default for AppSettings {
             agent_sandbox_network_access: true,
             agent_sandbox_allowed_dirs: Vec::new(),
             agent_sandbox_allowed_hosts: Vec::new(),
-            agent_isolation_mode: AgentIsolationMode::Auto,
+            agent_isolation_mode: AgentIsolationMode::DirectCheckout,
             agent_layerfs_store: default_layerfs_store(),
             agent_attach_layerfs_mcp: false,
             agent_layerfs_mcp_admin: false,
@@ -2110,5 +2218,56 @@ mod tests {
         save_settings(&path, &s).unwrap();
         let loaded = load_settings(&path).unwrap();
         assert_eq!(loaded, s);
+    }
+
+    #[test]
+    fn agent_chat_style_presets_roundtrip_and_differentiate() {
+        use std::collections::HashSet;
+
+        assert_eq!(AgentChatStyle::ALL.len(), 8);
+
+        let mut labels = HashSet::new();
+        let mut taglines = HashSet::new();
+        let mut configs = HashSet::new();
+
+        for &style in AgentChatStyle::ALL {
+            let encoded = serde_json::to_string(&style).unwrap();
+            let decoded: AgentChatStyle = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, style);
+
+            assert!(labels.insert(style.label()));
+            assert!(taglines.insert(style.tagline()));
+
+            let mut s = AppSettings::default();
+            style.apply_preset_to(&mut s);
+            assert_eq!(s.agent_chat_style, style);
+
+            let fingerprint = (
+                s.agent_transcript_width,
+                s.agent_density,
+                s.agent_user_bubble_style,
+                s.agent_tool_display,
+                s.agent_composer_shape,
+                s.agent_fold_work,
+            );
+            assert!(
+                configs.insert(fingerprint),
+                "preset {style:?} produced duplicate configuration"
+            );
+        }
+
+        // Backwards compatibility for the original three serialized variant names.
+        assert_eq!(
+            serde_json::from_str::<AgentChatStyle>("\"reader\"").unwrap(),
+            AgentChatStyle::Reader
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentChatStyle>("\"spine\"").unwrap(),
+            AgentChatStyle::Spine
+        );
+        assert_eq!(
+            serde_json::from_str::<AgentChatStyle>("\"console\"").unwrap(),
+            AgentChatStyle::Console
+        );
     }
 }

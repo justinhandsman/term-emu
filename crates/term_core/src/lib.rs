@@ -13,6 +13,7 @@ pub mod omp_providers;
 pub mod omp_usage;
 pub mod osc;
 pub mod prompt_render;
+pub mod provider_settings;
 pub mod rich_content;
 pub mod sandbox;
 pub mod secrets;
@@ -26,21 +27,24 @@ pub mod workspace;
 
 pub use agent::{
     AgentCompactionStatus, AgentConfigChoice, AgentConfigOption, AgentElicitationField,
-    AgentElicitationPrompt, AgentImageAttachment, AgentInlineDiff, AgentKind, AgentPendingAlert,
-    AgentPermissionOption, AgentPermissionPrompt, AgentPlanDraft, AgentPlanEntry,
-    AgentPlanReviewMeta, AgentQueuedMessage, AgentRetryStatus, AgentRunStatus, AgentSession,
-    AgentShellLaunch, AgentSlashCommand, AgentSubagentWorker, AgentToolCall, AgentToolCategory,
-    AgentToolStatus, AgentTranscriptItem, AgentTranscriptState, AgentUsageMetrics,
-    ContextBreakdown, ContextSlice, ContextSliceRole, MAX_IMAGE_ATTACHMENT_BYTES, McpConfigScope,
-    McpServerEntry, McpTransport, WordDiffSpan, WorkerRecentTool, apply_acp_method,
+    AgentElicitationPrompt, AgentImageAttachment, AgentInlineDiff, AgentIrcDirection, AgentKind,
+    AgentPendingAlert, AgentPermissionOption, AgentPermissionPrompt, AgentPlanDraft,
+    AgentPlanEntry, AgentPlanReviewMeta, AgentQueuedMessage, AgentRetryStatus, AgentRunStatus,
+    AgentSession, AgentShellLaunch, AgentSlashCommand, AgentSubagentWorker, AgentToolCall,
+    AgentToolCategory, AgentToolStatus, AgentTranscriptItem, AgentTranscriptState,
+    AgentUsageMetrics, ContextBreakdown, ContextSlice, ContextSliceRole,
+    MAX_IMAGE_ATTACHMENT_BYTES, McpConfigScope, McpServerEntry, McpTransport, OmpSessionSummary,
+    ParsedIrcBlock, SubagentLiveActivity, WordDiffSpan, WorkerRecentTool, apply_acp_method,
     build_acp_prompt_blocks, build_agent_cli_command, build_agent_cli_command_with_mcp,
     build_omp_cli_command, build_omp_cli_command_with_mcp, compute_context_breakdown,
     compute_word_diff, decode_base64_bytes, default_plan_save_path, detect_image_mime_type,
     discover_mcp_servers, discover_mcp_servers_with_enabled, encode_acp_mcp_servers,
-    encode_acp_mcp_servers_filtered, encode_base64, extract_subagent_workers,
-    image_attachment_from_bytes, is_plan_file_path, load_image_attachment_from_path,
-    parse_agent_shell_invocation, parse_mcp_config_json, plan_filename_for_title,
-    resolve_agent_binary, resolve_omp_binary, resolve_plan_disk_path, save_plan_markdown,
+    encode_acp_mcp_servers_filtered, encode_base64, extract_irc_and_task_results,
+    extract_subagent_workers, image_attachment_from_bytes, is_plan_file_path, list_omp_sessions,
+    list_omp_sessions_in_dir, load_image_attachment_from_path, parse_agent_shell_invocation,
+    parse_mcp_config_json, parse_omp_subagent_jsonl_str, plan_filename_for_title,
+    read_omp_subagent_live_activity, resolve_agent_binary, resolve_omp_binary,
+    resolve_plan_disk_path, save_plan_markdown, summarize_omp_session_jsonl,
 };
 pub use automations::{
     AutomationWebhookServer, AutomationWorkflow, AutomationsStore, CRON_PRESETS, CalendarEntry,
@@ -78,8 +82,9 @@ pub use layerfs::{
     EPHEMERAL_SANDBOX_INSTALL_CMD, IsolationInfraStatus, LAYERFS_CALLER, LAYERFS_INSTALL_CMD,
     LayerFsFileChange, LayerFsWorkspaceInfo, build_isolation_mcp_servers, detect_isolation_infra,
     ensure_ephemeral_sandbox_gateway, ensure_layerfs_home_ready, isolation_env_vars,
-    layerfs_branch_publish, layerfs_mount_isolated_workspace, layerfs_workspace_commit,
-    layerfs_workspace_status, layerfs_workspace_unmount, sanitize_layerfs_ident,
+    layerfs_branch_publish, layerfs_mount_isolated_workspace, layerfs_publish_and_export,
+    layerfs_workspace_cleanup, layerfs_workspace_commit, layerfs_workspace_status,
+    layerfs_workspace_unmount, sanitize_layerfs_ident,
 };
 pub use mcp_marketplace::{
     InstalledMcpServer, MCP_REGISTRY_API_BASE_URL, McpCategory, McpConfigField,
@@ -185,6 +190,11 @@ pub use settings::{
     PromptStyleSpec, RailSide, ScrollbarVisibility, TerminalPromptSettings, UiDensity,
     WindowMaterial,
     default_settings_path, load_settings, save_settings,
+};
+pub use provider_settings::{
+    ProviderEffectiveSettings, ProviderSettingMapping, ProviderSupportLevel,
+    all_provider_settings_mappings, map_provider_settings, normalize_permission_for_provider,
+    normalize_sandbox_for_provider, normalize_thinking_for_provider,
 };
 pub use split_tree::{
     Direction, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, PaneDropZone, PaneId, Rect, RemoveResult,

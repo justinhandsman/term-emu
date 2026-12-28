@@ -43,23 +43,25 @@ use std::time::{Duration, Instant};
 use term_core::{
     AgentChatStyle, AgentComposerLayout, AgentComposerShape, AgentConfigOption, AgentDiffViewStyle,
     AgentElicitationPrompt, AgentHeroStyle, AgentImageAttachment, AgentInlineDiff,
-    AgentInterfaceMode, AgentIsolationMode, AgentKind, AgentPendingAlert, AgentPermissionMode,
+    AgentInterfaceMode, AgentIrcDirection, AgentIsolationMode, AgentKind, AgentPendingAlert,
+    AgentPermissionMode,
     AgentPermissionPrompt, AgentPlanReviewMeta, AgentRunStatus, AgentSandboxMode,
     AgentSandboxPolicy, AgentSession, AgentSlashCommand, AgentSubagentWorker, AgentToolCall,
     AgentToolCategory, AgentToolDisplay, AgentToolStatus, AgentTranscriptItem,
     AgentTranscriptState, AgentUserBubbleStyle, ContextSliceRole, CustomMcpServer,
     EPHEMERAL_SANDBOX_INSTALL_CMD, GitDiffLine, GitDiffLineKind, GitFileDiff, GitFileStatus,
-    IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo, McpServerEntry, PaneId,
-    build_builtin_browser_mcp_server, build_builtin_memory_mcp_server,
+    IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo, McpServerEntry,
+    OmpSessionSummary, PaneId, build_builtin_browser_mcp_server, build_builtin_memory_mcp_server,
     build_isolation_mcp_servers, collect_git_modified_paths, collect_git_working_diffs,
     compute_context_breakdown, compute_word_diff, default_notify_socket_path,
     default_plan_save_path, detect_git_context, detect_isolation_infra,
     discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
-    ensure_layerfs_home_ready, image_attachment_from_bytes, is_os_sandbox_supported,
-    isolation_env_vars, layerfs_branch_publish, layerfs_mount_isolated_workspace,
-    layerfs_workspace_commit, layerfs_workspace_status, layerfs_workspace_unmount,
-    load_image_attachment_from_path, load_omp_live_config, now_unix_ms, resolve_agent_binary,
-    resolve_plan_disk_path, save_plan_markdown,
+    ensure_layerfs_home_ready, format_relative_time, image_attachment_from_bytes,
+    is_os_sandbox_supported, isolation_env_vars, layerfs_mount_isolated_workspace,
+    layerfs_publish_and_export, layerfs_workspace_cleanup, layerfs_workspace_commit,
+    layerfs_workspace_status, list_omp_sessions, load_image_attachment_from_path,
+    load_omp_live_config, now_unix_ms, resolve_agent_binary, resolve_plan_disk_path,
+    save_plan_markdown,
 };
 
 #[derive(Clone)]
@@ -79,6 +81,15 @@ impl ComposerAttachment {
 #[derive(Debug, Clone)]
 pub enum AgentPaneEvent {
     Focused(PaneId),
+    ContextMenu {
+        pane_id: PaneId,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+    },
+    OpenHistoryInSplit {
+        agent: AgentKind,
+        cwd: PathBuf,
+        session_id: String,
+    },
     ReturnToTerminal {
         pane_id: PaneId,
     },
@@ -151,6 +162,7 @@ enum ActiveOverlay {
     McpDrawer,
     WorkspacePopover,
     SandboxPopover,
+    SessionHistory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -217,6 +229,7 @@ pub struct AgentPaneView {
     pub agent_kind: AgentKind,
     focus_handle: FocusHandle,
     pub cwd: PathBuf,
+    origin_cwd: PathBuf,
     git_branch: Option<String>,
     git_dirty_count: usize,
     session: Option<AgentSession>,
@@ -249,6 +262,12 @@ pub struct AgentPaneView {
     omp_compaction_cfg: (bool, u32, u32),
     model_search_input: Entity<InputState>,
     selected_provider_filter: Option<String>,
+    history_search_input: Entity<InputState>,
+    history_sessions: Vec<OmpSessionSummary>,
+    history_loading: bool,
+    history_this_workspace_only: bool,
+    history_selected_idx: usize,
+    history_scroll: ScrollHandle,
     mcp_add_open: bool,
     mcp_name_input: Entity<InputState>,
     mcp_target_input: Entity<InputState>,
@@ -299,6 +318,18 @@ pub struct AgentPaneView {
     _subs: Vec<Subscription>,
 }
 
+impl Drop for AgentPaneView {
+    fn drop(&mut self) {
+        if let Some(ws) = self.layerfs_workspace.take() {
+            let _ = std::thread::Builder::new()
+                .name("layerfs-drop-cleanup".into())
+                .spawn(move || {
+                    let _ = layerfs_workspace_cleanup(&ws.handle, Some(&ws.project));
+                });
+        }
+    }
+}
+
 impl EventEmitter<AgentPaneEvent> for AgentPaneView {}
 
 impl Focusable for AgentPaneView {
@@ -329,6 +360,8 @@ impl AgentPaneView {
         });
         let model_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
+        let history_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search sessions…"));
         let mcp_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Server name (e.g. github)"));
         let mcp_target_input = cx.new(|cx| {
@@ -374,6 +407,13 @@ impl AgentPaneView {
         }));
         subs.push(cx.subscribe(&model_search_input, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+        subs.push(cx.subscribe(&history_search_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.history_selected_idx = 0;
+                this.history_scroll.scroll_to_item(0);
                 cx.notify();
             }
         }));
@@ -545,6 +585,7 @@ impl AgentPaneView {
             }
         }
         let poll_task = cx.spawn(async move |this, cx| {
+            let mut subagent_tick: u32 = 0;
             loop {
                 let fast_poll = this
                     .read_with(cx, |view, _| {
@@ -555,8 +596,20 @@ impl AgentPaneView {
                 cx.background_executor()
                     .timer(Duration::from_millis(if fast_poll { 16 } else { 55 }))
                     .await;
+                subagent_tick = subagent_tick.wrapping_add(1);
+                let should_tail_subagents = subagent_tick.is_multiple_of(16);
                 let keep_going = this
                     .update(cx, |view, cx| {
+                        if should_tail_subagents
+                            && view
+                                .snapshot
+                                .subagents
+                                .iter()
+                                .any(|w| w.status == AgentToolStatus::Running || w.tool_count == 0)
+                            && let Some(sess) = &view.session
+                        {
+                            sess.refresh_live_subagents();
+                        }
                         view.poll_session(cx);
                     })
                     .is_ok();
@@ -566,12 +619,26 @@ impl AgentPaneView {
             }
         });
 
+        let bg_sessions = cx
+            .background_executor()
+            .spawn(async move { list_omp_sessions(None, false, 120) });
+        cx.spawn(async move |this, cx| {
+            let loaded = bg_sessions.await;
+            let _ = this.update(cx, |view, cx| {
+                view.history_sessions = loaded;
+                view.history_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
         let focus_handle = cx.focus_handle();
+        let origin_cwd = cwd.clone();
         Self {
             pane_id,
             agent_kind,
             focus_handle,
             cwd,
+            origin_cwd,
             git_branch,
             git_dirty_count,
             session,
@@ -604,6 +671,12 @@ impl AgentPaneView {
             omp_compaction_cfg: (true, 40, 16_384),
             model_search_input,
             selected_provider_filter: None,
+            history_search_input,
+            history_sessions: Vec::new(),
+            history_loading: true,
+            history_this_workspace_only: true,
+            history_selected_idx: 0,
+            history_scroll: ScrollHandle::new(),
             mcp_add_open: false,
             mcp_name_input,
             mcp_target_input,
@@ -718,6 +791,151 @@ impl AgentPaneView {
             .as_ref()
             .and_then(AgentSession::session_id)
             .or_else(|| self.snapshot.session_id.clone())
+    }
+
+    pub fn open_history_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = ActiveOverlay::SessionHistory;
+        self.history_selected_idx = 0;
+        self.history_scroll.scroll_to_item(0);
+        self.history_search_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+        });
+        window.focus(&self.history_search_input.read(cx).focus_handle(cx), cx);
+        self.refresh_history_sessions(cx);
+        cx.notify();
+    }
+
+    pub fn start_new_conversation(&mut self, cx: &mut Context<Self>) {
+        self.restart_session(cx);
+    }
+
+    pub fn refresh_history_sessions(&mut self, cx: &mut Context<Self>) {
+        self.history_loading = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { list_omp_sessions(None, false, 120) });
+        cx.spawn(async move |this, cx| {
+            let loaded = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.history_sessions = loaded;
+                view.history_loading = false;
+                let max_len = view.filtered_history_sessions(cx).len();
+                if view.history_selected_idx >= max_len {
+                    view.history_selected_idx = max_len.saturating_sub(1);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn filtered_history_sessions(&self, cx: &App) -> Vec<OmpSessionSummary> {
+        let query = self
+            .history_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        self.history_sessions
+            .iter()
+            .filter(|s| {
+                if self.history_this_workspace_only && !s.matches_workspace(&self.cwd) {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                let title = s.display_title().to_ascii_lowercase();
+                let ws = s.workspace_label().to_ascii_lowercase();
+                let model = s
+                    .model
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let sid = s.session_id.to_ascii_lowercase();
+                title.contains(&query)
+                    || ws.contains(&query)
+                    || model.contains(&query)
+                    || sid.contains(&query)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn resume_history_session(&mut self, summary: OmpSessionSummary, cx: &mut Context<Self>) {
+        let target_cwd = if summary.cwd.is_dir() {
+            summary.cwd.clone()
+        } else {
+            self.cwd.clone()
+        };
+        let target_sid = summary.session_id.clone();
+        let target_title = summary.display_title();
+        self.overlay = ActiveOverlay::None;
+
+        if self.agent_kind != AgentKind::Omp {
+            cx.emit(AgentPaneEvent::OpenHistoryInSplit {
+                agent: AgentKind::Omp,
+                cwd: target_cwd,
+                session_id: target_sid,
+            });
+            cx.notify();
+            return;
+        }
+
+        self.cwd = target_cwd.clone();
+        self.inspecting_worker_id = None;
+        self.inspecting_bg_job_id = None;
+        self.stream_reveal_bytes.clear();
+        self.last_emitted_sid = None;
+        self.auto_follow = true;
+        self.force_scroll_to_bottom = true;
+        let (binary_override, servers) =
+            collect_effective_mcp_servers(self.agent_kind, &self.cwd, cx);
+
+        if let Some(sess) = &self.session
+            && sess.agent_kind() == AgentKind::Omp
+            && sess.load_session(&target_sid, target_cwd.clone(), Some(target_title), servers.clone())
+        {
+            self.poll_session(cx);
+            cx.notify();
+            return;
+        }
+
+        let policy = self.current_sandbox_policy(cx);
+        self.session = None;
+        let mut env_extra = vec![("TERMEMU_PANE_ID".to_string(), self.pane_id.0.to_string())];
+        if let Some(sock) = default_notify_socket_path() {
+            env_extra.push((
+                "TERMEMU_NOTIFY_SOCK".to_string(),
+                sock.to_string_lossy().into_owned(),
+            ));
+        }
+        env_extra.extend(isolation_env_vars());
+        match AgentSession::start(
+            AgentKind::Omp,
+            target_cwd,
+            Some(target_sid),
+            false,
+            binary_override.as_deref(),
+            servers.clone(),
+            env_extra,
+            policy,
+        ) {
+            Ok(sess) => {
+                self.start_error = None;
+                self.snapshot = sess.snapshot();
+                self.last_revision = self.snapshot.revision;
+                self.session = Some(sess);
+            }
+            Err(err) => {
+                self.start_error = Some(err.to_string());
+                let mut snap =
+                    AgentTranscriptState::new(AgentKind::Omp, self.cwd.clone(), servers);
+                snap.status = AgentRunStatus::Error(err.to_string());
+                self.snapshot = snap;
+            }
+        }
+        cx.notify();
     }
 
     pub fn sync_mcp_servers_from_settings(&mut self, reconnect: bool, cx: &mut Context<Self>) {
@@ -970,7 +1188,8 @@ impl AgentPaneView {
                     self.workers_seen_count = total_tasks;
                     if had_running {
                         self.workers_dock_expanded = true;
-                        self.workers_hscroll.scroll_to_item(total_tasks.saturating_sub(1));
+                        // Active subagents are ordered first on the LEFT.
+                        self.workers_hscroll.scroll_to_item(0);
                     }
                 }
                 changed = true;
@@ -1057,6 +1276,7 @@ impl AgentPaneView {
                     | AgentTranscriptItem::Tool(_)
                     | AgentTranscriptItem::Permission(_)
                     | AgentTranscriptItem::Elicitation(_)
+                    | AgentTranscriptItem::Irc { .. }
             )
         })
     }
@@ -1318,10 +1538,11 @@ impl AgentPaneView {
                 att.data
             })
             .collect();
+        let has_running_subagent = self.snapshot.active_subagent_count() > 0;
         if is_busy {
             if let Some(sess) = &self.session {
                 self.overlay = ActiveOverlay::None;
-                if send_immediately {
+                if send_immediately || has_running_subagent {
                     self.last_queued_msg = None;
                     sess.send_steering_with_images(&text, images, true);
                 } else if let Some(queued_id) = sess.queue_message_with_images(&text, images) {
@@ -1423,6 +1644,16 @@ impl AgentPaneView {
             LocalSlashAction::NewConversation => {
                 self.restart_session(cx);
                 return;
+            }
+            LocalSlashAction::OpenHistory => {
+                if self.overlay == ActiveOverlay::SessionHistory {
+                    self.overlay = ActiveOverlay::None;
+                } else {
+                    self.overlay = ActiveOverlay::SessionHistory;
+                    self.history_selected_idx = 0;
+                    self.history_scroll.scroll_to_item(0);
+                    self.refresh_history_sessions(cx);
+                }
             }
             LocalSlashAction::OpenModel => {
                 self.overlay = if self.overlay == ActiveOverlay::ModelAndProvider {
@@ -1698,7 +1929,7 @@ impl AgentPaneView {
         if self.layerfs_busy {
             return;
         }
-        let source_dir = self.cwd.clone();
+        let source_dir = self.origin_cwd.clone();
         let store_name = cx
             .global::<AppThemeState>()
             .settings
@@ -1804,11 +2035,14 @@ impl AgentPaneView {
     }
 
     fn publish_layerfs_branch(&mut self, cx: &mut Context<Self>) {
-        let Some((project, branch)) = self
-            .layerfs_workspace
-            .as_ref()
-            .map(|w| (w.project.clone(), w.branch.clone()))
-        else {
+        let Some((handle, project, branch, dest_dir)) = self.layerfs_workspace.as_ref().map(|w| {
+            (
+                w.handle.clone(),
+                w.project.clone(),
+                w.branch.clone(),
+                w.source_dir.clone(),
+            )
+        }) else {
             return;
         };
         self.layerfs_busy = true;
@@ -1816,14 +2050,18 @@ impl AgentPaneView {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { layerfs_branch_publish(&project, &branch) })
+                .spawn(async move {
+                    layerfs_publish_and_export(&handle, &project, &branch, &dest_dir)
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.layerfs_busy = false;
                 match res {
-                    Ok(c) => {
-                        view.layerfs_feedback =
-                            Some((format!("Published branch to main ({c})"), false));
+                    Ok((c, applied)) => {
+                        view.layerfs_feedback = Some((
+                            format!("Published & exported {applied} file(s) to host ({c})"),
+                            false,
+                        ));
                     }
                     Err(e) => {
                         view.layerfs_feedback = Some((e.to_string(), true));
@@ -1836,7 +2074,11 @@ impl AgentPaneView {
     }
 
     fn unmount_layerfs_workspace(&mut self, cx: &mut Context<Self>) {
-        let Some(handle) = self.layerfs_workspace.as_ref().map(|w| w.handle.clone()) else {
+        let Some((handle, project)) = self
+            .layerfs_workspace
+            .as_ref()
+            .map(|w| (w.handle.clone(), w.project.clone()))
+        else {
             return;
         };
         self.layerfs_busy = true;
@@ -1844,14 +2086,24 @@ impl AgentPaneView {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { layerfs_workspace_unmount(&handle) })
+                .spawn(async move { layerfs_workspace_cleanup(&handle, Some(&project)) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.layerfs_busy = false;
                 match res {
                     Ok(()) => {
                         view.layerfs_workspace = None;
-                        view.layerfs_feedback = Some(("Unmounted LayerFS workspace".into(), false));
+                        let restore_cwd = view.origin_cwd.clone();
+                        view.cwd = restore_cwd.clone();
+                        let (_, servers) =
+                            collect_effective_mcp_servers(view.agent_kind, &restore_cwd, cx);
+                        if let Some(sess) = &view.session {
+                            sess.reset_with_workspace(restore_cwd, servers);
+                        }
+                        view.layerfs_feedback = Some((
+                            "Unmounted LayerFS workspace & restored host folder".into(),
+                            false,
+                        ));
                     }
                     Err(e) => {
                         view.layerfs_feedback = Some((e.to_string(), true));
@@ -1955,6 +2207,37 @@ impl AgentPaneView {
             }
             return;
         }
+        if self.overlay == ActiveOverlay::SessionHistory {
+            let k = ev.keystroke.key.as_str();
+            let filtered = self.filtered_history_sessions(cx);
+            if k == "down" && !filtered.is_empty() {
+                let next = (self.history_selected_idx + 1).min(filtered.len() - 1);
+                self.history_selected_idx = next;
+                self.history_scroll.scroll_to_item(next);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if k == "up" && !filtered.is_empty() {
+                let next = self.history_selected_idx.saturating_sub(1);
+                self.history_selected_idx = next;
+                self.history_scroll.scroll_to_item(next);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if k == "enter"
+                && !ev.keystroke.modifiers.shift
+                && !ev.keystroke.modifiers.control
+                && !ev.keystroke.modifiers.platform
+            {
+                if let Some(sel) = filtered.get(self.history_selected_idx).cloned() {
+                    self.resume_history_session(sel, cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
+        }
         if !self.composer.read(cx).focus_handle(cx).is_focused(window) {
             if self.inspecting_worker_id.is_some() || self.inspecting_bg_job_id.is_some() {
                 let k = ev.keystroke.key.as_str();
@@ -2001,6 +2284,33 @@ impl AgentPaneView {
                     cx.stop_propagation();
                     return;
                 }
+            }
+        }
+        if ev.keystroke.key == "down"
+            && !ev.keystroke.modifiers.shift
+            && !ev.keystroke.modifiers.control
+            && !ev.keystroke.modifiers.platform
+            && let Some(cur_idx) = self.history_cursor
+        {
+            if cur_idx + 1 < self.prompt_history.len() {
+                let next_idx = cur_idx + 1;
+                if let Some(next_val) = self.prompt_history.get(next_idx).cloned() {
+                    self.history_cursor = Some(next_idx);
+                    self.composer.update(cx, |st, cx| {
+                        st.set_value(next_val, window, cx);
+                    });
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
+            } else {
+                self.history_cursor = None;
+                self.composer.update(cx, |st, cx| {
+                    st.set_value("", window, cx);
+                });
+                cx.notify();
+                cx.stop_propagation();
+                return;
             }
         }
         if ev.keystroke.key == "tab"
@@ -2153,9 +2463,151 @@ impl AgentPaneView {
                         )
                     })
                     // Sleek integrated Sailry × TermEmu composer floating cleanly over the animated pixel field
-                    .child(self.render_composer_dock(tokens, true, window, cx)),
+                    .child(self.render_composer_dock(tokens, true, window, cx))
+                    .when_some(self.render_hero_recent_sessions(tokens, cx), |el, recent| {
+                        el.child(recent)
+                    }),
             )
             .into_any_element()
+    }
+
+    fn render_hero_recent_sessions(
+        &self,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let ws_matches: Vec<OmpSessionSummary> = self
+            .history_sessions
+            .iter()
+            .filter(|s| s.matches_workspace(&self.cwd))
+            .take(4)
+            .cloned()
+            .collect();
+        let (rows, showing_all) = if !ws_matches.is_empty() {
+            (ws_matches, false)
+        } else {
+            let fallback: Vec<OmpSessionSummary> =
+                self.history_sessions.iter().take(4).cloned().collect();
+            (fallback, true)
+        };
+        if rows.is_empty() {
+            return None;
+        }
+        let now_ms = now_unix_ms();
+        let hover_bg = tokens.hover_bg;
+        let is_dark = tokens.is_dark;
+        let card_bg = if is_dark {
+            Hsla::white().opacity(0.03)
+        } else {
+            Hsla::black().opacity(0.025)
+        };
+        let border_c = tokens.border_subtle.opacity(0.75);
+
+        Some(
+            div()
+                .w_full()
+                .pt(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_faint)
+                                .child(Icon::new(IconName::Clock).size(px(11.5)))
+                                .child(if showing_all {
+                                    "Recent sessions"
+                                } else {
+                                    "Recent in this workspace"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("hero-history-view-all")
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(tokens.text_muted)
+                                .hover(move |s| s.text_color(tokens.text))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_history_overlay(window, cx);
+                                }))
+                                .child("View all (⇧⌘H)"),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(11.0))
+                        .bg(card_bg)
+                        .border_1()
+                        .border_color(border_c)
+                        .p(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .children(rows.into_iter().map(|summary| {
+                            let sid = summary.session_id.clone();
+                            let title = summary.display_title();
+                            let rel = format_relative_time(summary.updated_at_ms, now_ms);
+                            let turns = if summary.user_turns == 1 {
+                                "1 turn".to_string()
+                            } else {
+                                format!("{} turns", summary.user_turns)
+                            };
+                            let ws_lbl = showing_all.then(|| summary.workspace_label());
+                            let click_summary = summary.clone();
+                            div()
+                                .id(SharedString::from(format!("hero-hist-{sid}")))
+                                .w_full()
+                                .px(px(9.0))
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resume_history_session(click_summary.clone(), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(tokens.text.opacity(0.92))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .text_size(px(10.8))
+                                        .text_color(tokens.text_faint)
+                                        .when_some(ws_lbl, |d, ws| d.child(ws))
+                                        .child(turns)
+                                        .child(rel),
+                                )
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     // ── Editorial Transcript (Reader | Spine | Console + Folded Work + Windowed Turns + Positional User Jump Rail) ───
@@ -2398,26 +2850,288 @@ impl AgentPaneView {
             push_centered_block(&mut blocks, banner);
         }
 
-        let wrap_for_chat_style = |el: AnyElement, dot_color: Hsla, is_user: bool| -> AnyElement {
+        let style_is_dark = tokens.is_dark;
+        let style_border = tokens.border_subtle;
+        let style_surface = if style_is_dark {
+            Hsla::white().opacity(0.032)
+        } else {
+            Hsla::black().opacity(0.025)
+        };
+        let style_card_surface = if style_is_dark {
+            rgb_hex(0x14171B).opacity(0.72)
+        } else {
+            cx.theme().popover.opacity(0.88)
+        };
+        let style_mono = tokens.ui_mono.clone();
+        let style_faint = tokens.text_faint;
+        let style_muted = tokens.text_muted;
+        let style_accent = tokens.accent;
+
+        let wrap_for_chat_style = move |el: AnyElement,
+                                        dot_color: Hsla,
+                                        is_user: bool,
+                                        role_tag: &'static str,
+                                        turn_num: usize|
+              -> AnyElement {
             match chat_style {
                 AgentChatStyle::Reader => el,
                 AgentChatStyle::Spine => div()
                     .relative()
-                    .pl(px(18.0))
+                    .pl(px(22.0))
+                    .pb(px(4.0))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(6.5))
+                            .top_0()
+                            .bottom_0()
+                            .w(px(1.5))
+                            .bg(style_border.opacity(0.85)),
+                    )
                     .child(
                         div()
                             .absolute()
                             .left(px(3.0))
-                            .top(px(if is_user { 14.0 } else { 7.0 }))
-                            .w(px(6.5))
-                            .h(px(6.5))
+                            .top(px(if is_user { 12.0 } else { 7.0 }))
+                            .w(px(8.5))
+                            .h(px(8.5))
                             .rounded_full()
-                            .bg(dot_color.opacity(0.85)),
+                            .bg(dot_color)
+                            .border_1()
+                            .border_color(if style_is_dark {
+                                rgb_hex(0x0D1014)
+                            } else {
+                                Hsla::white()
+                            }),
                     )
                     .child(el)
                     .into_any_element(),
                 AgentChatStyle::Console => div()
-                    .font_family(tokens.ui_mono.clone())
+                    .w_full()
+                    .pb(px(6.0))
+                    .border_b_1()
+                    .border_color(style_border.opacity(0.45))
+                    .font_family(style_mono.clone())
+                    .flex()
+                    .items_start()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .pt(px(if is_user { 9.0 } else { 3.0 }))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if is_user { style_accent } else { dot_color })
+                            .child(if is_user { "❯" } else { "▸" }),
+                    )
+                    .child(div().flex_1().min_w_0().child(el))
+                    .into_any_element(),
+                AgentChatStyle::Messenger => {
+                    if is_user {
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .child(div().max_w(px(580.0)).child(el))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .gap(px(9.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .mt(px(4.0))
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded_full()
+                                    .bg(dot_color.opacity(0.18))
+                                    .border_1()
+                                    .border_color(dot_color.opacity(0.45))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .font_family(style_mono.clone())
+                                    .text_size(px(9.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(dot_color)
+                                    .child(role_tag.chars().next().unwrap_or('A').to_string()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(13.0))
+                                    .py(px(10.0))
+                                    .rounded(px(13.0))
+                                    .bg(style_card_surface)
+                                    .border_1()
+                                    .border_color(style_border)
+                                    .child(el),
+                            )
+                            .into_any_element()
+                    }
+                }
+                AgentChatStyle::Studio => div()
+                    .w_full()
+                    .rounded(px(10.0))
+                    .bg(style_card_surface)
+                    .border_1()
+                    .border_color(if is_user {
+                        style_accent.opacity(0.32)
+                    } else {
+                        style_border
+                    })
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .bg(style_surface)
+                            .border_b_1()
+                            .border_color(style_border.opacity(0.75))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(dot_color),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(style_mono.clone())
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(style_muted)
+                                            .child(role_tag),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .font_family(style_mono.clone())
+                                    .text_size(px(9.5))
+                                    .text_color(style_faint)
+                                    .child(format!("#{}", turn_num + 1)),
+                            ),
+                    )
+                    .child(div().px(px(13.0)).py(px(10.0)).child(el))
+                    .into_any_element(),
+                AgentChatStyle::SplitColumn => div()
+                    .w_full()
+                    .py(px(6.0))
+                    .border_b_1()
+                    .border_color(style_border.opacity(0.4))
+                    .flex()
+                    .items_start()
+                    .gap(px(14.0))
+                    .child(
+                        div()
+                            .w(px(84.0))
+                            .flex_shrink_0()
+                            .pt(px(if is_user { 8.0 } else { 3.0 }))
+                            .pr(px(10.0))
+                            .border_r_1()
+                            .border_color(style_border.opacity(0.7))
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .font_family(style_mono.clone())
+                                    .text_size(px(9.8))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(dot_color)
+                                    .child(role_tag),
+                            )
+                            .child(
+                                div()
+                                    .font_family(style_mono.clone())
+                                    .text_size(px(9.0))
+                                    .text_color(style_faint)
+                                    .child(format!("turn {}", turn_num + 1)),
+                            ),
+                    )
+                    .child(div().flex_1().min_w_0().child(el))
+                    .into_any_element(),
+                AgentChatStyle::Notebook => {
+                    let cell_label = if is_user {
+                        format!("In [{}]:", turn_num + 1)
+                    } else if role_tag == "AGENT" {
+                        format!("Out[{}]:", turn_num + 1)
+                    } else {
+                        format!("[{}]", role_tag.to_ascii_lowercase())
+                    };
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_stretch()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(64.0))
+                                .flex_shrink_0()
+                                .pt(px(8.0))
+                                .font_family(style_mono.clone())
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_user { style_accent } else { dot_color })
+                                .flex()
+                                .justify_end()
+                                .child(cell_label),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .rounded(px(5.0))
+                                .bg(if is_user {
+                                    style_surface
+                                } else {
+                                    style_card_surface
+                                })
+                                .border_1()
+                                .border_color(style_border)
+                                .overflow_hidden()
+                                .flex()
+                                .items_stretch()
+                                .child(
+                                    div()
+                                        .w(px(3.0))
+                                        .flex_shrink_0()
+                                        .bg(dot_color.opacity(0.85)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .child(el),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                AgentChatStyle::Zen => div()
+                    .w_full()
+                    .py(px(if is_user { 6.0 } else { 4.0 }))
+                    .when(is_user, |d| {
+                        d.pl(px(12.0))
+                            .border_l_2()
+                            .border_color(style_accent.opacity(0.45))
+                    })
                     .child(el)
                     .into_any_element(),
             }
@@ -2459,7 +3173,10 @@ impl AgentPaneView {
                     } else {
                         rgb_hex(0x8AC5BD)
                     };
-                    push_centered_block(&mut blocks, wrap_for_chat_style(group_el, dot, false));
+                    push_centered_block(
+                        &mut blocks,
+                        wrap_for_chat_style(group_el, dot, false, "WORK", cur_user_turn_idx),
+                    );
                     continue;
                 }
                 idx = start;
@@ -2492,13 +3209,19 @@ impl AgentPaneView {
                     let el = self.render_grouped_reads(&run, tokens, window, cx);
                     push_centered_block(
                         &mut blocks,
-                        wrap_for_chat_style(el, rgb_hex(0x8AC5BD), false),
+                        wrap_for_chat_style(el, rgb_hex(0x8AC5BD), false, "READ", cur_user_turn_idx),
                     );
                 } else if let Some(single) = run.first() {
                     let el = self.render_tool_item(single, tokens, window, cx);
                     push_centered_block(
                         &mut blocks,
-                        wrap_for_chat_style(el, tool_category_visual(single.category).1, false),
+                        wrap_for_chat_style(
+                            el,
+                            tool_category_visual(single.category).1,
+                            false,
+                            "TOOL",
+                            cur_user_turn_idx,
+                        ),
                     );
                 }
                 continue;
@@ -2511,7 +3234,7 @@ impl AgentPaneView {
                     let el = self.render_user_bubble(id, text, images, tokens, cx);
                     let b_idx = push_centered_block(
                         &mut blocks,
-                        wrap_for_chat_style(el, tokens.accent, true),
+                        wrap_for_chat_style(el, tokens.accent, true, "YOU", cur_user_turn_idx),
                     );
                     user_turn_block_indices.insert(cur_user_turn_idx, b_idx);
                     cur_user_turn_idx += 1;
@@ -2520,22 +3243,49 @@ impl AgentPaneView {
                     let el = self.render_thinking_narrative(id, text, *collapsed, tokens, cx);
                     push_centered_block(
                         &mut blocks,
-                        wrap_for_chat_style(el, rgb_hex(0xD4A263), false),
+                        wrap_for_chat_style(
+                            el,
+                            rgb_hex(0xD4A263),
+                            false,
+                            "THINK",
+                            cur_user_turn_idx,
+                        ),
                     );
                 }
                 AgentTranscriptItem::Assistant { id, text } => {
                     let el = self.render_assistant_editorial(id, text, tokens, cx);
                     push_centered_block(
                         &mut blocks,
-                        wrap_for_chat_style(el, rgb_hex(0x5EB878), false),
+                        wrap_for_chat_style(
+                            el,
+                            rgb_hex(0x5EB878),
+                            false,
+                            "AGENT",
+                            cur_user_turn_idx,
+                        ),
                     );
                 }
                 AgentTranscriptItem::Tool(tc) => {
-                    let el = self.render_tool_item(tc, tokens, window, cx);
-                    push_centered_block(
-                        &mut blocks,
-                        wrap_for_chat_style(el, tool_category_visual(tc.category).1, false),
-                    );
+                    // Suppress redundant raw `write agent://...` tool rows when already shown
+                    // as a dedicated IRC Pushback block.
+                    let is_irc_write_tool = tc.name == "write"
+                        && tc
+                            .file_path
+                            .as_deref()
+                            .is_some_and(|p| p.starts_with("agent://"));
+                    if !is_irc_write_tool {
+                        let el = self.render_tool_item(tc, tokens, window, cx);
+                        push_centered_block(
+                            &mut blocks,
+                            wrap_for_chat_style(
+                                el,
+                                tool_category_visual(tc.category).1,
+                                false,
+                                "TOOL",
+                                cur_user_turn_idx,
+                            ),
+                        );
+                    }
                 }
                 AgentTranscriptItem::Permission(p) => {
                     // Unresolved approvals render in the dedicated oldest-first approval queue
@@ -2544,7 +3294,13 @@ impl AgentPaneView {
                         let el = self.render_permission_callout(p, tokens, cx);
                         push_centered_block(
                             &mut blocks,
-                            wrap_for_chat_style(el, rgb_hex(0xEAB308), false),
+                            wrap_for_chat_style(
+                                el,
+                                rgb_hex(0xEAB308),
+                                false,
+                                "PERM",
+                                cur_user_turn_idx,
+                            ),
                         );
                     }
                 }
@@ -2553,7 +3309,13 @@ impl AgentPaneView {
                         let el = self.render_elicitation_callout(e, tokens, cx);
                         push_centered_block(
                             &mut blocks,
-                            wrap_for_chat_style(el, rgb_hex(0x60A5FA), false),
+                            wrap_for_chat_style(
+                                el,
+                                rgb_hex(0x60A5FA),
+                                false,
+                                "ASK",
+                                cur_user_turn_idx,
+                            ),
                         );
                     }
                 }
@@ -2584,7 +3346,37 @@ impl AgentPaneView {
                                 tokens.text_faint
                             },
                             false,
+                            "NOTE",
+                            cur_user_turn_idx,
                         ),
+                    );
+                }
+                AgentTranscriptItem::Irc {
+                    id,
+                    direction,
+                    from,
+                    to,
+                    body,
+                    status,
+                    ..
+                } => {
+                    let dot = match direction {
+                        AgentIrcDirection::PushbackToAgent => rgb_hex(0xE8B968),
+                        AgentIrcDirection::PushForwardToMain => rgb_hex(0x5EB878),
+                    };
+                    let el = self.render_irc_relay_block(
+                        id,
+                        *direction,
+                        from,
+                        to,
+                        body,
+                        status.as_deref(),
+                        tokens,
+                        cx,
+                    );
+                    push_centered_block(
+                        &mut blocks,
+                        wrap_for_chat_style(el, dot, false, "IRC", cur_user_turn_idx),
                     );
                 }
             }
@@ -3038,22 +3830,21 @@ impl AgentPaneView {
             "Tasks".to_string()
         };
 
-        let action = if is_open { "Close tasks" } else { "View tasks" };
-        let tooltip = format!("{action} · {preview_label}");
+        let action = if is_open { "Close tasks" } else { "Tasks" };
+        let tooltip = format!("{action} ({completed}/{total}) · {preview_label}");
 
         div()
             .id("composer-todo-trigger")
-            .min_w_0()
-            .max_w_full()
-            .h(px(28.0))
-            .px(px(6.0))
-            .rounded(px(6.0))
+            .flex_shrink_0()
+            .h(px(22.0))
+            .px(px(6.5))
+            .rounded_full()
             .when(is_open, |el| el.bg(hover_bg))
             .when(!is_open, |el| el.hover(move |s| s.bg(hover_bg)))
             .cursor_pointer()
             .flex()
             .items_center()
-            .gap(px(6.0))
+            .gap(px(5.0))
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
@@ -3066,27 +3857,15 @@ impl AgentPaneView {
             }))
             .child(render_progress_ring(
                 smooth_ratio,
-                14.0,
-                2.0,
+                11.0,
+                1.8,
                 done_col,
                 done_col.opacity(0.24),
             ))
             .child(
                 div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.2))
-                    .text_color(if active_step.is_some() {
-                        tokens.text
-                    } else {
-                        tokens.text_muted
-                    })
-                    .child(preview_label),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_size(px(11.5))
+                    .font_family(tokens.ui_mono.clone())
+                    .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if all_done {
                         done_col
@@ -3094,15 +3873,6 @@ impl AgentPaneView {
                         tokens.text_muted
                     })
                     .child(format!("{completed}/{total}")),
-            )
-            .child(
-                Icon::new(if is_open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronUp
-                })
-                .size(px(12.0))
-                .text_color(tokens.text_faint),
             )
             .into_any_element()
     }
@@ -6118,6 +6888,162 @@ impl AgentPaneView {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn render_irc_relay_block(
+        &self,
+        id: &str,
+        direction: AgentIrcDirection,
+        from: &str,
+        to: &str,
+        body: &str,
+        status: Option<&str>,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dark = tokens.is_dark;
+        let (accent, kind_label, icon) = match direction {
+            AgentIrcDirection::PushbackToAgent => (
+                rgb_hex(0xE8B968),
+                "IRC Pushback → Subagent",
+                IconName::ArrowRight,
+            ),
+            AgentIrcDirection::PushForwardToMain => (
+                rgb_hex(0x5EB878),
+                "IRC Push-forward → Main",
+                IconName::ArrowLeft,
+            ),
+        };
+        let agent_name = match direction {
+            AgentIrcDirection::PushbackToAgent => to.to_string(),
+            AgentIrcDirection::PushForwardToMain => from.to_string(),
+        };
+        let has_worker = self
+            .snapshot
+            .subagents
+            .iter()
+            .any(|w| w.id == agent_name);
+        let bg = accent.opacity(if is_dark { 0.085 } else { 0.075 });
+        let border_c = accent.opacity(if is_dark { 0.34 } else { 0.38 });
+        let status_label = status
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let body_trimmed = body.trim();
+        let preview_body = if body_trimmed.chars().count() > 1200 {
+            let clipped: String = body_trimmed.chars().take(1200).collect();
+            format!("{clipped}…")
+        } else {
+            body_trimmed.to_string()
+        };
+
+        div()
+            .id(SharedString::from(format!("irc-block-{id}")))
+            .w_full()
+            .rounded(px(9.5))
+            .bg(bg)
+            .border_1()
+            .border_color(border_c)
+            .overflow_hidden()
+            .flex()
+            .items_stretch()
+            .child(div().w(px(3.5)).flex_shrink_0().bg(accent))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(8.5))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(
+                                        Icon::new(icon)
+                                            .size(px(11.5))
+                                            .text_color(accent),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.8))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(accent)
+                                            .child(kind_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("irc-agent-{id}")))
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.5))
+                                            .bg(accent.opacity(0.16))
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.2))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(tokens.text)
+                                            .when(has_worker, |d| {
+                                                let wid = agent_name.clone();
+                                                d.cursor_pointer()
+                                                    .hover(move |s| s.bg(accent.opacity(0.28)))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.select_dock_task(
+                                                            DockTaskRef::Worker(wid.clone()),
+                                                            None,
+                                                            cx,
+                                                        );
+                                                    }))
+                                            })
+                                            .child(format!("{from} → {to}")),
+                                    ),
+                            )
+                            .when_some(status_label, |el, st| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(if is_dark {
+                                            Hsla::white().opacity(0.08)
+                                        } else {
+                                            Hsla::black().opacity(0.06)
+                                        })
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(9.5))
+                                        .text_color(tokens.text_muted)
+                                        .child(st),
+                                )
+                            }),
+                    )
+                    .when(!preview_body.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(12.2))
+                                .line_height(px(18.0))
+                                .text_color(tokens.text)
+                                .child(
+                                    TextView::markdown(
+                                        SharedString::from(format!("irc-md-{id}")),
+                                        preview_body,
+                                    )
+                                    .selectable(true),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_notice_pill(
         &self,
         id: &str,
@@ -6230,8 +7156,10 @@ impl AgentPaneView {
         let output_text = worker.final_output.clone().or_else(|| {
             (!worker.recent_output.is_empty()).then(|| worker.recent_output.join("\n"))
         });
+        let _ = card_bg;
         let copy_key = format!("worker-out-{}", worker.id);
         let is_copied = self.is_copied(&copy_key);
+        let pulse_alpha = 0.45 + 0.45 * (self.anim_phase * 1.5).sin().abs();
 
         let top_pad_px = content_top_clearance(&cx.global::<AppThemeState>().settings);
         let settle_px = if reduce_motion {
@@ -6257,234 +7185,233 @@ impl AgentPaneView {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.worker_scroll)
-                    .px(px(24.0))
-                    .pt(px(top_pad_px + settle_px))
-                    .pb(px(16.0))
+                    .px(px(28.0))
+                    .pt(px(top_pad_px + settle_px + 6.0))
+                    .pb(px(24.0))
                     .child(
                         div()
                             .w_full()
-                            .max_w(px(780.0))
+                            .max_w(px(740.0))
                             .mx_auto()
                             .flex()
                             .flex_col()
-                            .gap(px(10.0))
-                            // Header & telemetry card
+                            .gap(px(16.0))
+                            // Clean borderless editorial header
                             .child(
                                 div()
-                                    .rounded(px(11.0))
-                                    .bg(card_bg)
-                                    .border_1()
-                                    .border_color(if is_running {
-                                        status_col.opacity(0.38)
-                                    } else {
-                                        border_c
-                                    })
-                                    .overflow_hidden()
+                                    .pb(px(12.0))
+                                    .border_b_1()
+                                    .border_color(border_c)
                                     .flex()
                                     .flex_col()
+                                    .gap(px(8.0))
                                     .child(
                                         div()
-                                            .p(px(14.0))
                                             .flex()
-                                            .flex_col()
-                                            .gap(px(8.0))
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.0))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .flex()
                                                     .items_center()
-                                                    .justify_between()
-                                                    .gap(px(10.0))
+                                                    .gap(px(8.0))
+                                                    .child(if is_running {
+                                                        div()
+                                                            .w(px(7.5))
+                                                            .h(px(7.5))
+                                                            .flex_shrink_0()
+                                                            .rounded_full()
+                                                            .bg(status_col.opacity(pulse_alpha))
+                                                            .into_any_element()
+                                                    } else {
+                                                        Icon::new(if is_failed {
+                                                            IconName::CircleX
+                                                        } else {
+                                                            IconName::Check
+                                                        })
+                                                        .size(px(13.5))
+                                                        .text_color(status_col)
+                                                        .into_any_element()
+                                                    })
                                                     .child(
                                                         div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(8.0))
-                                                            .child(if is_running {
-                                                                render_working_ring(self.anim_phase, 13.0)
-                                                            } else {
-                                                                Icon::new(if is_failed {
-                                                                    IconName::CircleX
-                                                                } else {
-                                                                    IconName::Check
-                                                                })
-                                                                .size(px(13.5))
-                                                                .text_color(status_col)
-                                                                .into_any_element()
-                                                            })
-                                                            .child(
-                                                                div()
-                                                                    .flex_shrink_0()
-                                                                    .px(px(6.5))
-                                                                    .py(px(1.5))
-                                                                    .rounded(px(5.0))
-                                                                    .bg(role_bg)
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .gap(px(4.0))
-                                                                    .text_size(px(10.5))
-                                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                                    .text_color(tokens.text)
-                                                                    .child(
-                                                                        Icon::new(subagent_role_icon(
-                                                                            &worker.agent_role,
-                                                                        ))
-                                                                        .size(px(11.0))
-                                                                        .text_color(dot_color),
-                                                                    )
-                                                                    .child(worker.agent_role.clone()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .truncate()
-                                                                    .text_size(px(13.5))
-                                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                                    .text_color(tokens.text)
-                                                                    .child(worker.description.clone()),
-                                                            ),
+                                                            .truncate()
+                                                            .text_size(px(15.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(tokens.text)
+                                                            .child(worker.description.clone()),
                                                     )
                                                     .child(
                                                         div()
                                                             .flex_shrink_0()
-                                                            .px(px(7.0))
-                                                            .py(px(2.0))
+                                                            .px(px(6.0))
+                                                            .py(px(1.5))
                                                             .rounded_full()
-                                                            .bg(status_col.opacity(0.14))
-                                                            .text_size(px(10.5))
+                                                            .bg(role_bg)
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(3.5))
+                                                            .text_size(px(10.0))
                                                             .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(status_col)
-                                                            .child(status_label),
+                                                            .text_color(tokens.text_muted)
+                                                            .child(
+                                                                Icon::new(subagent_role_icon(
+                                                                    &worker.agent_role,
+                                                                ))
+                                                                .size(px(10.0))
+                                                                .text_color(dot_color),
+                                                            )
+                                                            .child(worker.agent_role.clone()),
                                                     ),
                                             )
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap(px(10.0))
+                                                    .flex_shrink_0()
                                                     .font_family(tokens.ui_mono.clone())
-                                                    .text_size(px(10.8))
-                                                    .text_color(tokens.text_muted)
-                                                    .when_some(worker.resolved_model.clone(), |el, m| {
-                                                        el.child(shorten_model_label(&m))
-                                                    })
-                                                    .when_some(worker.resolved_thinking.clone(), |el, t| {
-                                                        el.child(format!("effort:{}", short_effort_label(&t)))
-                                                    })
-                                                    .child(format!("{} tools", worker.tool_count))
-                                                    .when(worker.tokens > 0, |el| {
-                                                        el.child(format!("{} tok", format_tokens(worker.tokens)))
-                                                    })
-                                                    .when(worker.cost_usd > 0.0, |el| {
-                                                        el.child(format!("${:.4}", worker.cost_usd))
-                                                    })
-                                                    .when(worker.duration_ms > 0, |el| {
-                                                        el.child(format_duration_ms(worker.duration_ms))
-                                                    }),
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(status_col)
+                                                    .child(status_label),
                                             ),
                                     )
-                                    .child(render_task_card_progress_bar(
-                                        self.anim_phase,
-                                        smooth_pct,
-                                        status_col,
-                                        is_running,
-                                        is_dark,
-                                        reduce_motion,
-                                    )),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(12.0))
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.8))
+                                            .text_color(tokens.text_faint)
+                                            .when_some(worker.resolved_model.clone(), |el, m| {
+                                                el.child(shorten_model_label(&m))
+                                            })
+                                            .when_some(worker.resolved_thinking.clone(), |el, t| {
+                                                el.child(short_effort_label(&t))
+                                            })
+                                            .child(format!("{} tools", worker.tool_count))
+                                            .when(worker.tokens > 0, |el| {
+                                                el.child(format!(
+                                                    "{} tok",
+                                                    format_tokens(worker.tokens)
+                                                ))
+                                            })
+                                            .when(worker.cost_usd > 0.0, |el| {
+                                                el.child(format!("${:.4}", worker.cost_usd))
+                                            })
+                                            .when(worker.duration_ms > 0, |el| {
+                                                el.child(format_duration_ms(worker.duration_ms))
+                                            }),
+                                    )
+                                    .when(is_running, |hdr| {
+                                        hdr.child(render_task_card_progress_bar(
+                                            self.anim_phase,
+                                            smooth_pct,
+                                            status_col,
+                                            true,
+                                            is_dark,
+                                            reduce_motion,
+                                        ))
+                                    }),
                             )
-                            // Collapsible Task Prompt card
+                            // Quiet collapsible Task Prompt disclosure
                             .when(!worker.task_prompt.trim().is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .px(px(12.0))
-                                        .py(px(8.0))
-                                        .rounded(px(9.0))
-                                        .bg(card_bg)
-                                        .border_1()
-                                        .border_color(border_c)
                                         .flex()
                                         .flex_col()
                                         .child(
                                             div()
                                                 .id("worker-prompt-toggle")
+                                                .cursor_pointer()
+                                                .px(px(6.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .hover(move |s| s.bg(hover_bg))
                                                 .flex()
                                                 .items_center()
-                                                .justify_between()
-                                                .gap(px(8.0))
-                                                .rounded(px(5.0))
-                                                .hover(move |s| s.bg(hover_bg))
+                                                .gap(px(6.0))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.worker_prompt_expanded =
                                                         !this.worker_prompt_expanded;
                                                     cx.notify();
                                                 }))
                                                 .child(
+                                                    Icon::new(if self.worker_prompt_expanded {
+                                                        IconName::ChevronDown
+                                                    } else {
+                                                        IconName::ChevronRight
+                                                    })
+                                                    .size(px(11.0))
+                                                    .text_color(tokens.text_faint),
+                                                )
+                                                .child(
                                                     div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.0))
-                                                        .child(
-                                                            Icon::new(if self.worker_prompt_expanded {
-                                                                IconName::ChevronDown
-                                                            } else {
-                                                                IconName::ChevronRight
-                                                            })
-                                                            .size(px(11.0))
-                                                            .text_color(tokens.text_faint),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.0))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(tokens.text_muted)
-                                                                .child("Task Prompt"),
-                                                        )
-                                                        .when(!self.worker_prompt_expanded, |r| {
-                                                            r.child(
-                                                                div()
-                                                                    .flex_1()
-                                                                    .min_w_0()
-                                                                    .truncate()
-                                                                    .text_size(px(11.0))
-                                                                    .text_color(tokens.text_faint)
-                                                                    .child(
-                                                                        worker
-                                                                            .task_prompt
-                                                                            .lines()
-                                                                            .find(|l| !l.trim().is_empty())
-                                                                            .unwrap_or("")
-                                                                            .to_string(),
-                                                                    ),
-                                                            )
-                                                        }),
-                                                ),
+                                                        .text_size(px(11.2))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(tokens.text_muted)
+                                                        .child("Prompt"),
+                                                )
+                                                .when(!self.worker_prompt_expanded, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(11.2))
+                                                            .text_color(tokens.text_faint)
+                                                            .child(
+                                                                worker
+                                                                    .task_prompt
+                                                                    .lines()
+                                                                    .find(|l| !l.trim().is_empty())
+                                                                    .unwrap_or("")
+                                                                    .to_string(),
+                                                            ),
+                                                    )
+                                                }),
                                         )
                                         .when_some(prompt_reveal, |p, body| p.child(body)),
                                 )
                             })
-                            // Live tool activity card
+                            // Live thinking intent (when running)
+                            .when_some(
+                                worker
+                                    .last_intent
+                                    .as_deref()
+                                    .and_then(extract_trimmed_message_preview)
+                                    .filter(|s| !s.is_empty()),
+                                |el, intent| {
+                                    el.child(
+                                        div()
+                                            .pl(px(10.0))
+                                            .border_l_2()
+                                            .border_color(tokens.accent.opacity(0.45))
+                                            .text_size(px(12.2))
+                                            .italic()
+                                            .text_color(tokens.text_muted)
+                                            .child(intent),
+                                    )
+                                },
+                            )
+                            // Borderless live tool stream
                             .when(
                                 worker.current_tool.is_some() || !worker.recent_tools.is_empty(),
                                 |el| {
                                     el.child(
                                         div()
-                                            .p(px(12.0))
-                                            .rounded(px(10.0))
-                                            .bg(card_bg)
-                                            .border_1()
-                                            .border_color(border_c)
                                             .flex()
                                             .flex_col()
-                                            .gap(px(5.0))
+                                            .gap(px(4.0))
                                             .child(
                                                 div()
                                                     .text_size(px(10.5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(tokens.text_faint)
-                                                    .child("Tool Activity"),
+                                                    .child("Activity"),
                                             )
                                             .when_some(worker.current_tool.clone(), |el2, ct| {
                                                 let args = worker
@@ -6496,17 +7423,21 @@ impl AgentPaneView {
                                                         .px(px(8.0))
                                                         .py(px(5.0))
                                                         .rounded(px(6.0))
-                                                        .bg(rgb_hex(0xE8B968).opacity(0.09))
+                                                        .bg(rgb_hex(0xE8B968).opacity(0.08))
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(7.0))
                                                         .font_family(tokens.ui_mono.clone())
                                                         .text_size(px(11.2))
                                                         .text_color(rgb_hex(0xE8B968))
-                                                        .child(render_working_ring(
-                                                            self.anim_phase,
-                                                            10.5,
-                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .w(px(6.0))
+                                                                .h(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(rgb_hex(0xE8B968)
+                                                                    .opacity(pulse_alpha)),
+                                                        )
                                                         .child(ct)
                                                         .child(
                                                             div()
@@ -6522,6 +7453,7 @@ impl AgentPaneView {
                                                 |rt| {
                                                     div()
                                                         .px(px(4.0))
+                                                        .py(px(1.5))
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(7.0))
@@ -6531,7 +7463,9 @@ impl AgentPaneView {
                                                         .child(
                                                             Icon::new(IconName::Check)
                                                                 .size(px(10.0))
-                                                                .text_color(rgb_hex(0x5EB878)),
+                                                                .text_color(
+                                                                    rgb_hex(0x5EB878).opacity(0.85),
+                                                                ),
                                                         )
                                                         .child(rt.tool.clone())
                                                         .child(
@@ -6547,16 +7481,14 @@ impl AgentPaneView {
                                     )
                                 },
                             )
-                            // Output card
+                            // Borderless editorial Output section
                             .when_some(output_text, |el, out| {
                                 let out_copy = out.clone();
                                 let key_copy = copy_key.clone();
                                 el.child(
                                     div()
-                                        .p(px(14.0))
-                                        .rounded(px(10.0))
-                                        .bg(card_bg)
-                                        .border_1()
+                                        .pt(px(12.0))
+                                        .border_t_1()
                                         .border_color(border_c)
                                         .flex()
                                         .flex_col()
@@ -6580,22 +7512,28 @@ impl AgentPaneView {
                                                         } else {
                                                             IconName::Copy
                                                         })
-                                                        .label(if is_copied { "Copied" } else { "Copy" })
+                                                        .label(if is_copied {
+                                                            "Copied"
+                                                        } else {
+                                                            "Copy"
+                                                        })
                                                         .ghost()
                                                         .xsmall()
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.copy_text_with_feedback(
-                                                                key_copy.clone(),
-                                                                out_copy.clone(),
-                                                                cx,
-                                                            );
-                                                        })),
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.copy_text_with_feedback(
+                                                                    key_copy.clone(),
+                                                                    out_copy.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
                                                 ),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(13.0))
-                                                .line_height(px(20.0))
+                                                .text_size(px(13.2))
+                                                .line_height(px(20.5))
                                                 .text_color(tokens.text)
                                                 .child(
                                                     TextView::markdown(
@@ -7253,15 +8191,74 @@ impl AgentPaneView {
 
         let is_inspecting_sub =
             self.inspecting_worker_id.is_some() || self.inspecting_bg_job_id.is_some();
+        let show_ctx_chip = (show_ctx_line || settings.agent_show_context_ring)
+            && !hero_mode
+            && !is_inspecting_sub
+            && self.snapshot.usage.context_window > 0;
         let show_status_row = !hero_mode
             && (is_streaming
                 || pending_perms > 0
                 || pending_asks > 0
                 || self.snapshot.compaction.is_some()
                 || self.snapshot.retry.is_some()
-                || todo_trigger_el.is_some());
+                || todo_trigger_el.is_some()
+                || show_ctx_chip);
 
-        // Build upper accessories (quiet status row, hairline context bar, approvals, queue)
+        let ctx_chip_el = show_ctx_chip.then(|| {
+            let pct_str = format_context_percent(&self.snapshot.usage);
+            let used_str = format_tokens(self.snapshot.usage.context_tokens);
+            let cost_part = if self.snapshot.usage.cost_usd > 0.0005 {
+                format!(" · ${:.3}", self.snapshot.usage.cost_usd)
+            } else {
+                String::new()
+            };
+            let tip = format!(
+                "{pct_str} context ({used_str} / {ctx_window_label}{cost_part}) — click for breakdown"
+            );
+            let ring_col = context_ring_color(ratio);
+            let track_col = if is_dark {
+                Hsla::white().opacity(0.14)
+            } else {
+                Hsla::black().opacity(0.14)
+            };
+            div()
+                .id("composer-context-line")
+                .cursor_pointer()
+                .h(px(22.0))
+                .px(px(6.0))
+                .rounded_full()
+                .hover(move |s| s.bg(hover_bg))
+                .flex()
+                .items_center()
+                .gap(px(4.5))
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.overlay = if this.overlay == ActiveOverlay::ContextBreakdown {
+                        ActiveOverlay::None
+                    } else {
+                        ActiveOverlay::ContextBreakdown
+                    };
+                    cx.notify();
+                }))
+                .child(render_progress_ring(
+                    smooth_ctx_ratio,
+                    11.0,
+                    1.8,
+                    ring_col,
+                    track_col,
+                ))
+                .child(
+                    div()
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(10.5))
+                        .text_color(tokens.text_faint)
+                        .child(pct_str),
+                )
+                .into_any_element()
+        });
+
+        // Build upper accessories: ONE quiet 24px whisper status strip + approvals/queue only when active.
         let upper_accessories = div()
             .w_full()
             .when(full_bleed_dock, |d| d.px(px(22.0)))
@@ -7273,94 +8270,99 @@ impl AgentPaneView {
                     })
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-            // 1. Quiet status row (live working status, pending approvals, todo)
+                    .gap(px(5.0))
+            // 1. Single quiet 24px status strip (elapsed time, approvals, todos, context %)
             .when(show_status_row, |el| {
+                let pulse_alpha = 0.45 + 0.45 * (self.anim_phase * 1.4).sin().abs();
                 el.child(
                     div()
-                        .px(px(8.0))
+                        .px(px(6.0))
+                        .h(px(24.0))
                         .flex()
-                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
                         .child(
                             div()
                                 .flex()
-                                .flex_wrap()
                                 .items_center()
-                                .gap(px(7.0))
+                                .gap(px(8.0))
                                 .when(is_streaming, |r| {
                                     r.child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
-                                            .text_size(px(11.2))
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.8))
                                             .text_color(tokens.text_muted)
-                                            .child(render_working_ring(self.anim_phase, 12.0))
-                                            .when_some(turn_elapsed.clone(), |t, dur| t.child(dur))
-                                            .child("Working"),
+                                            .child(
+                                                div()
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(tokens.accent.opacity(pulse_alpha)),
+                                            )
+                                            .child(
+                                                turn_elapsed
+                                                    .clone()
+                                                    .unwrap_or_else(|| "Working".to_string()),
+                                            ),
                                     )
                                 })
                                 .when(pending_perms > 0, |r| {
                                     r.child(
                                         div()
                                             .id("capsule-approvals")
-                                            .h(px(21.0))
-                                            .px(px(8.0))
+                                            .cursor_pointer()
+                                            .h(px(20.0))
+                                            .px(px(7.5))
                                             .rounded_full()
                                             .bg(rgb_hex(0xEAB308).opacity(0.14))
-                                            .border_1()
-                                            .border_color(rgb_hex(0xEAB308).opacity(0.45))
                                             .flex()
                                             .items_center()
-                                            .gap(px(5.0))
+                                            .gap(px(4.5))
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb_hex(0xFACC15))
                                             .on_click(cx.listener(|this, _, _, _| {
                                                 this.transcript_scroll.scroll_to_bottom();
                                             }))
-                                            .child(Icon::new(IconName::ShieldAlert).size(px(11.0)))
-                                            .child(format!("{pending_perms} awaiting approval")),
+                                            .child(Icon::new(IconName::ShieldAlert).size(px(10.5)))
+                                            .child(format!("{pending_perms} approval")),
                                     )
                                 })
                                 .when(pending_asks > 0, |r| {
                                     r.child(
                                         div()
                                             .id("capsule-asks")
-                                            .h(px(21.0))
-                                            .px(px(8.0))
+                                            .cursor_pointer()
+                                            .h(px(20.0))
+                                            .px(px(7.5))
                                             .rounded_full()
                                             .bg(rgb_hex(0x60A5FA).opacity(0.14))
-                                            .border_1()
-                                            .border_color(rgb_hex(0x60A5FA).opacity(0.45))
                                             .flex()
                                             .items_center()
-                                            .gap(px(5.0))
+                                            .gap(px(4.5))
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb_hex(0x93C5FD))
                                             .on_click(cx.listener(|this, _, _, _| {
                                                 this.transcript_scroll.scroll_to_bottom();
                                             }))
-                                            .child("Waiting for answer"),
+                                            .child("Needs input"),
                                     )
                                 })
                                 .when_some(self.snapshot.compaction.as_ref(), |r, c| {
                                     r.child(
                                         div()
-                                            .h(px(21.0))
-                                            .px(px(8.0))
+                                            .h(px(20.0))
+                                            .px(px(7.0))
                                             .rounded_full()
-                                            .bg(rgb_hex(0x4C847E).opacity(0.20))
-                                            .border_1()
-                                            .border_color(rgb_hex(0x8AC5BD).opacity(0.36))
+                                            .bg(rgb_hex(0x4C847E).opacity(0.16))
                                             .flex()
                                             .items_center()
-                                            .gap(px(5.0))
-                                            .text_size(px(10.5))
+                                            .text_size(px(10.2))
                                             .text_color(rgb_hex(0xA6DDD5))
                                             .child(if c.active {
                                                 "Compacting…"
@@ -7372,15 +8374,13 @@ impl AgentPaneView {
                                 .when_some(self.snapshot.retry.as_ref(), |r, rt| {
                                     r.child(
                                         div()
-                                            .h(px(21.0))
-                                            .px(px(8.0))
+                                            .h(px(20.0))
+                                            .px(px(7.0))
                                             .rounded_full()
-                                            .bg(rgb_hex(0xF59E0B).opacity(0.16))
-                                            .border_1()
-                                            .border_color(rgb_hex(0xF59E0B).opacity(0.38))
+                                            .bg(rgb_hex(0xF59E0B).opacity(0.15))
                                             .flex()
                                             .items_center()
-                                            .text_size(px(10.5))
+                                            .text_size(px(10.2))
                                             .text_color(rgb_hex(0xFCD34D))
                                             .child(format!(
                                                 "Retry {}/{}",
@@ -7392,114 +8392,14 @@ impl AgentPaneView {
                         .child(
                             div()
                                 .ml_auto()
-                                .min_w_0()
-                                .max_w(relative(0.55))
                                 .flex()
                                 .items_center()
-                                .justify_end()
-                                .gap(px(6.0))
-                                .when_some(todo_trigger_el, |r, el| r.child(el)),
+                                .gap(px(4.0))
+                                .when_some(todo_trigger_el, |r, el| r.child(el))
+                                .when_some(ctx_chip_el, |r, el| r.child(el)),
                         ),
                 )
             })
-            // 2. Minimal hairline Context Bar (`28%` anchored above fill tip, `1M` on right edge)
-            .when(
-                show_ctx_line
-                    && !hero_mode
-                    && !is_inspecting_sub
-                    && self.snapshot.usage.context_window > 0,
-                |el| {
-                    let pct_f = smooth_ctx_ratio.clamp(0.015, 1.0);
-                    let pct_anchor = smooth_ctx_ratio.clamp(0.08, 0.86);
-                    let pct_str = format_context_percent(&self.snapshot.usage);
-                    let used_str = format_tokens(self.snapshot.usage.context_tokens);
-                    let cost_part = if self.snapshot.usage.cost_usd > 0.0005 {
-                        format!(" · ${:.3}", self.snapshot.usage.cost_usd)
-                    } else {
-                        String::new()
-                    };
-                    let tip = format!(
-                        "{pct_str} context ({used_str} / {ctx_window_label}{cost_part}) — click for breakdown"
-                    );
-                    let fill_col = if ratio >= 0.88 {
-                        rgb_hex(0xF27983)
-                    } else if ratio >= 0.68 {
-                        rgb_hex(0xE8B968)
-                    } else if is_dark {
-                        Hsla::white().opacity(0.32)
-                    } else {
-                        Hsla::black().opacity(0.28)
-                    };
-                    let track_col = if is_dark {
-                        Hsla::white().opacity(0.08)
-                    } else {
-                        Hsla::black().opacity(0.08)
-                    };
-                    el.child(
-                        div()
-                            .id("composer-context-line")
-                            .px(px(14.0))
-                            .pt(px(1.0))
-                            .pb(px(1.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.overlay = if this.overlay == ActiveOverlay::ContextBreakdown {
-                                    ActiveOverlay::None
-                                } else {
-                                    ActiveOverlay::ContextBreakdown
-                                };
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .relative()
-                                    .w_full()
-                                    .h(px(13.0))
-                                    .font_family(tokens.ui_mono.clone())
-                                    .text_size(px(10.0))
-                                    .text_color(tokens.text_faint)
-                                    .child(
-                                        div()
-                                            .w(relative(pct_anchor))
-                                            .h_full()
-                                            .flex()
-                                            .items_center()
-                                            .justify_end()
-                                            .child(pct_str),
-                                    )
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .right_0()
-                                            .h_full()
-                                            .flex()
-                                            .items_center()
-                                            .child(ctx_window_label),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(1.5))
-                                    .rounded_full()
-                                    .bg(track_col)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(pct_f))
-                                            .rounded_full()
-                                            .bg(fill_col),
-                                    ),
-                            ),
-                    )
-                },
-            )
             // 3b. OLDEST-FIRST PENDING APPROVAL / QUESTION QUEUE (`docs/emu-acp-audit.md`)
             //     Shows exactly ONE request at a time with `1 of N pending` badge so approvals
             //     never flood or hide the conversation!
@@ -7618,34 +8518,32 @@ impl AgentPaneView {
                         ),
                 )
             })
-            // 4. Collapsible Queued Steering / Follow-up Messages Tray fused to top of composer
+            // 4. Sleek single-line queued / steering whisper strip (expands only when >1)
             .when(!self.snapshot.queued_messages.is_empty(), |el| {
-                let pending_count = self.snapshot.pending_queued_count();
-                let sent_count = self.snapshot.queued_messages.len().saturating_sub(pending_count);
-                let header_label = if pending_count > 0 && sent_count > 0 {
-                    format!("{pending_count} queued · {sent_count} steering")
-                } else if pending_count == 1 {
-                    "1 queued message".to_string()
-                } else if pending_count > 1 {
-                    format!("{pending_count} queued messages")
+                let total_q = self.snapshot.queued_messages.len();
+                let first_q = &self.snapshot.queued_messages[0];
+                let first_id_force = first_q.id.clone();
+                let first_id_rm = first_q.id.clone();
+                let first_steering = first_q.is_steering;
+                let first_preview = if first_q.text.trim().is_empty() {
+                    "[Image attachment]".to_string()
                 } else {
-                    format!("{sent_count} steering")
+                    first_q.text.clone()
+                };
+                let pill_bg = if is_dark {
+                    Hsla::white().opacity(0.035)
+                } else {
+                    Hsla::black().opacity(0.035)
                 };
                 el.child(
                     div()
-                        .rounded(px(10.0))
-                        .bg(if is_dark {
-                            rgb_hex(0x131416).opacity(0.84)
-                        } else {
-                            Hsla::black().opacity(0.04)
-                        })
-                        .border_1()
-                        .border_color(Hsla::white().opacity(0.08))
-                        .px(px(11.0))
-                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(pill_bg)
+                        .px(px(10.0))
+                        .py(px(4.5))
                         .flex()
                         .flex_col()
-                        .gap(px(5.0))
+                        .gap(px(4.0))
                         .child(
                             div()
                                 .flex()
@@ -7654,39 +8552,117 @@ impl AgentPaneView {
                                 .gap(px(8.0))
                                 .child(
                                     div()
-                                        .id("queue-tray-toggle")
-                                        .cursor_pointer()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .text_size(px(11.0))
-                                        .text_color(tokens.text_muted)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.queue_expanded = !this.queue_expanded;
-                                            cx.notify();
-                                        }))
                                         .child(
-                                            Icon::new(if self.queue_expanded {
-                                                IconName::ChevronDown
-                                            } else {
-                                                IconName::ChevronRight
-                                            })
-                                            .size(px(11.0)),
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if first_steering {
+                                                    rgb_hex(0xE8B968)
+                                                } else {
+                                                    tokens.accent
+                                                })
+                                                .child(if first_steering { "↳ Sent" } else { "↳ Queued" }),
                                         )
-                                        .child(header_label),
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.0))
+                                                .text_color(tokens.text_muted)
+                                                .child(first_preview),
+                                        )
+                                        .when(total_q > 1, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("queue-tray-toggle")
+                                                    .cursor_pointer()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(hover_bg)
+                                                    .text_size(px(9.8))
+                                                    .text_color(tokens.text_muted)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.queue_expanded = !this.queue_expanded;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(format!("+{}", total_q - 1)),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .text_color(tokens.text_faint)
-                                        .child(if sent_count > 0 {
-                                            "Enter again to move into session"
-                                        } else {
-                                            "Enter again to steer"
-                                        }),
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .id("queue-inline-send")
+                                                .cursor_pointer()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(5.0))
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .text_size(px(10.2))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(tokens.text_muted)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(sess) = &this.session {
+                                                        this.last_queued_msg = None;
+                                                        sess.interrupt_and_send_queued(Some(
+                                                            &first_id_force,
+                                                        ));
+                                                        this.poll_session(cx);
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child("Send now ↵"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("queue-inline-rm")
+                                                .cursor_pointer()
+                                                .w(px(18.0))
+                                                .h(px(18.0))
+                                                .rounded(px(4.5))
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(sess) = &this.session {
+                                                        sess.remove_queued_message(&first_id_rm);
+                                                        if this
+                                                            .last_queued_msg
+                                                            .as_ref()
+                                                            .is_some_and(|(id, _)| id == &first_id_rm)
+                                                        {
+                                                            this.last_queued_msg = None;
+                                                        }
+                                                        this.poll_session(cx);
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::X)
+                                                        .size(px(10.0))
+                                                        .text_color(tokens.text_faint),
+                                                ),
+                                        ),
                                 ),
                         )
-                        .when_some(queue_reveal, |qel, body| qel.child(body)),
+                        .when(total_q > 1, |outer| {
+                            outer.when_some(queue_reveal, |qel, body| qel.child(body))
+                        }),
                 )
             }),
             );
@@ -7990,35 +8966,8 @@ impl AgentPaneView {
                     .child(mode_label),
             );
 
-        let context_ring_el = settings.agent_show_context_ring.then(|| {
-            div()
-                .id("composer-context-ring-btn")
-                .cursor_pointer()
-                .p(px(3.0))
-                .rounded_full()
-                .hover(move |s| s.bg(hover_bg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.overlay = if this.overlay == ActiveOverlay::ContextBreakdown {
-                        ActiveOverlay::None
-                    } else {
-                        ActiveOverlay::ContextBreakdown
-                    };
-                    cx.notify();
-                }))
-                .child(render_progress_ring(
-                    smooth_ctx_ratio,
-                    15.0,
-                    2.0,
-                    context_ring_color(ratio),
-                    if is_dark {
-                        Hsla::white().opacity(0.14)
-                    } else {
-                        Hsla::black().opacity(0.14)
-                    },
-                ))
-                .into_any_element()
-        });
+        // Context indicator now lives cleanly in the single top whisper status strip (no duplicate ring).
+        let context_ring_el: Option<AnyElement> = None;
 
         let queue_and_send_controls = div()
             .flex_shrink_0()
@@ -8047,16 +8996,25 @@ impl AgentPaneView {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb_hex(0x8AC5BD))
-                            .tooltip(|window, cx| {
-                                Tooltip::new(
-                                    "Queue (Enter) · Send now (Enter twice or ⌘Enter)",
-                                )
-                                .build(window, cx)
+                            .tooltip({
+                                let sub_running = self.snapshot.active_subagent_count() > 0;
+                                move |window, cx| {
+                                    Tooltip::new(if sub_running {
+                                        "Subagent running · Send immediately to main thread (Enter)"
+                                    } else {
+                                        "Queue (Enter) · Send now (Enter twice or ⌘Enter)"
+                                    })
+                                    .build(window, cx)
+                                }
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.submit_composer(false, window, cx);
                             }))
-                            .child("Queue"),
+                            .child(if self.snapshot.active_subagent_count() > 0 {
+                                "Send"
+                            } else {
+                                "Queue"
+                            }),
                     )
                 },
             )
@@ -8388,6 +9346,48 @@ impl AgentPaneView {
                         "MCP".to_string()
                     }),
             )
+            // Session history drawer trigger
+            .child({
+                let hist_open = self.overlay == ActiveOverlay::SessionHistory;
+                div()
+                    .id("composer-history-btn")
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
+                    .when(hist_open, |d| d.bg(trigger_active_bg))
+                    .hover(move |s| s.bg(if hist_open { trigger_active_bg } else { hover_bg }))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .text_color(if hist_open {
+                        tokens.text
+                    } else {
+                        tokens.text_muted
+                    })
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Session history (⇧⌘H)").build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.overlay == ActiveOverlay::SessionHistory {
+                            this.overlay = ActiveOverlay::None;
+                            cx.notify();
+                        } else {
+                            this.open_history_overlay(window, cx);
+                        }
+                    }))
+                    .child(
+                        Icon::new(IconName::Clock)
+                            .size(px(11.5))
+                            .text_color(if hist_open {
+                                tokens.text
+                            } else {
+                                tokens.text_muted
+                            }),
+                    )
+                    .child("History")
+            })
             // Dedicated Git Diff Pane trigger (only when repo has dirty files or session edits)
             .when(self.git_dirty_count > 0 || diff_add > 0 || diff_del > 0, |el| {
                 let diff_open = self.overlay == ActiveOverlay::DiffPane;
@@ -8551,8 +9551,10 @@ impl AgentPaneView {
 
         let footer_strip = div()
             .w_full()
-            .px(px(if full_bleed_dock { 0.0 } else { 4.0 }))
-            .pt(px(if full_bleed_dock { 4.0 } else { 1.0 }))
+            .px(px(if full_bleed_dock { 0.0 } else { 6.0 }))
+            .pt(px(if full_bleed_dock { 3.0 } else { 2.0 }))
+            .opacity(0.76)
+            .hover(|s| s.opacity(1.0))
             .flex()
             .flex_wrap()
             .items_center()
@@ -8959,18 +9961,33 @@ impl AgentPaneView {
     }
 
     fn all_dock_tasks(&self) -> Vec<DockTaskRef> {
-        let mut out: Vec<DockTaskRef> = self
+        let mut out = Vec::new();
+        // Order matches dock rail: active subagents & running bg jobs first on the LEFT,
+        // finished subagents to the right.
+        for w in self
             .snapshot
             .subagents
             .iter()
-            .map(|w| DockTaskRef::Worker(w.id.clone()))
-            .collect();
-        for it in &self.snapshot.items {
+            .rev()
+            .filter(|w| w.status == AgentToolStatus::Running)
+        {
+            out.push(DockTaskRef::Worker(w.id.clone()));
+        }
+        for it in self.snapshot.items.iter().rev() {
             if let AgentTranscriptItem::Tool(tc) = it
                 && is_background_job_tool(tc)
             {
                 out.push(DockTaskRef::BgJob(tc.call_id.clone()));
             }
+        }
+        for w in self
+            .snapshot
+            .subagents
+            .iter()
+            .rev()
+            .filter(|w| w.status != AgentToolStatus::Running)
+        {
+            out.push(DockTaskRef::Worker(w.id.clone()));
         }
         out
     }
@@ -9060,15 +10077,16 @@ impl AgentPaneView {
     ///   vertical-wheel pan for longer histories).
     /// - Each subagent card shows status icon, title, compact `duration/tools` telemetry, and
     ///   the subagent's trimmed latest message.
-    /// - Slim bottom progress bar + compact count toggle (`✓ N`) opens or collapses the pane.
+    /// Calm, borderless single-row subagent chip strip perched cleanly above the composer
+    /// (zero nested boxes, zero competing progress bars, active workers first on the LEFT).
     #[allow(clippy::too_many_arguments)]
     fn render_opening_tasks_pane(
         &self,
         tokens: &ThemeTokens,
         full_bleed_dock: bool,
         col_max_w: Option<f32>,
-        composer_bg: Hsla,
-        chassis_border: Hsla,
+        _composer_bg: Hsla,
+        _chassis_border: Hsla,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -9102,55 +10120,45 @@ impl AgentPaneView {
             + bg_jobs.len();
 
         let expanded = self.workers_dock_expanded;
-        let scrollable_cards = total > 3;
-
         let hover_bg = tokens.hover_bg;
-        let border_c = tokens.border_subtle;
-        let pane_bg = if is_dark {
-            mix_hsla(composer_bg, rgb_hex(0x090A0D), 0.56)
+        let chip_idle_bg = if is_dark {
+            Hsla::white().opacity(0.045)
         } else {
-            mix_hsla(composer_bg, Hsla::black(), 0.032)
+            Hsla::black().opacity(0.04)
         };
-        let card_idle_bg = if is_dark {
-            Hsla::white().opacity(0.024)
+        let chip_hover_bg = if is_dark {
+            Hsla::white().opacity(0.085)
         } else {
-            Hsla::white().opacity(0.74)
+            Hsla::black().opacity(0.075)
         };
-        let card_hover_bg = if is_dark {
-            Hsla::white().opacity(0.055)
-        } else {
-            Hsla::white().opacity(0.95)
-        };
+        let pulse_alpha = 0.50 + 0.45 * (self.anim_phase * 1.6).sin().abs();
 
         enum EntryItem<'a> {
             Worker(&'a AgentSubagentWorker),
             BgJob(&'a AgentToolCall),
         }
         let mut all_entries: Vec<EntryItem<'_>> = Vec::with_capacity(total);
-        for w in workers {
+        // Active subagents & running background jobs first on the LEFT (newest active first),
+        // followed by completed/failed subagents to the right.
+        for w in workers
+            .iter()
+            .rev()
+            .filter(|w| w.status == AgentToolStatus::Running)
+        {
             all_entries.push(EntryItem::Worker(w));
         }
-        for tc in &bg_jobs {
+        for tc in bg_jobs.iter().rev() {
             all_entries.push(EntryItem::BgJob(tc));
         }
+        for w in workers
+            .iter()
+            .rev()
+            .filter(|w| w.status != AgentToolStatus::Running)
+        {
+            all_entries.push(EntryItem::Worker(w));
+        }
 
-        // Smooth 120Hz progress ratio for the bottom micro-bar
-        let finished_count = done_count + failed_count;
-        let bar_ratio = if running_count > 0 {
-            (finished_count > 0).then(|| {
-                spring_f32(
-                    ("tasks-pane-prog", pane_key),
-                    finished_count as f32 / total.max(1) as f32,
-                    progress_spring(),
-                    window,
-                    cx,
-                )
-                .clamp(0.05, 1.0)
-            })
-        } else {
-            Some(1.0)
-        };
-        let bar_color = if running_count > 0 {
+        let status_tint = if running_count > 0 {
             rgb_hex(0xE8B968)
         } else if failed_count > 0 && done_count == 0 {
             rgb_hex(0xF27983)
@@ -9158,352 +10166,222 @@ impl AgentPaneView {
             rgb_hex(0x5EB878)
         };
 
-        // Spring-animated opening card pane (`smooth_reveal`)
-        let cards_reveal = smooth_reveal(
-            ("agent-workers-dock-reveal", pane_key),
-            expanded,
-            window,
-            cx,
-            |window, cx| {
-                let mut cards: Vec<AnyElement> = Vec::with_capacity(total);
+        let mut chips: Vec<AnyElement> = Vec::with_capacity(total);
+        if expanded {
+            for (vis_idx, entry) in all_entries.iter().enumerate() {
+                match entry {
+                    EntryItem::Worker(w) => {
+                        let inspected =
+                            self.inspecting_worker_id.as_deref() == Some(w.id.as_str());
+                        let is_running = w.status == AgentToolStatus::Running;
+                        let is_failed = w.status == AgentToolStatus::Failed;
+                        let dot_col = if is_failed {
+                            rgb_hex(0xF27983)
+                        } else if is_running {
+                            rgb_hex(0xE8B968)
+                        } else {
+                            rgb_hex(0x5EB878)
+                        };
+                        let sel_t = spring_f32(
+                            SharedString::from(format!("task-sel-w-{}", w.id)),
+                            if inspected { 1.0 } else { 0.0 },
+                            nav_spring(),
+                            window,
+                            cx,
+                        )
+                        .clamp(0.0, 1.0);
+                        let enter_t = sample_enter(
+                            SharedString::from(format!("task-in-w-{}", w.id)),
+                            150,
+                            window,
+                            cx,
+                        )
+                        .clamp(0.0, 1.0);
 
-                for (vis_idx, entry) in all_entries.iter().enumerate() {
-                    match entry {
-                        EntryItem::Worker(w) => {
-                            let inspected =
-                                self.inspecting_worker_id.as_deref() == Some(w.id.as_str());
-                            let is_running = w.status == AgentToolStatus::Running;
-                            let is_failed = w.status == AgentToolStatus::Failed;
-                            let status_col = if is_failed {
-                                rgb_hex(0xF27983)
-                            } else if is_running {
-                                rgb_hex(0xE8B968)
-                            } else {
-                                rgb_hex(0x5EB878)
-                            };
-
-                            let sel_t = spring_f32(
-                                SharedString::from(format!("task-sel-w-{}", w.id)),
-                                if inspected { 1.0 } else { 0.0 },
-                                nav_spring(),
-                                window,
-                                cx,
-                            )
-                            .clamp(0.0, 1.0);
-                            let enter_t = sample_enter(
-                                SharedString::from(format!("task-in-w-{}", w.id)),
-                                180,
-                                window,
-                                cx,
-                            )
-                            .clamp(0.0, 1.0);
-
-                            let latest_msg = subagent_latest_message_trimmed(w);
-
-                            let meta_right = if w.duration_ms > 0 && w.tool_count > 0 {
-                                format!("{}/{}", format_duration_ms(w.duration_ms), w.tool_count)
-                            } else if w.duration_ms > 0 {
-                                format_duration_ms(w.duration_ms)
-                            } else if w.tool_count > 0 {
-                                format!("{}", w.tool_count)
-                            } else {
-                                String::new()
-                            };
-
-                            let card_bg = mix_hsla(
-                                card_idle_bg,
-                                tokens.accent.opacity(if is_dark { 0.11 } else { 0.09 }),
-                                sel_t,
-                            );
-                            let card_border = mix_hsla(
-                                if is_running {
-                                    status_col.opacity(0.30)
-                                } else {
-                                    border_c
-                                },
-                                tokens.accent.opacity(0.68),
-                                sel_t,
-                            );
-                            let target = DockTaskRef::Worker(w.id.clone());
-
-                            cards.push(
-                                div()
-                                    .id(SharedString::from(format!("dock-subagent-{}", w.id)))
-                                    .when(!scrollable_cards, |d| {
-                                        d.flex_1().min_w(px(if total <= 2 { 210.0 } else { 180.0 }))
-                                    })
-                                    .when(scrollable_cards, |d| d.w(px(252.0)).flex_shrink_0())
-                                    .opacity(if reduce_motion {
-                                        1.0
-                                    } else {
-                                        0.25 + 0.75 * enter_t
-                                    })
-                                    .px(px(10.5))
-                                    .py(px(8.0))
-                                    .rounded(px(7.5))
-                                    .bg(card_bg)
-                                    .border_1()
-                                    .border_color(card_border)
-                                    .overflow_hidden()
-                                    .when(!inspected, |d| {
-                                        d.hover(move |s| {
-                                            s.bg(card_hover_bg)
-                                                .border_color(tokens.border_strong)
-                                        })
-                                    })
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.5))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_dock_task(target.clone(), Some(vis_idx), cx);
-                                    }))
-                                    // Row 1: status icon + subagent title + duration/tools
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(if is_running {
-                                                        render_working_ring(self.anim_phase, 10.5)
-                                                    } else {
-                                                        Icon::new(if is_failed {
-                                                            IconName::CircleX
-                                                        } else {
-                                                            IconName::Check
-                                                        })
-                                                        .size(px(11.5))
-                                                        .text_color(status_col)
-                                                        .into_any_element()
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_size(px(12.0))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(tokens.text)
-                                                            .child(w.description.clone()),
-                                                    ),
-                                            )
-                                            .when(!meta_right.is_empty(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(3.5))
-                                                        .font_family(tokens.ui_mono.clone())
-                                                        .text_size(px(10.5))
-                                                        .text_color(tokens.text_faint)
-                                                        .child(meta_right)
-                                                        .child(
-                                                            Icon::new(IconName::Settings)
-                                                                .size(px(10.0))
-                                                                .text_color(
-                                                                    tokens.text_faint.opacity(0.75),
-                                                                ),
-                                                        ),
-                                                )
-                                            }),
-                                    )
-                                    // Row 2: trimmed latest subagent message
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.0))
-                                            .text_color(tokens.text_muted)
-                                            .child(latest_msg),
-                                    )
-                                    .into_any_element(),
-                            );
-                        }
-                        EntryItem::BgJob(tc) => {
-                            let inspected =
-                                self.inspecting_bg_job_id.as_deref() == Some(tc.call_id.as_str());
-                            let status_col = tool_status_color(tc.status);
-                            let sel_t = spring_f32(
-                                SharedString::from(format!("task-sel-j-{}", tc.call_id)),
-                                if inspected { 1.0 } else { 0.0 },
-                                nav_spring(),
-                                window,
-                                cx,
-                            )
-                            .clamp(0.0, 1.0);
-                            let enter_t = sample_enter(
-                                SharedString::from(format!("task-in-j-{}", tc.call_id)),
-                                180,
-                                window,
-                                cx,
-                            )
-                            .clamp(0.0, 1.0);
-
-                            let detail = tc
-                                .intent
+                        let activity_hint: Option<String> = if is_running {
+                            w.current_tool
                                 .as_deref()
-                                .and_then(clean_trimmed_message_line)
-                                .or_else(|| {
-                                    tc.terminal_output
-                                        .lines()
-                                        .rev()
-                                        .find_map(clean_trimmed_message_line)
-                                })
-                                .or_else(|| {
-                                    tc.output_text
-                                        .lines()
-                                        .rev()
-                                        .find_map(clean_trimmed_message_line)
-                                })
-                                .unwrap_or_else(|| "Running in background…".to_string());
-
-                            let card_bg = mix_hsla(
-                                card_idle_bg,
-                                tokens.accent.opacity(if is_dark { 0.11 } else { 0.09 }),
-                                sel_t,
-                            );
-                            let card_border = mix_hsla(
-                                status_col.opacity(0.30),
-                                tokens.accent.opacity(0.68),
-                                sel_t,
-                            );
-                            let target = DockTaskRef::BgJob(tc.call_id.clone());
-
-                            cards.push(
-                                div()
-                                    .id(SharedString::from(format!("dock-bgjob-{}", tc.call_id)))
-                                    .when(!scrollable_cards, |d| {
-                                        d.flex_1().min_w(px(if total <= 2 { 210.0 } else { 180.0 }))
-                                    })
-                                    .when(scrollable_cards, |d| d.w(px(252.0)).flex_shrink_0())
-                                    .opacity(if reduce_motion {
-                                        1.0
+                                .map(|ct| {
+                                    let args = w.current_tool_args.as_deref().unwrap_or("");
+                                    let raw = if args.is_empty() {
+                                        ct.to_string()
                                     } else {
-                                        0.25 + 0.75 * enter_t
+                                        format!("{ct} {args}")
+                                    };
+                                    raw.chars().take(24).collect()
+                                })
+                                .or_else(|| {
+                                    w.recent_tools.last().map(|rt| rt.tool.clone())
+                                })
+                                .or_else(|| (w.tool_count > 0).then(|| format!("{}t", w.tool_count)))
+                        } else if w.tool_count > 0 {
+                            Some(format!("{}t", w.tool_count))
+                        } else {
+                            None
+                        };
+
+                        let tip_msg = subagent_latest_message_trimmed(w);
+                        let tooltip_text = if tip_msg.is_empty() {
+                            format!("{} · {} tools", w.description, w.tool_count)
+                        } else {
+                            format!("{} — {tip_msg}", w.description)
+                        };
+
+                        let chip_bg = mix_hsla(
+                            chip_idle_bg,
+                            tokens.accent.opacity(if is_dark { 0.18 } else { 0.14 }),
+                            sel_t,
+                        );
+                        let target = DockTaskRef::Worker(w.id.clone());
+
+                        chips.push(
+                            div()
+                                .id(SharedString::from(format!("dock-subagent-{}", w.id)))
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .max_w(px(230.0))
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .rounded_full()
+                                .bg(chip_bg)
+                                .when(!inspected, |d| d.hover(move |s| s.bg(chip_hover_bg)))
+                                .opacity(if reduce_motion {
+                                    1.0
+                                } else {
+                                    0.35 + 0.65 * enter_t
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(tooltip_text.clone()).build(w, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_dock_task(target.clone(), Some(vis_idx), cx);
+                                }))
+                                .child(if is_running {
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(dot_col.opacity(pulse_alpha))
+                                        .into_any_element()
+                                } else {
+                                    Icon::new(if is_failed {
+                                        IconName::CircleX
+                                    } else {
+                                        IconName::Check
                                     })
-                                    .px(px(10.5))
-                                    .py(px(8.0))
-                                    .rounded(px(7.5))
-                                    .bg(card_bg)
-                                    .border_1()
-                                    .border_color(card_border)
-                                    .overflow_hidden()
-                                    .when(!inspected, |d| {
-                                        d.hover(move |s| {
-                                            s.bg(card_hover_bg)
-                                                .border_color(tokens.border_strong)
+                                    .size(px(10.5))
+                                    .text_color(dot_col)
+                                    .into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .font_weight(if is_running || inspected {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
                                         })
-                                    })
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(3.5))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_dock_task(target.clone(), Some(vis_idx), cx);
-                                    }))
-                                    .child(
+                                        .text_color(if is_running || inspected {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_muted
+                                        })
+                                        .child(w.description.clone()),
+                                )
+                                .when_some(activity_hint, |el, hint| {
+                                    el.child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(render_working_ring(
-                                                        self.anim_phase,
-                                                        10.5,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_size(px(12.0))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(tokens.text)
-                                                            .child(tc.title.clone()),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .font_family(tokens.ui_mono.clone())
-                                                    .text_size(px(10.5))
-                                                    .text_color(tokens.text_faint)
-                                                    .child(tc.category.badge_label()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
+                                            .flex_shrink_0()
                                             .truncate()
                                             .font_family(tokens.ui_mono.clone())
-                                            .text_size(px(10.5))
-                                            .text_color(tokens.text_muted)
-                                            .child(detail),
+                                            .text_size(px(9.8))
+                                            .text_color(tokens.text_faint)
+                                            .child(hint),
                                     )
-                                    .into_any_element(),
-                            );
-                        }
+                                })
+                                .into_any_element(),
+                        );
+                    }
+                    EntryItem::BgJob(tc) => {
+                        let inspected =
+                            self.inspecting_bg_job_id.as_deref() == Some(tc.call_id.as_str());
+                        let sel_t = spring_f32(
+                            SharedString::from(format!("task-sel-j-{}", tc.call_id)),
+                            if inspected { 1.0 } else { 0.0 },
+                            nav_spring(),
+                            window,
+                            cx,
+                        )
+                        .clamp(0.0, 1.0);
+                        let chip_bg = mix_hsla(
+                            chip_idle_bg,
+                            tokens.accent.opacity(if is_dark { 0.18 } else { 0.14 }),
+                            sel_t,
+                        );
+                        let target = DockTaskRef::BgJob(tc.call_id.clone());
+
+                        chips.push(
+                            div()
+                                .id(SharedString::from(format!("dock-bgjob-{}", tc.call_id)))
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .max_w(px(210.0))
+                                .h(px(26.0))
+                                .px(px(9.0))
+                                .rounded_full()
+                                .bg(chip_bg)
+                                .when(!inspected, |d| d.hover(move |s| s.bg(chip_hover_bg)))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_dock_task(target.clone(), Some(vis_idx), cx);
+                                }))
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb_hex(0xE8B968).opacity(pulse_alpha)),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.text)
+                                        .child(tc.title.clone()),
+                                )
+                                .into_any_element(),
+                        );
                     }
                 }
-
-                div()
-                    .id(("dock-hscroll", pane_key))
-                    .w_full()
-                    .overflow_x_scroll()
-                    .track_scroll(&self.workers_hscroll)
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                        let (dx, dy) = match ev.delta {
-                            ScrollDelta::Lines(d) => (d.x * 28.0, d.y * 28.0),
-                            ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y)),
-                        };
-                        if dx.abs() < 0.5 && dy.abs() > 0.5 {
-                            this.scroll_workers_rail_by(dy, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .px(px(7.0))
-                    .pt(px(7.0))
-                    .pb(px(4.0))
-                    .flex()
-                    .flex_row()
-                    .flex_nowrap()
-                    .items_stretch()
-                    .gap(px(6.0))
-                    .children(cards)
-                    .into_any_element()
-            },
-        );
-
-        let count_label = if running_count > 0 {
-            if finished_count > 0 {
-                format!("{finished_count}/{total}")
-            } else {
-                format!("{total}")
             }
-        } else if failed_count > 0 && done_count == 0 {
-            format!("{failed_count}")
+        }
+
+        let summary_label = if running_count > 0 {
+            format!("{running_count} active · {total}")
         } else {
-            format!("{done_count}")
+            format!("{done_count}/{total} done")
         };
 
-        // Slim bottom micro-bar: thin progress line + optional sideways arrows + compact `✓ N` toggle
-        let footer_handle = div()
+        let toggle_chip = div()
             .id("dock-subagent-toggle")
-            .w_full()
-            .h(px(22.0))
-            .px(px(9.0))
-            .hover(move |s| s.bg(hover_bg.opacity(0.65)))
+            .cursor_pointer()
+            .flex_shrink_0()
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded_full()
+            .hover(move |s| s.bg(hover_bg))
             .flex()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(5.0))
             .tooltip(move |w, cx| {
                 Tooltip::new(if expanded {
                     "Hide subagents"
@@ -9518,115 +10396,66 @@ impl AgentPaneView {
             }))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(2.5))
-                    .child(render_task_card_progress_bar(
-                        self.anim_phase,
-                        bar_ratio,
-                        bar_color,
-                        running_count > 0,
-                        is_dark,
-                        reduce_motion,
-                    )),
+                    .w(px(5.5))
+                    .h(px(5.5))
+                    .rounded_full()
+                    .bg(if running_count > 0 {
+                        status_tint.opacity(pulse_alpha)
+                    } else {
+                        status_tint
+                    }),
             )
-            .when(expanded && scrollable_cards, |el| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(1.0))
-                        .child(
-                            div()
-                                .id("tasks-scroll-left")
-                                .w(px(17.0))
-                                .h(px(17.0))
-                                .rounded(px(4.0))
-                                .hover(move |s| s.bg(hover_bg))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.scroll_workers_rail_by(260.0, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(
-                                    Icon::new(IconName::ChevronLeft)
-                                        .size(px(10.5))
-                                        .text_color(tokens.text_faint),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("tasks-scroll-right")
-                                .w(px(17.0))
-                                .h(px(17.0))
-                                .rounded(px(4.0))
-                                .hover(move |s| s.bg(hover_bg))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.scroll_workers_rail_by(-260.0, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(
-                                    Icon::new(IconName::ChevronRight)
-                                        .size(px(10.5))
-                                        .text_color(tokens.text_faint),
-                                ),
-                        ),
-                )
-            })
             .child(
                 div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(3.5))
                     .font_family(tokens.ui_mono.clone())
-                    .text_size(px(10.5))
-                    .text_color(bar_color)
-                    .child(if running_count > 0 {
-                        render_working_ring(self.anim_phase, 9.5)
-                    } else {
-                        Icon::new(if failed_count > 0 && done_count == 0 {
-                            IconName::CircleX
-                        } else {
-                            IconName::Check
-                        })
-                        .size(px(10.5))
-                        .text_color(bar_color)
-                        .into_any_element()
-                    })
-                    .child(count_label)
-                    .child(
-                        Icon::new(if expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronUp
-                        })
-                        .size(px(10.0))
-                        .text_color(tokens.text_faint),
-                    ),
+                    .text_size(px(10.2))
+                    .text_color(tokens.text_faint)
+                    .child(summary_label),
+            )
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronUp
+                })
+                .size(px(10.0))
+                .text_color(tokens.text_faint),
             );
 
-        let pane_shell = div()
+        let strip_row = div()
             .w_full()
-            .rounded_t(px(11.0))
-            .bg(pane_bg)
-            .border_t_1()
-            .border_l_1()
-            .border_r_1()
-            .border_color(chassis_border)
-            .overflow_hidden()
+            .pb(px(5.0))
             .flex()
-            .flex_col()
-            .when_some(cards_reveal, |el, body| el.child(body))
-            .child(footer_handle);
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .when(expanded, |row| {
+                row.child(
+                    div()
+                        .id(("dock-hscroll", pane_key))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&self.workers_hscroll)
+                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                            let (dx, dy) = match ev.delta {
+                                ScrollDelta::Lines(d) => (d.x * 28.0, d.y * 28.0),
+                                ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y)),
+                            };
+                            if dx.abs() < 0.5 && dy.abs() > 0.5 {
+                                this.scroll_workers_rail_by(dy, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .flex()
+                        .flex_row()
+                        .flex_nowrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .children(chips),
+                )
+            })
+            .child(toggle_chip);
 
         if full_bleed_dock {
             div()
@@ -9637,14 +10466,14 @@ impl AgentPaneView {
                         .w_full()
                         .when_some(col_max_w, |el, mw| el.max_w(px(mw)))
                         .mx_auto()
-                        .child(pane_shell),
+                        .child(strip_row),
                 )
                 .into_any_element()
         } else {
             div()
                 .w_full()
-                .px(px(12.0))
-                .child(pane_shell)
+                .px(px(4.0))
+                .child(strip_row)
                 .into_any_element()
         }
     }
@@ -12246,6 +13075,401 @@ impl AgentPaneView {
         }
     }
 
+    // ── Floating Searchable Session History Drawer ───────────────────────────
+
+    fn render_history_drawer(
+        &self,
+        tokens: &ThemeTokens,
+        open_t: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_dark = tokens.is_dark;
+        let pop_bg = cx.theme().popover;
+        let hover_bg = tokens.hover_bg;
+        let active_bg = tokens.active_bg;
+        let filtered = self.filtered_history_sessions(cx);
+        let cur_sid = self.session_id();
+        let now_ms = now_unix_ms();
+        let only_ws = self.history_this_workspace_only;
+        let selected_idx = if filtered.is_empty() {
+            0
+        } else {
+            self.history_selected_idx.min(filtered.len() - 1)
+        };
+        let is_non_omp = self.agent_kind != AgentKind::Omp;
+
+        let list_content: AnyElement = if self.history_loading && filtered.is_empty() {
+            div()
+                .w_full()
+                .py(px(32.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(tokens.text_faint)
+                .child("Loading sessions…")
+                .into_any_element()
+        } else if filtered.is_empty() {
+            div()
+                .w_full()
+                .py(px(32.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .child(
+                    Icon::new(IconName::Clock)
+                        .size(px(18.0))
+                        .text_color(tokens.text_faint.opacity(0.65)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text_muted)
+                        .child("No matching sessions"),
+                )
+                .when(only_ws, |d| {
+                    d.child(
+                        div()
+                            .id("hist-empty-show-all")
+                            .cursor_pointer()
+                            .text_size(px(11.5))
+                            .text_color(tokens.accent)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.history_this_workspace_only = false;
+                                this.history_selected_idx = 0;
+                                cx.notify();
+                            }))
+                            .child("Show all workspaces"),
+                    )
+                })
+                .into_any_element()
+        } else {
+            div()
+                .id("agent-history-list-scroll")
+                .track_scroll(&self.history_scroll)
+                .max_h(px(340.0))
+                .overflow_y_scrollbar()
+                .px(px(6.0))
+                .py(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(filtered.into_iter().enumerate().map(|(idx, summary)| {
+                    let sid = summary.session_id.clone();
+                    let is_active = cur_sid.as_deref() == Some(sid.as_str());
+                    let is_selected = idx == selected_idx;
+                    let title = summary.display_title();
+                    let ws_lbl = summary.workspace_label();
+                    let model_short = summary
+                        .model
+                        .as_deref()
+                        .map(shorten_model_label)
+                        .filter(|s| !s.is_empty());
+                    let rel = format_relative_time(summary.updated_at_ms, now_ms);
+                    let turns = if summary.user_turns == 1 {
+                        "1 turn".to_string()
+                    } else {
+                        format!("{} turns", summary.user_turns)
+                    };
+                    let resume_summary = summary.clone();
+                    let split_cwd = if summary.cwd.is_dir() {
+                        summary.cwd.clone()
+                    } else {
+                        self.cwd.clone()
+                    };
+                    let split_sid = sid.clone();
+                    div()
+                        .id(SharedString::from(format!("hist-sess-{sid}")))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .when(is_selected, |d| d.bg(active_bg))
+                        .when(!is_selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.resume_history_session(resume_summary.clone(), cx);
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.5))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .font_weight(if is_active || is_selected {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(tokens.text)
+                                                .child(title),
+                                        )
+                                        .when(is_active, |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_none()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(tokens.accent.opacity(0.18))
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(tokens.accent)
+                                                    .child("Active"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .text_size(px(10.8))
+                                        .text_color(tokens.text_faint)
+                                        .child(ws_lbl)
+                                        .when_some(model_short, |d, m| {
+                                            d.child("·").child(m)
+                                        })
+                                        .child("·")
+                                        .child(turns)
+                                        .child("·")
+                                        .child(rel),
+                                ),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("hist-split-{sid}")))
+                                .icon(IconName::Columns2)
+                                .ghost()
+                                .xsmall()
+                                .accessibility_label("Open session in split pane")
+                                .tooltip("Open in new split pane")
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.overlay = ActiveOverlay::None;
+                                    cx.emit(AgentPaneEvent::OpenHistoryInSplit {
+                                        agent: AgentKind::Omp,
+                                        cwd: split_cwd.clone(),
+                                        session_id: split_sid.clone(),
+                                    });
+                                    cx.notify();
+                                })),
+                        )
+                }))
+                .into_any_element()
+        };
+
+        let card = div()
+            .id("agent-history-drawer-card")
+            .w_full()
+            .max_w(px(560.0))
+            .rounded(px(14.0))
+            .bg(pop_bg)
+            .border_1()
+            .border_color(tokens.border_strong)
+            .shadow(popover_shadows(is_dark))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .border_b_1()
+                    .border_color(tokens.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                Icon::new(IconName::Clock)
+                                    .size(px(13.5))
+                                    .text_color(tokens.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text)
+                                    .child("Session History"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new("hist-refresh-btn")
+                                    .icon(IconName::RotateCw)
+                                    .ghost()
+                                    .xsmall()
+                                    .accessibility_label("Refresh session history")
+                                    .tooltip("Refresh sessions")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_history_sessions(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("hist-close-btn")
+                                    .icon(IconName::X)
+                                    .ghost()
+                                    .xsmall()
+                                    .accessibility_label("Close session history")
+                                    .tooltip("Close (Esc)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.overlay = ActiveOverlay::None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(tokens.border_subtle.opacity(0.75))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.history_search_input).xsmall()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .p(px(2.0))
+                            .rounded(px(7.0))
+                            .bg(if is_dark {
+                                Hsla::white().opacity(0.05)
+                            } else {
+                                Hsla::black().opacity(0.04)
+                            })
+                            .child(
+                                div()
+                                    .id("hist-scope-ws")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .when(only_ws, |d| d.bg(active_bg))
+                                    .text_size(px(11.0))
+                                    .text_color(if only_ws {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_muted
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.history_this_workspace_only = true;
+                                        this.history_selected_idx = 0;
+                                        this.history_scroll.scroll_to_item(0);
+                                        cx.notify();
+                                    }))
+                                    .child("This workspace"),
+                            )
+                            .child(
+                                div()
+                                    .id("hist-scope-all")
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .when(!only_ws, |d| d.bg(active_bg))
+                                    .text_size(px(11.0))
+                                    .text_color(if !only_ws {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_muted
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.history_this_workspace_only = false;
+                                        this.history_selected_idx = 0;
+                                        this.history_scroll.scroll_to_item(0);
+                                        cx.notify();
+                                    }))
+                                    .child("All"),
+                            ),
+                    ),
+            )
+            .when(is_non_omp, |d| {
+                d.child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .bg(tokens.accent.opacity(0.08))
+                        .border_b_1()
+                        .border_color(tokens.border_subtle.opacity(0.6))
+                        .text_size(px(11.0))
+                        .text_color(tokens.text_muted)
+                        .child("Showing OMP sessions. Selecting one opens it in a new OMP split pane."),
+                )
+            })
+            .child(list_content)
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .border_t_1()
+                    .border_color(tokens.border_subtle.opacity(0.75))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(10.5))
+                    .text_color(tokens.text_faint)
+                    .child("↑↓ Navigate · ↵ Resume · ⎋ Close")
+                    .child("Click split icon to open side-by-side"),
+            );
+
+        div()
+            .id("agent-history-overlay-backdrop")
+            .absolute()
+            .inset_0()
+            .px(px(20.0))
+            .pt(px(54.0 - (1.0 - open_t) * 8.0))
+            .opacity(open_t)
+            .flex()
+            .items_start()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.overlay = ActiveOverlay::None;
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
+            .child(card)
+            .into_any_element()
+    }
     // ── Floating Permissions & Sandbox Popover ──────────────────────────────
 
     fn render_sandbox_popover(
@@ -13316,6 +14540,13 @@ impl Render for AgentPaneView {
             window,
             cx,
         );
+        let history_pres = sample_presence(
+            ("agent-ov-history", pane_key),
+            self.overlay == ActiveOverlay::SessionHistory,
+            popover_transition(),
+            window,
+            cx,
+        );
 
         let stage_el = if is_hero {
             self.render_hero_stage(&tokens, window, cx)
@@ -13417,6 +14648,9 @@ impl Render for AgentPaneView {
         });
         let diff_pane_overlay = diff_pane_pres.should_render().then(|| {
             self.render_git_diff_pane(&tokens, diff_pane_pres.progress.clamp(0.0, 1.0), cx)
+        });
+        let history_overlay = history_pres.should_render().then(|| {
+            self.render_history_drawer(&tokens, history_pres.progress.clamp(0.0, 1.0), cx)
         });
 
         let lightbox_overlay = self.lightbox_image.clone().map(|(name, preview)| {
@@ -13528,6 +14762,16 @@ impl Render for AgentPaneView {
                     }
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    cx.emit(AgentPaneEvent::ContextMenu {
+                        pane_id: this.pane_id,
+                        position: ev.position,
+                    });
+                    cx.stop_propagation();
+                }),
+            )
             // Theme-matched translucent glass + animated pixelated atmospheric backdrop
             .child(
                 div()
@@ -13559,6 +14803,7 @@ impl Render for AgentPaneView {
             .when_some(agent_switch_overlay, |el, ov| el.child(ov))
             .when_some(sandbox_overlay, |el, ov| el.child(ov))
             .when_some(diff_pane_overlay, |el, ov| el.child(ov))
+            .when_some(history_overlay, |el, ov| el.child(ov))
             .when_some(lightbox_overlay, |el, ov| el.child(ov))
     }
 }
@@ -13888,6 +15133,18 @@ fn transcript_content_fingerprint(snap: &AgentTranscriptState) -> (usize, usize)
                     .wrapping_add(error.as_deref().map_or(0, str::len));
             }
             AgentTranscriptItem::Notice { text, .. } => bytes += text.len(),
+            AgentTranscriptItem::Irc {
+                from,
+                to,
+                body,
+                status,
+                ..
+            } => {
+                bytes += from.len()
+                    + to.len()
+                    + body.len()
+                    + status.as_deref().map_or(0, str::len);
+            }
         }
     }
     (snap.items.len(), bytes)
@@ -14055,6 +15312,7 @@ enum LocalSlashAction {
     OpenContext,
     ToggleTasks,
     OpenDiff,
+    OpenHistory,
     OpenBrowser { url: Option<String>, pip: bool },
     OpenSecretsVault,
     OpenMemory,
@@ -14073,6 +15331,7 @@ const LOCAL_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("pi", "Switch this pane to Pi"),
     ("omp", "Switch this pane to OMP"),
     ("diff", "Open Git Diff pane for working tree & session changes"),
+    ("history", "Browse and resume saved OMP agent sessions"),
     ("sandbox", "Configure Agent Permissions & Sandbox"),
     ("mcp", "Open MCP Servers drawer"),
     ("layerfs", "Open LayerFS & Ephemeral Sandbox controls"),
@@ -14133,6 +15392,7 @@ fn parse_local_slash_command(input: &str) -> Option<LocalSlashAction> {
         "context" | "ctx" => Some(LocalSlashAction::OpenContext),
         "tasks" | "todo" | "todos" => Some(LocalSlashAction::ToggleTasks),
         "diff" | "changes" => Some(LocalSlashAction::OpenDiff),
+        "history" | "sessions" | "resume" => Some(LocalSlashAction::OpenHistory),
         _ => None,
     }
 }
@@ -14631,7 +15891,12 @@ fn subagent_latest_message_trimmed(w: &AgentSubagentWorker) -> String {
             return cleaned;
         }
     }
-    if let Some(stage) = w.stage.as_deref().and_then(clean_trimmed_message_line) {
+    if let Some(stage) = w.stage.as_deref().and_then(clean_trimmed_message_line)
+        && !matches!(
+            stage.to_ascii_lowercase().as_str(),
+            "starting" | "pending" | "queued"
+        )
+    {
         return stage;
     }
     extract_trimmed_message_preview(&w.task_prompt).unwrap_or_default()

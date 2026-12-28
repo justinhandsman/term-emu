@@ -139,6 +139,7 @@ pub fn render_pane_context_menu(
 
     let pane_kind = shell.pane_kind(menu.pane_id);
     let is_file = matches!(pane_kind, PaneKind::FilePreview { .. });
+    let is_agent = matches!(pane_kind, PaneKind::Agent { .. });
     let is_dirty_file = shell.is_preview_pane_dirty(menu.pane_id, cx);
     let pane_count = shell
         .workspace
@@ -153,7 +154,13 @@ pub fn render_pane_context_menu(
     let vp = window.viewport_size();
     let vp_w = f32::from(vp.width).max(320.0);
     let vp_h = f32::from(vp.height).max(240.0);
-    let est_h = if is_file { 286.0 } else { 318.0 };
+    let est_h = if is_file {
+        286.0
+    } else if is_agent {
+        420.0
+    } else {
+        318.0
+    };
 
     let raw_x = f32::from(menu.position.x);
     let raw_y = f32::from(menu.position.y);
@@ -251,66 +258,68 @@ pub fn render_pane_context_menu(
     let pid = menu.pane_id;
     let mut items: Vec<AnyElement> = Vec::new();
 
-    // Group 1: Clipboard & identifiers
-    items.push(row(
-        "pctx-copy",
-        IconName::Copy,
-        tokens.text_muted,
-        "Copy",
-        if is_file { None } else { Some("⌘C") },
-        Box::new(move |this, _, cx| {
-            this.ctx_copy_pane(pid, cx);
-        }),
-    ));
-    if !is_file {
+    if !is_agent {
+        // Group 1: Clipboard & identifiers (Terminal / FilePreview)
         items.push(row(
-            "pctx-paste",
-            IconName::ClipboardPaste,
+            "pctx-copy",
+            IconName::Copy,
             tokens.text_muted,
-            "Paste",
-            Some("⌘V"),
+            "Copy",
+            if is_file { None } else { Some("⌘C") },
             Box::new(move |this, _, cx| {
-                this.ctx_paste_pane(pid, cx);
+                this.ctx_copy_pane(pid, cx);
             }),
         ));
-    } else if is_dirty_file {
+        if !is_file {
+            items.push(row(
+                "pctx-paste",
+                IconName::ClipboardPaste,
+                tokens.text_muted,
+                "Paste",
+                Some("⌘V"),
+                Box::new(move |this, _, cx| {
+                    this.ctx_paste_pane(pid, cx);
+                }),
+            ));
+        } else if is_dirty_file {
+            items.push(row(
+                "pctx-save",
+                IconName::Save,
+                kt.warning,
+                "Save",
+                Some("⌘S"),
+                Box::new(move |this, _, cx| {
+                    this.ctx_save_pane(pid, cx);
+                }),
+            ));
+        }
         items.push(row(
-            "pctx-save",
-            IconName::Save,
-            kt.warning,
-            "Save",
-            Some("⌘S"),
-            Box::new(move |this, _, cx| {
-                this.ctx_save_pane(pid, cx);
-            }),
-        ));
-    }
-    items.push(row(
-        "pctx-copy-id",
-        IconName::Copy,
-        tokens.text_muted,
-        "Copy pane ID",
-        None,
-        Box::new(move |this, _, cx| {
-            this.ctx_copy_pane_id(pid, cx);
-        }),
-    ));
-    if !is_file {
-        items.push(row(
-            "pctx-change-folder",
-            IconName::FolderOpen,
+            "pctx-copy-id",
+            IconName::Copy,
             tokens.text_muted,
-            "Change folder…",
-            Some("⇧⌘O"),
-            Box::new(move |this, window, cx| {
-                if let Some(tid) = this.tab_id_for_pane_pub(pid) {
-                    this.prompt_change_tab_folder(tid, window, cx);
-                }
+            "Copy pane ID",
+            None,
+            Box::new(move |this, _, cx| {
+                this.ctx_copy_pane_id(pid, cx);
             }),
         ));
-    }
+        if !is_file {
+            items.push(row(
+                "pctx-change-folder",
+                IconName::FolderOpen,
+                tokens.text_muted,
+                "Change folder…",
+                Some("⇧⌘O"),
+                Box::new(move |this, window, cx| {
+                    if let Some(tid) = this.tab_id_for_pane_pub(pid) {
+                        this.prompt_change_tab_folder(tid, window, cx);
+                    }
+                }),
+            ));
+        }
 
-    items.push(divider());
+        items.push(divider());
+    }
 
     // Group 2: Clear separate Split right / Split down buttons + Move submenu + Maximize + Rebalance
     items.push(row(
@@ -333,6 +342,18 @@ pub fn render_pane_context_menu(
             this.ctx_split_pane(pid, SplitAxis::Vertical, window, cx);
         }),
     ));
+    if is_agent {
+        items.push(row(
+            "pctx-split-agent-r",
+            IconName::Sparkles,
+            tokens.accent,
+            "Split right with Agent",
+            None,
+            Box::new(move |this, window, cx| {
+                this.ctx_split_pane_with_agent(pid, SplitAxis::Horizontal, window, cx);
+            }),
+        ));
+    }
 
     let submenu_open = menu.move_submenu_open;
     items.push(
@@ -491,8 +512,62 @@ pub fn render_pane_context_menu(
 
     items.push(divider());
 
-    // Group 3: Find / Clear (terminal) & Close
-    if !is_file {
+    // Group 3: Agent controls / Find & Clear (terminal) / Identifiers & Close
+    if is_agent {
+        items.push(row(
+            "pctx-agent-history",
+            IconName::Clock,
+            tokens.text_muted,
+            "Session History…",
+            Some("⇧⌘H"),
+            Box::new(move |this, window, cx| {
+                this.ctx_open_agent_history(pid, window, cx);
+            }),
+        ));
+        items.push(row(
+            "pctx-agent-new",
+            IconName::Plus,
+            tokens.text_muted,
+            "New conversation",
+            None,
+            Box::new(move |this, _, cx| {
+                this.ctx_new_agent_conversation(pid, cx);
+            }),
+        ));
+        items.push(row(
+            "pctx-agent-cli",
+            IconName::Terminal,
+            tokens.text_muted,
+            "Switch to CLI",
+            Some("⌃⌘A"),
+            Box::new(move |this, window, cx| {
+                this.ctx_switch_agent_to_cli(pid, window, cx);
+            }),
+        ));
+        items.push(divider());
+        items.push(row(
+            "pctx-copy-id",
+            IconName::Copy,
+            tokens.text_muted,
+            "Copy pane ID",
+            None,
+            Box::new(move |this, _, cx| {
+                this.ctx_copy_pane_id(pid, cx);
+            }),
+        ));
+        items.push(row(
+            "pctx-change-folder",
+            IconName::FolderOpen,
+            tokens.text_muted,
+            "Change folder…",
+            Some("⇧⌘O"),
+            Box::new(move |this, window, cx| {
+                if let Some(tid) = this.tab_id_for_pane_pub(pid) {
+                    this.prompt_change_tab_folder(tid, window, cx);
+                }
+            }),
+        ));
+    } else if !is_file {
         items.push(row(
             "pctx-find",
             IconName::Search,
