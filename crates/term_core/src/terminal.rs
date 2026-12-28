@@ -1282,6 +1282,9 @@ TRAPWINCH() {
     fi
   fi
 }
+if [[ -o interactive ]] && [[ -z "$(bindkey '^[[Z' 2>/dev/null)" ]]; then
+  bindkey '^[[Z' reverse-menu-complete 2>/dev/null
+fi
 if [[ -n "${TERM_EMU_BIN:-}" && -x "$TERM_EMU_BIN" ]] && ! whence -p term-emu >/dev/null 2>&1; then
   term-emu() { "$TERM_EMU_BIN" "$@"; }
 fi

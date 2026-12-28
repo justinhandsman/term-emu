@@ -1,4 +1,4 @@
-use crate::actions::{CopySelection, PasteClipboard};
+use crate::actions::{CopySelection, PasteClipboard, TerminalBackTab, TerminalTab};
 use crate::terminal_element::{PaneMetrics, TerminalElement, TerminalOverlayProps};
 use crate::theme::{AppThemeState, popover_shadows, px};
 use alacritty_terminal::selection::SelectionType;
@@ -107,6 +107,7 @@ pub struct TerminalPaneView {
     hovered_link: Option<HoveredLink>,
     pending_paste: Option<String>,
     cursor_blink_on: bool,
+    is_focused: bool,
     bell_flash: bool,
     find_open: bool,
     find_query: String,
@@ -233,8 +234,17 @@ impl TerminalPaneView {
         });
 
         let focus_sub = cx.on_focus_in(&focus_handle, window, |this, _, cx| {
+            this.is_focused = true;
             this.cursor_blink_on = true;
+            let blink = cx.global::<AppThemeState>().settings.cursor_blink;
+            this.sync_cursor_blink_task(blink, cx);
             cx.emit(TerminalPaneEvent::Focused(this.pane_id));
+            cx.notify();
+        });
+        let blur_sub = cx.on_focus_out(&focus_handle, window, |this, _, _, cx| {
+            this.is_focused = false;
+            this.cursor_blink_on = true;
+            this._blink_task = None;
             cx.notify();
         });
         let theme_sub = cx.observe_global::<AppThemeState>(|this, cx| {
@@ -249,6 +259,7 @@ impl TerminalPaneView {
             cx.notify();
         });
 
+        let initially_focused = focus_handle.is_focused(window);
         let mut view = Self {
             pane_id,
             engine,
@@ -262,6 +273,7 @@ impl TerminalPaneView {
             hovered_link: None,
             pending_paste: None,
             cursor_blink_on: true,
+            is_focused: initially_focused,
             bell_flash: false,
             find_open: false,
             find_query: String::new(),
@@ -273,14 +285,14 @@ impl TerminalPaneView {
             _wakeup_task: wakeup_task,
             _blink_task: None,
             _bell_task: None,
-            _subscriptions: vec![focus_sub, theme_sub],
+            _subscriptions: vec![focus_sub, blur_sub, theme_sub],
         };
         view.sync_cursor_blink_task(settings.cursor_blink, cx);
         view
     }
 
     fn sync_cursor_blink_task(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if !enabled {
+        if !enabled || !self.is_focused {
             self._blink_task = None;
             self.cursor_blink_on = true;
             return;
@@ -629,6 +641,29 @@ impl TerminalPaneView {
             }
             window.refresh();
             cx.stop_propagation();
+        }
+    }
+
+    fn send_terminal_tab(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_paste.is_some() || self.find_open {
+            return;
+        }
+        self.command_buf.clear();
+        let mods = KeyModifiers {
+            shift,
+            ..Default::default()
+        };
+        let option_as_meta = cx.global::<AppThemeState>().settings.option_as_meta;
+        if let Some(bytes) = encode_key(KeyInput::Tab, mods, self.engine.mode(), option_as_meta)
+            && !bytes.is_empty()
+        {
+            self.engine.clear_selection();
+            self.engine.write_bytes(&bytes);
+            self.reset_blink_solid(cx);
+            if cx.global::<AppThemeState>().settings.scroll_to_bottom_on_input {
+                self.engine.scroll_to_bottom();
+            }
+            window.refresh();
         }
     }
 
@@ -1030,8 +1065,14 @@ impl Render for TerminalPaneView {
             .on_action(cx.listener(|this, _: &PasteClipboard, _, cx| {
                 this.paste_clipboard(cx);
             }))
-            // Capture phase so `bezel-ui`'s global `tab` -> `FocusNext` binding
-            // cannot swallow Tab/Shift-Tab before the PTY receives it.
+            // Bound to `Terminal` context so `gpui-base`'s `Root` Tab/Shift-Tab focus
+            // traversal action never steals completion/menu cycling from the PTY.
+            .on_action(cx.listener(|this, _: &TerminalTab, window, cx| {
+                this.send_terminal_tab(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TerminalBackTab, window, cx| {
+                this.send_terminal_tab(true, window, cx);
+            }))
             .capture_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))

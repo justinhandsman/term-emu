@@ -15,10 +15,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use uuid::Uuid;
 
@@ -1666,6 +1667,34 @@ pub struct AgentPendingAlert {
     pub needs_input: bool,
 }
 
+#[derive(Default)]
+struct WakeupHook(Option<Arc<dyn Fn() + Send + Sync>>);
+
+impl WakeupHook {
+    #[inline]
+    fn notify(&self) {
+        if let Some(cb) = &self.0 {
+            cb();
+        }
+    }
+}
+
+impl std::fmt::Debug for WakeupHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "WakeupHook(Some)"
+        } else {
+            "WakeupHook(None)"
+        })
+    }
+}
+
+impl Clone for WakeupHook {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentTranscriptState {
     pub agent_kind: AgentKind,
@@ -1687,8 +1716,12 @@ pub struct AgentTranscriptState {
     pub queued_messages: Vec<AgentQueuedMessage>,
     pub startup_warnings: Vec<String>,
     pub active_mcp_servers: Vec<McpServerEntry>,
+    /// Output captured from user-initiated `!cmd` bash commands waiting to be
+    /// prepended as context on the next outbound agent prompt.
+    pub pending_bash_context: Vec<String>,
     pub revision: u64,
     pub pending_alert: Option<AgentPendingAlert>,
+    wakeup: WakeupHook,
 }
 
 impl AgentTranscriptState {
@@ -1713,8 +1746,10 @@ impl AgentTranscriptState {
             queued_messages: Vec::new(),
             startup_warnings: Vec::new(),
             active_mcp_servers: mcp_servers,
+            pending_bash_context: Vec::new(),
             revision: 0,
             pending_alert: None,
+            wakeup: WakeupHook::default(),
         }
     }
 
@@ -1857,6 +1892,7 @@ impl AgentTranscriptState {
 
     pub(crate) fn bump(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.wakeup.notify();
     }
 
     pub(crate) fn append_thinking(&mut self, delta: &str) {
@@ -2445,6 +2481,181 @@ impl AcpWire {
     }
 }
 
+fn items_same_fast(a: &AgentTranscriptItem, b: &AgentTranscriptItem) -> bool {
+    match (a, b) {
+        (
+            AgentTranscriptItem::User {
+                id: id_a,
+                timestamp_ms: ts_a,
+                text: ta,
+                images: ia,
+            },
+            AgentTranscriptItem::User {
+                id: id_b,
+                timestamp_ms: ts_b,
+                text: tb,
+                images: ib,
+            },
+        ) => id_a == id_b && ts_a == ts_b && ta.len() == tb.len() && ia.len() == ib.len(),
+        (
+            AgentTranscriptItem::Thinking {
+                id: id_a,
+                text: ta,
+                collapsed: ca,
+            },
+            AgentTranscriptItem::Thinking {
+                id: id_b,
+                text: tb,
+                collapsed: cb,
+            },
+        ) => id_a == id_b && ca == cb && ta.len() == tb.len(),
+        (
+            AgentTranscriptItem::Assistant { id: id_a, text: ta },
+            AgentTranscriptItem::Assistant { id: id_b, text: tb },
+        ) => id_a == id_b && ta.len() == tb.len(),
+        (AgentTranscriptItem::Tool(ta), AgentTranscriptItem::Tool(tb)) => {
+            ta.call_id == tb.call_id
+                && ta.status == tb.status
+                && ta.expanded == tb.expanded
+                && ta.exit_code == tb.exit_code
+                && ta.duration_ms == tb.duration_ms
+                && ta.category == tb.category
+                && ta.title == tb.title
+                && ta.intent == tb.intent
+                && ta.file_path == tb.file_path
+                && ta.output_text.len() == tb.output_text.len()
+                && ta.terminal_output.len() == tb.terminal_output.len()
+                && ta.input_json.len() == tb.input_json.len()
+                && ta
+                    .diff
+                    .as_ref()
+                    .map(|d| (d.old_text.len(), d.new_text.len()))
+                    == tb
+                        .diff
+                        .as_ref()
+                        .map(|d| (d.old_text.len(), d.new_text.len()))
+                && ta.extra_diffs.len() == tb.extra_diffs.len()
+        }
+        (AgentTranscriptItem::Permission(pa), AgentTranscriptItem::Permission(pb)) => {
+            pa.id == pb.id && pa.resolved == pb.resolved
+        }
+        (AgentTranscriptItem::Elicitation(ea), AgentTranscriptItem::Elicitation(eb)) => {
+            ea.id == eb.id && ea.resolved == eb.resolved
+        }
+        (
+            AgentTranscriptItem::Compaction {
+                id: id_a,
+                tokens_before: ba,
+                tokens_after: aa,
+                error: ea,
+            },
+            AgentTranscriptItem::Compaction {
+                id: id_b,
+                tokens_before: bb,
+                tokens_after: ab,
+                error: eb,
+            },
+        ) => id_a == id_b && ba == bb && aa == ab && ea == eb,
+        (
+            AgentTranscriptItem::Notice {
+                id: id_a,
+                text: ta,
+                is_error: ea,
+            },
+            AgentTranscriptItem::Notice {
+                id: id_b,
+                text: tb,
+                is_error: eb,
+            },
+        ) => id_a == id_b && ea == eb && ta.len() == tb.len(),
+        (
+            AgentTranscriptItem::Irc {
+                id: id_a,
+                body: ba,
+                status: sa,
+                ..
+            },
+            AgentTranscriptItem::Irc {
+                id: id_b,
+                body: bb,
+                status: sb,
+                ..
+            },
+        ) => id_a == id_b && sa == sb && ba.len() == bb.len(),
+        _ => false,
+    }
+}
+
+fn sync_transcript_state_incremental(src: &AgentTranscriptState, dest: &mut AgentTranscriptState) {
+    dest.agent_kind = src.agent_kind;
+    if dest.status != src.status {
+        dest.status.clone_from(&src.status);
+    }
+    if dest.agent_version != src.agent_version {
+        dest.agent_version.clone_from(&src.agent_version);
+    }
+    if dest.session_id != src.session_id {
+        dest.session_id.clone_from(&src.session_id);
+    }
+    if dest.session_title != src.session_title {
+        dest.session_title.clone_from(&src.session_title);
+    }
+    if dest.cwd != src.cwd {
+        dest.cwd.clone_from(&src.cwd);
+    }
+    if dest.config_options != src.config_options {
+        dest.config_options.clone_from(&src.config_options);
+    }
+    if dest.slash_commands != src.slash_commands {
+        dest.slash_commands.clone_from(&src.slash_commands);
+    }
+    if dest.plan != src.plan {
+        dest.plan.clone_from(&src.plan);
+    }
+    dest.plan_draft.clone_from(&src.plan_draft);
+    dest.subagents.clone_from(&src.subagents);
+    dest.usage.clone_from(&src.usage);
+    if dest.model_context_windows.len() != src.model_context_windows.len() {
+        dest.model_context_windows
+            .clone_from(&src.model_context_windows);
+    }
+    dest.compaction.clone_from(&src.compaction);
+    dest.retry.clone_from(&src.retry);
+    if dest.queued_messages != src.queued_messages {
+        dest.queued_messages.clone_from(&src.queued_messages);
+    }
+    if dest.startup_warnings.len() != src.startup_warnings.len() {
+        dest.startup_warnings.clone_from(&src.startup_warnings);
+    }
+    if dest.active_mcp_servers.len() != src.active_mcp_servers.len() {
+        dest.active_mcp_servers.clone_from(&src.active_mcp_servers);
+    }
+    if dest.pending_bash_context.len() != src.pending_bash_context.len() {
+        dest.pending_bash_context
+            .clone_from(&src.pending_bash_context);
+    }
+
+    // Incremental transcript item sync: reuse unchanged historical items without reallocating.
+    if src.items.len() < dest.items.len() {
+        dest.items.clone_from(&src.items);
+    } else {
+        let shared = dest.items.len();
+        for i in 0..shared {
+            let is_active_tail = i + 2 >= src.items.len()
+                && matches!(&src.items[i], AgentTranscriptItem::Tool(tc) if tc.status == AgentToolStatus::Running);
+            if is_active_tail || !items_same_fast(&dest.items[i], &src.items[i]) {
+                dest.items[i].clone_from(&src.items[i]);
+            }
+        }
+        if src.items.len() > shared {
+            dest.items.extend(src.items[shared..].iter().cloned());
+        }
+    }
+
+    dest.revision = src.revision;
+    dest.pending_alert.clone_from(&src.pending_alert);
+}
+
 pub(crate) fn should_respawn_for_workspace_change(
     kind: AgentKind,
     old_cwd: &Path,
@@ -2474,6 +2685,7 @@ pub struct AgentSession {
     env_extra: Vec<(String, String)>,
     temp_files: Mutex<Vec<PathBuf>>,
     subagent_tail_cache: Mutex<HashMap<String, (u64, u64)>>,
+    local_bash_cancel: Arc<AtomicBool>,
 }
 
 impl AgentSession {
@@ -2589,6 +2801,7 @@ impl AgentSession {
             env_extra,
             temp_files: Mutex::new(temp_files),
             subagent_tail_cache: Mutex::new(HashMap::new()),
+            local_bash_cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -2705,8 +2918,24 @@ impl AgentSession {
         &self.sandbox_policy
     }
 
+    pub fn set_wakeup(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.state.lock().wakeup = WakeupHook(Some(cb));
+    }
+
     pub fn snapshot(&self) -> AgentTranscriptState {
         self.state.lock().clone()
+    }
+
+    /// Incrementally synchronizes `dest` with live session state without re-cloning
+    /// immutable historical transcript items. On long chats during streaming, only the
+    /// changed tail item(s) and small metadata fields are cloned.
+    pub fn sync_snapshot_into(&self, dest: &mut AgentTranscriptState) -> bool {
+        let st = self.state.lock();
+        if dest.revision == st.revision {
+            return false;
+        }
+        sync_transcript_state_incremental(&st, dest);
+        true
     }
 
     pub fn revision(&self) -> u64 {
@@ -2726,12 +2955,34 @@ impl AgentSession {
     }
 
     pub fn send_prompt_with_images(&self, raw_text: &str, images: Vec<AgentImageAttachment>) {
-        let text = raw_text.trim();
-        if text.is_empty() && images.is_empty() {
+        self.send_prompt_with_display(raw_text, raw_text, images);
+    }
+
+    /// Sends a prompt where the user bubble displays `display_raw` while the backend receives
+    /// `wire_raw` (with any pending `!cmd` local bash context prepended automatically).
+    pub fn send_prompt_with_display(
+        &self,
+        display_raw: &str,
+        wire_raw: &str,
+        images: Vec<AgentImageAttachment>,
+    ) {
+        let display_text = display_raw.trim();
+        let wire_base = wire_raw.trim();
+        if display_text.is_empty() && wire_base.is_empty() && images.is_empty() {
             return;
         }
-        let (session_id, is_streaming, sel_model, sel_effort, sel_mode) = {
+        let (session_id, is_streaming, sel_model, sel_effort, sel_mode, effective_wire) = {
             let mut st = self.state.lock();
+            let effective_wire = if st.pending_bash_context.is_empty() {
+                wire_base.to_string()
+            } else {
+                let prefix = st.pending_bash_context.drain(..).collect::<Vec<_>>().join("\n\n");
+                if wire_base.is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix}\n\n{wire_base}")
+                }
+            };
             let busy = matches!(st.status, AgentRunStatus::Streaming);
             let supports_mid_turn_steer = matches!(
                 self.agent_kind,
@@ -2741,21 +2992,21 @@ impl AgentSession {
                 if supports_mid_turn_steer {
                     st.queued_messages.push(AgentQueuedMessage {
                         id: Uuid::new_v4().to_string(),
-                        text: text.to_string(),
+                        text: display_text.to_string(),
                         images: images.clone(),
                         is_steering: true,
                     });
                     st.bump();
-                    (st.session_id.clone(), true, None, None, None)
+                    (st.session_id.clone(), true, None, None, None, effective_wire)
                 } else {
                     // Claude Code & Antigravity queue follow-ups locally and drain on turn end.
-                    st.enqueue_pending_message_with_images(text, images);
+                    st.enqueue_pending_message_with_images(&effective_wire, images);
                     return;
                 }
             } else {
                 st.items.push(AgentTranscriptItem::User {
                     id: Uuid::new_v4().to_string(),
-                    text: text.to_string(),
+                    text: display_text.to_string(),
                     images: images.clone(),
                     timestamp_ms: now_unix_ms(),
                 });
@@ -2769,10 +3020,11 @@ impl AgentSession {
                     .map(|c| c.current_value.clone());
                 let md = st.config_option("mode").map(|c| c.current_value.clone());
                 st.bump();
-                (st.session_id.clone(), false, m, e, md)
+                (st.session_id.clone(), false, m, e, md, effective_wire)
             }
         };
 
+        let wire_text = effective_wire.as_str();
         let mut guard = self.backend.lock();
         let Some(backend) = guard.as_mut() else {
             return;
@@ -2781,10 +3033,10 @@ impl AgentSession {
             SessionBackend::Acp(wire) => {
                 if is_streaming {
                     if let Some(sid) = session_id {
-                        let _ = wire.send_steering(&sid, text, &images, true);
+                        let _ = wire.send_steering(&sid, wire_text, &images, true);
                     }
                 } else if let Some(sid) = session_id {
-                    if !wire.send_prompt(&sid, text, &images) {
+                    if !wire.send_prompt(&sid, wire_text, &images) {
                         let mut st = self.state.lock();
                         st.status = AgentRunStatus::Error(format!(
                             "Failed to write prompt to {} ACP",
@@ -2793,11 +3045,12 @@ impl AgentSession {
                         st.bump();
                     }
                 } else {
-                    wire.pending_prompts.push_back((text.to_string(), images));
+                    wire.pending_prompts
+                        .push_back((wire_text.to_string(), images));
                 }
             }
             SessionBackend::Claude(wire) => {
-                if !wire.send_user_message(text, &images) {
+                if !wire.send_user_message(wire_text, &images) {
                     let mut st = self.state.lock();
                     st.status = AgentRunStatus::Error(
                         "Failed to write prompt to Claude Code".to_string(),
@@ -2807,9 +3060,9 @@ impl AgentSession {
             }
             SessionBackend::Codex(wire) => {
                 if is_streaming {
-                    let _ = wire.send_turn_steer(text, &images);
+                    let _ = wire.send_turn_steer(wire_text, &images);
                 } else if !wire.send_turn_start(
-                    text,
+                    wire_text,
                     &images,
                     sel_model.as_deref(),
                     sel_effort.as_deref(),
@@ -2823,19 +3076,50 @@ impl AgentSession {
             }
             SessionBackend::Pi(wire) => {
                 if is_streaming {
-                    let _ = wire.send_steering(text, &images, true);
+                    let _ = wire.send_steering(wire_text, &images, true);
                 } else if wire.initialized {
-                    if !wire.send_prompt(text, &images) {
+                    if !wire.send_prompt(wire_text, &images) {
                         let mut st = self.state.lock();
                         st.status =
                             AgentRunStatus::Error("Failed to write prompt to Pi RPC".into());
                         st.bump();
                     }
                 } else {
-                    wire.pending_prompts.push_back((text.to_string(), images));
+                    wire.pending_prompts
+                        .push_back((wire_text.to_string(), images));
                 }
             }
         }
+    }
+
+    /// Appends an instant local informational or error notice into the transcript
+    /// without invoking the LLM backend.
+    pub fn push_notice(&self, text: impl Into<String>, is_error: bool) {
+        let mut st = self.state.lock();
+        st.items.push(AgentTranscriptItem::Notice {
+            id: Uuid::new_v4().to_string(),
+            text: text.into(),
+            is_error,
+        });
+        st.bump();
+    }
+
+    /// Executes a shell command directly in the session workspace (`!cmd` / `!!cmd` / `/bash cmd`),
+    /// streaming live output into a transcript Shell tool card without an LLM round-trip.
+    pub fn run_local_bash(
+        &self,
+        command: &str,
+        display_user_text: &str,
+        include_in_context: bool,
+    ) {
+        self.local_bash_cancel.store(false, Ordering::Release);
+        spawn_local_bash_into_state(
+            Arc::clone(&self.state),
+            Arc::clone(&self.local_bash_cancel),
+            command.to_string(),
+            display_user_text.to_string(),
+            include_in_context,
+        );
     }
 
     /// Holds a message locally in the client-side queue while the agent is busy
@@ -3054,6 +3338,7 @@ impl AgentSession {
     }
 
     pub fn cancel_turn(&self) {
+        self.local_bash_cancel.store(true, Ordering::Release);
         let sid = self.state.lock().session_id.clone();
         {
             let mut guard = self.backend.lock();
@@ -3572,6 +3857,7 @@ impl AgentSession {
 
 impl Drop for AgentSession {
     fn drop(&mut self) {
+        self.local_bash_cancel.store(true, Ordering::Release);
         *self.backend.lock() = None;
         if let Some(mut child) = self.child.lock().take() {
             let _ = child.kill();
@@ -3581,6 +3867,262 @@ impl Drop for AgentSession {
             let _ = fs::remove_file(path);
         }
     }
+}
+
+fn resolve_local_bash_shell() -> (String, &'static str) {
+    if let Ok(shell) = std::env::var("SHELL") {
+        let trimmed = shell.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).exists() {
+            let flag = if trimmed.ends_with("zsh") || trimmed.ends_with("bash") {
+                "-lc"
+            } else {
+                "-c"
+            };
+            return (trimmed.to_string(), flag);
+        }
+    }
+    if Path::new("/bin/zsh").exists() {
+        ("/bin/zsh".to_string(), "-lc")
+    } else if Path::new("/bin/bash").exists() {
+        ("/bin/bash".to_string(), "-lc")
+    } else {
+        ("/bin/sh".to_string(), "-c")
+    }
+}
+
+/// Runs a direct bash command (`!cmd`, `!!cmd`, `/bash cmd`) in `state.cwd` on a background thread,
+/// streaming stdout/stderr into an expanded `AgentToolCategory::Shell` transcript card.
+/// When `include_in_context` is `true`, appends a compact `<user-shell-command>` record to
+/// `state.pending_bash_context` so the next agent prompt sees the command and output.
+pub fn spawn_local_bash_into_state(
+    state: Arc<Mutex<AgentTranscriptState>>,
+    cancel_flag: Arc<AtomicBool>,
+    command: String,
+    display_user_text: String,
+    include_in_context: bool,
+) -> thread::JoinHandle<()> {
+    let call_id = format!("local-bash-{}", Uuid::new_v4());
+    let started_ms = now_unix_ms();
+    let cwd = {
+        let mut st = state.lock();
+        let cwd = st.cwd.clone();
+        st.items.push(AgentTranscriptItem::User {
+            id: Uuid::new_v4().to_string(),
+            text: display_user_text,
+            images: Vec::new(),
+            timestamp_ms: started_ms,
+        });
+        st.items.push(AgentTranscriptItem::Tool(AgentToolCall {
+            call_id: call_id.clone(),
+            name: "bash".to_string(),
+            mcp_server: None,
+            mcp_tool: None,
+            category: AgentToolCategory::Shell,
+            title: format!("$ {command}"),
+            intent: Some(if include_in_context {
+                "Local bash (added to context)".to_string()
+            } else {
+                "Local bash (excluded from context)".to_string()
+            }),
+            status: AgentToolStatus::Running,
+            input_json: json!({ "command": command }).to_string(),
+            output_text: String::new(),
+            terminal_output: String::new(),
+            exit_code: None,
+            language: Some("bash".to_string()),
+            file_path: None,
+            diff: None,
+            extra_diffs: Vec::new(),
+            sources: Vec::new(),
+            match_count: None,
+            started_ms,
+            duration_ms: None,
+            expanded: true,
+        }));
+        st.bump();
+        cwd
+    };
+
+    thread::spawn(move || {
+        let (shell, flag) = resolve_local_bash_shell();
+        let mut cmd = Command::new(&shell);
+        cmd.arg(flag)
+            .arg(&command)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if cwd.is_dir() {
+            cmd.current_dir(&cwd);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(ch) => ch,
+            Err(err) => {
+                let mut st = state.lock();
+                if let Some(AgentTranscriptItem::Tool(tc)) = st
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|it| matches!(it, AgentTranscriptItem::Tool(t) if t.call_id == call_id))
+                {
+                    let msg = format!("Failed to spawn {shell}: {err}");
+                    tc.status = AgentToolStatus::Failed;
+                    tc.exit_code = Some(-1);
+                    tc.output_text = msg.clone();
+                    tc.terminal_output = msg;
+                    tc.duration_ms = Some(now_unix_ms().saturating_sub(started_ms));
+                }
+                st.bump();
+                return;
+            }
+        };
+
+        let append_chunk = |st_arc: &Arc<Mutex<AgentTranscriptState>>, cid: &str, chunk: &str| {
+            if chunk.is_empty() {
+                return;
+            }
+            let mut st = st_arc.lock();
+            if let Some(AgentTranscriptItem::Tool(tc)) = st
+                .items
+                .iter_mut()
+                .rev()
+                .find(|it| matches!(it, AgentTranscriptItem::Tool(t) if t.call_id == cid))
+            {
+                tc.terminal_output.push_str(chunk);
+                if tc.terminal_output.len() > 64_000 {
+                    let cut = tc.terminal_output.len() - 48_000;
+                    let safe_cut = tc.terminal_output.ceil_char_boundary(cut);
+                    tc.terminal_output.drain(..safe_cut);
+                }
+                tc.output_text = tc.terminal_output.clone();
+            }
+            st.bump();
+        };
+
+        let out_handle = child.stdout.take().map(|mut reader| {
+            let st_arc = Arc::clone(&state);
+            let cid = call_id.clone();
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            append_chunk(&st_arc, &cid, &text);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+        });
+
+        let err_handle = child.stderr.take().map(|mut reader| {
+            let st_arc = Arc::clone(&state);
+            let cid = call_id.clone();
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            append_chunk(&st_arc, &cid, &text);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+        });
+
+        let mut cancelled = false;
+        let exit_code = loop {
+            if cancel_flag.load(Ordering::Acquire) {
+                cancelled = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break Some(130);
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code().or(Some(0)),
+                Ok(None) => thread::sleep(std::time::Duration::from_millis(25)),
+                Err(_) => break Some(-1),
+            }
+        };
+
+        if let Some(h) = out_handle {
+            let _ = h.join();
+        }
+        if let Some(h) = err_handle {
+            let _ = h.join();
+        }
+
+        let elapsed = now_unix_ms().saturating_sub(started_ms);
+        let mut st = state.lock();
+        let mut final_output = String::new();
+        if let Some(AgentTranscriptItem::Tool(tc)) = st
+            .items
+            .iter_mut()
+            .rev()
+            .find(|it| matches!(it, AgentTranscriptItem::Tool(t) if t.call_id == call_id))
+        {
+            if cancelled {
+                if !tc.terminal_output.is_empty() && !tc.terminal_output.ends_with('\n') {
+                    tc.terminal_output.push('\n');
+                }
+                tc.terminal_output.push_str("[Cancelled]");
+                tc.output_text = tc.terminal_output.clone();
+                tc.status = AgentToolStatus::Failed;
+            } else {
+                tc.status = if exit_code == Some(0) {
+                    AgentToolStatus::Completed
+                } else {
+                    AgentToolStatus::Failed
+                };
+            }
+            tc.exit_code = exit_code;
+            tc.duration_ms = Some(elapsed);
+            final_output = tc.terminal_output.clone();
+        }
+        if include_in_context && !cancelled {
+            let max_chars = 8_000;
+            let trimmed_out = if final_output.chars().count() > max_chars {
+                let tail: String = final_output
+                    .chars()
+                    .rev()
+                    .take(max_chars)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                format!("…(truncated)…\n{tail}")
+            } else {
+                final_output
+            };
+            let code_str = exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            let record = format!(
+                "<user-shell-command cwd=\"{}\" exit_code=\"{}\">\n$ {}\n{}</user-shell-command>",
+                cwd.display(),
+                code_str,
+                command,
+                if trimmed_out.is_empty() {
+                    "(no output)".to_string()
+                } else {
+                    trimmed_out
+                }
+            );
+            st.pending_bash_context.push(record);
+            if st.pending_bash_context.len() > 8 {
+                let drop_n = st.pending_bash_context.len() - 8;
+                st.pending_bash_context.drain(..drop_n);
+            }
+        }
+        st.bump();
+    })
 }
 
 // ── Per-Backend Spawners & Reader Threads ────────────────────────────────────
@@ -9272,5 +9814,93 @@ mod tests {
         assert!(!should_respawn_for_workspace_change(AgentKind::Codex, a, b, false));
         assert!(should_respawn_for_workspace_change(AgentKind::Pi, a, b, false));
         assert!(should_respawn_for_workspace_change(AgentKind::ClaudeCode, a, b, false));
+    }
+
+    #[test]
+    fn spawn_local_bash_captures_output_exit_code_and_context_flag() {
+        let state = Arc::new(Mutex::new(AgentTranscriptState::new(
+            AgentKind::Omp,
+            std::env::temp_dir(),
+            Vec::new(),
+        )));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let h1 = spawn_local_bash_into_state(
+            Arc::clone(&state),
+            Arc::clone(&cancel),
+            "echo hello-termemu".to_string(),
+            "!echo hello-termemu".to_string(),
+            true,
+        );
+        h1.join().expect("local bash thread joined");
+
+        {
+            let st = state.lock();
+            assert_eq!(st.pending_bash_context.len(), 1);
+            assert!(st.pending_bash_context[0].contains("hello-termemu"));
+            let tool = st
+                .items
+                .iter()
+                .rev()
+                .find_map(|it| match it {
+                    AgentTranscriptItem::Tool(tc) => Some(tc),
+                    _ => None,
+                })
+                .expect("tool item recorded");
+            assert_eq!(tool.status, AgentToolStatus::Completed);
+            assert_eq!(tool.exit_code, Some(0));
+            assert!(tool.terminal_output.contains("hello-termemu"));
+        }
+
+        // `!!cmd` (include_in_context = false) should not append to pending_bash_context.
+        let h2 = spawn_local_bash_into_state(
+            Arc::clone(&state),
+            Arc::clone(&cancel),
+            "echo local-only".to_string(),
+            "!!echo local-only".to_string(),
+            false,
+        );
+        h2.join().expect("local-only bash thread joined");
+        assert_eq!(state.lock().pending_bash_context.len(), 1);
+    }
+
+    #[test]
+    fn incremental_sync_preserves_prefix_and_fires_wakeup() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let mut live = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), Vec::new());
+        live.wakeup = WakeupHook(Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        })));
+        live.items.push(AgentTranscriptItem::User {
+            id: "u1".to_string(),
+            timestamp_ms: 1,
+            text: "first prompt".to_string(),
+            images: Vec::new(),
+        });
+        live.append_assistant_text("hello ");
+        assert!(wakes.load(Ordering::Relaxed) >= 1);
+
+        let mut ui = live.clone();
+        let before_ptr = match &ui.items[0] {
+            AgentTranscriptItem::User { text, .. } => text.as_ptr(),
+            _ => unreachable!(),
+        };
+
+        // Append streaming delta to tail item only.
+        live.append_assistant_text("world");
+        sync_transcript_state_incremental(&live, &mut ui);
+
+        // Unchanged historical item was NOT re-allocated!
+        let after_ptr = match &ui.items[0] {
+            AgentTranscriptItem::User { text, .. } => text.as_ptr(),
+            _ => unreachable!(),
+        };
+        assert_eq!(before_ptr, after_ptr);
+        assert_eq!(ui.revision, live.revision);
+        match &ui.items[1] {
+            AgentTranscriptItem::Assistant { text, .. } => assert_eq!(text, "hello world"),
+            other => panic!("unexpected item: {other:?}"),
+        }
     }
 }

@@ -44,8 +44,8 @@ use crate::skills_marketplace::{SkillsMarketplaceState, render_skills_marketplac
 use crate::terminal_element::set_defer_pty_resize;
 use crate::terminal_pane::{TerminalPaneEvent, TerminalPaneView};
 use crate::theme::{
-    AppThemeState, DESIGN_SCHEMAS, ThemeTokens, app_zoom, floating_shadows, px, rail_card_shadows,
-    rgb_hex, sync_kit_theme, theme_pack_by_id, window_background_for_material,
+    AppThemeState, DESIGN_SCHEMAS, ThemeTokens, app_zoom, floating_shadows, mix_hsla, px,
+    rail_card_shadows, rgb_hex, sync_kit_theme, theme_pack_by_id, window_background_for_material,
 };
 use crate::usage_insights_view::{UsageInsightsEvent, UsageInsightsView};
 use gpui_kit::assets::IconName;
@@ -317,6 +317,7 @@ pub struct ShellView {
     collapsed_pane_groups: HashSet<TabId>,
     collapsed_tab_groups: HashSet<String>,
     hovered_dock_tab: Option<TabId>,
+    last_rendered_tab_id: Option<TabId>,
     /// Dock `+` long-hover launcher tray state (quick click = new tab, long hover = more views/settings).
     dock_plus_menu_open: bool,
     dock_plus_hovering_btn: bool,
@@ -463,11 +464,11 @@ impl ShellView {
             let mut ticks: u64 = 0;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(750))
+                    .timer(Duration::from_millis(2000))
                     .await;
                 ticks = ticks.wrapping_add(1);
                 let notes = rt_bg.drain_pending_notifications();
-                let should_tick_sched = !is_driver && ticks.is_multiple_of(20);
+                let should_tick_sched = !is_driver && ticks.is_multiple_of(8);
                 if should_tick_sched {
                     let rt_sched = Arc::clone(&rt_bg);
                     cx.background_executor()
@@ -570,6 +571,7 @@ impl ShellView {
             collapsed_pane_groups: HashSet::new(),
             collapsed_tab_groups: HashSet::new(),
             hovered_dock_tab: None,
+            last_rendered_tab_id: None,
             dock_plus_menu_open: false,
             dock_plus_hovering_btn: false,
             dock_plus_hovering_tray: false,
@@ -4989,11 +4991,29 @@ impl ShellView {
         cx.notify();
     }
 
+    fn notify_active_tab_agents(&self, cx: &mut Context<Self>) {
+        let active_pids: HashSet<PaneId> = self
+            .workspace
+            .active_tab()
+            .map(|t| t.root.pane_ids().into_iter().collect())
+            .unwrap_or_default();
+        for (&pid, agent) in &self.agent_panes {
+            let visible = active_pids.contains(&pid);
+            agent.update(cx, |v, cx| {
+                v.set_tab_visible(visible);
+                if visible {
+                    v.on_tab_activated(cx);
+                }
+            });
+        }
+    }
+
     fn select_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.select_tab(tab_id) {
             if let Some(pid) = self.workspace.focused_pane_id() {
                 self.notifications.mark_pane_read(pid);
             }
+            self.notify_active_tab_agents(cx);
             self.sync_files_root_to_active_pane(cx);
             self.focus_active_pane(window, cx);
             self.schedule_session_save(cx);
@@ -6542,14 +6562,15 @@ impl ShellView {
             term_core::AppearanceMode::Dark
         );
         let card_fill = if is_dark {
-            gpui_kit::Hsla::white().opacity(0.115)
+            mix_hsla(tokens.term_bg, gpui_kit::Hsla::white(), 0.10)
+                .opacity((tokens.rail_bg.a + 0.14).clamp(0.72, 0.96))
         } else {
-            gpui_kit::Hsla::white().opacity(0.68)
+            gpui_kit::Hsla::white().opacity((tokens.rail_bg.a + 0.08).clamp(0.78, 0.96))
         };
         let card_rim = if is_dark {
-            gpui_kit::Hsla::white().opacity(0.11)
+            gpui_kit::Hsla::white().opacity(0.14)
         } else {
-            gpui_kit::Hsla::black().opacity(0.08)
+            gpui_kit::Hsla::black().opacity(0.11)
         };
         let badge_bg = if is_dark {
             gpui_kit::Hsla::black().opacity(0.45)
@@ -8704,6 +8725,14 @@ impl ShellView {
 
 impl Render for ShellView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_tab_id = self.workspace.active_tab_id;
+        if self.last_rendered_tab_id != Some(active_tab_id) {
+            let switched = self.last_rendered_tab_id.is_some();
+            self.last_rendered_tab_id = Some(active_tab_id);
+            if switched {
+                self.notify_active_tab_agents(cx);
+            }
+        }
         let settings = cx.global::<AppThemeState>().settings.clone();
         if self.last_window_material != settings.window_material {
             self.last_window_material = settings.window_material;

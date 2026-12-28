@@ -1258,17 +1258,17 @@ pub fn sync_kit_theme(settings: &AppSettings, cx: &mut App) {
         theme.shadow = false;
 
         let c = &mut theme.colors;
-        let is_glass = matches!(settings.window_material, WindowMaterial::LiquidGlass);
         let is_translucent = !matches!(settings.window_material, WindowMaterial::Solid);
 
         // Make gpui-component's Root surface transparent when Glass or Clear is active so
         // macOS WindowBackgroundAppearance::Blurred / Transparent shows directly through
         // our frosted Rail and smoked-glass Pane layers instead of hitting an opaque wall.
-        let root_bg = if is_translucent && (settings.window_opacity < 0.99 || is_glass) {
-            gpui_kit::transparent_black()
-        } else {
-            bg
-        };
+        let root_bg =
+            if is_translucent && (settings.window_opacity < 0.995 || settings.pane_opacity < 0.995) {
+                gpui_kit::transparent_black()
+            } else {
+                bg
+            };
 
         c.background = root_bg;
         c.foreground = fg;
@@ -1468,6 +1468,42 @@ pub struct ThemeTokens {
     pub is_dark: bool,
 }
 
+/// Maps user-facing Window/Pane opacity percentages (`0.20..=1.0`) smoothly and
+/// monotonically to `(window_bg_alpha, rail_alpha, pane_alpha, pill_alpha)` with
+/// no hidden multiplicative shrinkage or cliff jump at 99%.
+pub fn compute_surface_alphas(
+    material: WindowMaterial,
+    window_opacity: f32,
+    pane_opacity: f32,
+) -> (f32, f32, f32, f32) {
+    match material {
+        WindowMaterial::Solid => (1.0, 1.0, 1.0, 1.0),
+        // Zero double-layer compositing: window_bg stays transparent while translucent so
+        // rail_bg and pane_bg reflect the exact percentage the user selected over macOS
+        // WindowBackgroundAppearance::Blurred / Transparent.
+        WindowMaterial::LiquidGlass => {
+            let w = window_opacity.clamp(0.20, 1.0);
+            let p = pane_opacity.clamp(0.20, 1.0);
+            (
+                0.0,
+                w,
+                p,
+                (0.72 + 0.28 * w).clamp(0.72, 1.0),
+            )
+        }
+        WindowMaterial::Clear => {
+            let w = window_opacity.clamp(0.20, 1.0);
+            let p = pane_opacity.clamp(0.20, 1.0);
+            (
+                0.0,
+                w,
+                p,
+                (0.75 + 0.25 * w).clamp(0.75, 1.0),
+            )
+        }
+    }
+}
+
 impl ThemeTokens {
     pub fn from_settings(settings: &AppSettings, cx: &App) -> Self {
         let kt = cx.theme();
@@ -1475,32 +1511,11 @@ impl ThemeTokens {
         let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
         let zoom = settings.app_zoom.clamp(MIN_APP_ZOOM, MAX_APP_ZOOM);
 
-        let (win_alpha, rail_alpha, pane_alpha, pill_alpha) = match settings.window_material {
-            WindowMaterial::Solid => (1.0, 1.0, 1.0, 1.0),
-            // Zero double-layer darkening: window_bg stays transparent in LiquidGlass so
-            // rail_bg (lighter airy vibrancy) and pane_bg (rich smoked glass) composite
-            // directly over macOS WindowBackgroundAppearance::Blurred.
-            WindowMaterial::LiquidGlass => {
-                let w = settings.window_opacity.clamp(0.20, 1.0);
-                let p = settings.pane_opacity.clamp(0.20, 1.0);
-                (
-                    0.0,
-                    if w >= 0.99 { 1.0 } else { (w * 0.44).clamp(0.08, 0.92) },
-                    if p >= 0.99 { 1.0 } else { (p * 0.76).clamp(0.14, 0.94) },
-                    (w * 0.94).clamp(0.68, 0.98),
-                )
-            }
-            WindowMaterial::Clear => {
-                let w = settings.window_opacity.clamp(0.20, 1.0);
-                let p = settings.pane_opacity.clamp(0.20, 1.0);
-                (
-                    if w >= 0.99 { 1.0 } else { (w * 0.25).clamp(0.04, 0.85) },
-                    if w >= 0.99 { 1.0 } else { (w * 0.58).clamp(0.10, 0.95) },
-                    if p >= 0.99 { 1.0 } else { p },
-                    0.95,
-                )
-            }
-        };
+        let (win_alpha, rail_alpha, pane_alpha, pill_alpha) = compute_surface_alphas(
+            settings.window_material,
+            settings.window_opacity,
+            settings.pane_opacity,
+        );
 
         let pack_matches_mode = pack.appearance == settings.appearance_mode;
         let mut ansi_palette = [Hsla::transparent_black(); 16];
@@ -1567,7 +1582,7 @@ impl ThemeTokens {
 
         Self {
             window_bg: if settings.window_material == WindowMaterial::Solid
-                || (settings.window_opacity >= 0.99 && settings.pane_opacity >= 0.99)
+                || (settings.window_opacity >= 0.995 && settings.pane_opacity >= 0.995)
             {
                 term_bg_base
             } else if win_alpha <= 0.001 {
@@ -1578,14 +1593,22 @@ impl ThemeTokens {
             rail_bg: if settings.window_material == WindowMaterial::Solid {
                 kt.sidebar
             } else if settings.window_material == WindowMaterial::LiquidGlass {
+                // Keep dark LiquidGlass grounded to the theme's dark tone (never
+                // washed out with white) so sidebar labels stay high-contrast even
+                // when floating above bright white windows or light wallpaper.
                 let tint = if is_dark {
-                    mix_hsla(kt.sidebar, Hsla::white(), 0.14)
+                    mix_hsla(kt.sidebar, term_bg_base, 0.35)
                 } else {
-                    mix_hsla(kt.sidebar, Hsla::white(), 0.50)
+                    mix_hsla(kt.sidebar, Hsla::white(), 0.22)
                 };
                 tint.opacity(rail_alpha)
             } else {
-                kt.sidebar.opacity(rail_alpha)
+                let tint = if is_dark {
+                    mix_hsla(kt.sidebar, term_bg_base, 0.25)
+                } else {
+                    kt.sidebar
+                };
+                tint.opacity(rail_alpha)
             },
             pill_bg: {
                 let pill_tint = if is_dark {
@@ -1605,12 +1628,12 @@ impl ThemeTokens {
                 } else {
                     mix_hsla(term_bg_base, Hsla::white(), 0.56)
                 };
-                let alpha = if settings.window_material == WindowMaterial::Solid || w >= 0.99 {
+                let alpha = if settings.window_material == WindowMaterial::Solid {
                     1.0
                 } else if is_dark {
-                    (w * 0.92).clamp(0.78, 0.96)
+                    (0.70 + 0.30 * w).clamp(0.74, 1.0)
                 } else {
-                    (w * 0.94).clamp(0.82, 0.98)
+                    (0.74 + 0.26 * w).clamp(0.78, 1.0)
                 };
                 base.opacity(alpha)
             },
@@ -1792,5 +1815,34 @@ impl AppThemeState {
     pub fn set_state(&mut self, settings: AppSettings, tokens: ThemeTokens) {
         self.settings = settings;
         self.tokens = tokens;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_alphas_match_slider_percentages_monotonically_without_cliffs() {
+        for mat in [WindowMaterial::LiquidGlass, WindowMaterial::Clear] {
+            let (win_80, rail_80, pane_80, pill_80) = compute_surface_alphas(mat, 0.80, 0.85);
+            assert_eq!(win_80, 0.0);
+            assert!((rail_80 - 0.80).abs() < 1e-5);
+            assert!((pane_80 - 0.85).abs() < 1e-5);
+            assert!(pill_80 >= 0.80 && pill_80 <= 1.0);
+
+            let (_, rail_98, pane_98, _) = compute_surface_alphas(mat, 0.98, 0.98);
+            let (_, rail_99, pane_99, _) = compute_surface_alphas(mat, 0.99, 0.99);
+            let (_, rail_100, pane_100, _) = compute_surface_alphas(mat, 1.0, 1.0);
+            assert!((rail_99 - rail_98 - 0.01).abs() < 1e-5);
+            assert!((pane_99 - pane_98 - 0.01).abs() < 1e-5);
+            assert!((rail_100 - 1.0).abs() < 1e-5);
+            assert!((pane_100 - 1.0).abs() < 1e-5);
+        }
+
+        assert_eq!(
+            compute_surface_alphas(WindowMaterial::Solid, 0.4, 0.5),
+            (1.0, 1.0, 1.0, 1.0)
+        );
     }
 }

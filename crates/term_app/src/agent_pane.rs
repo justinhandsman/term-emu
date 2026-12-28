@@ -1,3 +1,6 @@
+use crate::actions::{
+    AgentComposerBackTab, AgentComposerDown, AgentComposerTab, AgentComposerUp,
+};
 use crate::agent_canvas::{
     effort_index_for_ratio, effort_slider_ratio_from_x, render_ambient_agent_backdrop,
     render_animated_theme_gradient_line, render_dot_matrix_wordmark, render_progress_ring,
@@ -50,8 +53,9 @@ use term_core::{
     AgentToolCategory, AgentToolDisplay, AgentToolStatus, AgentTranscriptItem,
     AgentTranscriptState, AgentUserBubbleStyle, ContextSliceRole, CustomMcpServer,
     EPHEMERAL_SANDBOX_INSTALL_CMD, GitDiffLine, GitDiffLineKind, GitFileDiff, GitFileStatus,
-    IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo, McpServerEntry,
-    OmpSessionSummary, PaneId, build_builtin_browser_mcp_server, build_builtin_memory_mcp_server,
+    InstalledSkill, IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo,
+    McpServerEntry, OmpSessionSummary, PaneId, build_builtin_browser_mcp_server,
+    build_builtin_memory_mcp_server,
     build_isolation_mcp_servers, collect_git_modified_paths, collect_git_working_diffs,
     compute_context_breakdown, compute_word_diff, default_notify_socket_path,
     default_plan_save_path, detect_git_context, detect_isolation_infra,
@@ -61,7 +65,7 @@ use term_core::{
     layerfs_publish_and_export, layerfs_workspace_cleanup, layerfs_workspace_commit,
     layerfs_workspace_status, list_omp_sessions, load_image_attachment_from_path,
     load_omp_live_config, now_unix_ms, resolve_agent_binary, resolve_plan_disk_path,
-    save_plan_markdown,
+    save_plan_markdown, scan_installed_omp_skills,
 };
 
 #[derive(Clone)]
@@ -252,6 +256,11 @@ pub struct AgentPaneView {
     lightbox_image: Option<(String, Arc<GpuiImage>)>,
     prompt_history: Vec<String>,
     history_cursor: Option<usize>,
+    installed_skills: Vec<InstalledSkill>,
+    slash_selected_idx: usize,
+    slash_cycle_query: Option<String>,
+    slash_programmatic_edit: bool,
+    slash_popover_scroll: ScrollHandle,
     transcript_scroll: ScrollHandle,
     worker_scroll: ScrollHandle,
     workers_hscroll: ScrollHandle,
@@ -286,7 +295,8 @@ pub struct AgentPaneView {
     collapsed_work_groups: HashSet<String>,
     extra_visible_turns: usize,
     pending_scroll_to_user_turn: Option<usize>,
-    copied_item: Option<(String, u64)>,
+    copied_item: Option<(String, Instant)>,
+    _copied_clear_task: Option<Task<()>>,
     diff_style_override: Option<AgentDiffViewStyle>,
     diff_pane_files: Vec<GitFileDiff>,
     diff_pane_selected: Option<String>,
@@ -311,10 +321,18 @@ pub struct AgentPaneView {
     layerfs_busy: bool,
     layerfs_feedback: Option<(String, bool)>,
     anim_phase: f32,
-    anim_tick: u64,
     last_anim_frame: Instant,
     stream_reveal_bytes: HashMap<String, f32>,
+    stream_reveal_scan_idx: usize,
+    has_catching_up_stream: bool,
+    is_tab_visible: bool,
+    cached_user_turns: Vec<(usize, String)>,
+    cached_user_positions: Vec<f32>,
+    image_cache_scanned_len: usize,
+    tool_preview_cache: std::cell::RefCell<HashMap<String, (usize, Option<(PathBuf, bool)>)>>,
     rich_ui: RichBlockUiState,
+    session_wakeup_tx: smol::channel::Sender<()>,
+    _anim_clock_task: Option<Task<()>>,
     _poll_task: Task<()>,
     _subs: Vec<Subscription>,
 }
@@ -397,6 +415,12 @@ impl AgentPaneView {
                 }
                 InputEvent::Change => {
                     this.history_cursor = None;
+                    if this.slash_programmatic_edit {
+                        this.slash_programmatic_edit = false;
+                    } else {
+                        this.slash_selected_idx = 0;
+                        this.slash_cycle_query = None;
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, shift } => {
@@ -573,8 +597,17 @@ impl AgentPaneView {
             .detach();
         }
 
+        let (session_wakeup_tx, session_wakeup_rx) = smol::channel::bounded::<()>(1);
+        if let Some(sess) = &session {
+            let tx = session_wakeup_tx.clone();
+            sess.set_wakeup(Arc::new(move || {
+                let _ = tx.try_send(());
+            }));
+        }
+
         let last_revision = snapshot.revision;
         let last_content_fingerprint = transcript_content_fingerprint(&snapshot);
+        let (cached_user_turns, cached_user_positions) = compute_user_turns_index(&snapshot.items);
         let mut initial_stream_bytes = HashMap::new();
         for it in &snapshot.items {
             match it {
@@ -585,20 +618,60 @@ impl AgentPaneView {
                 _ => {}
             }
         }
+        let initial_stream_scan_idx = snapshot.items.len();
+
+        // Event-driven wakeup task: sleeps with 0% CPU when idle, coalesces rapid streaming
+        // updates to ~30Hz while visible (or 4Hz on hidden background tabs), and only polls
+        // subagent JSONL logs while subagents are actually running.
         let poll_task = cx.spawn(async move |this, cx| {
             let mut subagent_tick: u32 = 0;
             loop {
-                let fast_poll = this
+                let (has_running_subagents, is_visible) = this
                     .read_with(cx, |view, _| {
-                        view.snapshot.status.is_busy()
-                            || view.snapshot.active_subagent_count() > 0
+                        let sub = view
+                            .snapshot
+                            .subagents
+                            .iter()
+                            .any(|w| w.status == AgentToolStatus::Running || w.tool_count == 0);
+                        (sub, view.is_tab_visible)
                     })
-                    .unwrap_or(false);
-                cx.background_executor()
-                    .timer(Duration::from_millis(if fast_poll { 16 } else { 55 }))
+                    .unwrap_or((false, false));
+
+                if has_running_subagents {
+                    // Wait for either an instant session wakeup or a subagent tail tick.
+                    let delay = Duration::from_millis(if is_visible { 450 } else { 900 });
+                    let woke = smol::future::or(
+                        async {
+                            match session_wakeup_rx.recv().await {
+                                Ok(()) => Some(true),
+                                Err(_) => None,
+                            }
+                        },
+                        async {
+                            cx.background_executor().timer(delay).await;
+                            Some(false)
+                        },
+                    )
                     .await;
-                subagent_tick = subagent_tick.wrapping_add(1);
-                let should_tail_subagents = subagent_tick.is_multiple_of(16);
+                    match woke {
+                        None => break,
+                        Some(true) => {}
+                        Some(false) => {
+                            subagent_tick = subagent_tick.wrapping_add(1);
+                        }
+                    }
+                } else if session_wakeup_rx.recv().await.is_err() {
+                    break;
+                }
+
+                // Coalesce bursty streaming deltas so we never flood GPUI with per-token repaints.
+                let coalesce_ms = if is_visible { 33 } else { 250 };
+                cx.background_executor()
+                    .timer(Duration::from_millis(coalesce_ms))
+                    .await;
+                while session_wakeup_rx.try_recv().is_ok() {}
+
+                let should_tail_subagents = has_running_subagents && subagent_tick.is_multiple_of(2);
                 let keep_going = this
                     .update(cx, |view, cx| {
                         if should_tail_subagents
@@ -628,6 +701,18 @@ impl AgentPaneView {
             let _ = this.update(cx, |view, cx| {
                 view.history_sessions = loaded;
                 view.history_loading = false;
+                cx.notify();
+            });
+        })
+        .detach();
+        let skills_cwd = cwd.clone();
+        let bg_skills = cx
+            .background_executor()
+            .spawn(async move { scan_installed_omp_skills(Some(&skills_cwd)) });
+        cx.spawn(async move |this, cx| {
+            let loaded = bg_skills.await;
+            let _ = this.update(cx, |view, cx| {
+                view.installed_skills = loaded;
                 cx.notify();
             });
         })
@@ -662,6 +747,11 @@ impl AgentPaneView {
             lightbox_image: None,
             prompt_history: Vec::new(),
             history_cursor: None,
+            installed_skills: Vec::new(),
+            slash_selected_idx: 0,
+            slash_cycle_query: None,
+            slash_programmatic_edit: false,
+            slash_popover_scroll: ScrollHandle::new(),
             transcript_scroll: ScrollHandle::new(),
             worker_scroll: ScrollHandle::new(),
             workers_hscroll: ScrollHandle::new(),
@@ -697,6 +787,7 @@ impl AgentPaneView {
             extra_visible_turns: 0,
             pending_scroll_to_user_turn: None,
             copied_item: None,
+            _copied_clear_task: None,
             diff_style_override: None,
             diff_pane_files: Vec::new(),
             diff_pane_selected: None,
@@ -721,10 +812,18 @@ impl AgentPaneView {
             layerfs_busy: false,
             layerfs_feedback: None,
             anim_phase: 0.0,
-            anim_tick: 0,
             last_anim_frame: Instant::now(),
             stream_reveal_bytes: initial_stream_bytes,
+            stream_reveal_scan_idx: initial_stream_scan_idx,
+            has_catching_up_stream: false,
+            is_tab_visible: true,
+            cached_user_turns,
+            cached_user_positions,
+            image_cache_scanned_len: 0,
+            tool_preview_cache: std::cell::RefCell::new(HashMap::new()),
             rich_ui: RichBlockUiState::default(),
+            session_wakeup_tx,
+            _anim_clock_task: None,
             _poll_task: poll_task,
             _subs: subs,
         }
@@ -925,8 +1024,10 @@ impl AgentPaneView {
         ) {
             Ok(sess) => {
                 self.start_error = None;
+                self.attach_session_wakeup(&sess);
                 self.snapshot = sess.snapshot();
                 self.last_revision = self.snapshot.revision;
+                self.reset_transcript_caches();
                 self.session = Some(sess);
             }
             Err(err) => {
@@ -1045,12 +1146,13 @@ impl AgentPaneView {
         ) {
             Ok(sess) => {
                 self.start_error = None;
+                self.attach_session_wakeup(&sess);
                 let next_snap = sess.snapshot();
                 self.last_revision = next_snap.revision;
                 // Keep existing visible transcript while session resume reconnects cleanly.
                 if !resume_existing || !self.has_conversation() {
                     self.snapshot = next_snap;
-                    self.stream_reveal_bytes.clear();
+                    self.reset_transcript_caches();
                 }
                 self.session = Some(sess);
             }
@@ -1107,12 +1209,207 @@ impl AgentPaneView {
         }
     }
 
+    fn attach_session_wakeup(&self, sess: &AgentSession) {
+        let tx = self.session_wakeup_tx.clone();
+        sess.set_wakeup(Arc::new(move || {
+            let _ = tx.try_send(());
+        }));
+    }
+
+    fn reset_transcript_caches(&mut self) {
+        self.stream_reveal_bytes.clear();
+        for it in &self.snapshot.items {
+            match it {
+                AgentTranscriptItem::Assistant { id, text }
+                | AgentTranscriptItem::Thinking { id, text, .. } => {
+                    self.stream_reveal_bytes
+                        .insert(id.clone(), text.len() as f32);
+                }
+                _ => {}
+            }
+        }
+        self.stream_reveal_scan_idx = self.snapshot.items.len();
+        self.has_catching_up_stream = false;
+        self.image_cache_scanned_len = 0;
+        self.tool_preview_cache.borrow_mut().clear();
+        self.rich_ui.clear_render_caches();
+        self.rebuild_transcript_caches();
+    }
+
+    fn rebuild_transcript_caches(&mut self) {
+        let (turns, positions) = compute_user_turns_index(&self.snapshot.items);
+        self.cached_user_turns = turns;
+        self.cached_user_positions = positions;
+        self.sync_transcript_image_cache();
+        if self.snapshot.items.len() < self.stream_reveal_scan_idx {
+            self.stream_reveal_scan_idx = 0;
+        }
+        let mut tc_cache = self.tool_preview_cache.borrow_mut();
+        if tc_cache.len() > 256 {
+            tc_cache.clear();
+        }
+    }
+
+    pub fn set_tab_visible(&mut self, visible: bool) {
+        self.is_tab_visible = visible;
+        if !visible {
+            self._anim_clock_task = None;
+        }
+    }
+
+    fn ensure_anim_clock(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active {
+            self._anim_clock_task = None;
+            return;
+        }
+        if self._anim_clock_task.is_some() {
+            return;
+        }
+        // Coalesced ~30Hz frame clock while streaming or running workers/scripts.
+        // Automatically stops the instant activity settles -> 0 FPS when idle.
+        self._anim_clock_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                let keep_running = this
+                    .update(cx, |view, cx| {
+                        let is_streaming = view.snapshot.status.is_busy();
+                        let has_workers = view.snapshot.active_subagent_count() > 0
+                            || view.running_background_jobs_count() > 0;
+                        let has_scripts = view.rich_ui.has_running_scripts();
+                        let active_now = view.is_tab_visible
+                            && (is_streaming
+                                || view.has_catching_up_stream
+                                || has_workers
+                                || has_scripts
+                                || view.layerfs_busy);
+                        if !active_now {
+                            view._anim_clock_task = None;
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
         self.auto_follow = true;
+        self.extra_visible_turns = 0;
         self.pinned_start_turn = None;
         self.active_rail_turn = None;
         self.force_scroll_to_bottom = true;
         self.transcript_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    /// Called by `ShellView` whenever a tab containing this agent pane becomes active.
+    /// Clears stale pre-unmount scroll telemetry so GPUI's fresh `ScrollHandle` remount
+    /// cannot falsely disable `auto_follow`, and snaps the transcript to the latest message.
+    pub fn on_tab_activated(&mut self, cx: &mut Context<Self>) {
+        self.is_tab_visible = true;
+        self.auto_follow = true;
+        self.extra_visible_turns = 0;
+        self.pinned_start_turn = None;
+        self.active_rail_turn = None;
+        self.force_scroll_to_bottom = true;
+        self.last_scroll_top = 0.0;
+        self.last_scroll_max_y = 0.0;
+        let _ = self.sync_session_snapshot(cx);
+        self.transcript_scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn refresh_installed_skills(&mut self, cx: &mut Context<Self>) {
+        let cwd = self.cwd.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { scan_installed_omp_skills(Some(&cwd)) });
+        cx.spawn(async move |this, cx| {
+            let loaded = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.installed_skills = loaded;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn handle_composer_slash_tab(
+        &mut self,
+        backwards: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur_val = self.composer.read(cx).value().to_string();
+        let query = self
+            .slash_cycle_query
+            .clone()
+            .unwrap_or_else(|| cur_val.clone());
+        let matches =
+            matching_slash_commands(&query, &self.snapshot.slash_commands, &self.installed_skills);
+        if matches.is_empty() {
+            cx.propagate();
+            return;
+        }
+        let next_idx = if self.slash_cycle_query.is_some() {
+            if backwards {
+                (self.slash_selected_idx + matches.len() - 1) % matches.len()
+            } else {
+                (self.slash_selected_idx + 1) % matches.len()
+            }
+        } else {
+            self.slash_cycle_query = Some(cur_val);
+            self.slash_selected_idx.min(matches.len() - 1)
+        };
+        self.slash_selected_idx = next_idx;
+        if let Some(chosen) = matches.get(next_idx) {
+            let filled = if chosen.name.eq_ignore_ascii_case("skill") {
+                "/skill:".to_string()
+            } else {
+                format!("/{}", chosen.name)
+            };
+            self.slash_programmatic_edit = true;
+            self.composer.update(cx, |st, cx| {
+                st.set_value(filled, window, cx);
+            });
+            self.slash_popover_scroll.scroll_to_item(next_idx);
+            cx.notify();
+        }
+    }
+
+    fn handle_composer_slash_arrow(
+        &mut self,
+        delta: isize,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur_val = self.composer.read(cx).value().to_string();
+        let query = self
+            .slash_cycle_query
+            .clone()
+            .unwrap_or_else(|| cur_val.clone());
+        let matches =
+            matching_slash_commands(&query, &self.snapshot.slash_commands, &self.installed_skills);
+        if matches.is_empty() {
+            cx.propagate();
+            return;
+        }
+        let len = matches.len();
+        let cur = self.slash_selected_idx.min(len - 1);
+        let next = if delta < 0 {
+            (cur + len - 1) % len
+        } else {
+            (cur + 1) % len
+        };
+        self.slash_selected_idx = next;
+        self.slash_popover_scroll.scroll_to_item(next);
         cx.notify();
     }
 
@@ -1130,19 +1427,33 @@ impl AgentPaneView {
 
     fn copy_text_with_feedback(&mut self, key: impl Into<String>, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.copied_item = Some((key.into(), self.anim_tick.wrapping_add(36)));
+        let expire_at = Instant::now() + Duration::from_millis(1600);
+        self.copied_item = Some((key.into(), expire_at));
+        self._copied_clear_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1650))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view
+                    .copied_item
+                    .as_ref()
+                    .is_some_and(|(_, exp)| Instant::now() >= *exp)
+                {
+                    view.copied_item = None;
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
     }
 
     fn is_copied(&self, key: &str) -> bool {
         self.copied_item
             .as_ref()
-            .is_some_and(|(k, _)| k == key)
+            .is_some_and(|(k, exp)| k == key && Instant::now() < *exp)
     }
 
-    /// Pulls any newer session snapshot immediately (used by both the adaptive background poll
-    /// loop and the 120Hz render pass so streamed tokens enter the smooth reveal buffer without
-    /// waiting for a coarse polling tick).
+    /// Incrementally pulls any newer session snapshot without deep-cloning unchanged history.
     fn sync_session_snapshot(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
 
@@ -1154,10 +1465,9 @@ impl AgentPaneView {
                     alert,
                 });
             }
-            let rev = sess.revision();
-            if rev != self.last_revision {
-                self.last_revision = rev;
-                self.snapshot = sess.snapshot();
+            if sess.sync_snapshot_into(&mut self.snapshot) {
+                self.last_revision = self.snapshot.revision;
+                self.rebuild_transcript_caches();
                 if self.snapshot.config_option("thought_level").is_some()
                     || self.snapshot.config_option("thinking").is_some()
                 {
@@ -1205,29 +1515,28 @@ impl AgentPaneView {
     }
 
     fn poll_session(&mut self, cx: &mut Context<Self>) {
-        let mut changed = self.sync_session_snapshot(cx);
-
-        self.anim_tick = self.anim_tick.wrapping_add(1);
-        if let Some((_, expire_tick)) = self.copied_item
-            && self.anim_tick >= expire_tick
-        {
-            self.copied_item = None;
-            changed = true;
-        }
-
-        if changed {
+        if self.sync_session_snapshot(cx) {
             cx.notify();
         }
     }
 
-    /// Advances the 120Hz smooth streaming reveal cursors for all live Assistant & Thinking
-    /// blocks so chunky provider bursts glide word-by-word instead of popping in blocks.
-    /// Returns `true` while any item is still catching up to its full text.
+    /// Advances smooth streaming reveal cursors for active tail Assistant & Thinking blocks
+    /// without scanning settled historical items. Returns `true` while any item is still catching up.
     fn advance_smooth_stream(&mut self, dt: f32, reduce_motion: bool) -> bool {
         let is_streaming = self.snapshot.status.is_busy();
+        let len = self.snapshot.items.len();
+        if !is_streaming && !self.has_catching_up_stream && self.stream_reveal_scan_idx >= len {
+            return false;
+        }
+
+        // Only inspect from the earliest unsettled item (or the tail item while streaming).
+        let start = self
+            .stream_reveal_scan_idx
+            .min(len.saturating_sub(1));
+        let mut first_unsettled = len;
         let mut catching_up = false;
 
-        for item in &self.snapshot.items {
+        for (idx, item) in self.snapshot.items.iter().enumerate().skip(start) {
             let (id, full_len) = match item {
                 AgentTranscriptItem::Assistant { id, text }
                 | AgentTranscriptItem::Thinking { id, text, .. } => (id, text.len()),
@@ -1235,27 +1544,43 @@ impl AgentPaneView {
             };
             let target = full_len as f32;
             if reduce_motion {
-                self.stream_reveal_bytes.insert(id.clone(), target);
+                if self.stream_reveal_bytes.get(id.as_str()).copied() != Some(target) {
+                    self.stream_reveal_bytes.insert(id.clone(), target);
+                }
                 continue;
             }
-            let cur = self
-                .stream_reveal_bytes
-                .entry(id.clone())
-                .or_insert_with(|| if is_streaming { 0.0 } else { target });
-            if *cur > target {
-                *cur = target;
-            } else if *cur < target {
-                let lag = target - *cur;
-                let rate = (125.0 + lag * 7.5).clamp(125.0, 2400.0);
-                *cur = (*cur + rate * dt).min(target);
-                if target - *cur <= 1.0 {
+            if let Some(cur) = self.stream_reveal_bytes.get_mut(id.as_str()) {
+                if *cur > target {
                     *cur = target;
-                } else {
+                } else if *cur < target {
+                    let lag = target - *cur;
+                    let rate = (180.0 + lag * 8.5).clamp(180.0, 3200.0);
+                    *cur = (*cur + rate * dt).min(target);
+                    if target - *cur <= 1.0 {
+                        *cur = target;
+                    } else {
+                        catching_up = true;
+                        first_unsettled = first_unsettled.min(idx);
+                    }
+                }
+            } else {
+                let init = if is_streaming { 0.0 } else { target };
+                self.stream_reveal_bytes.insert(id.clone(), init);
+                if init < target {
                     catching_up = true;
+                    first_unsettled = first_unsettled.min(idx);
                 }
             }
         }
 
+        self.has_catching_up_stream = catching_up;
+        self.stream_reveal_scan_idx = if catching_up {
+            first_unsettled
+        } else if is_streaming {
+            len.saturating_sub(1)
+        } else {
+            len
+        };
         catching_up
     }
 
@@ -1459,7 +1784,10 @@ impl AgentPaneView {
     }
 
     fn sync_transcript_image_cache(&mut self) {
-        for item in &self.snapshot.items {
+        if self.snapshot.items.len() < self.image_cache_scanned_len {
+            self.image_cache_scanned_len = 0;
+        }
+        for item in self.snapshot.items.iter().skip(self.image_cache_scanned_len) {
             if let AgentTranscriptItem::User { images, .. } = item {
                 for att in images {
                     self.transcript_image_cache
@@ -1472,6 +1800,7 @@ impl AgentPaneView {
                 }
             }
         }
+        self.image_cache_scanned_len = self.snapshot.items.len();
     }
 
     fn submit_composer(
@@ -1519,17 +1848,106 @@ impl AgentPaneView {
                 self.prompt_history.remove(0);
             }
         }
+        let active_slash_idx = self.slash_selected_idx;
+        let active_slash_query = self.slash_cycle_query.take();
+        self.slash_selected_idx = 0;
         self.history_cursor = None;
         self.attachment_notice = None;
         self.composer.update(cx, |st, cx| {
             st.set_value("", window, cx);
         });
+
+        // 1. Direct local bash execution (`!cmd`, `!!cmd`, `/bash cmd`, `/sh cmd`)
+        if !has_images
+            && let Some(bash) = parse_direct_bash_command(&text)
+        {
+            self.overlay = ActiveOverlay::None;
+            self.inspecting_worker_id = None;
+            self.inspecting_bg_job_id = None;
+            self.auto_follow = true;
+            self.pinned_start_turn = None;
+            self.active_rail_turn = None;
+            self.force_scroll_to_bottom = true;
+            if let Some(sess) = &self.session {
+                sess.run_local_bash(
+                    &bash.command,
+                    &bash.display_text,
+                    bash.include_in_context,
+                );
+                self.poll_session(cx);
+                self.transcript_scroll.scroll_to_bottom();
+            } else {
+                cx.emit(AgentPaneEvent::RunInTerminal {
+                    command: bash.command,
+                });
+            }
+            cx.notify();
+            return;
+        }
+
+        // 2. Local TermEmu slash commands (`/session`, `/skill`, `/model`, etc.)
         if !has_images
             && let Some(action) = parse_local_slash_command(&text)
         {
-            self.execute_local_slash_action(action, cx);
+            self.execute_local_slash_action(action, window, cx);
             return;
         }
+
+        // 3. Skill invocation (`/skill:<name> [args]`, `/skill <name> [args]`, `/<skill-name> [args]`)
+        let (display_text, wire_text) = if let Some(resolved) = resolve_skill_invocation(
+            &text,
+            &self.installed_skills,
+            &self.snapshot.slash_commands,
+            self.agent_kind,
+        ) {
+            (resolved.display_text, resolved.wire_text)
+        } else if !has_images
+            && text.starts_with('/')
+            && !text.contains(' ')
+            && !text.contains('\n')
+        {
+            // Partial slash prefix (e.g. `/ses` or `/pon`) resolves to the highlighted popover item
+            // unless it already matches a live backend slash command verbatim.
+            let typed_name = text.trim_start_matches('/');
+            let is_exact_live = self
+                .snapshot
+                .slash_commands
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(typed_name));
+            if !is_exact_live {
+                let query = active_slash_query.as_deref().unwrap_or(&text);
+                let matches = matching_slash_commands(
+                    query,
+                    &self.snapshot.slash_commands,
+                    &self.installed_skills,
+                );
+                if let Some(sel) = matches.get(active_slash_idx.min(matches.len().saturating_sub(1)))
+                {
+                    let expanded_cmd = format!("/{}", sel.name);
+                    if let Some(action) = parse_local_slash_command(&expanded_cmd) {
+                        self.execute_local_slash_action(action, window, cx);
+                        return;
+                    }
+                    if let Some(resolved) = resolve_skill_invocation(
+                        &expanded_cmd,
+                        &self.installed_skills,
+                        &self.snapshot.slash_commands,
+                        self.agent_kind,
+                    ) {
+                        (resolved.display_text, resolved.wire_text)
+                    } else {
+                        (expanded_cmd.clone(), expanded_cmd)
+                    }
+                } else {
+                    (text.clone(), text.clone())
+                }
+            } else {
+                (text.clone(), text.clone())
+            }
+        } else {
+            (text.clone(), text.clone())
+        };
+
         let images: Vec<AgentImageAttachment> = self
             .pending_attachments
             .drain(..)
@@ -1546,8 +1964,8 @@ impl AgentPaneView {
                 self.overlay = ActiveOverlay::None;
                 if send_immediately || has_running_subagent {
                     self.last_queued_msg = None;
-                    sess.send_steering_with_images(&text, images, true);
-                } else if let Some(queued_id) = sess.queue_message_with_images(&text, images) {
+                    sess.send_steering_with_images(&wire_text, images, true);
+                } else if let Some(queued_id) = sess.queue_message_with_images(&wire_text, images) {
                     self.last_queued_msg = Some((queued_id, Instant::now()));
                     self.queue_expanded = true;
                 }
@@ -1556,17 +1974,18 @@ impl AgentPaneView {
             }
         } else {
             self.last_queued_msg = None;
-            self.send_prompt_with_images(&text, images, cx);
+            self.send_prompt_with_display_and_images(&display_text, &wire_text, images, cx);
         }
     }
 
     fn send_prompt_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.send_prompt_with_images(text, Vec::new(), cx);
+        self.send_prompt_with_display_and_images(text, text, Vec::new(), cx);
     }
 
-    fn send_prompt_with_images(
+    fn send_prompt_with_display_and_images(
         &mut self,
-        text: &str,
+        display_text: &str,
+        wire_text: &str,
         images: Vec<AgentImageAttachment>,
         cx: &mut Context<Self>,
     ) {
@@ -1578,19 +1997,24 @@ impl AgentPaneView {
             self.pinned_start_turn = None;
             self.active_rail_turn = None;
             self.force_scroll_to_bottom = true;
-            let effective_prompt = if let Some((fork_ctx, _)) = self.pending_forked_context.take() {
-                format!("{fork_ctx}\n\n{text}")
+            let effective_wire = if let Some((fork_ctx, _)) = self.pending_forked_context.take() {
+                format!("{fork_ctx}\n\n{wire_text}")
             } else {
-                text.to_string()
+                wire_text.to_string()
             };
-            sess.send_prompt_with_images(&effective_prompt, images);
+            sess.send_prompt_with_display(display_text, &effective_wire, images);
             self.poll_session(cx);
             self.transcript_scroll.scroll_to_bottom();
             cx.notify();
         }
     }
 
-    fn execute_local_slash_action(&mut self, action: LocalSlashAction, cx: &mut Context<Self>) {
+    fn execute_local_slash_action(
+        &mut self,
+        action: LocalSlashAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             LocalSlashAction::SwitchToCli => {
                 self.overlay = ActiveOverlay::None;
@@ -1651,10 +2075,129 @@ impl AgentPaneView {
                 if self.overlay == ActiveOverlay::SessionHistory {
                     self.overlay = ActiveOverlay::None;
                 } else {
-                    self.overlay = ActiveOverlay::SessionHistory;
-                    self.history_selected_idx = 0;
-                    self.history_scroll.scroll_to_item(0);
-                    self.refresh_history_sessions(cx);
+                    self.open_history_overlay(window, cx);
+                    return;
+                }
+            }
+            LocalSlashAction::ShowSessionInfo => {
+                self.overlay = ActiveOverlay::None;
+                let sid = self
+                    .session_id()
+                    .unwrap_or_else(|| "(not connected yet)".to_string());
+                let title = self
+                    .snapshot
+                    .session_title
+                    .as_deref()
+                    .unwrap_or("Untitled session");
+                let model = self
+                    .snapshot
+                    .config_option("model")
+                    .map(|o| o.current_label().to_string())
+                    .unwrap_or_else(|| "default".to_string());
+                let effort = self
+                    .local_thinking_override
+                    .clone()
+                    .or_else(|| {
+                        self.snapshot
+                            .config_option("thought_level")
+                            .map(|o| o.current_value.clone())
+                    })
+                    .unwrap_or_else(|| "default".to_string());
+                let turns = self
+                    .snapshot
+                    .items
+                    .iter()
+                    .filter(|it| matches!(it, AgentTranscriptItem::User { .. }))
+                    .count();
+                let ctx_line = if self.snapshot.usage.context_window > 0 {
+                    format!(
+                        "{} / {} ({}%)",
+                        format_tokens(self.snapshot.usage.context_tokens),
+                        format_tokens(self.snapshot.usage.context_window),
+                        self.snapshot.usage.context_percent()
+                    )
+                } else {
+                    format!("{} tokens", format_tokens(self.snapshot.usage.context_tokens))
+                };
+                let info = format!(
+                    "Session: {sid}\nTitle: {title}\nAgent: {} · Model: {model} · Effort: {effort}\nWorkspace: {}\nTurns: {turns} · Context: {ctx_line} · Cost: ${:.4}\nTip: `/session` opens the session switcher · `/session new` starts fresh",
+                    self.agent_kind.display_name(),
+                    self.cwd.display(),
+                    self.snapshot.usage.cost_usd
+                );
+                if let Some(sess) = &self.session {
+                    sess.push_notice(info, false);
+                    self.poll_session(cx);
+                    self.jump_to_latest(cx);
+                }
+            }
+            LocalSlashAction::ListSkills => {
+                self.overlay = ActiveOverlay::None;
+                self.refresh_installed_skills(cx);
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut lines: Vec<String> = Vec::new();
+                for sk in &self.installed_skills {
+                    let key = sk.skill_id.to_ascii_lowercase();
+                    if seen.insert(key) {
+                        let desc = sk
+                            .description
+                            .as_deref()
+                            .unwrap_or("")
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        let short: String = desc.chars().take(100).collect();
+                        if short.is_empty() {
+                            lines.push(format!("• /skill:{}  (or /{})", sk.skill_id, sk.skill_id));
+                        } else {
+                            lines.push(format!("• /skill:{} — {short}", sk.skill_id));
+                        }
+                    }
+                }
+                for cmd in &self.snapshot.slash_commands {
+                    if let Some(name) = cmd.name.strip_prefix("skill:") {
+                        let key = name.to_ascii_lowercase();
+                        if seen.insert(key) {
+                            let short: String = cmd
+                                .description
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .chars()
+                                .take(100)
+                                .collect();
+                            if short.is_empty() {
+                                lines.push(format!("• /skill:{name}  (or /{name})"));
+                            } else {
+                                lines.push(format!("• /skill:{name} — {short}"));
+                            }
+                        }
+                    }
+                }
+                let msg = if lines.is_empty() {
+                    "No skills installed yet. Open the Skills Marketplace (⌘⇧M) or add skills under ~/.omp/agent/skills/.".to_string()
+                } else {
+                    format!(
+                        "Available skills ({}):\n{}\nInvoke with `/skill:<name> [prompt]`, `/skill <name> [prompt]`, or `/<name> [prompt]`.",
+                        lines.len(),
+                        lines.join("\n")
+                    )
+                };
+                if let Some(sess) = &self.session {
+                    sess.push_notice(msg, false);
+                    self.poll_session(cx);
+                    self.jump_to_latest(cx);
+                }
+            }
+            LocalSlashAction::ShowBashHelp => {
+                self.overlay = ActiveOverlay::None;
+                let msg = "Direct bash commands in TermEmu GUI:\n• `!git status` — runs in your workspace and includes output in the next agent prompt\n• `!!ls -la` — runs in your workspace without adding output to agent context\n• `/bash <cmd>` or `/sh <cmd>` — same as `!<cmd>`";
+                if let Some(sess) = &self.session {
+                    sess.push_notice(msg, false);
+                    self.poll_session(cx);
+                    self.jump_to_latest(cx);
                 }
             }
             LocalSlashAction::OpenModel => {
@@ -1874,8 +2417,10 @@ impl AgentPaneView {
         ) {
             Ok(sess) => {
                 self.start_error = None;
+                self.attach_session_wakeup(&sess);
                 self.snapshot = sess.snapshot();
                 self.last_revision = self.snapshot.revision;
+                self.reset_transcript_caches();
                 self.session = Some(sess);
             }
             Err(err) => {
@@ -2316,18 +2861,18 @@ impl AgentPaneView {
             }
         }
         if ev.keystroke.key == "tab"
-            && !ev.keystroke.modifiers.shift
             && !ev.keystroke.modifiers.control
             && !ev.keystroke.modifiers.platform
         {
             let cur_val = self.composer.read(cx).value().to_string();
-            let matches = matching_slash_commands(&cur_val, &self.snapshot.slash_commands);
-            if let Some(first) = matches.first() {
-                let filled = format!("/{}", first.name);
-                self.composer.update(cx, |st, cx| {
-                    st.set_value(filled, window, cx);
-                });
-                cx.notify();
+            let query = self.slash_cycle_query.as_deref().unwrap_or(&cur_val);
+            let matches = matching_slash_commands(
+                query,
+                &self.snapshot.slash_commands,
+                &self.installed_skills,
+            );
+            if !matches.is_empty() {
+                self.handle_composer_slash_tab(ev.keystroke.modifiers.shift, window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -2632,10 +3177,14 @@ impl AgentPaneView {
         let base_visible_turns = settings.agent_visible_turns.clamp(2, 100) as usize;
         let max_visible_turns = base_visible_turns.saturating_add(self.extra_visible_turns);
         // Detect explicit scrollbar-thumb drags up or back to bottom without losing auto-follow
-        // when streaming content grows or collapses.
+        // when streaming content grows or collapses, or when GPUI remounts the scroll container
+        // at offset 0.0 after switching tabs.
         let cur_top = (-f32::from(self.transcript_scroll.offset().y)).max(0.0);
         let cur_max = f32::from(self.transcript_scroll.max_offset().y).abs();
+        let remount_reset_to_top = cur_top <= 0.5 && self.last_scroll_top > 48.0;
         if self.auto_follow
+            && !self.force_scroll_to_bottom
+            && !remount_reset_to_top
             && self.last_scroll_max_y > 4.0
             && cur_max >= self.last_scroll_max_y - 2.0
             && cur_top + 6.0 < self.last_scroll_top
@@ -2655,28 +3204,9 @@ impl AgentPaneView {
         self.last_scroll_max_y = cur_max;
 
         let show_jump = self.show_jump_to_latest();
-        self.sync_transcript_image_cache();
-
         let items = &self.snapshot.items;
-
-        // Locate every User Message boundary so we can:
-        // 1. Cap rendered DOM turns to `max_visible_turns` (keeps long chats buttery fast!)
-        // 2. Space each `-` dash in the right sidebar POSITIONALLY where each chat lives!
-        let mut user_turns: Vec<(usize, String)> = Vec::new();
-        for (i, item) in items.iter().enumerate() {
-            if let AgentTranscriptItem::User { text, images, .. } = item {
-                let label = if !text.trim().is_empty() {
-                    text.clone()
-                } else if images.len() == 1 {
-                    format!("[Image: {}]", images[0].name)
-                } else if !images.is_empty() {
-                    format!("[{} images]", images.len())
-                } else {
-                    String::new()
-                };
-                user_turns.push((i, label));
-            }
-        }
+        let user_turns = &self.cached_user_turns;
+        let user_positions = &self.cached_user_positions;
         let total_turns = user_turns.len();
         let default_hidden = total_turns.saturating_sub(max_visible_turns);
         // Original TermEmu `TranscriptWindow` pinning: while scrolled up reading history,
@@ -2688,51 +3218,31 @@ impl AgentPaneView {
             self.pinned_start_turn = None;
             default_hidden
         };
-        let render_start_idx = if hidden_turns > 0 {
+        let mut render_start_idx = if hidden_turns > 0 {
             user_turns[hidden_turns].0
         } else {
             0
         };
-
-        // Compute weighted visual positions (0.0..=1.0) across the conversation for every user message
-        let mut turn_weights: Vec<f32> = Vec::with_capacity(total_turns);
-        for (ti, &(start_i, _)) in user_turns.iter().enumerate() {
-            let end_i = user_turns
-                .get(ti + 1)
-                .map(|(nxt, _)| *nxt)
-                .unwrap_or(items.len());
-            let mut w = 1.0_f32;
-            for it in &items[start_i..end_i] {
-                w += match it {
-                    AgentTranscriptItem::User { text, .. } => {
-                        1.0 + (text.len() as f32 / 140.0).min(3.0)
-                    }
-                    AgentTranscriptItem::Assistant { text, .. } => {
-                        1.8 + (text.len() as f32 / 160.0).min(8.0)
-                    }
-                    AgentTranscriptItem::Tool(_) => 0.9,
-                    AgentTranscriptItem::Thinking { .. } => 0.8,
-                    _ => 0.6,
-                };
+        // Even within a small turn window, a single coding turn can hold 100+ tool calls.
+        // Cap live-tail DOM items when auto-following with default window so long chats stay cool.
+        const DEFAULT_VISIBLE_ITEM_BUDGET: usize = 60;
+        let mut hidden_extra_items = 0usize;
+        if self.auto_follow
+            && self.extra_visible_turns == 0
+            && items.len().saturating_sub(render_start_idx) > DEFAULT_VISIBLE_ITEM_BUDGET
+        {
+            let budget_start = items.len().saturating_sub(DEFAULT_VISIBLE_ITEM_BUDGET);
+            // Snap forward to the nearest User boundary inside the budget if one exists,
+            // otherwise keep the tail slice starting at `budget_start`.
+            let snapped = user_turns
+                .iter()
+                .map(|(i, _)| *i)
+                .find(|&i| i >= budget_start)
+                .unwrap_or(budget_start);
+            if snapped > render_start_idx {
+                hidden_extra_items = snapped - render_start_idx;
+                render_start_idx = snapped;
             }
-            turn_weights.push(w);
-        }
-        let total_weight: f32 = turn_weights.iter().sum::<f32>().max(1.0);
-        let mut user_positions: Vec<f32> = Vec::with_capacity(total_turns);
-        let mut acc_w = 0.0_f32;
-        for (ti, &w) in turn_weights.iter().enumerate() {
-            let raw_pos = if total_turns <= 1 {
-                0.04
-            } else {
-                (acc_w / total_weight).clamp(0.02, 0.95)
-            };
-            let pos = if ti > 0 {
-                raw_pos.max((user_positions[ti - 1] + 0.024).min(0.96))
-            } else {
-                raw_pos
-            };
-            user_positions.push(pos);
-            acc_w += w;
         }
 
         // Build direct-child transcript blocks (each wrapped in centered width column so
@@ -2759,8 +3269,8 @@ impl AgentPaneView {
             idx
         };
 
-        // Top banner when earlier chats are folded out of the DOM for 120Hz performance
-        if hidden_turns > 0 {
+        // Top banner when earlier chats or tool steps are folded out of the DOM for performance
+        if hidden_turns > 0 || hidden_extra_items > 0 {
             let is_dark = tokens.is_dark;
             let hover_bg = if is_dark {
                 Hsla::white().opacity(0.08)
@@ -2800,10 +3310,19 @@ impl AgentPaneView {
                                 .size(px(11.5))
                                 .text_color(tokens.text_faint),
                         )
-                        .child(format!(
-                            "{hidden_turns} earlier chat{} collapsed for performance",
-                            if hidden_turns == 1 { "" } else { "s" }
-                        )),
+                        .child(if hidden_turns > 0 && hidden_extra_items > 0 {
+                            format!(
+                                "{hidden_turns} earlier chat{} + {hidden_extra_items} steps collapsed",
+                                if hidden_turns == 1 { "" } else { "s" }
+                            )
+                        } else if hidden_turns > 0 {
+                            format!(
+                                "{hidden_turns} earlier chat{} collapsed for performance",
+                                if hidden_turns == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            format!("{hidden_extra_items} earlier steps collapsed for performance")
+                        }),
                 )
                 .child(
                     div()
@@ -3408,25 +3927,13 @@ impl AgentPaneView {
         );
         let jump_t = jump_pres.progress.clamp(0.0, 1.0);
 
-        // Pre-sample smooth spring widths for every positional prompt-rail tick
+        // Select up to 40 evenly distributed prompt-rail ticks (always keeping first, active, last)
+        // with zero per-tick spring allocations on long chats.
         let active_turn = self
             .active_rail_turn
             .unwrap_or_else(|| total_turns.saturating_sub(1));
-        let rail_widths: Vec<f32> = if show_rail && !user_turns.is_empty() {
-            (0..total_turns)
-                .map(|ti| {
-                    spring_f32(
-                        (
-                            "agent-rail-w",
-                            pane_key.wrapping_mul(31).wrapping_add(ti as u64),
-                        ),
-                        if ti == active_turn { 14.0 } else { 9.0 },
-                        nav_spring(),
-                        window,
-                        cx,
-                    )
-                })
-                .collect()
+        let rail_indices: Vec<usize> = if show_rail && !user_turns.is_empty() {
+            sample_prompt_rail_indices(total_turns, active_turn, 40)
         } else {
             Vec::new()
         };
@@ -3488,7 +3995,7 @@ impl AgentPaneView {
             })
             // Positional Right-Edge User-Message Sidebar: each `-` represents ONE user message,
             // spaced positionally matching where that chat lives vertically; hover previews `#N · text`, click jumps!
-            .when(show_rail && !user_turns.is_empty(), |el| {
+            .when(show_rail && !rail_indices.is_empty(), |el| {
                 let is_dark = tokens.is_dark;
                 el.child(
                     div()
@@ -3497,10 +4004,14 @@ impl AgentPaneView {
                         .top(px(top_pad_px + 6.0))
                         .bottom(px(20.0))
                         .w(px(22.0))
-                        .children(user_turns.into_iter().enumerate().map(|(ti, (_, text))| {
+                        .children(rail_indices.into_iter().map(|ti| {
+                            let snippet = user_turns
+                                .get(ti)
+                                .map(|(_, s)| s.as_str())
+                                .unwrap_or("");
                             let pos_frac = user_positions.get(ti).copied().unwrap_or(0.05);
                             let is_active = ti == active_turn;
-                            let tick_w = rail_widths.get(ti).copied().unwrap_or(9.0);
+                            let tick_w = if is_active { 14.0 } else { 9.0 };
                             let is_hidden = ti < hidden_turns;
                             let maybe_block_idx = user_turn_block_indices.get(&ti).copied();
                             let bar_c = if is_active {
@@ -3516,14 +4027,6 @@ impl AgentPaneView {
                             } else {
                                 Hsla::black().opacity(0.45)
                             };
-                            let snippet: String = text
-                                .lines()
-                                .next()
-                                .unwrap_or("")
-                                .trim()
-                                .chars()
-                                .take(56)
-                                .collect();
                             let tip = if snippet.is_empty() {
                                 format!("Chat #{}", ti + 1)
                             } else {
@@ -7905,7 +8408,28 @@ impl AgentPaneView {
 
         let is_streaming = self.snapshot.status == AgentRunStatus::Streaming;
         let current_input = self.composer.read(cx).value().to_string();
-        let slash_matches = matching_slash_commands(&current_input, &self.snapshot.slash_commands);
+        let slash_lookup = self
+            .slash_cycle_query
+            .as_deref()
+            .unwrap_or(current_input.as_str());
+        let slash_matches = matching_slash_commands(
+            slash_lookup,
+            &self.snapshot.slash_commands,
+            &self.installed_skills,
+        );
+        let bash_preview_mode = {
+            let trimmed = current_input.trim_start();
+            if trimmed.starts_with("!!") {
+                Some(("!! BASH · local only", true))
+            } else if trimmed.starts_with('!')
+                || trimmed.starts_with("/bash ")
+                || trimmed.starts_with("/sh ")
+            {
+                Some(("! BASH · runs in workspace", false))
+            } else {
+                None
+            }
+        };
 
         // Compact single-row composer folding when `keep_composer_open == false` & unfocused
         if !hero_mode
@@ -9981,9 +10505,58 @@ impl AgentPaneView {
         };
 
         let composer_box = div()
+            .key_context("AgentComposer")
+            .on_action(cx.listener(|this, _: &AgentComposerTab, window, cx| {
+                this.handle_composer_slash_tab(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AgentComposerBackTab, window, cx| {
+                this.handle_composer_slash_tab(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AgentComposerUp, window, cx| {
+                this.handle_composer_slash_arrow(-1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AgentComposerDown, window, cx| {
+                this.handle_composer_slash_arrow(1, window, cx);
+            }))
             .relative()
             .w_full()
             .bg(composer_bg)
+            .when_some(bash_preview_mode, |d, (label, local_only)| {
+                let badge_col = if local_only {
+                    rgb_hex(0xE8B968)
+                } else {
+                    rgb_hex(0x8AC5BD)
+                };
+                d.child(
+                    div()
+                        .px(px(if full_bleed_dock { 18.0 } else { 12.0 }))
+                        .pt(px(6.0))
+                        .pb(px(1.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(badge_col.opacity(0.15))
+                                .border_1()
+                                .border_color(badge_col.opacity(0.36))
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(badge_col)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(tokens.text_faint)
+                                .child("Press Enter to run directly (no LLM tokens)"),
+                        ),
+                )
+            })
             .drag_over::<ExternalPaths>(|style, _, _, _| {
                 style.border_color(rgb_hex(0x8AC5BD).opacity(0.85))
             })
@@ -12803,10 +13376,17 @@ impl AgentPaneView {
         open_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.78);
-        let visible_count = commands.len().clamp(1, 9);
-        let pop_h = (visible_count as f32 * 30.0 + 14.0).min(278.0);
+        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.86);
+        let capped_len = commands.len().min(80);
+        let visible_count = capped_len.clamp(1, 9);
+        let pop_h = (visible_count as f32 * 30.0 + 14.0).min(284.0);
         let slide = (1.0 - open_t) * 6.0;
+        let selected_idx = if capped_len == 0 {
+            0
+        } else {
+            self.slash_selected_idx.min(capped_len - 1)
+        };
+        let active_bg = tokens.active_bg;
         div()
             .id("agent-slash-popover")
             .absolute()
@@ -12814,7 +13394,7 @@ impl AgentPaneView {
             .when(hero_mode, |d| d.top(px(110.0 + slide)))
             .when(!hero_mode, |d| d.bottom(px(108.0 - slide)))
             .opacity(open_t)
-            .w(px(410.0))
+            .w(px(440.0))
             .h(px(pop_h))
             .rounded(px(12.0))
             .bg(pop_bg)
@@ -12826,29 +13406,43 @@ impl AgentPaneView {
             .child(
                 div()
                     .id("agent-slash-popover-scroll")
+                    .track_scroll(&self.slash_popover_scroll)
                     .size_full()
                     .overflow_y_scrollbar()
                     .p(px(6.0))
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .children(commands.iter().take(12).map(|cmd| {
+                    .children(commands.iter().take(80).enumerate().map(|(idx, cmd)| {
                         let slash_line = format!("/{}", cmd.name);
+                        let is_skill = cmd.name.starts_with("skill:");
+                        let is_skill_root = cmd.name.eq_ignore_ascii_case("skill");
+                        let is_bash_root = cmd.name.eq_ignore_ascii_case("bash");
                         let local_action = parse_local_slash_command(&slash_line);
-                        let fill_cmd = format!("/{} ", cmd.name);
+                        let fill_cmd = if is_skill_root {
+                            "/skill:".to_string()
+                        } else if is_bash_root {
+                            "!".to_string()
+                        } else {
+                            format!("/{} ", cmd.name)
+                        };
                         let is_local = local_action.is_some();
+                        let is_selected = idx == selected_idx;
                         div()
-                            .id(SharedString::from(format!("slash-{}", cmd.name)))
+                            .id(SharedString::from(format!("slash-{idx}-{}", cmd.name)))
                             .cursor_pointer()
                             .h(px(28.0))
                             .flex_none()
                             .px(px(9.0))
                             .rounded(px(7.0))
-                            .hover(|s| {
-                                s.bg(if tokens.is_dark {
-                                    Hsla::white().opacity(0.08)
-                                } else {
-                                    Hsla::black().opacity(0.06)
+                            .when(is_selected, |s| s.bg(active_bg))
+                            .when(!is_selected, |s| {
+                                s.hover(|h| {
+                                    h.bg(if tokens.is_dark {
+                                        Hsla::white().opacity(0.08)
+                                    } else {
+                                        Hsla::black().opacity(0.06)
+                                    })
                                 })
                             })
                             .flex()
@@ -12856,23 +13450,38 @@ impl AgentPaneView {
                             .justify_between()
                             .gap(px(10.0))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(action) = local_action.clone() {
+                                this.slash_selected_idx = 0;
+                                this.slash_cycle_query = None;
+                                if is_skill_root || is_bash_root {
+                                    this.composer.update(cx, |st, cx| {
+                                        st.set_value(fill_cmd.clone(), window, cx);
+                                    });
+                                    let fh = this.composer.read(cx).focus_handle(cx);
+                                    window.focus(&fh, cx);
+                                    cx.notify();
+                                } else if let Some(action) = local_action.clone() {
                                     this.composer
                                         .update(cx, |st, cx| st.set_value("", window, cx));
-                                    this.execute_local_slash_action(action, cx);
+                                    this.execute_local_slash_action(action, window, cx);
                                 } else {
-                                    this.composer
-                                        .update(cx, |st, cx| st.set_value(fill_cmd.clone(), window, cx));
+                                    this.composer.update(cx, |st, cx| {
+                                        st.set_value(fill_cmd.clone(), window, cx);
+                                    });
+                                    let fh = this.composer.read(cx).focus_handle(cx);
+                                    window.focus(&fh, cx);
                                     cx.notify();
                                 }
                                 cx.stop_propagation();
                             }))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .font_family(tokens.ui_mono.clone())
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if is_local {
+                                    .text_color(if is_skill {
+                                        rgb_hex(0x6EE7B7)
+                                    } else if is_local {
                                         tokens.accent
                                     } else {
                                         rgb_hex(0x8AC5BD)
@@ -12888,7 +13497,20 @@ impl AgentPaneView {
                                     .text_color(tokens.text_muted)
                                     .child(cmd.description.clone()),
                             )
-                            .when(is_local, |el| {
+                            .when(is_skill, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(rgb_hex(0x6EE7B7).opacity(0.14))
+                                        .text_size(px(9.5))
+                                        .text_color(rgb_hex(0x6EE7B7))
+                                        .child("Skill"),
+                                )
+                            })
+                            .when(!is_skill && is_local, |el| {
                                 el.child(
                                     div()
                                         .flex_shrink_0()
@@ -14385,6 +15007,16 @@ impl AgentPaneView {
     }
 
     fn tool_preview_target(&self, tc: &AgentToolCall) -> Option<(PathBuf, bool)> {
+        let sig = tc.input_json.len()
+            ^ tc.file_path.as_ref().map_or(0, String::len).wrapping_mul(31)
+            ^ tc.title.len().wrapping_mul(131);
+        if let Some((cached_sig, cached_target)) =
+            self.tool_preview_cache.borrow().get(&tc.call_id)
+            && *cached_sig == sig
+        {
+            return cached_target.clone();
+        }
+
         let mut candidates: Vec<String> = Vec::new();
         if let Some(fp) = &tc.file_path {
             candidates.push(fp.clone());
@@ -14412,16 +15044,22 @@ impl AgentPaneView {
                 }
             }
         }
+        let mut found = None;
         for raw in candidates {
             let resolved = self.resolve_path(&raw);
             if resolved.is_file() {
-                return Some((resolved, false));
+                found = Some((resolved, false));
+                break;
             }
             if resolved.is_dir() {
-                return Some((resolved, true));
+                found = Some((resolved, true));
+                break;
             }
         }
-        None
+        self.tool_preview_cache
+            .borrow_mut()
+            .insert(tc.call_id.clone(), (sig, found.clone()));
+        found
     }
 }
 
@@ -14448,35 +15086,20 @@ impl Render for AgentPaneView {
 
         let stream_catching_up = self.advance_smooth_stream(dt, cx.reduce_motion());
 
-        // Native 120Hz ProMotion frame-clock for smooth streaming output reveal, top shimmer,
-        // working ring, and animated pixelated start-page backdrop.
+        // Energy-aware ~30Hz frame-clock: runs ONLY while content is actively streaming,
+        // workers/scripts are executing, or LayerFS is busy. Drops to 0 FPS when idle so
+        // long chats and background tabs consume zero CPU/GPU battery!
         let has_running_scripts = self.rich_ui.has_running_scripts();
-        let has_animated_backdrop = backdrop_style != term_core::AgentBackdropStyle::MinimalGlass;
-        let needs_clock = is_streaming
-            || stream_catching_up
-            || has_running_workers
-            || has_running_scripts
-            || self.layerfs_busy
-            || is_hero
-            || has_animated_backdrop
-            || self.overlay == ActiveOverlay::ModelAndProvider;
-        if needs_clock && !cx.reduce_motion() {
-            let speed = if is_streaming
+        let needs_clock = self.is_tab_visible
+            && (is_streaming
+                || stream_catching_up
                 || has_running_workers
                 || has_running_scripts
-                || self.layerfs_busy
-            {
-                1.4
-            } else {
-                0.75
-            };
-            self.anim_phase =
-                (self.anim_phase + dt * speed) % (std::f32::consts::TAU * 16.0);
-            window.request_animation_frame();
-        } else if has_running_scripts {
-            // Even under reduce_motion, keep polling live stdout frames while a script runs
-            window.request_animation_frame();
+                || self.layerfs_busy);
+        if needs_clock && !cx.reduce_motion() {
+            self.anim_phase = (self.anim_phase + dt * 1.4) % (std::f32::consts::TAU * 16.0);
         }
+        self.ensure_anim_clock(needs_clock && (!cx.reduce_motion() || has_running_scripts), cx);
 
         let inspected_worker = self.inspecting_worker_id.as_deref().and_then(|wid| {
             self.snapshot
@@ -15155,6 +15778,93 @@ fn render_word_spans(spans: &[term_core::WordDiffSpan], highlight_bg: Hsla) -> g
         }))
 }
 
+fn compute_user_turns_index(items: &[AgentTranscriptItem]) -> (Vec<(usize, String)>, Vec<f32>) {
+    let mut user_turns: Vec<(usize, String)> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if let AgentTranscriptItem::User { text, images, .. } = item {
+            let snippet = if !text.trim().is_empty() {
+                text.lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(56)
+                    .collect()
+            } else if images.len() == 1 {
+                format!("[Image: {}]", images[0].name)
+            } else if !images.is_empty() {
+                format!("[{} images]", images.len())
+            } else {
+                String::new()
+            };
+            user_turns.push((i, snippet));
+        }
+    }
+    let total_turns = user_turns.len();
+    let mut turn_weights: Vec<f32> = Vec::with_capacity(total_turns);
+    for (ti, &(start_i, _)) in user_turns.iter().enumerate() {
+        let end_i = user_turns
+            .get(ti + 1)
+            .map(|(nxt, _)| *nxt)
+            .unwrap_or(items.len());
+        let mut w = 1.0_f32;
+        for it in &items[start_i..end_i] {
+            w += match it {
+                AgentTranscriptItem::User { text, .. } => {
+                    1.0 + (text.len() as f32 / 140.0).min(3.0)
+                }
+                AgentTranscriptItem::Assistant { text, .. } => {
+                    1.8 + (text.len() as f32 / 160.0).min(8.0)
+                }
+                AgentTranscriptItem::Tool(_) => 0.9,
+                AgentTranscriptItem::Thinking { .. } => 0.8,
+                _ => 0.6,
+            };
+        }
+        turn_weights.push(w);
+    }
+    let total_weight: f32 = turn_weights.iter().sum::<f32>().max(1.0);
+    let mut user_positions: Vec<f32> = Vec::with_capacity(total_turns);
+    let mut acc_w = 0.0_f32;
+    for (ti, &w) in turn_weights.iter().enumerate() {
+        let raw_pos = if total_turns <= 1 {
+            0.04
+        } else {
+            (acc_w / total_weight).clamp(0.02, 0.95)
+        };
+        let pos = if ti > 0 {
+            raw_pos.max((user_positions[ti - 1] + 0.024).min(0.96))
+        } else {
+            raw_pos
+        };
+        user_positions.push(pos);
+        acc_w += w;
+    }
+    (user_turns, user_positions)
+}
+
+fn sample_prompt_rail_indices(total: usize, active: usize, cap: usize) -> Vec<usize> {
+    if total == 0 {
+        return Vec::new();
+    }
+    if total <= cap || cap < 3 {
+        return (0..total).collect();
+    }
+    let mut out: Vec<usize> = Vec::with_capacity(cap + 1);
+    for k in 0..cap {
+        let idx = k * (total - 1) / (cap - 1);
+        if out.last().copied() != Some(idx) {
+            out.push(idx);
+        }
+    }
+    let clamped_active = active.min(total - 1);
+    if !out.contains(&clamped_active) {
+        out.push(clamped_active);
+        out.sort_unstable();
+    }
+    out
+}
+
 fn transcript_content_fingerprint(snap: &AgentTranscriptState) -> (usize, usize) {
     let mut bytes = 0usize;
     for item in &snap.items {
@@ -15519,6 +16229,192 @@ fn sandbox_mode_badge_icon(mode: AgentSandboxMode) -> Option<IconName> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct DirectBashCommand {
+    command: String,
+    display_text: String,
+    include_in_context: bool,
+}
+
+fn parse_direct_bash_command(input: &str) -> Option<DirectBashCommand> {
+    let trimmed = input.trim();
+    if let Some(rest) = trimmed.strip_prefix("!!") {
+        let cmd = rest.trim();
+        if cmd.is_empty() {
+            return None;
+        }
+        return Some(DirectBashCommand {
+            command: cmd.to_string(),
+            display_text: format!("!!{cmd}"),
+            include_in_context: false,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix('!') {
+        let cmd = rest.trim();
+        if cmd.is_empty() {
+            return None;
+        }
+        return Some(DirectBashCommand {
+            command: cmd.to_string(),
+            display_text: format!("!{cmd}"),
+            include_in_context: true,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let head = parts.next()?.to_ascii_lowercase();
+        if matches!(head.as_str(), "bash" | "sh")
+            && let Some(cmd) = parts.next().map(str::trim).filter(|s| !s.is_empty())
+        {
+            return Some(DirectBashCommand {
+                command: cmd.to_string(),
+                display_text: format!("!{cmd}"),
+                include_in_context: true,
+            });
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedSkillInvocation {
+    display_text: String,
+    wire_text: String,
+}
+
+fn read_installed_skill_markdown(skill: &InstalledSkill) -> Option<(PathBuf, String)> {
+    let candidates = [
+        skill.path.join("SKILL.md"),
+        skill.path.join("skill.md"),
+        skill.path.clone(),
+    ];
+    for path in candidates {
+        if path.is_file()
+            && let Ok(content) = std::fs::read_to_string(&path)
+        {
+            const MAX_BYTES: usize = 32 * 1024;
+            let trimmed = if content.len() > MAX_BYTES {
+                let end = content.floor_char_boundary(MAX_BYTES);
+                format!("{}\n…(truncated)…", &content[..end])
+            } else {
+                content
+            };
+            return Some((path, trimmed));
+        }
+    }
+    None
+}
+
+/// Resolves `/skill:<name> [args]`, `/skill <name> [args]`, and `/<skill-name> [args]`.
+/// On OMP ACP, normalizes all forms to `/skill:<name> [args]` so OMP expands the skill
+/// natively with zero extra tool turns. On non-OMP backends, expands `SKILL.md` into the
+/// outbound prompt while keeping the user transcript bubble concise.
+fn resolve_skill_invocation(
+    input: &str,
+    installed_skills: &[InstalledSkill],
+    live_commands: &[AgentSlashCommand],
+    agent_kind: AgentKind,
+) -> Option<ResolvedSkillInvocation> {
+    let trimmed = input.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let head = parts.next()?.trim();
+    let tail = parts.next().map(str::trim).unwrap_or("");
+
+    let (candidate_name, args): (&str, &str) = if let Some(sk) = head
+        .strip_prefix("skill:")
+        .or_else(|| head.strip_prefix("SKILL:"))
+    {
+        let sk = sk.trim();
+        if sk.is_empty() {
+            return None;
+        }
+        (sk, tail)
+    } else if head.eq_ignore_ascii_case("skill") || head.eq_ignore_ascii_case("skills") {
+        let mut sub = tail.splitn(2, char::is_whitespace);
+        let sk = sub.next()?.trim();
+        if sk.is_empty() {
+            return None;
+        }
+        let sub_args = sub.next().map(str::trim).unwrap_or("");
+        (sk, sub_args)
+    } else {
+        // Bare `/<skill-name> [args]` — never shadow a non-skill live slash command or local command.
+        if parse_local_slash_command(trimmed).is_some() {
+            return None;
+        }
+        let is_non_skill_live = live_commands
+            .iter()
+            .any(|c| !c.name.starts_with("skill:") && c.name.eq_ignore_ascii_case(head));
+        if is_non_skill_live {
+            return None;
+        }
+        let matches_installed = installed_skills
+            .iter()
+            .any(|s| s.skill_id.eq_ignore_ascii_case(head) || s.name.eq_ignore_ascii_case(head));
+        let matches_live_skill = live_commands.iter().any(|c| {
+            c.name
+                .strip_prefix("skill:")
+                .is_some_and(|n| n.eq_ignore_ascii_case(head))
+        });
+        if !matches_installed && !matches_live_skill {
+            return None;
+        }
+        (head, tail)
+    };
+
+    let matched_installed = installed_skills.iter().find(|s| {
+        s.skill_id.eq_ignore_ascii_case(candidate_name)
+            || s.name.eq_ignore_ascii_case(candidate_name)
+    });
+    let matched_live_name = live_commands.iter().find_map(|c| {
+        c.name
+            .strip_prefix("skill:")
+            .filter(|n| n.eq_ignore_ascii_case(candidate_name))
+    });
+    let canonical_name = matched_live_name
+        .or_else(|| matched_installed.map(|s| s.skill_id.as_str()))
+        .unwrap_or(candidate_name);
+
+    let normalized = if args.is_empty() {
+        format!("/skill:{canonical_name}")
+    } else {
+        format!("/skill:{canonical_name} {args}")
+    };
+
+    if agent_kind == AgentKind::Omp {
+        return Some(ResolvedSkillInvocation {
+            display_text: normalized.clone(),
+            wire_text: normalized,
+        });
+    }
+
+    if let Some(sk) = matched_installed
+        && let Some((skill_path, content)) = read_installed_skill_markdown(sk)
+    {
+        let wire_text = if args.is_empty() {
+            format!(
+                "<skill name=\"{canonical_name}\" path=\"{}\">\n{content}\n</skill>\n\nApply the `{canonical_name}` skill.",
+                skill_path.display()
+            )
+        } else {
+            format!(
+                "<skill name=\"{canonical_name}\" path=\"{}\">\n{content}\n</skill>\n\n{args}",
+                skill_path.display()
+            )
+        };
+        return Some(ResolvedSkillInvocation {
+            display_text: normalized,
+            wire_text,
+        });
+    }
+
+    Some(ResolvedSkillInvocation {
+        display_text: normalized.clone(),
+        wire_text: normalized,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum LocalSlashAction {
     SwitchToCli,
     SetAcpDefault,
@@ -15534,6 +16430,9 @@ enum LocalSlashAction {
     ToggleTasks,
     OpenDiff,
     OpenHistory,
+    ShowSessionInfo,
+    ListSkills,
+    ShowBashHelp,
     OpenBrowser { url: Option<String>, pip: bool },
     OpenSecretsVault,
     OpenMemory,
@@ -15541,6 +16440,9 @@ enum LocalSlashAction {
 }
 
 const LOCAL_SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("session", "Browse/resume sessions (`/session`, `/session info`, `/session new`)"),
+    ("skill", "List or invoke skills (`/skill:<name>`, `/skill <name>`, or `/<name>`)"),
+    ("bash", "Run a shell command directly in this workspace (`!cmd`, `!!cmd`, `/bash cmd`)"),
     ("btw", "Start a floating side thread with forked conversation context"),
     ("browser", "Open built-in browser pane (`/browser [pip] [url]`)"),
     ("vault", "Open encrypted Secrets Vault (passwords, API keys, autofill)"),
@@ -15572,6 +16474,17 @@ fn parse_local_slash_command(input: &str) -> Option<LocalSlashAction> {
     let cmd = parts.next()?.to_ascii_lowercase();
     let tail = parts.next().map(str::trim).filter(|s| !s.is_empty());
     match cmd.as_str() {
+        "session" => match tail.map(str::to_ascii_lowercase).as_deref() {
+            None | Some("list") | Some("history") | Some("resume") | Some("switch") => {
+                Some(LocalSlashAction::OpenHistory)
+            }
+            Some("info") | Some("status") => Some(LocalSlashAction::ShowSessionInfo),
+            Some("new") | Some("reset") => Some(LocalSlashAction::NewConversation),
+            // Let OMP-native subcommands (`/session pin`, `/session unpin`, `/session delete`) pass through.
+            Some(_) => None,
+        },
+        "skill" | "skills" if tail.is_none() => Some(LocalSlashAction::ListSkills),
+        "bash" | "sh" if tail.is_none() => Some(LocalSlashAction::ShowBashHelp),
         "btw" => Some(LocalSlashAction::Btw {
             prompt: tail.map(str::to_string),
         }),
@@ -15687,24 +16600,47 @@ fn build_forked_context_from_snapshot(
     (header, turns)
 }
 
-fn matching_slash_commands(input: &str, live: &[AgentSlashCommand]) -> Vec<AgentSlashCommand> {
+fn matching_slash_commands(
+    input: &str,
+    live: &[AgentSlashCommand],
+    installed_skills: &[InstalledSkill],
+) -> Vec<AgentSlashCommand> {
     let trimmed = input.trim_start();
-    if !trimmed.starts_with('/') || trimmed.contains(' ') || trimmed.contains('\n') {
+    if !trimmed.starts_with('/') || trimmed.contains('\n') {
         return Vec::new();
     }
-    let query = trimmed[1..].to_ascii_lowercase();
-    let mut pool: Vec<AgentSlashCommand> = LOCAL_SLASH_COMMANDS
-        .iter()
-        .map(|(n, d)| AgentSlashCommand {
-            name: (*n).to_string(),
-            description: (*d).to_string(),
-            hint: None,
-        })
-        .collect();
-    let mut seen: HashSet<String> = pool
-        .iter()
-        .map(|c| c.name.to_ascii_lowercase())
-        .collect();
+    let after_slash = &trimmed[1..];
+    // Allow `/skill <query>` space-separated autocomplete for installed skills,
+    // while closing autocomplete for normal prompts with arguments.
+    let (skills_only, query): (bool, String) = if let Some(rest) = after_slash
+        .strip_prefix("skill ")
+        .or_else(|| after_slash.strip_prefix("skills "))
+    {
+        if rest.contains(' ') {
+            return Vec::new();
+        }
+        (true, rest.trim().to_ascii_lowercase())
+    } else if after_slash.contains(' ') {
+        return Vec::new();
+    } else {
+        (false, after_slash.to_ascii_lowercase())
+    };
+
+    let mut pool: Vec<AgentSlashCommand> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if !skills_only {
+        for (n, d) in LOCAL_SLASH_COMMANDS {
+            let key = n.to_ascii_lowercase();
+            if seen.insert(key) {
+                pool.push(AgentSlashCommand {
+                    name: (*n).to_string(),
+                    description: (*d).to_string(),
+                    hint: None,
+                });
+            }
+        }
+    }
 
     let defaults = [
         ("compact", "Compact conversation context window"),
@@ -15724,13 +16660,62 @@ fn matching_slash_commands(input: &str, live: &[AgentSlashCommand]) -> Vec<Agent
             .collect()
     };
     for cmd in remote_source {
+        if skills_only && !cmd.name.starts_with("skill:") {
+            continue;
+        }
         let key = cmd.name.to_ascii_lowercase();
         if seen.insert(key) {
             pool.push(cmd);
         }
     }
-    pool.retain(|c| query.is_empty() || c.name.to_ascii_lowercase().starts_with(&query));
-    pool
+    // Merge locally discovered OMP/Agents skills so `/skill`, `/skill:<name>`, and
+    // `/<skill-name>` autocomplete works immediately across all agent backends.
+    for sk in installed_skills {
+        let name = format!("skill:{}", sk.skill_id);
+        let key = name.to_ascii_lowercase();
+        if seen.insert(key) {
+            pool.push(AgentSlashCommand {
+                name,
+                description: sk
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| format!("Invoke {} skill", sk.name)),
+                hint: Some("arguments".to_string()),
+            });
+        }
+    }
+
+    if query.is_empty() {
+        return pool;
+    }
+
+    let bare_query = query.strip_prefix("skill:").unwrap_or(&query);
+    let mut scored: Vec<(u8, usize, AgentSlashCommand)> = pool
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, cmd)| {
+            let lower = cmd.name.to_ascii_lowercase();
+            let bare_skill = lower.strip_prefix("skill:");
+            let score = if lower == query {
+                0
+            } else if bare_skill == Some(bare_query) {
+                1
+            } else if lower.starts_with(&query) {
+                2
+            } else if bare_skill.is_some_and(|s| s.starts_with(bare_query)) {
+                3
+            } else if bare_skill.is_some_and(|s| s.contains(bare_query)) {
+                4
+            } else if lower.contains(&query) {
+                5
+            } else {
+                return None;
+            };
+            Some((score, idx, cmd))
+        })
+        .collect();
+    scored.sort_by_key(|(score, idx, _)| (*score, *idx));
+    scored.into_iter().map(|(_, _, cmd)| cmd).collect()
 }
 
 fn tool_category_visual(cat: AgentToolCategory) -> (IconName, Hsla) {
@@ -16232,14 +17217,151 @@ mod tests {
         );
         assert_eq!(parse_local_slash_command("/compact"), None);
 
-        let all = matching_slash_commands("/", &[]);
+        assert_eq!(
+            parse_local_slash_command("/session"),
+            Some(LocalSlashAction::OpenHistory)
+        );
+        assert_eq!(
+            parse_local_slash_command("/session info"),
+            Some(LocalSlashAction::ShowSessionInfo)
+        );
+        assert_eq!(
+            parse_local_slash_command("/session new"),
+            Some(LocalSlashAction::NewConversation)
+        );
+        assert_eq!(parse_local_slash_command("/session pin"), None);
+        assert_eq!(
+            parse_local_slash_command("/skill"),
+            Some(LocalSlashAction::ListSkills)
+        );
+        assert_eq!(
+            parse_local_slash_command("/skills"),
+            Some(LocalSlashAction::ListSkills)
+        );
+        assert_eq!(parse_local_slash_command("/skill ponytail"), None);
+        assert_eq!(
+            parse_local_slash_command("/bash"),
+            Some(LocalSlashAction::ShowBashHelp)
+        );
+
+        let all = matching_slash_commands("/", &[], &[]);
         let names: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
-        for expected in ["sandbox", "mcp", "layerfs", "settings", "cli", "acp", "compact"] {
+        for expected in [
+            "session", "skill", "bash", "sandbox", "mcp", "layerfs", "settings", "cli", "acp",
+            "compact",
+        ] {
             assert!(names.contains(&expected), "missing /{expected} in {names:?}");
         }
-        let filtered = matching_slash_commands("/lay", &[]);
+        let filtered = matching_slash_commands("/lay", &[], &[]);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].name, "layerfs");
+    }
+
+    #[test]
+    fn direct_bash_and_skill_slash_invocations_parse_cleanly() {
+        assert_eq!(
+            parse_direct_bash_command("!git status"),
+            Some(DirectBashCommand {
+                command: "git status".to_string(),
+                display_text: "!git status".to_string(),
+                include_in_context: true,
+            })
+        );
+        assert_eq!(
+            parse_direct_bash_command("!!ls -la"),
+            Some(DirectBashCommand {
+                command: "ls -la".to_string(),
+                display_text: "!!ls -la".to_string(),
+                include_in_context: false,
+            })
+        );
+        assert_eq!(
+            parse_direct_bash_command("/bash echo hi"),
+            Some(DirectBashCommand {
+                command: "echo hi".to_string(),
+                display_text: "!echo hi".to_string(),
+                include_in_context: true,
+            })
+        );
+        assert_eq!(parse_direct_bash_command("!"), None);
+        assert_eq!(parse_direct_bash_command("!!   "), None);
+        assert_eq!(parse_direct_bash_command("hello world"), None);
+
+        let skills = vec![InstalledSkill {
+            skill_id: "ponytail".to_string(),
+            name: "ponytail".to_string(),
+            description: Some("Smallest change senior dev mode".to_string()),
+            source: None,
+            path: PathBuf::from("/tmp/nonexistent-ponytail"),
+            location: term_core::InstalledSkillLocation::OmpGlobal,
+        }];
+        let live = vec![AgentSlashCommand {
+            name: "compact".to_string(),
+            description: "Compact context".to_string(),
+            hint: None,
+        }];
+
+        // Autocomplete matches bare `/ponytail`, `/skill pon`, and `/skill:pon`.
+        let m1 = matching_slash_commands("/ponytail", &live, &skills);
+        assert_eq!(m1.first().map(|c| c.name.as_str()), Some("skill:ponytail"));
+        let m2 = matching_slash_commands("/skill pon", &live, &skills);
+        assert_eq!(m2.first().map(|c| c.name.as_str()), Some("skill:ponytail"));
+        let m3 = matching_slash_commands("/skill:pon", &live, &skills);
+        assert_eq!(m3.first().map(|c| c.name.as_str()), Some("skill:ponytail"));
+
+        // OMP invocation normalizes `/ponytail`, `/skill ponytail`, and `/skill:ponytail`.
+        for raw in [
+            "/ponytail fix bug",
+            "/skill ponytail fix bug",
+            "/skill:ponytail fix bug",
+        ] {
+            let res = resolve_skill_invocation(raw, &skills, &live, AgentKind::Omp)
+                .expect("should resolve skill");
+            assert_eq!(res.wire_text, "/skill:ponytail fix bug");
+            assert_eq!(res.display_text, "/skill:ponytail fix bug");
+        }
+        // Does not shadow regular live commands.
+        assert!(resolve_skill_invocation("/compact", &skills, &live, AgentKind::Omp).is_none());
+
+        // Non-OMP backends inline SKILL.md into wire_text while keeping display_text concise.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "termemu-skill-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let skill_md = tmp_dir.join("SKILL.md");
+        std::fs::write(&skill_md, "# Ponytail\nSmallest change possible.\n")
+            .expect("write temp SKILL.md");
+        let skills_disk = vec![InstalledSkill {
+            skill_id: "ponytail".to_string(),
+            name: "ponytail".to_string(),
+            description: Some("Smallest change".to_string()),
+            source: None,
+            path: tmp_dir.clone(),
+            location: term_core::InstalledSkillLocation::OmpGlobal,
+        }];
+        let res_claude = resolve_skill_invocation(
+            "/ponytail tidy fn",
+            &skills_disk,
+            &live,
+            AgentKind::ClaudeCode,
+        )
+        .expect("should inline SKILL.md for non-OMP");
+        assert_eq!(res_claude.display_text, "/skill:ponytail tidy fn");
+        assert!(res_claude.wire_text.contains("Smallest change possible."));
+        assert!(res_claude.wire_text.contains("tidy fn"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn prompt_rail_sampling_caps_long_histories_and_keeps_active_turn() {
+        assert_eq!(sample_prompt_rail_indices(0, 0, 40), Vec::<usize>::new());
+        assert_eq!(sample_prompt_rail_indices(5, 2, 40), vec![0, 1, 2, 3, 4]);
+        let sampled = sample_prompt_rail_indices(200, 73, 40);
+        assert!(sampled.len() <= 41);
+        assert_eq!(sampled.first().copied(), Some(0));
+        assert_eq!(sampled.last().copied(), Some(199));
+        assert!(sampled.contains(&73));
     }
 
     #[test]

@@ -74,6 +74,12 @@ actions!(
         CopySelection,
         PasteClipboard,
         ClearTerminal,
+        TerminalTab,
+        TerminalBackTab,
+        AgentComposerTab,
+        AgentComposerBackTab,
+        AgentComposerUp,
+        AgentComposerDown,
         ZoomIn,
         ZoomOut,
         ResetZoom,
@@ -303,6 +309,20 @@ pub fn register_keybindings_with_overrides(overrides: &HashMap<String, String>, 
         KeyBinding::new("cmd-+", ZoomIn, None),
         KeyBinding::new("tab", PaletteNextFilter, Some("CommandPalette")),
         KeyBinding::new("shift-tab", PalettePrevFilter, Some("CommandPalette")),
+        // Terminal owns Tab/Shift-Tab so `Root`'s global focus traversal never steals
+        // completion/menu cycling from the PTY.
+        KeyBinding::new("tab", TerminalTab, Some("Terminal")),
+        KeyBinding::new("shift-tab", TerminalBackTab, Some("Terminal")),
+        // Agent composer intercepts Tab/Shift-Tab/Up/Down when slash completion is open,
+        // and propagates to `Input` / `Root` otherwise.
+        KeyBinding::new("tab", AgentComposerTab, Some("AgentComposer > Input")),
+        KeyBinding::new(
+            "shift-tab",
+            AgentComposerBackTab,
+            Some("AgentComposer > Input"),
+        ),
+        KeyBinding::new("up", AgentComposerUp, Some("AgentComposer > Input")),
+        KeyBinding::new("down", AgentComposerDown, Some("AgentComposer > Input")),
     ]);
 
     for def in SHORTCUT_DEFS {

@@ -662,7 +662,7 @@ fn default_agent_thought_lines() -> u8 {
 }
 
 fn default_agent_visible_turns() -> u16 {
-    8
+    4
 }
 
 /// Where a new Agent block opens when invoked from a terminal or shortcut (`⇧⌘A`).

@@ -44,7 +44,8 @@ pub use agent::{
     list_omp_sessions_in_dir, load_image_attachment_from_path, parse_agent_shell_invocation,
     parse_mcp_config_json, parse_omp_subagent_jsonl_str, plan_filename_for_title,
     read_omp_subagent_live_activity, resolve_agent_binary, resolve_omp_binary,
-    resolve_plan_disk_path, save_plan_markdown, summarize_omp_session_jsonl,
+    resolve_plan_disk_path, save_plan_markdown, spawn_local_bash_into_state,
+    summarize_omp_session_jsonl,
 };
 pub use automations::{
     AutomationWebhookServer, AutomationWorkflow, AutomationsStore, CRON_PRESETS, CalendarEntry,

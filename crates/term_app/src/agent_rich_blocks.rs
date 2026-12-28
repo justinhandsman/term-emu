@@ -22,7 +22,9 @@ use gpui_kit::{
     size, transparent_black,
 };
 use parking_lot::Mutex;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -36,9 +38,9 @@ use std::time::Instant;
 use term_core::{
     AgentToolCall, AgentToolStatus, ChartBlock, ChartKind, ChartSpec, CodeBlockSpec, DiagramBlock,
     DiagramDirection, DiagramEdgeStyle, DiagramKind, DiagramNodeShape, DiagramSpec,
-    RichMarkdownSegment, ScriptRunner, display_language_name, extract_chart_from_output,
-    format_compact_number, layout_flowchart, layout_sequence, normalize_code_language,
-    parse_rich_markdown,
+    FlowchartLayout, RichMarkdownSegment, ScriptRunner, SequenceLayout, display_language_name,
+    extract_chart_from_output, format_compact_number, layout_flowchart, layout_sequence,
+    normalize_code_language, parse_rich_markdown,
 };
 
 // ── Retained UI State for Rich Chat Blocks ────────────────────────────────────
@@ -106,6 +108,13 @@ impl InlineScriptRun {
     }
 }
 
+fn fast_str_hash(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.len().hash(&mut h);
+    s.hash(&mut h);
+    h.finish()
+}
+
 #[derive(Default)]
 pub struct RichBlockUiState {
     pub code_collapsed: HashMap<String, bool>,
@@ -120,9 +129,99 @@ pub struct RichBlockUiState {
     pub diagram_show_source: HashMap<String, bool>,
     pub diagram_collapsed: HashMap<String, bool>,
     pub saved_script_feedback: HashMap<String, (PathBuf, Instant)>,
+    parsed_md_cache: RefCell<HashMap<String, (usize, u64, Arc<Vec<RichMarkdownSegment>>)>>,
+    flowchart_layout_cache: RefCell<HashMap<(String, u8), (usize, Arc<FlowchartLayout>)>>,
+    sequence_layout_cache: RefCell<HashMap<String, (usize, Arc<SequenceLayout>)>>,
 }
 
 impl RichBlockUiState {
+    pub fn cached_parse_rich_markdown(
+        &self,
+        msg_id: &str,
+        text: &str,
+    ) -> Arc<Vec<RichMarkdownSegment>> {
+        let len = text.len();
+        let hash = fast_str_hash(text);
+        {
+            let cache = self.parsed_md_cache.borrow();
+            if let Some((c_len, c_hash, segs)) = cache.get(msg_id)
+                && *c_len == len
+                && *c_hash == hash
+            {
+                return Arc::clone(segs);
+            }
+        }
+        let parsed = Arc::new(parse_rich_markdown(text));
+        let mut cache = self.parsed_md_cache.borrow_mut();
+        if cache.len() >= 96 {
+            cache.clear();
+        }
+        cache.insert(msg_id.to_string(), (len, hash, Arc::clone(&parsed)));
+        parsed
+    }
+
+    pub fn cached_flowchart_layout(
+        &self,
+        block_id: &str,
+        nodes: &[term_core::DiagramNode],
+        edges: &[term_core::DiagramEdge],
+        groups: &[term_core::DiagramGroup],
+        direction: DiagramDirection,
+    ) -> Arc<FlowchartLayout> {
+        let sig = nodes.len()
+            .wrapping_mul(1009)
+            .wrapping_add(edges.len().wrapping_mul(37))
+            .wrapping_add(groups.len());
+        let key = (block_id.to_string(), direction as u8);
+        {
+            let cache = self.flowchart_layout_cache.borrow();
+            if let Some((c_sig, layout)) = cache.get(&key)
+                && *c_sig == sig
+            {
+                return Arc::clone(layout);
+            }
+        }
+        let computed = Arc::new(layout_flowchart(nodes, edges, groups, direction));
+        let mut cache = self.flowchart_layout_cache.borrow_mut();
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(key, (sig, Arc::clone(&computed)));
+        computed
+    }
+
+    pub fn cached_sequence_layout(
+        &self,
+        block_id: &str,
+        participants: &[term_core::SequenceParticipant],
+        messages: &[term_core::SequenceMessage],
+    ) -> Arc<SequenceLayout> {
+        let sig = participants
+            .len()
+            .wrapping_mul(1009)
+            .wrapping_add(messages.len());
+        {
+            let cache = self.sequence_layout_cache.borrow();
+            if let Some((c_sig, layout)) = cache.get(block_id)
+                && *c_sig == sig
+            {
+                return Arc::clone(layout);
+            }
+        }
+        let computed = Arc::new(layout_sequence(participants, messages));
+        let mut cache = self.sequence_layout_cache.borrow_mut();
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(block_id.to_string(), (sig, Arc::clone(&computed)));
+        computed
+    }
+
+    pub fn clear_render_caches(&self) {
+        self.parsed_md_cache.borrow_mut().clear();
+        self.flowchart_layout_cache.borrow_mut().clear();
+        self.sequence_layout_cache.borrow_mut().clear();
+    }
     pub fn has_running_scripts(&self) -> bool {
         self.code_runs
             .values()
@@ -519,7 +618,7 @@ pub fn render_rich_markdown_body(
     tokens: &ThemeTokens,
     cx: &mut Context<AgentPaneView>,
 ) -> AnyElement {
-    let segments = parse_rich_markdown(visible_text);
+    let segments = view.rich_ui_ref().cached_parse_rich_markdown(msg_id, visible_text);
     if segments.is_empty() {
         return div().into_any_element();
     }
@@ -532,7 +631,7 @@ pub fn render_rich_markdown_body(
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .children(segments.into_iter().enumerate().map(|(seg_idx, seg)| {
+        .children(segments.iter().enumerate().map(|(seg_idx, seg)| {
             let block_id = format!("{msg_id}-seg-{seg_idx}");
             match seg {
                 RichMarkdownSegment::Markdown(md) => {
@@ -544,33 +643,36 @@ pub fn render_rich_markdown_body(
                         .line_height(px(font_sz * 1.56))
                         .text_color(tokens.text)
                         .child(
-                            TextView::markdown(SharedString::from(format!("md-{block_id}")), md)
-                                .selectable(true)
-                                .stream_fade(use_stream_fade)
-                                .on_link_click(move |url, _ev, _window, cx| {
-                                    let raw = url.as_ref().trim();
-                                    if raw.starts_with("http://") || raw.starts_with("https://") {
-                                        cx.open_url(raw);
-                                        return;
-                                    }
-                                    let resolved = resolve_workspace_path(&cwd_link, raw);
-                                    if resolved.is_file() || resolved.is_dir() {
-                                        let _ = weak_link.update(cx, |_, cx| {
-                                            cx.emit(AgentPaneEvent::OpenFile { path: resolved });
-                                        });
-                                    }
-                                }),
+                            TextView::markdown(
+                                SharedString::from(format!("md-{block_id}")),
+                                md.clone(),
+                            )
+                            .selectable(true)
+                            .stream_fade(use_stream_fade)
+                            .on_link_click(move |url, _ev, _window, cx| {
+                                let raw = url.as_ref().trim();
+                                if raw.starts_with("http://") || raw.starts_with("https://") {
+                                    cx.open_url(raw);
+                                    return;
+                                }
+                                let resolved = resolve_workspace_path(&cwd_link, raw);
+                                if resolved.is_file() || resolved.is_dir() {
+                                    let _ = weak_link.update(cx, |_, cx| {
+                                        cx.emit(AgentPaneEvent::OpenFile { path: resolved });
+                                    });
+                                }
+                            }),
                         )
                         .into_any_element()
                 }
                 RichMarkdownSegment::Chart(chart_block) => {
-                    render_chart_block(view, &block_id, chart_block, tokens, cx)
+                    render_chart_block(view, &block_id, chart_block.clone(), tokens, cx)
                 }
                 RichMarkdownSegment::Diagram(diagram_block) => {
-                    render_diagram_block(view, &block_id, diagram_block, tokens, cx)
+                    render_diagram_block(view, &block_id, diagram_block.clone(), tokens, cx)
                 }
                 RichMarkdownSegment::Code(code_spec) => {
-                    render_code_script_card(view, &block_id, &code_spec, None, tokens, cx)
+                    render_code_script_card(view, &block_id, code_spec, None, tokens, cx)
                 }
             }
         }))
@@ -1755,6 +1857,7 @@ fn render_ready_diagram_card(
                         messages,
                         ..
                     } => el.child(render_interactive_sequence(
+                        view,
                         block_id,
                         participants,
                         messages,
@@ -1781,7 +1884,9 @@ fn render_interactive_flowchart(
     tokens: &ThemeTokens,
     cx: &mut Context<AgentPaneView>,
 ) -> AnyElement {
-    let layout = layout_flowchart(nodes, edges, groups, direction);
+    let layout = view
+        .rich_ui_ref()
+        .cached_flowchart_layout(block_id, nodes, edges, groups, direction);
     let pal = tokens.chart_palette();
     let is_dark = tokens.is_dark;
     let cw = (layout.width * zoom).max(260.0);
@@ -2163,13 +2268,16 @@ fn render_interactive_flowchart(
 }
 
 fn render_interactive_sequence(
+    view: &AgentPaneView,
     block_id: &str,
     participants: &[term_core::SequenceParticipant],
     messages: &[term_core::SequenceMessage],
     zoom: f32,
     tokens: &ThemeTokens,
 ) -> AnyElement {
-    let layout = layout_sequence(participants, messages);
+    let layout = view
+        .rich_ui_ref()
+        .cached_sequence_layout(block_id, participants, messages);
     let pal = tokens.chart_palette();
     let is_dark = tokens.is_dark;
     let cw = (layout.width * zoom).max(280.0);
