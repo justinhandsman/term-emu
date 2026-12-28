@@ -1,10 +1,12 @@
 use crate::theme::{ThemeTokens, mix_hsla, px as zpx, rgb_hex};
 use gpui_kit::{
-    AnyElement, BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, IntoElement, PathBuilder,
-    Pixels, Styled, canvas, fill, linear_color_stop, linear_gradient, point, px,
-    quad, size,
+    AnyElement, BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, Image as GpuiImage,
+    ImageFormat, IntoElement, ObjectFit, ParentElement, PathBuilder, Pixels, Styled,
+    StyledImage as _, canvas, div, fill, img, linear_color_stop, linear_gradient, point, px, quad,
+    size,
 };
 use std::f32::consts::{FRAC_PI_2, TAU};
+use std::sync::{Arc, LazyLock};
 use term_core::AgentBackdropStyle;
 
 // ── 5×7 Pixel Dot-Matrix Font for the Sailry-inspired `TermEmu` Hero Wordmark ──
@@ -28,13 +30,8 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 struct PixelThemePalette {
     veil: Hsla,
     primary: Hsla,
-    primary_deep: Hsla,
     secondary: Hsla,
-    tertiary: Hsla,
     sparkle_warm: Hsla,
-    sparkle_crest: Hsla,
-    hill_far: Hsla,
-    hill_near: Hsla,
     wordmark_base: Hsla,
 }
 
@@ -43,33 +40,19 @@ impl PixelThemePalette {
         let is_dark = tokens.is_dark;
         let bg = tokens.term_bg;
         let accent = tokens.accent;
-        let red = tokens.ansi_palette[1];
-        let green = tokens.ansi_palette[2];
         let yellow = tokens.ansi_palette[3];
-        let blue = tokens.ansi_palette[4];
-        let magenta = tokens.ansi_palette[5];
         let cyan = tokens.ansi_palette[6];
 
         let primary = accent;
-        let primary_deep = mix_hsla(accent, bg, if is_dark { 0.34 } else { 0.22 });
         let secondary = mix_hsla(cyan, accent, 0.32);
-        let tertiary = mix_hsla(magenta, accent, 0.24);
         let sparkle_warm = mix_hsla(yellow, tokens.text, if is_dark { 0.24 } else { 0.06 });
-        let sparkle_crest = mix_hsla(red, yellow, 0.55);
-        let hill_far = mix_hsla(blue, bg, if is_dark { 0.40 } else { 0.22 });
-        let hill_near = mix_hsla(green, bg, if is_dark { 0.44 } else { 0.24 });
         let wordmark_base = mix_hsla(tokens.text, tokens.text_muted, 0.22);
 
         Self {
             veil: bg,
             primary,
-            primary_deep,
             secondary,
-            tertiary,
             sparkle_warm,
-            sparkle_crest,
-            hill_far,
-            hill_near,
             wordmark_base,
         }
     }
@@ -146,10 +129,322 @@ pub fn render_dot_matrix_wordmark(
     .into_any_element()
 }
 
-/// Translucent, 120Hz animated pixelated atmospheric background matched dynamically to the
-/// active TermEmu color theme (`ThemeTokens`): Bayer-dithered luminous pixel waves, rolling
-/// horizon bands, glimmering highlight pixels, and a quiet radial readability halo behind
-/// the centered composer — painted softly over macOS Liquid Glass.
+// ── Procedural Grainy Mesh Gradient Textures (Riot & Under Glow) ──────────────
+
+#[inline]
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[inline]
+fn hex_to_linear(hex: u32) -> [f32; 3] {
+    let r = ((hex >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((hex >> 8) & 0xFF) as f32 / 255.0;
+    let b = (hex & 0xFF) as f32 / 255.0;
+    [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b)]
+}
+
+#[inline]
+fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn hash_u32(mut x: u32) -> u32 {
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb_352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    x
+}
+
+/// Generates a triangular-distribution film-grain sample in `[-1.0, 1.0]`.
+#[inline]
+fn film_grain_tri(x: u32, y: u32, salt: u32) -> f32 {
+    let h1 = hash_u32(x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263) ^ salt);
+    let h2 = hash_u32(h1 ^ 0x9e37_79b9);
+    let u1 = (h1 & 0xFFFF) as f32 / 65535.0;
+    let u2 = (h2 & 0xFFFF) as f32 / 65535.0;
+    u1 + u2 - 1.0
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD: u32 = 65521;
+    let mut s1 = 1_u32;
+    let mut s2 = 0_u32;
+    for chunk in bytes.chunks(5552) {
+        for &b in chunk {
+            s1 += b as u32;
+            s2 += s1;
+        }
+        s1 %= MOD;
+        s2 %= MOD;
+    }
+    (s2 << 16) | s1
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Encodes an RGB buffer into a valid uncompressed (stored-DEFLATE) PNG with zero extra crates.
+fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let stride = (width as usize) * 3;
+    let mut raw = Vec::with_capacity((height as usize) * (1 + stride));
+    for y in 0..height as usize {
+        raw.push(0); // Filter type 0 (None)
+        raw.extend_from_slice(&rgb[y * stride..(y + 1) * stride]);
+    }
+
+    let num_blocks = raw.len().div_ceil(65535).max(1);
+    let mut zlib = Vec::with_capacity(2 + raw.len() + num_blocks * 5 + 4);
+    zlib.push(0x78); // CMF: deflate, 32K window
+    zlib.push(0x01); // FLG: no dict, check bits valid (0x7801 % 31 == 0)
+    let mut offset = 0;
+    while offset < raw.len() {
+        let len = (raw.len() - offset).min(65535);
+        let is_last = offset + len == raw.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len16 = len as u16;
+        zlib.extend_from_slice(&len16.to_le_bytes());
+        zlib.extend_from_slice(&(!len16).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + len]);
+        offset += len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(64 + zlib.len());
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // 8-bit depth
+    ihdr[9] = 2; // RGB
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Evaluates the **Riot** grainy mesh gradient (`#F6E45E`, `#FA2C15`, `#172CED`, `#1A22AC`, `#130928`)
+/// at normalized viewport coordinates `(u, v) ∈ [0, 1]²`.
+fn sample_riot_rgb_linear(u: f32, v: f32) -> [f32; 3] {
+    let yellow = hex_to_linear(0xF6E45E);
+    let red = hex_to_linear(0xFA2C15);
+    let cobalt = hex_to_linear(0x172CED);
+    let royal = hex_to_linear(0x1A22AC);
+    let void = hex_to_linear(0x130928);
+    // Optical transition harmonics present in the Riot artwork
+    let azure_glint = hex_to_linear(0x0E84FF);
+    let rose_bloom = hex_to_linear(0xF45AA4);
+    let mint_whisper = hex_to_linear(0xAEEA84);
+    let tangerine = hex_to_linear(0xFF471F);
+
+    // 1. Upper electric cobalt & royal sapphire expanse with bright top-left cerulean highlight
+    let mut col = mix3(cobalt, royal, smoothstep(0.0, 0.42, v * 0.78 + u * 0.30));
+    let top_glint = (-(u - 0.12).powi(2) / 0.12 - (v + 0.04).powi(2) / 0.028).exp();
+    col = mix3(col, azure_glint, top_glint * 0.72);
+
+    // 2. Sweeping lower fiery vermilion (#FA2C15) expanse billowing up organically
+    let fire_curve = 0.37 + 0.075 * (u * 2.9 - 0.95).sin() + 0.095 * smoothstep(0.18, 0.98, u);
+    let fire_mask = smoothstep(-0.18, 0.14, v - fire_curve);
+    let lower_red = mix3(
+        tangerine,
+        red,
+        smoothstep(0.44, 0.86, v) * 0.80 + smoothstep(0.20, 0.85, u) * 0.20,
+    );
+    col = mix3(col, lower_red, fire_mask);
+
+    // 3. Soft rose-magenta iridescence kissing the upper fiery ridge and bottom edge
+    let rim_band = (-((v - (fire_curve + 0.01)) / 0.115).powi(2)).exp()
+        * (0.35 + 0.65 * (1.0 - smoothstep(0.55, 0.98, u)));
+    col = mix3(col, rose_bloom, rim_band * 0.54);
+    let bottom_rose = (-(u - 0.24).powi(2) / 0.24 - (v - 1.02).powi(2) / 0.045).exp();
+    col = mix3(col, rose_bloom, bottom_rose * 0.58);
+
+    // 4. Luminous solar yellow (#F6E45E) glow sweeping along the left-middle wave crest
+    let du_y = (u - 0.10) * 1.15;
+    let dv_y = (v - 0.56) * 1.45 - (u - 0.10) * 0.32;
+    let yellow_lobe = (-(du_y * du_y / 0.068 + dv_y * dv_y / 0.062)).exp();
+    col = mix3(col, yellow, yellow_lobe * 0.94);
+
+    // Delicate chartreuse-mint edge accent at far left flank
+    let mint_lobe = (-(u + 0.02).powi(2) / 0.010 - (v - 0.53).powi(2) / 0.024).exp();
+    col = mix3(col, mint_whisper, mint_lobe * 0.52);
+
+    // 5. Sculptural organic midnight-indigo fold (#130928) curving smoothly from upper-center
+    //    down toward the right edge, framed by a soft pearlescent yellow-rose shoulder glow
+    let s_curve = smoothstep(0.16, 0.96, u);
+    let trough_v = 0.26 + 0.19 * s_curve * s_curve + 0.038 * (u * 3.2 - 0.5).sin();
+    let trough_w = 0.105 + 0.065 * smoothstep(0.25, 0.92, u);
+    let dt = (v - trough_v) / trough_w;
+    let trough_x = smoothstep(0.10, 0.44, u);
+
+    let upper_halo = (-((dt + 1.15) / 0.78).powi(2)).exp()
+        * smoothstep(0.02, 0.32, u)
+        * (1.0 - smoothstep(0.58, 0.94, u));
+    let halo_col = mix3(yellow, rose_bloom, smoothstep(0.14, 0.54, u));
+    col = mix3(col, halo_col, upper_halo * 0.62);
+
+    let trough_depth = (-dt * dt * 1.32).exp() * trough_x;
+    col = mix3(col, void, (trough_depth * 1.18).clamp(0.0, 0.97));
+
+    // 6. Deep midnight corner anchor at bottom-right
+    let corner_void = (-(u - 1.03).powi(2) / 0.11 - (v - 1.03).powi(2) / 0.085).exp();
+    col = mix3(col, void, corner_void * 0.90);
+
+    col
+}
+
+/// Evaluates the **Under Glow** grainy twilight horizon (`#F8CBD0`, `#9C6D9F`, `#694781`, `#402E66`, `#09081A`).
+fn sample_under_glow_rgb_linear(u: f32, v: f32) -> [f32; 3] {
+    let blush = hex_to_linear(0xF8CBD0);
+    let mauve = hex_to_linear(0x9C6D9F);
+    let plum = hex_to_linear(0x694781);
+    let dusk = hex_to_linear(0x402E66);
+    let night = hex_to_linear(0x09081A);
+    let warm_core = hex_to_linear(0xFFECEB);
+    let rose_mist = hex_to_linear(0xB87A8E);
+
+    let horizon_v = 0.61 - 0.008 * ((u - 0.5) * 2.0).powi(2);
+    let dv = v - horizon_v;
+
+    let mut col = if dv < 0.0 {
+        // Upper twilight sky: #09081A -> #402E66 -> #694781 -> #9C6D9F -> #F8CBD0
+        let t = (v / horizon_v).clamp(0.0, 1.0);
+        if t < 0.38 {
+            mix3(night, dusk, smoothstep(0.04, 0.38, t))
+        } else if t < 0.68 {
+            mix3(dusk, plum, smoothstep(0.38, 0.68, t))
+        } else if t < 0.86 {
+            mix3(plum, mauve, smoothstep(0.68, 0.86, t))
+        } else {
+            mix3(mauve, blush, smoothstep(0.86, 1.0, t))
+        }
+    } else {
+        // Lower atmospheric reflection plane: #F8CBD0 -> rosy mist -> plum -> midnight
+        let t = (dv / (1.0 - horizon_v).max(0.05)).clamp(0.0, 1.0);
+        if t < 0.16 {
+            mix3(blush, rose_mist, smoothstep(0.0, 0.16, t))
+        } else if t < 0.48 {
+            mix3(rose_mist, plum, smoothstep(0.16, 0.48, t))
+        } else if t < 0.78 {
+            mix3(plum, dusk, smoothstep(0.48, 0.78, t))
+        } else {
+            mix3(dusk, night, smoothstep(0.78, 1.0, t))
+        }
+    };
+
+    // Crisp luminous horizon bloom right along the horizon crease
+    let horizon_glow = (-(dv / 0.042).powi(2)).exp();
+    col = mix3(col, warm_core, horizon_glow * 0.44);
+
+    // Subtle edge vignette so the center twilight glow breathes naturally
+    let edge_dim = ((u - 0.5).abs() * 2.0).powi(2) * 0.12;
+    col = mix3(col, night, edge_dim);
+
+    col
+}
+
+fn build_gradient_texture(
+    width: u32,
+    height: u32,
+    grain_amp: f32,
+    salt: u32,
+    sample: impl Fn(f32, f32) -> [f32; 3],
+) -> Arc<GpuiImage> {
+    let mut rgb = vec![0u8; (width as usize) * (height as usize) * 3];
+    let inv_w = 1.0 / (width.saturating_sub(1).max(1) as f32);
+    let inv_h = 1.0 / (height.saturating_sub(1).max(1) as f32);
+
+    for y in 0..height {
+        let v = y as f32 * inv_h;
+        let row_off = (y as usize) * (width as usize) * 3;
+        for x in 0..width {
+            let u = x as f32 * inv_w;
+            let lin = sample(u, v);
+            let sr = linear_to_srgb(lin[0]);
+            let sg = linear_to_srgb(lin[1]);
+            let sb = linear_to_srgb(lin[2]);
+
+            // Authentic analog film grain: mostly luminance-coupled with subtle chromatic sparkle
+            let luma_n = film_grain_tri(x, y, salt);
+            let nr = luma_n * 0.84 + film_grain_tri(x, y, salt ^ 0x1357_9BDF) * 0.16;
+            let ng = luma_n * 0.84 + film_grain_tri(x, y, salt ^ 0x2468_ACE0) * 0.16;
+            let nb = luma_n * 0.84 + film_grain_tri(x, y, salt ^ 0x369C_F124) * 0.16;
+
+            let idx = row_off + (x as usize) * 3;
+            rgb[idx] = ((sr + nr * grain_amp).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            rgb[idx + 1] = ((sg + ng * grain_amp).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            rgb[idx + 2] = ((sb + nb * grain_amp).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    }
+
+    let png = encode_rgb_png(width, height, &rgb);
+    Arc::new(GpuiImage::from_bytes(ImageFormat::Png, png))
+}
+
+static RIOT_GRADIENT_TEXTURE: LazyLock<Arc<GpuiImage>> = LazyLock::new(|| {
+    build_gradient_texture(640, 400, 0.052, 0x5249_4F54, sample_riot_rgb_linear)
+});
+
+static UNDER_GLOW_GRADIENT_TEXTURE: LazyLock<Arc<GpuiImage>> = LazyLock::new(|| {
+    build_gradient_texture(640, 400, 0.062, 0x5547_4C57, sample_under_glow_rgb_linear)
+});
+
+fn riot_gradient_texture() -> Arc<GpuiImage> {
+    Arc::clone(&RIOT_GRADIENT_TEXTURE)
+}
+
+fn under_glow_gradient_texture() -> Arc<GpuiImage> {
+    Arc::clone(&UNDER_GLOW_GRADIENT_TEXTURE)
+}
+
+/// Translucent, grainy atmospheric gradient background (`Riot` or `Under Glow`) with gentle
+/// breathing light drift and readability balance over macOS Liquid Glass.
 pub fn render_ambient_agent_backdrop(
     phase: f32,
     is_streaming: bool,
@@ -157,17 +452,35 @@ pub fn render_ambient_agent_backdrop(
     style: AgentBackdropStyle,
     is_hero: bool,
 ) -> AnyElement {
-    // Classic 4×4 Bayer ordered-dithering threshold matrix (values in 0.0..1.0)
-    const BAYER4: [[f32; 4]; 4] = [
-        [0.0 / 16.0, 8.0 / 16.0, 2.0 / 16.0, 10.0 / 16.0],
-        [12.0 / 16.0, 4.0 / 16.0, 14.0 / 16.0, 6.0 / 16.0],
-        [3.0 / 16.0, 11.0 / 16.0, 1.0 / 16.0, 9.0 / 16.0],
-        [15.0 / 16.0, 7.0 / 16.0, 13.0 / 16.0, 5.0 / 16.0],
-    ];
     let is_dark = tokens.is_dark;
     let pal = PixelThemePalette::from_tokens(tokens);
 
-    canvas(
+    let gradient_layer = match style {
+        AgentBackdropStyle::Riot | AgentBackdropStyle::UnderGlow => {
+            let tex = if style == AgentBackdropStyle::Riot {
+                riot_gradient_texture()
+            } else {
+                under_glow_gradient_texture()
+            };
+            let tex_opacity = if is_hero {
+                if is_dark { 0.96 } else { 0.76 }
+            } else if is_dark {
+                0.20
+            } else {
+                0.14
+            };
+            Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .opacity(tex_opacity)
+                    .child(img(tex).size_full().object_fit(ObjectFit::Cover)),
+            )
+        }
+        AgentBackdropStyle::MinimalGlass => None,
+    };
+
+    let overlay_canvas = canvas(
         move |_bounds, _window, _cx| (),
         move |bounds: Bounds<Pixels>, (), window, _cx| {
             let w: f32 = bounds.size.width.into();
@@ -178,231 +491,55 @@ pub fn render_ambient_agent_backdrop(
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
 
-            let alpha_scale = if is_dark { 1.0 } else { 0.72 };
-
-            // Subtle theme-tinted frosted glass veil so desktop vibrancy breathes softly underneath
-            window.paint_quad(fill(
-                bounds,
-                pal.veil.opacity(if is_dark { 0.24 } else { 0.30 }),
-            ));
-
-            if style != AgentBackdropStyle::MinimalGlass {
-                // Soft vertical atmospheric glow wash matched to the active theme
-                let wash_h = if is_hero {
-                    (h * 0.62).clamp(220.0, 520.0)
-                } else {
-                    (h * 0.22).clamp(96.0, 180.0)
-                };
-                let hero_mult = if is_hero { 1.0 } else { 0.38 };
-                let breath = (phase * 0.5).sin() * 0.018;
-
-                window.paint_quad(fill(
-                    Bounds::new(point(px(ox), px(oy)), size(px(w), px(wash_h))),
-                    linear_gradient(
-                        180.0,
-                        linear_color_stop(
-                            pal.primary_deep.opacity((0.24 + breath) * alpha_scale * hero_mult),
-                            0.0,
-                        ),
-                        linear_color_stop(pal.primary_deep.opacity(0.0), 1.0),
-                    ),
-                ));
-                window.paint_quad(fill(
-                    Bounds::new(point(px(ox), px(oy)), size(px(w), px(wash_h * 0.55))),
-                    linear_gradient(
-                        180.0,
-                        linear_color_stop(
-                            pal.sparkle_crest.opacity((0.065 - breath * 0.35) * alpha_scale * hero_mult),
-                            0.0,
-                        ),
-                        linear_color_stop(pal.sparkle_crest.opacity(0.0), 1.0),
-                    ),
-                ));
-
-                // Full-bleed animated theme-matched pixelated background on the start page (and a quiet
-                // top pixel whisper during active chat so the transcript stays razor-clear).
-                let is_rich = style == AgentBackdropStyle::TealSkyGlow;
-                let cell = if is_hero {
-                    if is_rich { 18.0_f32 } else { 22.0_f32 }
-                } else {
-                    20.0_f32
-                };
-                let tile = if is_hero {
-                    if is_rich { 13.5_f32 } else { 15.5_f32 }
-                } else {
-                    12.0_f32
-                };
-                let tile_radius = if is_rich { 2.4_f32 } else { 3.0_f32 };
-                let inset = (cell - tile) * 0.5;
-
-                let max_h = if is_hero { h } else { (h * 0.24).min(170.0) };
-                let cols = ((w / cell).ceil() as usize).min(120);
-                let rows = ((max_h / cell).ceil() as usize).min(76);
-                let grid_w = cols as f32 * cell;
-                let grid_h = rows as f32 * cell;
-                let pad_x = (w - grid_w) * 0.5;
-                let pad_y = if is_hero { (h - grid_h) * 0.5 } else { 4.0 };
-
-                window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                    for r in 0..rows {
-                        let v = (r as f32 + 0.5) / rows.max(1) as f32;
-                        let py = oy + pad_y + r as f32 * cell + inset;
-
-                        // Active chat mode: gently fade pixels away beneath the slim header
-                        let chat_fade = if is_hero {
-                            1.0
+            match style {
+                AgentBackdropStyle::MinimalGlass => {
+                    window.paint_quad(fill(
+                        bounds,
+                        pal.veil.opacity(if is_dark { 0.28 } else { 0.34 }),
+                    ));
+                }
+                AgentBackdropStyle::Riot | AgentBackdropStyle::UnderGlow => {
+                    if is_hero {
+                        // Gentle breathing sheen + soft readability veil so hero text and cards
+                        // stay razor-sharp over vibrant gradient areas.
+                        let breath = (phase * 0.45).sin() * 0.025;
+                        let scrim = if is_dark {
+                            rgb_hex(0x0B0816)
                         } else {
-                            (1.0 - v).powf(1.8) * 0.36
+                            Hsla::white()
                         };
-                        if chat_fade <= 0.02 {
-                            continue;
-                        }
+                        let scrim_mid = if style == AgentBackdropStyle::Riot {
+                            if is_dark { 0.10 } else { 0.26 }
+                        } else if is_dark {
+                            0.08
+                        } else {
+                            0.20
+                        };
+                        window.paint_quad(fill(bounds, scrim.opacity(scrim_mid)));
 
-                        for c in 0..cols {
-                            let u = (c as f32 + 0.5) / cols.max(1) as f32;
-                            let px_x = ox + pad_x + c as f32 * cell + inset;
-
-                            // Deterministic per-cell hash in [0, 1) for organic twinkle
-                            let h_raw = ((c as u32).wrapping_mul(374_761_393)
-                                ^ (r as u32).wrapping_mul(668_265_263))
-                            .wrapping_mul(1_274_126_177);
-                            let cell_hash = ((h_raw ^ (h_raw >> 16)) & 0xFFFF) as f32 / 65535.0;
-
-                            // Flowing multi-harmonic sky waves (all phase multipliers are multiples of 0.25
-                            // so wraparound at TAU * 16 is mathematically seamless forever)
-                            let w1 = (u * 5.2 + v * 2.4 - phase * 0.5).sin();
-                            let w2 = (u * 3.4 - v * 4.5 + phase * 0.25 + w1 * 0.65).cos();
-                            let ripple =
-                                ((u - 0.5).hypot((v - 0.44) * 1.15) * 8.0 - phase * 0.75).sin();
-                            let cloud_field =
-                                ((w1 * 0.44 + w2 * 0.36 + ripple * 0.20) * 0.5 + 0.5)
-                                    .clamp(0.0, 1.0);
-
-                            // Rolling pixelated horizon waves in the lower third
-                            let ridge_far = 0.67
-                                + 0.055 * (u * 4.2 + phase * 0.25).sin()
-                                + 0.030 * (u * 8.5 - phase * 0.5).cos();
-                            let ridge_near = 0.78
-                                + 0.045 * (u * 3.5 - phase * 0.25 + 1.4).sin()
-                                + 0.025 * (u * 7.2 + phase * 0.5).cos();
-                            let in_near_hill = is_hero && v >= ridge_near;
-                            let in_far_hill = is_hero && !in_near_hill && v >= ridge_far;
-
-                            // Quiet radial breathing room right behind the center wordmark & composer
-                            let center_atten = if is_hero {
-                                let dx = (u - 0.5) * 1.45;
-                                let dy = (v - 0.47) * 2.15;
-                                let d = (dx * dx + dy * dy).sqrt();
-                                (0.34 + 0.66 * ((d - 0.16) / 0.46).clamp(0.0, 1.0)).clamp(0.34, 1.0)
-                            } else {
-                                1.0
-                            };
-
-                            // Ordered 4×4 Bayer dithering gives unmistakable tactile pixel-art bands
-                            let bayer = BAYER4[r & 3][c & 3];
-                            let twinkle =
-                                ((cell_hash * TAU + phase * 1.0).sin() * 0.5 + 0.5).powf(2.0);
-
-                            let (color, raw_alpha) = if in_near_hill {
-                                let depth = ((v - ridge_near) / (1.0 - ridge_near).max(0.08))
-                                    .clamp(0.0, 1.0);
-                                let density = (0.38 + depth * 0.52 + cloud_field * 0.22).clamp(0.0, 1.0);
-                                if density < bayer * 0.72 {
-                                    continue;
-                                }
-                                let col = if (v - ridge_near) < 0.045 && twinkle > 0.45 {
-                                    pal.primary
-                                } else if cloud_field > 0.64 {
-                                    pal.primary_deep
-                                } else {
-                                    pal.hill_near
-                                };
-                                (col, (0.15 + depth * 0.24 + twinkle * 0.06) * if is_rich { 1.0 } else { 0.7 })
-                            } else if in_far_hill {
-                                let depth = ((v - ridge_far) / (ridge_near - ridge_far).max(0.08))
-                                    .clamp(0.0, 1.0);
-                                let density = (0.32 + depth * 0.48 + cloud_field * 0.20).clamp(0.0, 1.0);
-                                if density < bayer * 0.80 {
-                                    continue;
-                                }
-                                let col = if (v - ridge_far) < 0.035 && cloud_field > 0.52 {
-                                    pal.secondary
-                                } else {
-                                    pal.hill_far
-                                };
-                                (col, (0.13 + depth * 0.20 + twinkle * 0.05) * if is_rich { 1.0 } else { 0.7 })
-                            } else {
-                                // Animated sky & drifting cloud pixel field
-                                let sky_boost = (1.0 - v * 0.45).clamp(0.4, 1.0);
-                                let density = (cloud_field * 0.86 + twinkle * 0.22) * sky_boost;
-                                let threshold = if is_rich {
-                                    0.22 + bayer * 0.54
-                                } else {
-                                    0.34 + bayer * 0.54
-                                };
-                                if density < threshold {
-                                    // Faint structural mosaic pixel in rich mode for crisp pixel-grid depth
-                                    if is_rich && is_hero && ((r + c) & 1 == 0) && cloud_field > 0.24 {
-                                        let base_a = 0.036 * center_atten * alpha_scale;
-                                        window.paint_quad(quad(
-                                            Bounds::new(
-                                                point(px(px_x), px(py)),
-                                                size(px(tile), px(tile)),
-                                            ),
-                                            Corners::all(px(tile_radius)),
-                                            pal.primary.opacity(base_a),
-                                            Edges::default(),
-                                            Hsla::transparent_black(),
-                                            BorderStyle::Solid,
-                                        ));
-                                    }
-                                    continue;
-                                }
-                                let excess = ((density - threshold) / (1.0 - threshold).max(0.1))
-                                    .clamp(0.0, 1.0);
-                                let hue_wave =
-                                    (u * 3.0 - v * 2.2 + phase * 0.25).sin() * 0.5 + 0.5;
-                                let col = if is_rich && twinkle > 0.86 && cloud_field > 0.56 {
-                                    // Warm glowing pixel sparkles drifting across wave crests
-                                    if cell_hash > 0.52 {
-                                        pal.sparkle_crest
-                                    } else {
-                                        pal.sparkle_warm
-                                    }
-                                } else if hue_wave > 0.72 && v < 0.56 {
-                                    pal.sparkle_crest
-                                } else if hue_wave < 0.24 && v < 0.52 {
-                                    pal.tertiary
-                                } else if cloud_field > 0.62 {
-                                    pal.primary
-                                } else if u > 0.48 {
-                                    pal.secondary
-                                } else {
-                                    pal.primary_deep
-                                };
-                                let a = (0.07 + excess * 0.24 + twinkle * 0.075)
-                                    * if is_rich { 1.0 } else { 0.68 };
-                                (col, a)
-                            };
-
-                            let final_alpha =
-                                (raw_alpha * 1.18 * center_atten * chat_fade * alpha_scale)
-                                    .clamp(0.0, 0.52);
-                            if final_alpha <= 0.008 {
-                                continue;
-                            }
-
-                            window.paint_quad(quad(
-                                Bounds::new(point(px(px_x), px(py)), size(px(tile), px(tile))),
-                                Corners::all(px(tile_radius)),
-                                color.opacity(final_alpha),
-                                Edges::default(),
-                                Hsla::transparent_black(),
-                                BorderStyle::Solid,
-                            ));
-                        }
+                        // Soft subtle breathing highlight wash near top
+                        let wash_h = (h * 0.48).clamp(180.0, 420.0);
+                        let wash_col = if style == AgentBackdropStyle::Riot {
+                            rgb_hex(0x172CED)
+                        } else {
+                            rgb_hex(0xF8CBD0)
+                        };
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(ox), px(oy)), size(px(w), px(wash_h))),
+                            linear_gradient(
+                                180.0,
+                                linear_color_stop(wash_col.opacity((0.06 + breath).max(0.0)), 0.0),
+                                linear_color_stop(wash_col.opacity(0.0), 1.0),
+                            ),
+                        ));
+                    } else {
+                        // Active chat mode: frosted glass readability veil over subtle ambient gradient
+                        window.paint_quad(fill(
+                            bounds,
+                            pal.veil.opacity(if is_dark { 0.72 } else { 0.78 }),
+                        ));
                     }
-                });
+                }
             }
 
             // Continuous left-to-right theme-matched streaming shimmer beam (never reverses)
@@ -411,8 +548,17 @@ pub fn render_ambient_agent_backdrop(
             }
         },
     )
-    .size_full()
-    .into_any_element()
+    .absolute()
+    .inset_0();
+
+    div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .bg(pal.veil.opacity(if is_dark { 0.22 } else { 0.26 }))
+        .children(gradient_layer)
+        .child(overlay_canvas)
+        .into_any_element()
 }
 
 /// Paints a continuous unidirectional left-to-right theme-matched loading shimmer beam

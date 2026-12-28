@@ -6142,11 +6142,11 @@ fn render_agent_appearance_preview(
 ) -> AnyElement {
     let is_dark = tokens.is_dark;
     let base_bg = match settings.agent_backdrop_style {
-        AgentBackdropStyle::TealSkyGlow => {
-            mix_hsla(tokens.term_bg, tokens.accent, if is_dark { 0.16 } else { 0.10 })
+        AgentBackdropStyle::Riot => {
+            mix_hsla(rgb_hex(0x130928), rgb_hex(0x1A22AC), if is_dark { 0.42 } else { 0.24 })
         }
-        AgentBackdropStyle::SoftHorizon => {
-            mix_hsla(tokens.term_bg, tokens.accent, if is_dark { 0.08 } else { 0.05 })
+        AgentBackdropStyle::UnderGlow => {
+            mix_hsla(rgb_hex(0x09081A), rgb_hex(0x694781), if is_dark { 0.42 } else { 0.24 })
         }
         AgentBackdropStyle::MinimalGlass => tokens.term_bg.opacity(0.85),
     };
@@ -8202,18 +8202,18 @@ fn render_agent_page(
                     .gap(px(4.0))
                     .child(setting_row(
                         "Atmospheric backdrop",
-                        Some("Animated pixelated sky & horizon canvas painted over macOS Liquid Glass."),
+                        Some("Grainy atmospheric mesh gradient painted over macOS Liquid Glass."),
                         tokens,
                         segmented_control(
                             "agent-backdrop-style",
                             [
                                 (
-                                    "Pixelated Glow",
-                                    settings.agent_backdrop_style == AgentBackdropStyle::TealSkyGlow,
+                                    "Riot",
+                                    settings.agent_backdrop_style == AgentBackdropStyle::Riot,
                                 ),
                                 (
-                                    "Soft Pixels",
-                                    settings.agent_backdrop_style == AgentBackdropStyle::SoftHorizon,
+                                    "Under Glow",
+                                    settings.agent_backdrop_style == AgentBackdropStyle::UnderGlow,
                                 ),
                                 (
                                     "Minimal Glass",
@@ -8223,8 +8223,8 @@ fn render_agent_page(
                             ],
                             |this, idx, cx| {
                                 let st = match idx {
-                                    0 => AgentBackdropStyle::TealSkyGlow,
-                                    1 => AgentBackdropStyle::SoftHorizon,
+                                    0 => AgentBackdropStyle::Riot,
+                                    1 => AgentBackdropStyle::UnderGlow,
                                     _ => AgentBackdropStyle::MinimalGlass,
                                 };
                                 this.mutate_settings(|s| s.agent_backdrop_style = st, cx);
@@ -8236,7 +8236,7 @@ fn render_agent_page(
                     .child(card_divider(tokens))
                     .child(setting_row(
                         "Welcome hero",
-                        Some("Empty-state wordmark above the composer over the animated pixel field."),
+                        Some("Empty-state wordmark above the composer over the atmospheric backdrop."),
                         tokens,
                         segmented_control(
                             "agent-hero-style",

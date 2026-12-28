@@ -26,12 +26,12 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardEntry, ClipboardItem, Context, CursorStyle,
+    AnyElement, App, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle,
     DragMoveEvent, EmptyView, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
     FontWeight, Hsla, Image as GpuiImage, ImageFormat, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement, PathPromptOptions, Render,
-    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    StyledImage as _, Subscription, Task, Window, canvas, div, img, point, relative,
+    KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement, PathPromptOptions, Pixels,
+    Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, StyledImage as _, Subscription, Task, Window, canvas, div, img, point, relative,
 };
 use serde_json::{Map, Value, json};
 use std::cell::Cell;
@@ -256,6 +256,7 @@ pub struct AgentPaneView {
     worker_scroll: ScrollHandle,
     workers_hscroll: ScrollHandle,
     overlay: ActiveOverlay,
+    popover_anchors: PopoverAnchorBounds,
     local_thinking_override: Option<String>,
     thinking_slider_bounds: Rc<Cell<(f32, f32)>>,
     thinking_drag_ratio: Option<f32>,
@@ -665,6 +666,7 @@ impl AgentPaneView {
             worker_scroll: ScrollHandle::new(),
             workers_hscroll: ScrollHandle::new(),
             overlay: ActiveOverlay::None,
+            popover_anchors: PopoverAnchorBounds::default(),
             local_thinking_override: None,
             thinking_slider_bounds: Rc::new(Cell::new((0.0, 0.0))),
             thinking_drag_ratio: None,
@@ -2497,11 +2499,20 @@ impl AgentPaneView {
         let hover_bg = tokens.hover_bg;
         let is_dark = tokens.is_dark;
         let card_bg = if is_dark {
-            Hsla::white().opacity(0.03)
+            rgb_hex(0x111217).opacity(0.62)
         } else {
-            Hsla::black().opacity(0.025)
+            Hsla::white().opacity(0.76)
         };
-        let border_c = tokens.border_subtle.opacity(0.75);
+        let border_c = if is_dark {
+            Hsla::white().opacity(0.14)
+        } else {
+            Hsla::black().opacity(0.12)
+        };
+        let hdr_text = if is_dark {
+            Hsla::white().opacity(0.84)
+        } else {
+            tokens.text_muted
+        };
 
         Some(
             div()
@@ -2523,7 +2534,7 @@ impl AgentPaneView {
                                 .gap(px(6.0))
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.text_faint)
+                                .text_color(hdr_text)
                                 .child(Icon::new(IconName::Clock).size(px(11.5)))
                                 .child(if showing_all {
                                     "Recent sessions"
@@ -2536,7 +2547,7 @@ impl AgentPaneView {
                                 .id("hero-history-view-all")
                                 .cursor_pointer()
                                 .text_size(px(11.0))
-                                .text_color(tokens.text_muted)
+                                .text_color(hdr_text)
                                 .hover(move |s| s.text_color(tokens.text))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2599,7 +2610,7 @@ impl AgentPaneView {
                                         .items_center()
                                         .gap(px(8.0))
                                         .text_size(px(10.8))
-                                        .text_color(tokens.text_faint)
+                                        .text_color(tokens.text_muted)
                                         .when_some(ws_lbl, |d, ws| d.child(ws))
                                         .child(turns)
                                         .child(rel),
@@ -8837,7 +8848,9 @@ impl AgentPaneView {
             .child(
                 div()
                     .id("composer-model-pill")
+                    .relative()
                     .cursor_pointer()
+                    .child(bounds_probe(Rc::clone(&self.popover_anchors.model_trigger)))
                     .h(px(if is_bubble_layout { 24.0 } else { 27.0 }))
                     .pl(px(if show_provider_icon { 5.0 } else { 9.0 }))
                     .pr(px(9.0))
@@ -9109,7 +9122,9 @@ impl AgentPaneView {
             .child(
                 div()
                     .id("composer-agent-switcher-btn")
+                    .relative()
                     .h(px(24.0))
+                    .child(bounds_probe(Rc::clone(&self.popover_anchors.agent_trigger)))
                     .px(px(7.0))
                     .rounded(px(6.0))
                     .when(switcher_open, |d| d.bg(trigger_active_bg))
@@ -9157,7 +9172,9 @@ impl AgentPaneView {
             .child(
                 div()
                     .id("composer-sandbox-btn")
+                    .relative()
                     .h(px(24.0))
+                    .child(bounds_probe(Rc::clone(&self.popover_anchors.sandbox_trigger)))
                     .px(px(7.0))
                     .rounded(px(6.0))
                     .when(sandbox_open, |d| d.bg(trigger_active_bg))
@@ -9218,7 +9235,9 @@ impl AgentPaneView {
             .child(
                 div()
                     .id("composer-checkout-inline")
+                    .relative()
                     .min_w_0()
+                    .child(bounds_probe(Rc::clone(&self.popover_anchors.workspace_trigger)))
                     .h(px(24.0))
                     .px(px(7.0))
                     .rounded(px(6.0))
@@ -9307,7 +9326,9 @@ impl AgentPaneView {
             .child(
                 div()
                     .id("composer-mcp-btn")
+                    .relative()
                     .h(px(24.0))
+                    .child(bounds_probe(Rc::clone(&self.popover_anchors.mcp_trigger)))
                     .px(px(7.0))
                     .rounded(px(6.0))
                     .when(mcp_open, |d| d.bg(trigger_active_bg))
@@ -9551,10 +9572,29 @@ impl AgentPaneView {
 
         let footer_strip = div()
             .w_full()
-            .px(px(if full_bleed_dock { 0.0 } else { 6.0 }))
-            .pt(px(if full_bleed_dock { 3.0 } else { 2.0 }))
-            .opacity(0.76)
-            .hover(|s| s.opacity(1.0))
+            .when(hero_mode && !full_bleed_dock, |d| {
+                d.px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(9.0))
+                    .bg(if is_dark {
+                        rgb_hex(0x111217).opacity(0.56)
+                    } else {
+                        Hsla::white().opacity(0.72)
+                    })
+                    .border_1()
+                    .border_color(if is_dark {
+                        Hsla::white().opacity(0.11)
+                    } else {
+                        Hsla::black().opacity(0.09)
+                    })
+                    .opacity(0.96)
+            })
+            .when(!(hero_mode && !full_bleed_dock), |d| {
+                d.px(px(if full_bleed_dock { 0.0 } else { 6.0 }))
+                    .pt(px(if full_bleed_dock { 3.0 } else { 2.0 }))
+                    .opacity(0.78)
+                    .hover(|s| s.opacity(1.0))
+            })
             .flex()
             .flex_wrap()
             .items_center()
@@ -12186,55 +12226,15 @@ impl AgentPaneView {
                     ),
             );
 
-        if hero_mode {
-            let col_max_w = cx
-                .global::<AppThemeState>()
-                .settings
-                .agent_transcript_width
-                .max_width_px()
-                .unwrap_or(920.0)
-                .min(720.0);
-            div()
-                .absolute()
-                .top(px(52.0 - (1.0 - open_t) * 8.0))
-                .left_0()
-                .right_0()
-                .px(px(28.0))
-                .opacity(open_t)
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(col_max_w))
-                        .mx_auto()
-                        .flex()
-                        .justify_start()
-                        .child(card),
-                )
-                .into_any_element()
-        } else {
-            let col_max_w = cx
-                .global::<AppThemeState>()
-                .settings
-                .agent_transcript_width
-                .max_width_px();
-            div()
-                .absolute()
-                .bottom(px(96.0 - (1.0 - open_t) * 8.0))
-                .left_0()
-                .right_0()
-                .px(px(22.0))
-                .opacity(open_t)
-                .child(
-                    div()
-                        .w_full()
-                        .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
-                        .mx_auto()
-                        .flex()
-                        .justify_start()
-                        .child(card),
-                )
-                .into_any_element()
-        }
+        self.render_anchored_popover(
+            &self.popover_anchors.model_trigger,
+            520.0,
+            440.0,
+            hero_mode,
+            open_t,
+            card,
+            cx,
+        )
     }
 
     /// Reworked Context Window Telemetry Card: hero percentage + headroom readout,
@@ -13030,49 +13030,15 @@ impl AgentPaneView {
                     ),
             );
 
-        if hero_mode {
-            let col_max_w = settings
-                .agent_transcript_width
-                .max_width_px()
-                .unwrap_or(920.0)
-                .min(720.0);
-            div()
-                .absolute()
-                .top(px(52.0 - (1.0 - open_t) * 8.0))
-                .left_0()
-                .right_0()
-                .px(px(28.0))
-                .opacity(open_t)
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(col_max_w))
-                        .mx_auto()
-                        .flex()
-                        .justify_start()
-                        .child(card),
-                )
-                .into_any_element()
-        } else {
-            let col_max_w = settings.agent_transcript_width.max_width_px();
-            div()
-                .absolute()
-                .bottom(px(46.0 - (1.0 - open_t) * 8.0))
-                .left_0()
-                .right_0()
-                .px(px(22.0))
-                .opacity(open_t)
-                .child(
-                    div()
-                        .w_full()
-                        .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
-                        .mx_auto()
-                        .flex()
-                        .justify_start()
-                        .child(card),
-                )
-                .into_any_element()
-        }
+        self.render_anchored_popover(
+            &self.popover_anchors.agent_trigger,
+            276.0,
+            310.0,
+            hero_mode,
+            open_t,
+            card,
+            cx,
+        )
     }
 
     // ── Floating Searchable Session History Drawer ───────────────────────────
@@ -13607,10 +13573,28 @@ impl AgentPaneView {
             cx,
         ));
 
+        let max_h = match (
+            self.popover_anchors.pane.get(),
+            self.popover_anchors.sandbox_trigger.get(),
+        ) {
+            (Some(pane), Some(trig)) => {
+                let pane_y: f32 = pane.origin.y.into();
+                let pane_h: f32 = pane.size.height.into();
+                let trig_top = f32::from(trig.origin.y) - pane_y;
+                let trig_bottom = trig_top + f32::from(trig.size.height);
+                let space_below = (pane_h - trig_bottom - 18.0).max(0.0);
+                let space_above = (trig_top - 18.0).max(0.0);
+                space_above.max(space_below).clamp(200.0, 520.0)
+            }
+            _ => 420.0,
+        };
+
         let card = div()
             .id("agent-sandbox-popover")
             .w(px(368.0))
             .max_w(px(400.0))
+            .max_h(px(max_h))
+            .overflow_y_scrollbar()
             .rounded(px(12.0))
             .bg(pop_bg)
             .border_1()
@@ -13675,55 +13659,15 @@ impl AgentPaneView {
             )
             .child(div().flex().flex_col().gap(px(1.0)).children(sandbox_rows));
 
-        if hero_mode {
-            let col_max_w = cx
-                .global::<AppThemeState>()
-                .settings
-                .agent_transcript_width
-                .max_width_px()
-                .unwrap_or(920.0)
-                .min(720.0);
-            div()
-                .absolute()
-                .top(px(52.0 - (1.0 - open_t) * 8.0))
-                .left_0()
-                .right_0()
-                .px(px(28.0))
-                .opacity(open_t)
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(col_max_w))
-                        .mx_auto()
-                        .flex()
-                        .justify_start()
-                        .child(card),
-                )
-                .into_any_element()
-        } else {
-            let col_max_w = cx
-                .global::<AppThemeState>()
-                .settings
-                .agent_transcript_width
-                .max_width_px();
-            div()
-                .absolute()
-                .bottom(px(46.0 - (1.0 - open_t) * 8.0))
-                .left_0()
-                .right_0()
-                .px(px(22.0))
-                .opacity(open_t)
-                .child(
-                    div()
-                        .w_full()
-                        .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
-                        .mx_auto()
-                        .flex()
-                        .justify_start()
-                        .child(card),
-                )
-                .into_any_element()
-        }
+        self.render_anchored_popover(
+            &self.popover_anchors.sandbox_trigger,
+            368.0,
+            max_h,
+            hero_mode,
+            open_t,
+            card,
+            cx,
+        )
     }
 
     // ── Floating Opaque LayerFS & Ephemeral Sandbox Workspace Popover ────────
@@ -13961,42 +13905,15 @@ impl AgentPaneView {
                 )
             });
 
-        if hero_mode {
-            div()
-                .absolute()
-                .top(px(56.0 - (1.0 - open_t) * 10.0))
-                .left_0()
-                .right_0()
-                .px(px(24.0))
-                .opacity(open_t)
-                .flex()
-                .justify_center()
-                .child(card)
-                .into_any_element()
-        } else {
-            let col_max_w = cx
-                .global::<AppThemeState>()
-                .settings
-                .agent_transcript_width
-                .max_width_px();
-            div()
-                .absolute()
-                .bottom(px(116.0 - (1.0 - open_t) * 10.0))
-                .left_0()
-                .right_0()
-                .px(px(22.0))
-                .opacity(open_t)
-                .child(
-                    div()
-                        .w_full()
-                        .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
-                        .mx_auto()
-                        .flex()
-                        .justify_start()
-                        .child(card),
-                )
-                .into_any_element()
-        }
+        self.render_anchored_popover(
+            &self.popover_anchors.workspace_trigger,
+            380.0,
+            250.0,
+            hero_mode,
+            open_t,
+            card,
+            cx,
+        )
     }
 
     // ── Floating Opaque MCP Drawer ───────────────────────────────────────────
@@ -14307,42 +14224,95 @@ impl AgentPaneView {
                     ),
             );
 
-        if hero_mode {
-            div()
-                .absolute()
-                .top(px(56.0 - (1.0 - open_t) * 10.0))
-                .left_0()
-                .right_0()
-                .px(px(24.0))
-                .opacity(open_t)
-                .flex()
-                .justify_center()
-                .child(card)
-                .into_any_element()
-        } else {
-            let col_max_w = cx
-                .global::<AppThemeState>()
-                .settings
-                .agent_transcript_width
-                .max_width_px();
-            div()
-                .absolute()
-                .bottom(px(116.0 - (1.0 - open_t) * 10.0))
-                .left_0()
-                .right_0()
-                .px(px(22.0))
-                .opacity(open_t)
-                .child(
-                    div()
-                        .w_full()
-                        .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
-                        .mx_auto()
-                        .flex()
-                        .justify_start()
-                        .child(card),
-                )
-                .into_any_element()
+        self.render_anchored_popover(
+            &self.popover_anchors.mcp_trigger,
+            380.0,
+            360.0,
+            hero_mode,
+            open_t,
+            card,
+            cx,
+        )
+    }
+
+    /// Positions a floating composer popover directly adjacent to its measured trigger button
+    /// inside `agent-pane-root`, flipping above/below and clamping inside pane margins so it
+    /// works consistently in both centered hero mode and bottom-docked chat mode.
+    fn render_anchored_popover(
+        &self,
+        trigger_slot: &Rc<Cell<Option<Bounds<Pixels>>>>,
+        card_w: f32,
+        est_card_h: f32,
+        hero_mode: bool,
+        open_t: f32,
+        card: impl IntoElement,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if let (Some(pane), Some(trig)) = (self.popover_anchors.pane.get(), trigger_slot.get()) {
+            let pane_x: f32 = pane.origin.x.into();
+            let pane_y: f32 = pane.origin.y.into();
+            let pane_w: f32 = pane.size.width.into();
+            let pane_h: f32 = pane.size.height.into();
+            let trig_left = f32::from(trig.origin.x) - pane_x;
+            let trig_top = f32::from(trig.origin.y) - pane_y;
+            let trig_bottom = trig_top + f32::from(trig.size.height);
+
+            if pane_w > 40.0
+                && pane_h > 40.0
+                && trig_bottom >= -4.0
+                && trig_top <= pane_h + 4.0
+            {
+                let edge_pad = 12.0;
+                let gap = 6.0;
+                let slide = (1.0 - open_t) * 6.0;
+                let max_left = (pane_w - card_w - edge_pad).max(edge_pad);
+                let left = trig_left.clamp(edge_pad, max_left);
+
+                let space_below = (pane_h - trig_bottom - gap - edge_pad).max(0.0);
+                let space_above = (trig_top - gap - edge_pad).max(0.0);
+                let open_below = if hero_mode {
+                    space_below >= est_card_h || space_below >= space_above
+                } else {
+                    space_above < est_card_h && space_below > space_above
+                };
+
+                let mut container = div().absolute().left(px(left)).opacity(open_t);
+                if open_below {
+                    let max_top = (pane_h - est_card_h - edge_pad).max(edge_pad);
+                    let top = (trig_bottom + gap).min(max_top) - slide;
+                    container = container.top(px(top));
+                } else {
+                    let max_bottom = (pane_h - est_card_h - edge_pad).max(edge_pad);
+                    let bottom = (pane_h - trig_top + gap).min(max_bottom) - slide;
+                    container = container.bottom(px(bottom));
+                }
+                return container.child(card).into_any_element();
+            }
         }
+
+        // Fallback before trigger bounds have been painted once
+        let col_max_w = cx
+            .global::<AppThemeState>()
+            .settings
+            .agent_transcript_width
+            .max_width_px();
+        div()
+            .absolute()
+            .bottom(px(96.0 - (1.0 - open_t) * 8.0))
+            .left_0()
+            .right_0()
+            .px(px(22.0))
+            .opacity(open_t)
+            .child(
+                div()
+                    .w_full()
+                    .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
+                    .mx_auto()
+                    .flex()
+                    .justify_start()
+                    .child(card),
+            )
+            .into_any_element()
     }
 
     fn relative_display_path(&self, raw: &str) -> String {
@@ -14772,7 +14742,9 @@ impl Render for AgentPaneView {
                     cx.stop_propagation();
                 }),
             )
-            // Theme-matched translucent glass + animated pixelated atmospheric backdrop
+            // Measure pane bounds for trigger-anchored composer popovers
+            .child(bounds_probe(Rc::clone(&self.popover_anchors.pane)))
+            // Grainy atmospheric gradient backdrop over macOS Liquid Glass
             .child(
                 div()
                     .absolute()
@@ -14806,6 +14778,30 @@ impl Render for AgentPaneView {
             .when_some(history_overlay, |el, ov| el.child(ov))
             .when_some(lightbox_overlay, |el, ov| el.child(ov))
     }
+}
+
+#[derive(Clone, Default)]
+struct PopoverAnchorBounds {
+    pane: Rc<Cell<Option<Bounds<Pixels>>>>,
+    model_trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
+    agent_trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
+    sandbox_trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
+    workspace_trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
+    mcp_trigger: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+fn bounds_probe(slot: Rc<Cell<Option<Bounds<Pixels>>>>) -> AnyElement {
+    canvas(
+        move |bounds, _window, _cx| {
+            if f32::from(bounds.size.width) > 0.5 && f32::from(bounds.size.height) > 0.5 {
+                slot.set(Some(bounds));
+            }
+        },
+        |_bounds, _, _window, _cx| {},
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
 }
 
 fn content_top_clearance(settings: &term_core::AppSettings) -> f32 {

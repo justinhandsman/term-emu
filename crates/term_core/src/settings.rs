@@ -405,22 +405,24 @@ impl AgentInterfaceMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentBackdropStyle {
-    /// Animated translucent teal-sky + warm peach clouds + halftone shimmer over horizon hills.
+    /// Grainy Riot mesh gradient (#F6E45E, #FA2C15, #172CED, #1A22AC, #130928).
     #[default]
-    TealSkyGlow,
-    /// Subtle soft atmospheric horizon glow without halftone grid.
-    SoftHorizon,
+    #[serde(alias = "teal_sky_glow")]
+    Riot,
+    /// Grainy Under Glow twilight horizon (#F8CBD0, #9C6D9F, #694781, #402E66, #09081A).
+    #[serde(alias = "soft_horizon")]
+    UnderGlow,
     /// Minimal pure glass surface matching the active TermEmu theme.
     MinimalGlass,
 }
 
 impl AgentBackdropStyle {
-    pub const ALL: &[Self] = &[Self::TealSkyGlow, Self::SoftHorizon, Self::MinimalGlass];
+    pub const ALL: &[Self] = &[Self::Riot, Self::UnderGlow, Self::MinimalGlass];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::TealSkyGlow => "Pixelated Glow",
-            Self::SoftHorizon => "Soft Pixels",
+            Self::Riot => "Riot",
+            Self::UnderGlow => "Under Glow",
             Self::MinimalGlass => "Minimal Glass",
         }
     }
@@ -1980,7 +1982,7 @@ impl Default for AppSettings {
             agent_show_context_line: true,
             agent_keep_composer_open: true,
             agent_show_provider_icon: true,
-            agent_backdrop_style: AgentBackdropStyle::TealSkyGlow,
+            agent_backdrop_style: AgentBackdropStyle::Riot,
             agent_hero_style: AgentHeroStyle::DotMatrixCards,
             agent_transcript_width: AgentTranscriptWidth::Balanced,
             agent_density: AgentDensity::Comfortable,
