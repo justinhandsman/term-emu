@@ -5,7 +5,7 @@
 use crate::agent_canvas::render_working_ring;
 use crate::agent_pane::{AgentPaneEvent, AgentPaneView};
 use crate::provider_assets::render_brand_svg_path;
-use crate::theme::{ThemeTokens, mix_hsla, px, rgb_hex};
+use crate::theme::{AppThemeState, ThemeTokens, mix_hsla, px, rgb_hex};
 use gpui_kit::component::chart::{
     AreaChart, BarChart, LineChart, PieChart, RadarChart, SankeyChart,
 };
@@ -41,10 +41,10 @@ static NEXT_INLINE_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 use std::thread;
 use std::time::Instant;
 use term_core::{
-    AgentToolCall, AgentToolStatus, AutolinkContext, ChartBlock, ChartKind, ChartSpec,
-    CodeBlockSpec, DiagramBlock, DiagramDirection, DiagramEdgeStyle, DiagramKind, DiagramNodeShape,
-    DiagramSpec, FlowchartLayout, RichMarkdownSegment, ScriptRunner, SequenceLayout,
-    autolink_agent_markdown, discover_autolink_context, display_language_name,
+    AgentToolCall, AgentToolStatus, AgentToolVisualStyle, AutolinkContext, ChartBlock, ChartKind,
+    ChartSpec, CodeBlockSpec, DiagramBlock, DiagramDirection, DiagramEdgeStyle, DiagramKind,
+    DiagramNodeShape, DiagramSpec, FlowchartLayout, RichMarkdownSegment, ScriptRunner,
+    SequenceLayout, autolink_agent_markdown, discover_autolink_context, display_language_name,
     extract_chart_from_output, format_compact_number, layout_flowchart, layout_sequence,
     normalize_code_language, parse_rich_markdown,
 };
@@ -955,6 +955,7 @@ fn seamless_code_text_view(
 enum SmartLinkKind {
     Linear,
     GitHub,
+    Commit,
     Figma,
     Notion,
     Slack,
@@ -968,6 +969,9 @@ enum SmartLinkKind {
 impl SmartLinkKind {
     fn classify(url: &str, label: &str) -> Self {
         let lower_url = url.trim().to_ascii_lowercase();
+        if lower_url.starts_with("termemu-commit://") {
+            return Self::Commit;
+        }
         if lower_url.starts_with("termemu-dir://") {
             return Self::Directory;
         }
@@ -1023,6 +1027,8 @@ impl SmartLinkKind {
             (Self::Linear, false) => rgb_hex(0x4F46E5),
             (Self::GitHub, true) => rgb_hex(0x60A5FA),
             (Self::GitHub, false) => rgb_hex(0x1D4ED8),
+            (Self::Commit, true) => rgb_hex(0x38BDF8),
+            (Self::Commit, false) => rgb_hex(0x0284C7),
             (Self::Figma, true) => rgb_hex(0xF472B6),
             (Self::Figma, false) => rgb_hex(0xDB2777),
             (Self::Notion, true) => rgb_hex(0xE2DDD5),
@@ -1045,7 +1051,12 @@ impl SmartLinkKind {
     fn uses_mono(self) -> bool {
         matches!(
             self,
-            Self::Linear | Self::GitHub | Self::File | Self::Directory | Self::Localhost
+            Self::Linear
+                | Self::GitHub
+                | Self::Commit
+                | Self::File
+                | Self::Directory
+                | Self::Localhost
         )
     }
 
@@ -1053,6 +1064,11 @@ impl SmartLinkKind {
         match self {
             Self::Linear => render_brand_svg_path("icons/link-linear.svg", size_px, color),
             Self::GitHub => render_brand_svg_path("icons/link-github.svg", size_px, color),
+            Self::Commit => Icon::new(IconName::GitCommitHorizontal)
+                .size(gpui_kit::px(size_px))
+                .text_color(color)
+                .flex_shrink_0()
+                .into_any_element(),
             Self::Figma => render_brand_svg_path("icons/link-figma.svg", size_px, color),
             Self::Notion => render_brand_svg_path("icons/link-notion.svg", size_px, color),
             Self::Slack => render_brand_svg_path("icons/link-slack.svg", size_px, color),
@@ -1120,6 +1136,17 @@ fn open_smart_link_target(
     cx: &mut App,
 ) {
     let raw = raw_url.trim();
+    if let Some(sha) = raw.strip_prefix("termemu-commit://") {
+        let sha = sha.trim();
+        if !sha.is_empty() {
+            let sha_str = sha.to_string();
+            let feedback_key = format!("sha-{sha_str}");
+            let _ = weak_pane.update(cx, |this, cx| {
+                this.copy_text_with_feedback_pub(feedback_key, sha_str, cx);
+            });
+        }
+        return;
+    }
     if raw.starts_with("http://") || raw.starts_with("https://") {
         cx.open_url(raw);
         return;
@@ -1137,6 +1164,7 @@ struct SmartLinkPlugin {
     ui_mono: SharedString,
     is_dark: bool,
     accent: Hsla,
+    show_git_chips: bool,
 }
 
 impl MarkdownPlugin for SmartLinkPlugin {
@@ -1170,6 +1198,9 @@ impl MarkdownPlugin for SmartLinkPlugin {
             return None;
         }
         let kind = SmartLinkKind::classify(&link.url, &display);
+        if kind == SmartLinkKind::Commit && !self.show_git_chips {
+            return None;
+        }
         Some(
             MarkdownNode::new(
                 "termemu-smart-link",
@@ -1191,14 +1222,22 @@ impl MarkdownPlugin for SmartLinkPlugin {
         _cx: &mut App,
     ) -> Option<InlineElement> {
         let data = node.data::<SmartLinkData>()?;
+        if data.kind == SmartLinkKind::Commit && !self.show_git_chips {
+            return None;
+        }
         let font_sz = f32::from(context.font_size()).clamp(10.5, 22.0);
         let chip_font_sz = if data.kind.uses_mono() {
-            (font_sz * 0.89).clamp(10.0, 19.5)
+            (font_sz * 0.88).clamp(10.0, 19.0)
         } else {
-            (font_sz * 0.94).clamp(10.5, 20.5)
+            (font_sz * 0.93).clamp(10.5, 20.0)
         };
-        let icon_sz = (font_sz * 0.82).clamp(10.5, 15.0);
-        let chip_h = (font_sz * 1.36).clamp(17.5, 29.0);
+        let icon_sz = (font_sz * 0.80).clamp(10.5, 14.5);
+        let chip_h = (font_sz * 1.34).clamp(17.5, 28.0);
+        let chip_px = if data.kind == SmartLinkKind::Commit {
+            4.5
+        } else {
+            5.0
+        };
         let base_col = data.kind.color(self.is_dark, self.accent);
         let text_col = if self.is_dark {
             mix_hsla(base_col, Hsla::white(), 0.14)
@@ -1206,9 +1245,9 @@ impl MarkdownPlugin for SmartLinkPlugin {
             base_col
         };
         let bg_rest = base_col.opacity(if self.is_dark { 0.13 } else { 0.09 });
-        let bg_hover = base_col.opacity(if self.is_dark { 0.24 } else { 0.17 });
+        let bg_hover = base_col.opacity(if self.is_dark { 0.25 } else { 0.18 });
         let border_rest = base_col.opacity(if self.is_dark { 0.28 } else { 0.24 });
-        let border_hover = base_col.opacity(if self.is_dark { 0.56 } else { 0.48 });
+        let border_hover = base_col.opacity(if self.is_dark { 0.58 } else { 0.50 });
 
         let range = node.source_range();
         let chip_id = SharedString::from(format!(
@@ -1225,7 +1264,7 @@ impl MarkdownPlugin for SmartLinkPlugin {
         let chip = div()
             .id(chip_id)
             .h(gpui_kit::px(chip_h))
-            .px(gpui_kit::px(5.0))
+            .px(gpui_kit::px(chip_px))
             .rounded(gpui_kit::px(5.0))
             .bg(bg_rest)
             .border_1()
@@ -1234,7 +1273,7 @@ impl MarkdownPlugin for SmartLinkPlugin {
             .cursor_pointer()
             .flex()
             .items_center()
-            .gap(gpui_kit::px(4.0))
+            .gap(gpui_kit::px(3.5))
             .whitespace_nowrap()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
@@ -1256,7 +1295,7 @@ impl MarkdownPlugin for SmartLinkPlugin {
 }
 
 /// Renders a Markdown `TextView` enhanced with destination-colored clickable inline link
-/// chips (Linear, GitHub, Figma, Notion, Slack, Google, workspace files & folders, web URLs).
+/// chips (Linear, GitHub, Git commits, Figma, Notion, Slack, Google, workspace files & folders, web URLs).
 pub fn render_smart_markdown_view(
     view: &AgentPaneView,
     id: SharedString,
@@ -1267,15 +1306,25 @@ pub fn render_smart_markdown_view(
 ) -> AnyElement {
     let cwd = view.cwd.clone();
     let weak_pane = cx.entity().downgrade();
+    let show_git_chips = cx
+        .global::<AppThemeState>()
+        .settings
+        .agent_show_inline_git_chips;
+    let cache_key = if show_git_chips {
+        id.as_ref().to_string()
+    } else {
+        format!("{}-nogit", id.as_ref())
+    };
     let state = view
         .rich_ui_ref()
-        .cached_text_view(id.as_ref(), &markdown, cx);
+        .cached_text_view(&cache_key, &markdown, cx);
     let ext = MarkdownExtensions::default().plugin(SmartLinkPlugin {
         weak_pane: weak_pane.clone(),
         cwd: cwd.clone(),
         ui_mono: tokens.ui_mono.clone(),
         is_dark: tokens.is_dark,
         accent: tokens.accent,
+        show_git_chips,
     });
     TextView::new(&state)
         .selectable(true)
@@ -1285,6 +1334,81 @@ pub fn render_smart_markdown_view(
             open_smart_link_target(url.as_ref(), &cwd, &weak_pane, cx);
         })
         .into_any_element()
+}
+
+/// Rewrites ATX headings outside fenced code blocks so CommonMark renders visible `#`
+/// prefixes (e.g. `## Title` -> `## \#\# Title`), matching Console View typography.
+fn inject_visible_heading_hashes(md: &str) -> String {
+    let mut out = String::with_capacity(md.len() + 64);
+    let mut active_fence: Option<(char, usize)> = None;
+
+    for (idx, raw_line) in md.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let (line, has_cr) = match raw_line.strip_suffix('\r') {
+            Some(stripped) => (stripped, true),
+            None => (raw_line, false),
+        };
+
+        let leading_spaces = line.bytes().take_while(|&b| b == b' ').count();
+        let after_indent = &line[leading_spaces..];
+
+        if let Some((fence_ch, fence_len)) = active_fence {
+            if leading_spaces <= 3 {
+                let run = after_indent.chars().take_while(|&c| c == fence_ch).count();
+                if run >= fence_len
+                    && after_indent[run * fence_ch.len_utf8()..]
+                        .chars()
+                        .all(|c| c == ' ' || c == '\t')
+                {
+                    active_fence = None;
+                }
+            }
+            out.push_str(raw_line);
+            continue;
+        }
+
+        if leading_spaces <= 3 {
+            let first_ch = after_indent.chars().next();
+            if matches!(first_ch, Some('`' | '~')) {
+                let fence_ch = first_ch.unwrap();
+                let run = after_indent.chars().take_while(|&c| c == fence_ch).count();
+                if run >= 3 {
+                    let info = &after_indent[run..];
+                    if fence_ch == '~' || !info.contains('`') {
+                        active_fence = Some((fence_ch, run));
+                        out.push_str(raw_line);
+                        continue;
+                    }
+                }
+            }
+
+            let hash_count = after_indent.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hash_count) {
+                let rest = &after_indent[hash_count..];
+                if rest.starts_with(' ') || rest.starts_with('\t') {
+                    let trimmed_rest = rest.trim_start_matches([' ', '\t']);
+                    if !trimmed_rest.is_empty() && !trimmed_rest.starts_with("\\#") {
+                        out.push_str(&line[..leading_spaces + hash_count]);
+                        out.push(' ');
+                        for _ in 0..hash_count {
+                            out.push_str("\\#");
+                        }
+                        out.push_str(rest);
+                        if has_cr {
+                            out.push('\r');
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out.push_str(raw_line);
+    }
+
+    out
 }
 
 // ── Rich Assistant Message Renderer ───────────────────────────────────────────
@@ -1305,6 +1429,15 @@ pub fn render_rich_markdown_body(
         return div().into_any_element();
     }
 
+    let (use_mono, line_h, show_heading_hashes) = {
+        let settings = &cx.global::<AppThemeState>().settings;
+        (
+            settings.agent_font_style.uses_mono(settings.agent_chat_style),
+            font_sz * settings.agent_line_height.clamp(1.25, 1.85),
+            settings.agent_show_heading_hashes,
+        )
+    };
+
     div()
         .w_full()
         .flex()
@@ -1313,20 +1446,31 @@ pub fn render_rich_markdown_body(
         .children(segments.iter().enumerate().map(|(seg_idx, seg)| {
             let block_id = format!("{msg_id}-seg-{seg_idx}");
             match seg {
-                RichMarkdownSegment::Markdown(md) => div()
-                    .w_full()
-                    .text_size(px(font_sz))
-                    .line_height(px(font_sz * 1.56))
-                    .text_color(tokens.text)
-                    .child(render_smart_markdown_view(
-                        view,
-                        SharedString::from(format!("md-{block_id}")),
-                        md.clone(),
-                        use_stream_fade,
-                        tokens,
-                        cx,
-                    ))
-                    .into_any_element(),
+                RichMarkdownSegment::Markdown(md) => {
+                    let (tv_id, md_rendered) = if show_heading_hashes {
+                        (
+                            SharedString::from(format!("md-{block_id}-h")),
+                            inject_visible_heading_hashes(md),
+                        )
+                    } else {
+                        (SharedString::from(format!("md-{block_id}")), md.clone())
+                    };
+                    div()
+                        .w_full()
+                        .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
+                        .text_size(px(font_sz))
+                        .line_height(px(line_h))
+                        .text_color(tokens.text)
+                        .child(render_smart_markdown_view(
+                            view,
+                            tv_id,
+                            md_rendered,
+                            use_stream_fade,
+                            tokens,
+                            cx,
+                        ))
+                        .into_any_element()
+                }
                 RichMarkdownSegment::Chart(chart_block) => {
                     render_chart_block(view, &block_id, chart_block.clone(), tokens, cx)
                 }
@@ -3287,7 +3431,666 @@ pub fn render_tool_script_card(
         duration_ms: tc.duration_ms,
     };
     let block_id = format!("tool-script-{}", tc.call_id);
+    let (tool_visual_style, show_timings) = {
+        let settings = &cx.global::<AppThemeState>().settings;
+        (
+            settings.agent_tool_visual_style,
+            settings.agent_show_tool_timings,
+        )
+    };
+    if tool_visual_style == AgentToolVisualStyle::RichInline && !spec.reusable_script {
+        return render_inline_bash_block(
+            view,
+            tc,
+            &block_id,
+            &spec,
+            &overlay,
+            show_timings,
+            tokens,
+            cx,
+        );
+    }
     render_code_script_card(view, &block_id, &spec, Some(&overlay), tokens, cx)
+}
+
+fn render_inline_bash_block(
+    view: &AgentPaneView,
+    tc: &AgentToolCall,
+    block_id: &str,
+    spec: &CodeBlockSpec,
+    overlay: &ToolOutputOverlay,
+    show_timings: bool,
+    tokens: &ThemeTokens,
+    cx: &mut Context<AgentPaneView>,
+) -> AnyElement {
+    let (card_bg, header_bg, border_c) = card_surface_colors(tokens, cx);
+    let pal = tokens.chart_palette();
+    let rich = view.rich_ui_ref();
+    let local_run = rich.code_runs.get(block_id);
+
+    let (run_status, out_text, out_exit, out_ms, is_local_run) = if let Some(run) = local_run {
+        (
+            run.current_status(),
+            strip_ansi(&run.current_output()),
+            run.current_exit_code(),
+            Some(run.elapsed_ms()),
+            true,
+        )
+    } else {
+        let st = match overlay.status {
+            AgentToolStatus::Running => ScriptRunStatus::Running,
+            AgentToolStatus::Completed => ScriptRunStatus::Completed,
+            AgentToolStatus::Failed => ScriptRunStatus::Failed,
+        };
+        (
+            st,
+            overlay.output.clone(),
+            overlay.exit_code,
+            overlay.duration_ms,
+            false,
+        )
+    };
+
+    let is_running = run_status == ScriptRunStatus::Running;
+    let is_failed =
+        run_status == ScriptRunStatus::Failed || out_exit.is_some_and(|code| code != 0);
+    let stripe_color = if is_running {
+        rgb_hex(0xE8B968)
+    } else if is_failed {
+        rgb_hex(0xF27983)
+    } else if run_status == ScriptRunStatus::Cancelled {
+        tokens.text_faint
+    } else if tokens.is_dark {
+        rgb_hex(0x4ADE80)
+    } else {
+        rgb_hex(0x22C55E)
+    };
+
+    let panel_bg = if tokens.is_dark {
+        mix_hsla(tokens.term_bg, Hsla::black(), 0.24).opacity(0.92)
+    } else {
+        Hsla::black().opacity(0.032)
+    };
+    let panel_border = if tokens.is_dark {
+        tokens.border_subtle.opacity(0.65)
+    } else {
+        tokens.border_strong.opacity(0.50)
+    };
+    let divider_color = if tokens.is_dark {
+        Hsla::white().opacity(0.07)
+    } else {
+        Hsla::black().opacity(0.08)
+    };
+
+    let out_key = format!("{}-bash-out", tc.call_id);
+    let show_output_panel = is_running || !out_text.trim().is_empty() || is_local_run;
+    let out_lines = out_text.lines().count();
+    let default_out_collapsed = !is_local_run && out_lines > 8;
+    let out_collapsed = rich.is_output_collapsed(&out_key, default_out_collapsed);
+    let show_all_out = out_lines <= 120 || rich.output_full.contains(&out_key);
+
+    let copy_key = format!("bash-copy-{block_id}");
+    let copied = view.is_copied_key(&copy_key);
+    let out_copy_key = format!("bash-out-copy-{block_id}");
+    let out_copied = view.is_copied_key(&out_copy_key);
+
+    let bid_run = block_id.to_string();
+    let bid_stop = block_id.to_string();
+    let bid_clear = block_id.to_string();
+    let code_for_run = spec.code.clone();
+    let code_for_term = spec.code.clone();
+    let code_for_copy = spec.code.clone();
+    let out_for_copy = out_text.clone();
+    let suggested_file = spec.suggested_filename();
+
+    let header_intent = spec
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && *t != spec.code.trim())
+        .map(str::to_string);
+
+    let badge_text = if is_running {
+        "Running".to_string()
+    } else if let Some(code) = out_exit {
+        if code == 0 {
+            "Bash".to_string()
+        } else {
+            format!("Exit {code}")
+        }
+    } else if run_status == ScriptRunStatus::Cancelled {
+        "Stopped".to_string()
+    } else if is_failed {
+        "Failed".to_string()
+    } else {
+        "Bash".to_string()
+    };
+    let badge_col = if is_failed {
+        rgb_hex(0xF27983)
+    } else if is_running {
+        rgb_hex(0xE8B968)
+    } else {
+        tokens.text_faint
+    };
+
+    let auto_chart = (!is_running && !out_text.trim().is_empty())
+        .then(|| extract_chart_from_output(&out_text))
+        .flatten();
+
+    div()
+        .id(SharedString::from(format!("bash-inline-{}", tc.call_id)))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        // Clean top header row (no heavy card chrome)
+        .child(
+            div()
+                .w_full()
+                .px(px(2.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(if is_running {
+                            render_working_ring(view.anim_phase_val(), 11.5, tokens)
+                        } else {
+                            Icon::new(IconName::SquareTerminal)
+                                .size(px(12.0))
+                                .text_color(stripe_color)
+                                .flex_shrink_0()
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.6))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text)
+                                .child("Bash"),
+                        )
+                        .when_some(header_intent, |d, intent| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.3))
+                                    .text_color(tokens.text_muted)
+                                    .child(intent),
+                            )
+                        }),
+                )
+                // Right subtle inline action triggers (Re-run / Stop, Terminal, Copy)
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .when_some(spec.runner, |el, runner| {
+                            if is_running && is_local_run {
+                                el.child(
+                                    tool_pill_button(
+                                        format!("bash-stop-{block_id}"),
+                                        IconName::Square,
+                                        "Stop",
+                                        true,
+                                        pal[5],
+                                        tokens,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rich_ui_mut().stop_script_run(&bid_stop);
+                                        cx.notify();
+                                    })),
+                                )
+                            } else {
+                                el.child(
+                                    tool_pill_button(
+                                        format!("bash-run-{block_id}"),
+                                        IconName::Play,
+                                        "Re-run",
+                                        false,
+                                        pal[2],
+                                        tokens,
+                                    )
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(format!(
+                                            "{} inline and stream output underneath",
+                                            runner.run_label()
+                                        ))
+                                        .build(w, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let cwd = this.cwd.clone();
+                                        this.rich_ui_mut().start_script_run(
+                                            bid_run.clone(),
+                                            runner,
+                                            code_for_run.clone(),
+                                            cwd,
+                                        );
+                                        cx.notify();
+                                    })),
+                                )
+                            }
+                        })
+                        .when_some(spec.runner, |el, runner| {
+                            let sug = suggested_file.clone();
+                            let bid_t = block_id.to_string();
+                            el.child(
+                                tool_pill_button(
+                                    format!("bash-term-{block_id}"),
+                                    IconName::SquareTerminal,
+                                    "Terminal",
+                                    false,
+                                    pal[1],
+                                    tokens,
+                                )
+                                .tooltip(|w, cx| {
+                                    Tooltip::new("Run in TermEmu terminal").build(w, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if runner == ScriptRunner::Shell && !code_for_term.contains('\n')
+                                    {
+                                        cx.emit(AgentPaneEvent::RunInTerminal {
+                                            command: code_for_term.trim().to_string(),
+                                        });
+                                    } else {
+                                        let cwd = this.cwd.clone();
+                                        if let Ok(saved) = this
+                                            .rich_ui_mut()
+                                            .save_script_to_workspace(
+                                                &bid_t,
+                                                &sug,
+                                                &code_for_term,
+                                                &cwd,
+                                            )
+                                        {
+                                            let rel = saved
+                                                .strip_prefix(&cwd)
+                                                .unwrap_or(&saved)
+                                                .to_string_lossy()
+                                                .into_owned();
+                                            cx.emit(AgentPaneEvent::RunInTerminal {
+                                                command: runner.terminal_command_for_file(&rel),
+                                            });
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                        })
+                        .child(
+                            tool_pill_button(
+                                format!("bash-copy-{block_id}"),
+                                if copied { IconName::Check } else { IconName::Copy },
+                                if copied { "Copied" } else { "Copy" },
+                                copied,
+                                pal[2],
+                                tokens,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_text_with_feedback_pub(
+                                    copy_key.clone(),
+                                    code_for_copy.clone(),
+                                    cx,
+                                );
+                            })),
+                        ),
+                ),
+        )
+        // Recessed dark panel with 2.5px status-colored left accent stripe
+        .child(
+            div()
+                .w_full()
+                .rounded(px(9.0))
+                .overflow_hidden()
+                .bg(panel_bg)
+                .border_1()
+                .border_color(panel_border)
+                .flex()
+                .flex_row()
+                .child(div().w(px(2.5)).flex_shrink_0().bg(stripe_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        // Top syntax-highlighted command + right-aligned mono badges
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(11.0))
+                                .py(px(8.0))
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(seamless_code_text_view(
+                                            view,
+                                            format!("bash-cmd-tv-{}", tc.call_id),
+                                            &spec.language,
+                                            &spec.code,
+                                            tokens,
+                                            cx,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .pt(px(1.5))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .when(show_timings, |d| {
+                                            d.when_some(out_ms, |r, ms| {
+                                                r.child(
+                                                    div()
+                                                        .font_family(tokens.ui_mono.clone())
+                                                        .text_size(px(10.0))
+                                                        .text_color(tokens.text_faint)
+                                                        .child(format_ms(ms)),
+                                                )
+                                            })
+                                        })
+                                        .child(
+                                            div()
+                                                .px(px(5.5))
+                                                .py(px(1.5))
+                                                .rounded(px(4.5))
+                                                .bg(badge_col.opacity(if tokens.is_dark {
+                                                    0.14
+                                                } else {
+                                                    0.11
+                                                }))
+                                                .font_family(tokens.ui_mono.clone())
+                                                .text_size(px(9.8))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(badge_col)
+                                                .child(badge_text),
+                                        ),
+                                ),
+                        )
+                        // Hairline divider + monospace stdout directly below
+                        .when(show_output_panel, |col| {
+                            let from_tail = is_running || is_failed;
+                            let preview_text = if out_text.trim().is_empty() {
+                                if is_running {
+                                    "Waiting for output…".to_string()
+                                } else {
+                                    "(no output)".to_string()
+                                }
+                            } else if out_collapsed {
+                                slice_preview_lines(&out_text, 8, from_tail)
+                            } else if show_all_out {
+                                out_text.clone()
+                            } else {
+                                slice_preview_lines(&out_text, 120, false)
+                            };
+                            let hidden_lines = out_lines.saturating_sub(8);
+                            let can_toggle = out_lines > 8;
+                            let key_toggle = out_key.clone();
+                            let key_full = out_key.clone();
+                            let footer_hover = if tokens.is_dark {
+                                Hsla::white().opacity(0.035)
+                            } else {
+                                Hsla::black().opacity(0.03)
+                            };
+                            let has_output_text = !out_text.trim().is_empty();
+
+                            col.child(
+                                div()
+                                    .w_full()
+                                    .border_t_1()
+                                    .border_color(divider_color)
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .px(px(11.0))
+                                            .py(px(7.5))
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(11.0))
+                                            .line_height(px(16.2))
+                                            .text_color(if has_output_text {
+                                                tokens.text_muted
+                                            } else {
+                                                tokens.text_faint
+                                            })
+                                            .child(
+                                                SelectableText::new(
+                                                    SharedString::from(format!(
+                                                        "bash-out-txt-{}-{}",
+                                                        tc.call_id,
+                                                        if out_collapsed { "c" } else { "e" }
+                                                    )),
+                                                    preview_text,
+                                                )
+                                                .in_paint_order(),
+                                            ),
+                                    )
+                                    .when(can_toggle || has_output_text || (is_local_run && !is_running), |d| {
+                                        d.child(
+                                            div()
+                                                .w_full()
+                                                .px(px(11.0))
+                                                .py(px(4.5))
+                                                .border_t_1()
+                                                .border_color(divider_color.opacity(0.7))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(10.0))
+                                                        .when(can_toggle, |l| {
+                                                            l.child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "bash-out-toggle-{}",
+                                                                        tc.call_id
+                                                                    )))
+                                                                    .cursor_pointer()
+                                                                    .px(px(5.0))
+                                                                    .py(px(1.5))
+                                                                    .rounded(px(4.0))
+                                                                    .hover(move |s| s.bg(footer_hover))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(4.0))
+                                                                    .text_size(px(10.2))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(if out_collapsed {
+                                                                        tokens.accent
+                                                                    } else {
+                                                                        tokens.text_faint
+                                                                    })
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        |_, _, cx| {
+                                                                            cx.stop_propagation()
+                                                                        },
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.rich_ui_mut()
+                                                                                .toggle_output_collapsed(
+                                                                                    key_toggle.clone(),
+                                                                                    default_out_collapsed,
+                                                                                );
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(if out_collapsed {
+                                                                        format!(
+                                                                            "{hidden_lines} more line{} · Show all",
+                                                                            if hidden_lines == 1 {
+                                                                                ""
+                                                                            } else {
+                                                                                "s"
+                                                                            }
+                                                                        )
+                                                                    } else {
+                                                                        "Collapse".to_string()
+                                                                    })
+                                                                    .child(
+                                                                        Icon::new(if out_collapsed {
+                                                                            IconName::ChevronDown
+                                                                        } else {
+                                                                            IconName::ChevronUp
+                                                                        })
+                                                                        .size(px(10.5)),
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .when(!out_collapsed && !show_all_out, |l| {
+                                                            l.child(
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "bash-out-full-{}",
+                                                                        tc.call_id
+                                                                    )))
+                                                                    .cursor_pointer()
+                                                                    .text_size(px(10.2))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(tokens.accent)
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        |_, _, cx| {
+                                                                            cx.stop_propagation()
+                                                                        },
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.rich_ui_mut()
+                                                                                .output_full
+                                                                                .insert(
+                                                                                    key_full.clone(),
+                                                                                );
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child(format!(
+                                                                        "Showing 120 of {out_lines} · Show all"
+                                                                    )),
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(2.5))
+                                                        .when(has_output_text, |r| {
+                                                            r.child(
+                                                                tool_pill_button(
+                                                                    format!(
+                                                                        "bash-out-copy-{}",
+                                                                        tc.call_id
+                                                                    ),
+                                                                    if out_copied {
+                                                                        IconName::Check
+                                                                    } else {
+                                                                        IconName::Copy
+                                                                    },
+                                                                    if out_copied {
+                                                                        "Copied"
+                                                                    } else {
+                                                                        "Copy output"
+                                                                    },
+                                                                    out_copied,
+                                                                    pal[2],
+                                                                    tokens,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.copy_text_with_feedback_pub(
+                                                                            out_copy_key.clone(),
+                                                                            out_for_copy.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                        })
+                                                        .when(is_local_run && !is_running, |r| {
+                                                            r.child(
+                                                                tool_pill_button(
+                                                                    format!(
+                                                                        "bash-out-clear-{}",
+                                                                        tc.call_id
+                                                                    ),
+                                                                    IconName::X,
+                                                                    "",
+                                                                    false,
+                                                                    tokens.text_muted,
+                                                                    tokens,
+                                                                )
+                                                                .tooltip(|w, cx| {
+                                                                    Tooltip::new("Clear output")
+                                                                        .build(w, cx)
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.rich_ui_mut()
+                                                                            .clear_script_run(
+                                                                                &bid_clear,
+                                                                            );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                    })
+                                    .when_some(auto_chart, |d, chart_spec| {
+                                        let chart_id = format!("{block_id}-out-chart");
+                                        let raw_pretty = serde_json::to_string_pretty(
+                                            &serde_json::json!({
+                                                "type": chart_spec.kind.short_label(),
+                                                "title": chart_spec.title,
+                                                "labels": chart_spec.labels,
+                                            }),
+                                        )
+                                        .unwrap_or_default();
+                                        d.child(
+                                            div()
+                                                .px(px(10.0))
+                                                .pb(px(10.0))
+                                                .child(render_ready_chart_card(
+                                                    view,
+                                                    &chart_id,
+                                                    &chart_spec,
+                                                    &raw_pretty,
+                                                    card_bg,
+                                                    header_bg,
+                                                    border_c,
+                                                    tokens,
+                                                    cx,
+                                                )),
+                                        )
+                                    }),
+                            )
+                        }),
+                ),
+        )
+        .into_any_element()
 }
 
 pub fn render_code_script_card(
@@ -4232,6 +5035,1288 @@ pub fn render_code_script_card(
         .into_any_element()
 }
 
+// ── Rich Grep & Read Tool Cards ───────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GrepMatchLine {
+    line_number: usize,
+    content: String,
+    is_context: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GrepFileGroup {
+    path: String,
+    matches: Vec<GrepMatchLine>,
+}
+
+fn parse_grep_line_number_prefix(line: &str) -> Option<(usize, String, bool)> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let rest = trimmed
+        .strip_prefix('*')
+        .map(|r| r.trim_start_matches([' ', '\t']))
+        .unwrap_or(trimmed);
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 || digit_len > 9 {
+        return None;
+    }
+    let delim = rest.as_bytes().get(digit_len).copied()?;
+    if !matches!(delim, b'|' | b':' | b'-') {
+        return None;
+    }
+    let line_number = rest[..digit_len].parse::<usize>().ok()?;
+    let content = rest[digit_len + 1..].to_string();
+    Some((line_number, content, delim == b'-'))
+}
+
+fn parse_grep_path_line_content(line: &str) -> Option<(String, GrepMatchLine)> {
+    if line.is_empty()
+        || line.starts_with([' ', '\t', '#', '*'])
+        || line.starts_with("http://")
+        || line.starts_with("https://")
+    {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            // Skip Windows drive colon like C:\foo
+            if i == 1 && bytes[0].is_ascii_alphabetic() && bytes.get(2) == Some(&b'\\') {
+                i += 1;
+                continue;
+            }
+            let path = &line[..i];
+            let after = &line[i + 1..];
+            let digit_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if (1..=9).contains(&digit_len)
+                && let Some(&delim) = after.as_bytes().get(digit_len)
+                && matches!(delim, b':' | b'-')
+                && !path.trim().is_empty()
+                && !path.contains('\t')
+                && (path.contains('/') || path.contains('.') || !path.contains(' '))
+                && let Ok(line_number) = after[..digit_len].parse::<usize>()
+            {
+                let content = after[digit_len + 1..].to_string();
+                return Some((
+                    path.to_string(),
+                    GrepMatchLine {
+                        line_number,
+                        content,
+                        is_context: delim == b'-',
+                    },
+                ));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn looks_like_standalone_file_header(line: &str) -> bool {
+    if line.is_empty() || line.starts_with([' ', '\t', '#', '*', '[']) {
+        return false;
+    }
+    let t = line.trim();
+    if t.is_empty() || t.len() > 240 || t.ends_with('.') || t.contains('\t') || t.contains(": ") {
+        return false;
+    }
+    if t.starts_with("More than ") || t.starts_with("Found ") || t.starts_with("Total ") {
+        return false;
+    }
+    if t.contains(' ') && (!t.contains('/') || t.contains(';') || t.contains('?')) {
+        return false;
+    }
+    t.contains('/') || t.contains('.')
+}
+
+fn parse_grep_output_groups(output: &str) -> Vec<GrepFileGroup> {
+    let mut groups: Vec<GrepFileGroup> = Vec::new();
+    let mut group_index: HashMap<String, usize> = HashMap::new();
+    let mut dir_stack: Vec<String> = Vec::new();
+    let mut current_file: Option<String> = None;
+    let mut in_omp_mode = false;
+
+    let mut push_match = |path: &str, m: GrepMatchLine| {
+        if let Some(&idx) = group_index.get(path) {
+            groups[idx].matches.push(m);
+        } else {
+            let idx = groups.len();
+            group_index.insert(path.to_string(), idx);
+            groups.push(GrepFileGroup {
+                path: path.to_string(),
+                matches: vec![m],
+            });
+        }
+    };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "..." || trimmed == "--" {
+            if !in_omp_mode && trimmed.is_empty() {
+                current_file = None;
+            }
+            continue;
+        }
+
+        // OMP grouped ripgrep headings: `# dir/`, `## subdir/` or `## file.rs`, `### file.rs`
+        let hash_count = line.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hash_count) && line.as_bytes().get(hash_count) == Some(&b' ') {
+            let hdr = line[hash_count + 1..].trim();
+            if !hdr.is_empty()
+                && (hdr.ends_with('/')
+                    || hdr.contains('/')
+                    || hdr.contains('.')
+                    || !hdr.contains(' '))
+            {
+                in_omp_mode = true;
+                dir_stack.truncate(hash_count - 1);
+                if hdr.ends_with('/') {
+                    let clean_dir = hdr.trim_end_matches('/');
+                    if !clean_dir.is_empty() {
+                        dir_stack.push(clean_dir.to_string());
+                    }
+                    current_file = None;
+                } else {
+                    let full_path = if dir_stack.is_empty() || hdr.starts_with('/') {
+                        hdr.to_string()
+                    } else {
+                        format!("{}/{}", dir_stack.join("/"), hdr.trim_start_matches('/'))
+                    };
+                    current_file = Some(full_path);
+                }
+                continue;
+            }
+        }
+
+        if let Some(file_path) = &current_file
+            && let Some((line_number, content, is_context)) = parse_grep_line_number_prefix(line)
+        {
+            push_match(
+                file_path,
+                GrepMatchLine {
+                    line_number,
+                    content,
+                    is_context,
+                },
+            );
+            continue;
+        }
+
+        if let Some((path, m)) = parse_grep_path_line_content(line) {
+            current_file = None;
+            push_match(&path, m);
+            continue;
+        }
+
+        if !in_omp_mode && looks_like_standalone_file_header(line) {
+            current_file = Some(trimmed.to_string());
+        }
+    }
+
+    groups
+}
+
+fn extract_highlight_terms(query: &str) -> Vec<&str> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    fn clean_term(raw: &str) -> Option<&str> {
+        let mut t = raw.trim();
+        for prefix in ["(?i)", "(?m)", "^", "\\b"] {
+            if let Some(rest) = t.strip_prefix(prefix) {
+                t = rest;
+            }
+        }
+        for suffix in ["$", "\\b"] {
+            if let Some(rest) = t.strip_suffix(suffix) {
+                t = rest;
+            }
+        }
+        if t.len() < 2
+            || t.chars()
+                .any(|c| matches!(c, '[' | ']' | '(' | ')' | '*' | '+' | '?' | '{' | '}' | '\\'))
+        {
+            return None;
+        }
+        Some(t)
+    }
+
+    let mut terms: Vec<&str> = q.split('|').filter_map(clean_term).collect();
+    if terms.is_empty()
+        && let Some(single) = clean_term(q)
+    {
+        terms.push(single);
+    }
+    terms.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    terms.dedup();
+    terms
+}
+
+/// Splits `line` into `(segment, is_match)` slices using UTF-8-safe case-insensitive matching.
+fn split_highlight_matches<'a>(line: &'a str, query: &str) -> Vec<(&'a str, bool)> {
+    let terms = extract_highlight_terms(query);
+    if terms.is_empty() || line.is_empty() {
+        return vec![(line, false)];
+    }
+
+    let bytes = line.as_bytes();
+    let mut out: Vec<(&'a str, bool)> = Vec::new();
+    let mut last_emit = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if !line.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let mut matched_len = 0usize;
+        for &term in &terms {
+            let tlen = term.len();
+            if i + tlen <= bytes.len()
+                && line.is_char_boundary(i + tlen)
+                && bytes[i..i + tlen].eq_ignore_ascii_case(term.as_bytes())
+            {
+                matched_len = tlen;
+                break;
+            }
+        }
+        if matched_len > 0 {
+            if i > last_emit {
+                out.push((&line[last_emit..i], false));
+            }
+            out.push((&line[i..i + matched_len], true));
+            i += matched_len;
+            last_emit = i;
+        } else {
+            let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+        }
+    }
+
+    if last_emit < bytes.len() {
+        out.push((&line[last_emit..], false));
+    }
+    if out.is_empty() {
+        out.push((line, false));
+    }
+    out
+}
+
+fn clip_code_line_for_display(line: &str, max_chars: usize) -> String {
+    let normalized = line.replace('\t', "    ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let head: String = normalized.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{head}…")
+}
+
+fn display_relative_path(cwd: &Path, raw: &str) -> String {
+    let cleaned = clean_local_link_path(raw);
+    if cleaned.is_empty() {
+        return raw.trim().to_string();
+    }
+    let p = Path::new(&cleaned);
+    if let Ok(rel) = p.strip_prefix(cwd) {
+        let s = rel.to_string_lossy();
+        if !s.is_empty() {
+            return s.into_owned();
+        }
+    }
+    if let Some(home) = dirs::home_dir()
+        && let Ok(rel) = p.strip_prefix(&home)
+    {
+        return format!("~/{}", rel.to_string_lossy());
+    }
+    cleaned
+        .strip_prefix("./")
+        .unwrap_or(&cleaned)
+        .to_string()
+}
+
+fn split_dir_and_filename(path: &str) -> (&str, &str) {
+    if let Some((dir, file)) = path.rsplit_once('/') {
+        (&path[..dir.len() + 1], file)
+    } else {
+        ("", path)
+    }
+}
+
+fn parse_explicit_read_line(line: &str) -> Option<(usize, String, char)> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 0 || digit_len > 8 {
+        return None;
+    }
+    let rest = &trimmed[digit_len..];
+    let mut chars = rest.chars();
+    let delim = chars.next()?;
+    if !matches!(delim, '|' | '→' | '\t' | ':') {
+        return None;
+    }
+    let line_num = trimmed[..digit_len].parse::<usize>().ok()?;
+    let after = chars.as_str();
+    let content = if delim == ':' {
+        after.strip_prefix(' ').unwrap_or(after).to_string()
+    } else {
+        after.to_string()
+    };
+    Some((line_num, content, delim))
+}
+
+fn parse_numbered_read_lines(output: &str) -> Vec<(Option<usize>, String)> {
+    let raw_lines: Vec<&str> = output
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    if raw_lines.is_empty() {
+        return Vec::new();
+    }
+
+    let mut checked = 0usize;
+    let mut strong_matches = 0usize;
+    let mut colon_matches = 0usize;
+    let mut first_delim: Option<char> = None;
+
+    for &line in &raw_lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some((_, _, delim)) = parse_explicit_read_line(line) {
+            if first_delim.is_none() {
+                first_delim = Some(delim);
+            }
+            if delim == ':' {
+                colon_matches += 1;
+            } else {
+                strong_matches += 1;
+            }
+        } else if first_delim.is_none() {
+            first_delim = Some('\0');
+        }
+        checked += 1;
+        if checked >= 8 {
+            break;
+        }
+    }
+
+    let use_explicit = (strong_matches > 0
+        && (matches!(first_delim, Some('|' | '→' | '\t')) || strong_matches * 2 >= checked))
+        || (colon_matches > 0 && first_delim == Some(':') && colon_matches * 2 >= checked);
+
+    if use_explicit {
+        raw_lines
+            .into_iter()
+            .map(|line| {
+                if let Some((n, text, _)) = parse_explicit_read_line(line) {
+                    (Some(n), text)
+                } else {
+                    (None, line.to_string())
+                }
+            })
+            .collect()
+    } else {
+        raw_lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| (Some(i + 1), line.to_string()))
+            .collect()
+    }
+}
+
+fn extract_json_string_field(val: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    for &k in keys {
+        if let Some(s) = val.get(k).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_path_line_range_suffix(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let idx = trimmed.rfind(':')?;
+    let suffix = &trimmed[idx + 1..];
+    if !suffix.is_empty()
+        && suffix
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '-' | ','))
+        && suffix.chars().any(|c| c.is_ascii_digit())
+    {
+        Some(format!("L{}", suffix.replace('-', "–")))
+    } else {
+        None
+    }
+}
+
+pub fn render_rich_grep_card(
+    view: &AgentPaneView,
+    tc: &AgentToolCall,
+    tokens: &ThemeTokens,
+    cx: &mut Context<AgentPaneView>,
+) -> AnyElement {
+    let show_timings = cx.global::<AppThemeState>().settings.agent_show_tool_timings;
+    let parsed_input = serde_json::from_str::<serde_json::Value>(&tc.input_json).ok();
+    let pattern = parsed_input
+        .as_ref()
+        .and_then(|v| extract_json_string_field(v, &["pattern", "query", "regex", "search", "text"]))
+        .or_else(|| {
+            let t = tc.title.trim();
+            (!t.is_empty() && !t.eq_ignore_ascii_case(&tc.name)).then(|| t.to_string())
+        })
+        .unwrap_or_default();
+    let raw_scope = parsed_input
+        .as_ref()
+        .and_then(|v| extract_json_string_field(v, &["path", "dir", "directory", "glob", "include"]))
+        .or_else(|| tc.file_path.clone());
+    let rel_scope = raw_scope
+        .as_deref()
+        .map(|s| display_relative_path(&view.cwd, s))
+        .filter(|s| !s.is_empty() && s != ".");
+
+    let cleaned_output = strip_ansi(&tc.output_text);
+    let groups = parse_grep_output_groups(&cleaned_output);
+    let total_matches: usize = groups.iter().map(|g| g.matches.len()).sum();
+    let file_count = groups.len();
+    let is_running = tc.status == AgentToolStatus::Running;
+
+    let grep_key = format!("{}-grep", tc.call_id);
+    let collapsed = view.rich_ui_ref().is_output_collapsed(&grep_key, true);
+
+    let recessed_bg = if tokens.is_dark {
+        mix_hsla(tokens.term_bg, Hsla::black(), 0.22).opacity(0.90)
+    } else {
+        Hsla::black().opacity(0.03)
+    };
+    let card_border = if tokens.is_dark {
+        tokens.border_subtle.opacity(0.75)
+    } else {
+        tokens.border_strong.opacity(0.55)
+    };
+    let file_hdr_bg = if tokens.is_dark {
+        Hsla::white().opacity(0.032)
+    } else {
+        Hsla::black().opacity(0.028)
+    };
+    let file_hdr_hover = if tokens.is_dark {
+        Hsla::white().opacity(0.068)
+    } else {
+        Hsla::black().opacity(0.06)
+    };
+    let match_tint = tokens.accent.opacity(if tokens.is_dark { 0.18 } else { 0.14 });
+    let toggle_hover = if tokens.is_dark {
+        Hsla::white().opacity(0.04)
+    } else {
+        Hsla::black().opacity(0.035)
+    };
+
+    let summary_text = if is_running {
+        "Searching…".to_string()
+    } else if file_count > 0 {
+        format!(
+            "{} match{} · {} file{}",
+            total_matches,
+            if total_matches == 1 { "" } else { "es" },
+            file_count,
+            if file_count == 1 { "" } else { "s" },
+        )
+    } else if let Some(mc) = tc.match_count {
+        format!("{} match{}", mc, if mc == 1 { "" } else { "es" })
+    } else if cleaned_output.trim().is_empty() {
+        "No matches".to_string()
+    } else {
+        let lines = cleaned_output.lines().count();
+        format!("{} line{}", lines, if lines == 1 { "" } else { "s" })
+    };
+
+    let mut root = div()
+        .id(SharedString::from(format!("rich-grep-{}", tc.call_id)))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        // Quiet header row
+        .child(
+            div()
+                .w_full()
+                .px(px(2.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(if is_running {
+                            render_working_ring(view.anim_phase_val(), 11.5, tokens)
+                        } else {
+                            Icon::new(IconName::Search)
+                                .size(px(12.0))
+                                .text_color(if tc.status == AgentToolStatus::Failed {
+                                    rgb_hex(0xF27983)
+                                } else {
+                                    tokens.accent
+                                })
+                                .flex_shrink_0()
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.6))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text)
+                                .child("Grep"),
+                        )
+                        .when(!pattern.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .px(px(5.5))
+                                    .py(px(1.0))
+                                    .rounded(px(4.5))
+                                    .bg(tokens.accent.opacity(if tokens.is_dark { 0.13 } else { 0.10 }))
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.8))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.accent)
+                                    .child(pattern.clone()),
+                            )
+                        })
+                        .when_some(rel_scope, |d, scope| {
+                            d.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(tokens.text_faint)
+                                    .child(format!("in {scope}")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.2))
+                                .text_color(tokens.text_faint)
+                                .child(summary_text),
+                        )
+                        .when(show_timings, |d| {
+                            d.when_some(tc.duration_ms, |r, ms| {
+                                r.child(
+                                    div()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.0))
+                                        .text_color(tokens.text_faint.opacity(0.85))
+                                        .child(format!("· {}", format_ms(ms))),
+                                )
+                            })
+                        }),
+                ),
+        );
+
+    if !groups.is_empty() {
+        let file_cap = if collapsed { 3 } else { groups.len().min(60) };
+        let line_cap = if collapsed { 6 } else { 50 };
+        let visible_lines: usize = groups
+            .iter()
+            .take(file_cap)
+            .map(|g| g.matches.len().min(line_cap))
+            .sum();
+        let hidden_lines = total_matches.saturating_sub(visible_lines);
+        let can_toggle =
+            hidden_lines > 0 || (!collapsed && (groups.len() > 3 || groups.iter().any(|g| g.matches.len() > 6)));
+
+        let mut cards_col = div().w_full().flex().flex_col().gap(px(5.0));
+
+        for (file_idx, group) in groups.iter().take(file_cap).enumerate() {
+            let rel_path = display_relative_path(&view.cwd, &group.path);
+            let (dir_prefix, file_name) = split_dir_and_filename(&rel_path);
+            let dir_owned = dir_prefix.to_string();
+            let file_owned = file_name.to_string();
+            let raw_group_path = group.path.clone();
+            let match_count = group.matches.len();
+
+            let file_card = div()
+                .w_full()
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .bg(recessed_bg)
+                .border_1()
+                .border_color(card_border)
+                .flex()
+                .flex_col()
+                // Clickable file header bar
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "grep-file-{}-{file_idx}",
+                            tc.call_id
+                        )))
+                        .cursor_pointer()
+                        .w_full()
+                        .px(px(9.0))
+                        .py(px(5.0))
+                        .bg(file_hdr_bg)
+                        .border_b_1()
+                        .border_color(card_border.opacity(0.65))
+                        .hover(move |s| s.bg(file_hdr_hover))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(resolved) =
+                                resolve_workspace_path_smart(&this.cwd, &raw_group_path)
+                            {
+                                cx.emit(AgentPaneEvent::OpenFile { path: resolved });
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.5))
+                                .child(
+                                    Icon::new(IconName::FileCode)
+                                        .size(px(11.5))
+                                        .text_color(tokens.text_muted)
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .flex()
+                                        .items_center()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.8))
+                                        .when(!dir_owned.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .text_color(tokens.text_faint)
+                                                    .child(dir_owned),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(tokens.text)
+                                                .child(file_owned),
+                                        ),
+                                ),
+                        )
+                        // Compact circular match-count pill
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .min_w(px(18.0))
+                                .h(px(17.0))
+                                .px(px(5.0))
+                                .rounded_full()
+                                .bg(tokens.accent.opacity(if tokens.is_dark { 0.17 } else { 0.13 }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(9.8))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.accent)
+                                .child(match_count.to_string()),
+                        ),
+                )
+                // Match lines
+                .child(
+                    div()
+                        .w_full()
+                        .py(px(3.5))
+                        .flex()
+                        .flex_col()
+                        .children(group.matches.iter().take(line_cap).map(|m| {
+                            let clipped = clip_code_line_for_display(&m.content, 160);
+                            let spans = split_highlight_matches(&clipped, &pattern);
+                            let code_fg = if m.is_context {
+                                tokens.text_faint
+                            } else {
+                                tokens.text_muted
+                            };
+                            div()
+                                .w_full()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.8))
+                                .line_height(px(16.0))
+                                .child(
+                                    div()
+                                        .w(px(42.0))
+                                        .flex_shrink_0()
+                                        .text_right()
+                                        .text_size(px(10.0))
+                                        .text_color(tokens.text_faint.opacity(0.75))
+                                        .child(m.line_number.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .whitespace_nowrap()
+                                        .children(spans.into_iter().map(|(seg, is_hit)| {
+                                            if is_hit {
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .rounded(px(3.0))
+                                                    .px(px(1.5))
+                                                    .bg(match_tint)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(tokens.accent)
+                                                    .child(seg.to_string())
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(code_fg)
+                                                    .child(seg.to_string())
+                                                    .into_any_element()
+                                            }
+                                        })),
+                                )
+                        })),
+                );
+
+            cards_col = cards_col.child(file_card);
+        }
+
+        root = root.child(cards_col);
+
+        if can_toggle {
+            let toggle_key = grep_key.clone();
+            root = root.child(
+                div()
+                    .id(SharedString::from(format!("grep-toggle-{}", tc.call_id)))
+                    .cursor_pointer()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .hover(move |s| s.bg(toggle_hover))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.5))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if collapsed {
+                        tokens.accent
+                    } else {
+                        tokens.text_faint
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.rich_ui_mut()
+                            .toggle_output_collapsed(toggle_key.clone(), true);
+                        cx.notify();
+                    }))
+                    .child(if collapsed {
+                        format!(
+                            "{hidden_lines} more line{} · Show all",
+                            if hidden_lines == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        "Collapse".to_string()
+                    })
+                    .child(
+                        Icon::new(if collapsed {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronUp
+                        })
+                        .size(px(10.5)),
+                    ),
+            );
+        }
+    } else if !cleaned_output.trim().is_empty() {
+        let total_raw_lines = cleaned_output.lines().count();
+        let preview_raw = if collapsed {
+            slice_preview_lines(&cleaned_output, 6, false)
+        } else {
+            slice_preview_lines(&cleaned_output, 120, false)
+        };
+        let hidden_raw = total_raw_lines.saturating_sub(6);
+        let can_toggle = total_raw_lines > 6;
+        let toggle_key = grep_key.clone();
+
+        root = root.child(
+            div()
+                .w_full()
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .bg(recessed_bg)
+                .border_1()
+                .border_color(card_border)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(10.8))
+                        .line_height(px(16.0))
+                        .text_color(tokens.text_muted)
+                        .child(
+                            SelectableText::new(
+                                SharedString::from(format!(
+                                    "grep-raw-txt-{}-{}",
+                                    tc.call_id,
+                                    if collapsed { "c" } else { "e" }
+                                )),
+                                preview_raw,
+                            )
+                            .in_paint_order(),
+                        ),
+                )
+                .when(can_toggle, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("grep-raw-toggle-{}", tc.call_id)))
+                            .cursor_pointer()
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .border_t_1()
+                            .border_color(card_border.opacity(0.6))
+                            .hover(move |s| s.bg(toggle_hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.5))
+                            .text_size(px(10.4))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if collapsed {
+                                tokens.accent
+                            } else {
+                                tokens.text_faint
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rich_ui_mut()
+                                    .toggle_output_collapsed(toggle_key.clone(), true);
+                                cx.notify();
+                            }))
+                            .child(if collapsed {
+                                format!(
+                                    "{hidden_raw} more line{} · Show all",
+                                    if hidden_raw == 1 { "" } else { "s" }
+                                )
+                            } else {
+                                "Collapse".to_string()
+                            })
+                            .child(
+                                Icon::new(if collapsed {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronUp
+                                })
+                                .size(px(10.5)),
+                            ),
+                    )
+                }),
+        );
+    }
+
+    root.into_any_element()
+}
+
+pub fn render_rich_read_card(
+    view: &AgentPaneView,
+    tc: &AgentToolCall,
+    tokens: &ThemeTokens,
+    cx: &mut Context<AgentPaneView>,
+) -> AnyElement {
+    let show_timings = cx.global::<AppThemeState>().settings.agent_show_tool_timings;
+    let parsed_input = serde_json::from_str::<serde_json::Value>(&tc.input_json).ok();
+    let raw_path = tc
+        .file_path
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            parsed_input
+                .as_ref()
+                .and_then(|v| extract_json_string_field(v, &["path", "file_path", "file", "target"]))
+        })
+        .or_else(|| {
+            let t = tc.title.trim();
+            (!t.is_empty() && !t.eq_ignore_ascii_case(&tc.name)).then(|| t.to_string())
+        })
+        .unwrap_or_default();
+
+    let range_from_input = extract_path_line_range_suffix(&raw_path);
+    let rel_path = display_relative_path(&view.cwd, &raw_path);
+    let (dir_prefix, file_name) = split_dir_and_filename(&rel_path);
+    let dir_owned = dir_prefix.to_string();
+    let file_owned = file_name.to_string();
+
+    let cleaned_output = strip_ansi(&tc.output_text);
+    let lines = parse_numbered_read_lines(&cleaned_output);
+    let total_lines = lines.len();
+    let is_running = tc.status == AgentToolStatus::Running;
+
+    let numbered_range = {
+        let first_num = lines.iter().find_map(|(n, _)| *n);
+        let last_num = lines.iter().rev().find_map(|(n, _)| *n);
+        match (first_num, last_num) {
+            (Some(a), Some(b)) if b > a => Some(format!("L{a}–{b}")),
+            (Some(a), Some(_)) => Some(format!("L{a}")),
+            _ => None,
+        }
+    };
+    let meta_label = if is_running {
+        "Reading…".to_string()
+    } else if total_lines > 0 {
+        let lines_str = format!(
+            "{total_lines} line{}",
+            if total_lines == 1 { "" } else { "s" }
+        );
+        if let Some(rng) = range_from_input.or(numbered_range) {
+            format!("{rng} · {lines_str}")
+        } else {
+            lines_str
+        }
+    } else {
+        range_from_input.unwrap_or_default()
+    };
+
+    let read_key = format!("{}-read", tc.call_id);
+    let collapsed = view.rich_ui_ref().is_output_collapsed(&read_key, true);
+
+    let lower_name = file_owned.to_ascii_lowercase();
+    let file_icon = if lower_name.ends_with(".md")
+        || lower_name.ends_with(".mdx")
+        || lower_name.ends_with(".txt")
+        || lower_name.ends_with(".pdf")
+    {
+        IconName::FileText
+    } else {
+        IconName::FileCode
+    };
+
+    let recessed_bg = if tokens.is_dark {
+        mix_hsla(tokens.term_bg, Hsla::black(), 0.22).opacity(0.88)
+    } else {
+        Hsla::black().opacity(0.03)
+    };
+    let accent_stripe = tokens.accent.opacity(if tokens.is_dark { 0.55 } else { 0.48 });
+    let path_hover_bg = if tokens.is_dark {
+        Hsla::white().opacity(0.06)
+    } else {
+        Hsla::black().opacity(0.05)
+    };
+    let toggle_hover = if tokens.is_dark {
+        Hsla::white().opacity(0.04)
+    } else {
+        Hsla::black().opacity(0.035)
+    };
+    let divider_c = if tokens.is_dark {
+        Hsla::white().opacity(0.06)
+    } else {
+        Hsla::black().opacity(0.07)
+    };
+
+    let raw_path_click = raw_path.clone();
+
+    let mut root = div()
+        .id(SharedString::from(format!("rich-read-{}", tc.call_id)))
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(5.0))
+        // Header row
+        .child(
+            div()
+                .w_full()
+                .px(px(2.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(if is_running {
+                            render_working_ring(view.anim_phase_val(), 11.5, tokens)
+                        } else {
+                            Icon::new(file_icon)
+                                .size(px(12.0))
+                                .text_color(if tc.status == AgentToolStatus::Failed {
+                                    rgb_hex(0xF27983)
+                                } else {
+                                    tokens.accent
+                                })
+                                .flex_shrink_0()
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.6))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.text)
+                                .child("Read"),
+                        )
+                        .when(!rel_path.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("read-open-{}", tc.call_id)))
+                                    .cursor_pointer()
+                                    .min_w_0()
+                                    .truncate()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.5))
+                                    .hover(move |s| s.bg(path_hover_bg))
+                                    .flex()
+                                    .items_center()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(11.0))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(resolved) =
+                                            resolve_workspace_path_smart(&this.cwd, &raw_path_click)
+                                        {
+                                            cx.emit(AgentPaneEvent::OpenFile { path: resolved });
+                                        }
+                                    }))
+                                    .when(!dir_owned.is_empty(), |p| {
+                                        p.child(
+                                            div()
+                                                .text_color(tokens.text_faint)
+                                                .child(dir_owned),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(tokens.text)
+                                            .child(file_owned),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(!meta_label.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.2))
+                                    .text_color(tokens.text_faint)
+                                    .child(meta_label),
+                            )
+                        })
+                        .when(show_timings, |d| {
+                            d.when_some(tc.duration_ms, |r, ms| {
+                                r.child(
+                                    div()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.0))
+                                        .text_color(tokens.text_faint.opacity(0.85))
+                                        .child(format!("· {}", format_ms(ms))),
+                                )
+                            })
+                        }),
+                ),
+        );
+
+    if total_lines > 0 {
+        let show_all_read = total_lines <= 240 || view.rich_ui_ref().output_full.contains(&read_key);
+        let preview_cap = if collapsed {
+            6
+        } else if show_all_read {
+            total_lines
+        } else {
+            240
+        };
+        let hidden_lines = total_lines.saturating_sub(6);
+        let can_toggle = total_lines > 6;
+        let toggle_key = read_key.clone();
+        let full_key = read_key.clone();
+
+        root = root.child(
+            div()
+                .w_full()
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .bg(recessed_bg)
+                .flex()
+                .flex_row()
+                // Subtle 2px left vertical accent stripe
+                .child(div().w(px(2.0)).flex_shrink_0().bg(accent_stripe))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .w_full()
+                                .py(px(5.0))
+                                .flex()
+                                .flex_col()
+                                .children(lines.iter().take(preview_cap).map(|(num, text)| {
+                                    let clipped = clip_code_line_for_display(text, 160);
+                                    div()
+                                        .w_full()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.8))
+                                        .line_height(px(15.8))
+                                        .child(
+                                            div()
+                                                .w(px(36.0))
+                                                .flex_shrink_0()
+                                                .text_right()
+                                                .text_size(px(10.0))
+                                                .text_color(tokens.text_faint.opacity(0.75))
+                                                .child(
+                                                    num.map(|n| n.to_string()).unwrap_or_default(),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(if num.is_some() {
+                                                    tokens.text_muted
+                                                } else {
+                                                    tokens.text_faint
+                                                })
+                                                .child(clipped),
+                                        )
+                                })),
+                        )
+                        .when(can_toggle, |d| {
+                            d.child(
+                                div()
+                                    .id(SharedString::from(format!("read-toggle-{}", tc.call_id)))
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .px(px(10.0))
+                                    .py(px(4.5))
+                                    .border_t_1()
+                                    .border_color(divider_c)
+                                    .hover(move |s| s.bg(toggle_hover))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.5))
+                                    .text_size(px(10.4))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if collapsed {
+                                        tokens.accent
+                                    } else {
+                                        tokens.text_faint
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rich_ui_mut()
+                                            .toggle_output_collapsed(toggle_key.clone(), true);
+                                        cx.notify();
+                                    }))
+                                    .child(if collapsed {
+                                        format!(
+                                            "{hidden_lines} more line{} · Show all",
+                                            if hidden_lines == 1 { "" } else { "s" }
+                                        )
+                                    } else {
+                                        "Collapse".to_string()
+                                    })
+                                    .child(
+                                        Icon::new(if collapsed {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronUp
+                                        })
+                                        .size(px(10.5)),
+                                    ),
+                            )
+                            .when(!collapsed && !show_all_read, |r| {
+                                r.child(
+                                    div()
+                                        .id(SharedString::from(format!("read-full-{}", tc.call_id)))
+                                        .cursor_pointer()
+                                        .w_full()
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .border_t_1()
+                                        .border_color(divider_c)
+                                        .hover(move |s| s.bg(toggle_hover))
+                                        .text_size(px(10.2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.accent)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.rich_ui_mut()
+                                                .output_full
+                                                .insert(full_key.clone());
+                                            cx.notify();
+                                        }))
+                                        .child(format!(
+                                            "Showing 240 of {total_lines} lines · Load remaining"
+                                        )),
+                                )
+                            })
+                        }),
+                ),
+        );
+    }
+
+    root.into_any_element()
+}
+
 // ── Path Resolution Helper ────────────────────────────────────────────────────
 
 fn percent_decode_local_target(raw: &str) -> String {
@@ -4582,5 +6667,159 @@ mod tests {
         assert_ne!(ui_a.item_ui_hash("msg-1"), h_msg1_before);
         assert_eq!(ui_a.item_ui_hash("msg-10"), h_msg10);
         assert_eq!(ui_a.item_ui_hash("call_1"), h_call1);
+    }
+
+    #[test]
+    fn parse_grep_output_groups_handles_standard_omp_and_heading_formats() {
+        // 1. Standard ripgrep path:line:text and path:line-context
+        let std_out = "\
+crates/term_app/src/agent_pane.rs:42:fn render_grep() {
+crates/term_app/src/agent_pane.rs:43-    let x = 1;
+crates/term_core/src/lib.rs:10:pub mod agent;";
+        let std_groups = parse_grep_output_groups(std_out);
+        assert_eq!(std_groups.len(), 2);
+        assert_eq!(std_groups[0].path, "crates/term_app/src/agent_pane.rs");
+        assert_eq!(std_groups[0].matches.len(), 2);
+        assert_eq!(std_groups[0].matches[0].line_number, 42);
+        assert_eq!(std_groups[0].matches[0].content, "fn render_grep() {");
+        assert!(!std_groups[0].matches[0].is_context);
+        assert_eq!(std_groups[0].matches[1].line_number, 43);
+        assert!(std_groups[0].matches[1].is_context);
+        assert_eq!(std_groups[1].path, "crates/term_core/src/lib.rs");
+        assert_eq!(std_groups[1].matches[0].line_number, 10);
+
+        // 2. OMP grouped ripgrep format (# dir/, ## file, ## subdir/, ### file, *line|text)
+        let omp_out = "\
+# crates/term_app/src/
+## agent_pane.rs
+*101|pub enum AgentPaneEvent {
+...
+ 463|impl EventEmitter<AgentPaneEvent> for AgentPaneView {}
+## automations/
+### calendar_view.rs
+*6|use crate::theme::AppThemeState;
+More than 50 matches; grep keeps the first 50 in a file.";
+        let omp_groups = parse_grep_output_groups(omp_out);
+        assert_eq!(omp_groups.len(), 2);
+        assert_eq!(omp_groups[0].path, "crates/term_app/src/agent_pane.rs");
+        assert_eq!(omp_groups[0].matches.len(), 2);
+        assert_eq!(omp_groups[0].matches[0].line_number, 101);
+        assert_eq!(omp_groups[0].matches[0].content, "pub enum AgentPaneEvent {");
+        assert_eq!(omp_groups[0].matches[1].line_number, 463);
+        assert_eq!(
+            omp_groups[1].path,
+            "crates/term_app/src/automations/calendar_view.rs"
+        );
+        assert_eq!(omp_groups[1].matches[0].line_number, 6);
+
+        // 3. Heading format (path\nline:content)
+        let heading_out = "\
+src/utils.rs
+12:pub fn helper() {}
+18:pub fn other() {}
+
+src/main.rs
+5:fn main() {}";
+        let heading_groups = parse_grep_output_groups(heading_out);
+        assert_eq!(heading_groups.len(), 2);
+        assert_eq!(heading_groups[0].path, "src/utils.rs");
+        assert_eq!(heading_groups[0].matches.len(), 2);
+        assert_eq!(heading_groups[1].path, "src/main.rs");
+        assert_eq!(heading_groups[1].matches[0].line_number, 5);
+    }
+
+    #[test]
+    fn parse_numbered_read_lines_handles_pipes_tabs_colons_and_plain() {
+        let pipe = "10|fn foo() {\n11|    bar()\n12|}\n[Showing lines 10-12 of 50]";
+        let parsed_pipe = parse_numbered_read_lines(pipe);
+        assert_eq!(parsed_pipe[0], (Some(10), "fn foo() {".to_string()));
+        assert_eq!(parsed_pipe[1], (Some(11), "    bar()".to_string()));
+        assert_eq!(parsed_pipe[2], (Some(12), "}".to_string()));
+        assert_eq!(
+            parsed_pipe[3],
+            (None, "[Showing lines 10-12 of 50]".to_string())
+        );
+
+        let tabbed = "  1\talpha\n  2\tbeta";
+        assert_eq!(
+            parse_numbered_read_lines(tabbed),
+            vec![
+                (Some(1), "alpha".to_string()),
+                (Some(2), "beta".to_string())
+            ]
+        );
+
+        let colon = "42: let a = 1;\n43: let b = 2;";
+        assert_eq!(
+            parse_numbered_read_lines(colon),
+            vec![
+                (Some(42), "let a = 1;".to_string()),
+                (Some(43), "let b = 2;".to_string())
+            ]
+        );
+
+        let plain = "fn main() {\n    8080: true\n}";
+        assert_eq!(
+            parse_numbered_read_lines(plain),
+            vec![
+                (Some(1), "fn main() {".to_string()),
+                (Some(2), "    8080: true".to_string()),
+                (Some(3), "}".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn inject_visible_heading_hashes_transforms_atx_headings_and_skips_fences() {
+        let md = "\
+# Overview
+Some prose with #hashtag untouched.
+## Details
+```markdown
+## Inside Backtick Fence
+### Still Inside
+```
+~~~bash
+# Inside Tilde Fence
+~~~
+### After Fences";
+        let transformed = inject_visible_heading_hashes(md);
+        let expected = "\
+# \\# Overview
+Some prose with #hashtag untouched.
+## \\#\\# Details
+```markdown
+## Inside Backtick Fence
+### Still Inside
+```
+~~~bash
+# Inside Tilde Fence
+~~~
+### \\#\\#\\# After Fences";
+        assert_eq!(transformed, expected);
+    }
+
+    #[test]
+    fn smart_link_classifies_git_commit_chips() {
+        assert_eq!(
+            SmartLinkKind::classify("termemu-commit://d0e852dfe", "d0e852dfe"),
+            SmartLinkKind::Commit
+        );
+        assert!(SmartLinkKind::Commit.uses_mono());
+    }
+
+    #[test]
+    fn split_highlight_matches_highlights_case_insensitively_and_safely() {
+        let spans = split_highlight_matches("pub fn Render_Grep_Card()", "render_grep");
+        assert_eq!(
+            spans,
+            vec![("pub fn ", false), ("Render_Grep", true), ("_Card()", false)]
+        );
+        // UTF-8 safety with multi-byte characters around match
+        let utf8_spans = split_highlight_matches("émoji 🚀 fooBar baz", "foobar");
+        assert_eq!(
+            utf8_spans,
+            vec![("émoji 🚀 ", false), ("fooBar", true), (" baz", false)]
+        );
     }
 }

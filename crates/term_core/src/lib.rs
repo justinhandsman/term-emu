@@ -188,10 +188,11 @@ pub use skills_marketplace::{
 };
 pub use settings::{
     AccentPreset, AgentBackdropStyle, AgentChatStyle, AgentComposerLayout, AgentComposerShape,
-    AgentDensity,
-    AgentDiffViewStyle, AgentHeroStyle, AgentInterfaceMode, AgentIsolationMode, AgentOpenPlacement,
-    AgentPermissionMode, AgentSandboxMode, AgentToolDisplay, AgentTranscriptWidth,
-    AgentUserBubbleStyle, AppSettings, AppearanceMode,
+    AgentContextBarStyle, AgentDensity, AgentDiffViewStyle, AgentFontStyle, AgentHeroStyle,
+    AgentInterfaceMode, AgentIsolationMode, AgentOpenPlacement, AgentPermissionMode,
+    AgentSandboxMode, AgentStatusBarStyle, AgentSubagentDockStyle, AgentThinkingStyle,
+    AgentToolDisplay, AgentToolVisualStyle, AgentTranscriptWidth, AgentUserBubbleStyle,
+    AppSettings, AppearanceMode,
     BellBehavior, CloseOnExit, ColorAdjustments, CursorStyleSetting, CustomMcpServer,
     DEFAULT_APP_ZOOM, DEFAULT_CHROME_CONTRAST, DEFAULT_SEMANTIC_ESCAPE_CHARS, EditorKeymap,
     LayoutMode, MAX_APP_ZOOM, MAX_CHROME_CONTRAST, MIN_APP_ZOOM, MIN_CHROME_CONTRAST,

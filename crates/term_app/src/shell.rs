@@ -1625,6 +1625,13 @@ impl ShellView {
                     this.git_panel.update(cx, |g, cx| g.refresh(cx));
                     cx.notify();
                 }
+                AgentPaneEvent::ApplySettings(next) => {
+                    let next = (**next).clone();
+                    this.mutate_settings(|s| *s = next, cx);
+                    let synced = cx.global::<AppThemeState>().settings.clone();
+                    this.settings_controls
+                        .sync_from_settings(&synced, window, cx);
+                }
             }
         });
         self.agent_subs.insert(pane_id, sub);

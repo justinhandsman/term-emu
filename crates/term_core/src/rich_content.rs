@@ -674,11 +674,11 @@ fn strip_optional_line_suffix(s: &str) -> (&str, Option<&str>) {
     if let Some(idx) = s.rfind(':') {
         let suffix = &s[idx + 1..];
         if !suffix.is_empty()
-            && suffix.len() <= 16
+            && suffix.len() <= 28
             && suffix.bytes().next().is_some_and(|b| b.is_ascii_digit())
             && suffix
                 .bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':'))
+                .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b','))
         {
             let base = &s[..idx];
             if !base.is_empty() {
@@ -687,6 +687,35 @@ fn strip_optional_line_suffix(s: &str) -> (&str, Option<&str>) {
         }
     }
     (s, None)
+}
+
+/// Classifies a standalone lowercase Git commit SHA (`7..=12` or `40` hex chars containing
+/// at least one digit and one lowercase hex letter `a..=f`) into a `termemu-commit://` link.
+fn classify_git_commit_sha(token: &str) -> Option<(String, String)> {
+    let len = token.len();
+    if !((7..=12).contains(&len) || len == 40) {
+        return None;
+    }
+    let mut has_digit = false;
+    let mut has_hex_alpha = false;
+    for b in token.bytes() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if (b'a'..=b'f').contains(&b) {
+            has_hex_alpha = true;
+        } else {
+            return None;
+        }
+    }
+    if !(has_digit && has_hex_alpha) {
+        return None;
+    }
+    let display = if len == 40 {
+        token[..9].to_string()
+    } else {
+        token.to_string()
+    };
+    Some((display, format!("termemu-commit://{token}")))
 }
 
 /// Classifies a single whitespace-free token as a file (`termemu-file://...`) or directory
@@ -917,6 +946,9 @@ fn autolink_single_token(
     }
     if let Some((scheme, target)) = classify_file_or_dir_token(token) {
         return Some((token.to_string(), format!("{scheme}{target}")));
+    }
+    if let Some((label, url)) = classify_git_commit_sha(token) {
+        return Some((label, url));
     }
     None
 }
@@ -3803,5 +3835,16 @@ for p in pathlib.Path("crates").rglob("*.rs"):
         assert!(out.contains("`gh search prs --owner get-aira \"AIR-1590\"`"), "command should stay inline code:\n{out}");
         assert!(out.contains("[Existing](https://example.com)"), "existing link untouched:\n{out}");
         assert!(out.contains("```\nAIR-9999\nPatientQAPanel.tsx\n```"), "fenced block untouched:\n{out}");
+
+        // Git commit SHA chips and multi-range file line suffixes
+        let git_sample = "Commits `d0e852dfe` and cba9f4e21 touch `rules.py:44-71` and `service.py:163-168,392-397`, not `deadbeef` or `12345678` or `a1b2c3`.";
+        let git_out = autolink_agent_markdown(git_sample, &ctx);
+        assert!(git_out.contains("[d0e852dfe](termemu-commit://d0e852dfe)"), "git_out:\n{git_out}");
+        assert!(git_out.contains("[cba9f4e21](termemu-commit://cba9f4e21)"), "git_out:\n{git_out}");
+        assert!(git_out.contains("[rules.py:44-71](termemu-file://rules.py#L44-71)"), "git_out:\n{git_out}");
+        assert!(git_out.contains("[service.py:163-168,392-397](termemu-file://service.py#L163-168,392-397)"), "git_out:\n{git_out}");
+        assert!(git_out.contains("`deadbeef`"), "all-alpha hex word should not link:\n{git_out}");
+        assert!(git_out.contains("`12345678`"), "all-digit string should not link:\n{git_out}");
+        assert!(git_out.contains("`a1b2c3`"), "6-char hex should not link:\n{git_out}");
     }
 }

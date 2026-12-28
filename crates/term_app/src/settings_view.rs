@@ -46,10 +46,11 @@ fn settings_slider_anim_phase(window: &mut Window, reduce_motion: bool) -> f32 {
 }
 use term_core::{
     AccentPreset, AgentBackdropStyle, AgentChatStyle, AgentComposerLayout, AgentComposerShape,
-    AgentDensity,
-    AgentDiffViewStyle, AgentHeroStyle, AgentInterfaceMode, AgentIsolationMode, AgentKind,
-    AgentOpenPlacement, AgentPermissionMode, AgentSandboxMode, AgentToolDisplay,
-    AgentTranscriptWidth, AgentUserBubbleStyle, AppSettings, AppearanceMode, BellBehavior,
+    AgentContextBarStyle, AgentDensity, AgentDiffViewStyle, AgentFontStyle, AgentHeroStyle,
+    AgentInterfaceMode, AgentIsolationMode, AgentKind, AgentOpenPlacement, AgentPermissionMode,
+    AgentSandboxMode, AgentStatusBarStyle, AgentSubagentDockStyle, AgentThinkingStyle,
+    AgentToolDisplay, AgentToolVisualStyle, AgentTranscriptWidth, AgentUserBubbleStyle,
+    AppSettings, AppearanceMode, BellBehavior,
     CloseOnExit, ColorAdjustments, CursorStyleSetting, DEFAULT_SEMANTIC_ESCAPE_CHARS,
     EPHEMERAL_SANDBOX_INSTALL_CMD, EditorKeymap, LAYERFS_INSTALL_CMD, LayoutMode,
     NOTIFICATION_SOUNDS, OMP_PROVIDERS, OmpConfigEntry, OmpProviderCategory,
@@ -270,6 +271,8 @@ pub struct SettingsControls {
     pub agent_thought_lines: Entity<SliderState>,
     pub agent_visible_turns: Entity<SliderState>,
     pub agent_font_size: Entity<SliderState>,
+    pub agent_line_height: Entity<SliderState>,
+    pub agent_composer_radius: Entity<SliderState>,
     pub agent_omp_binary_input: Entity<InputState>,
     pub agent_claude_binary_input: Entity<InputState>,
     pub agent_antigravity_binary_input: Entity<InputState>,
@@ -408,6 +411,8 @@ impl SettingsControls {
         let agent_thought_lines = make_slider(1.0, 12.0, 1.0, initial.agent_thought_lines as f32, cx);
         let agent_visible_turns = make_slider(2.0, 100.0, 2.0, initial.agent_visible_turns as f32, cx);
         let agent_font_size = make_slider(11.5, 16.5, 0.5, initial.agent_font_size, cx);
+        let agent_line_height = make_slider(1.25, 1.85, 0.05, initial.agent_line_height, cx);
+        let agent_composer_radius = make_slider(0.0, 28.0, 2.0, initial.agent_composer_radius, cx);
         let omp_compact_threshold = make_slider(15.0, 95.0, 1.0, 40.0, cx);
         let omp_compact_reserve = make_slider(2_048.0, 131_072.0, 2_048.0, 16_384.0, cx);
         let omp_compact_keep = make_slider(2_048.0, 131_072.0, 2_048.0, 20_480.0, cx);
@@ -642,6 +647,12 @@ impl SettingsControls {
         bind_slider!(agent_font_size, |s: &mut AppSettings, v: f32| {
             s.agent_font_size = (v * 2.0).round() / 2.0;
         });
+        bind_slider!(agent_line_height, |s: &mut AppSettings, v: f32| {
+            s.agent_line_height = ((v * 20.0).round() / 20.0).clamp(1.25, 1.85);
+        });
+        bind_slider!(agent_composer_radius, |s: &mut AppSettings, v: f32| {
+            s.agent_composer_radius = v.round().clamp(0.0, 28.0);
+        });
 
         macro_rules! bind_omp_slider {
             ($entity:expr, $key:expr, $label:expr, $min:expr, $max:expr) => {
@@ -730,6 +741,8 @@ impl SettingsControls {
             agent_thought_lines,
             agent_visible_turns,
             agent_font_size,
+            agent_line_height,
+            agent_composer_radius,
             agent_omp_binary_input,
             agent_claude_binary_input,
             agent_antigravity_binary_input,
@@ -796,6 +809,8 @@ impl SettingsControls {
         set_val!(self.agent_thought_lines, settings.agent_thought_lines as f32);
         set_val!(self.agent_visible_turns, settings.agent_visible_turns as f32);
         set_val!(self.agent_font_size, settings.agent_font_size);
+        set_val!(self.agent_line_height, settings.agent_line_height);
+        set_val!(self.agent_composer_radius, settings.agent_composer_radius);
         set_text!(self.font_family_input, &settings.font_family);
         set_text!(
             self.default_shell_input,
@@ -6183,8 +6198,10 @@ fn render_agent_layout_preset_gallery(
                         .flex()
                         .flex_col()
                         .gap(px(7.0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.mutate_settings(|s| style.apply_preset_to(s), cx);
+                            let next = cx.global::<AppThemeState>().settings.clone();
+                            this.settings_controls.sync_from_settings(&next, window, cx);
                         }))
                         .child(render_agent_layout_preset_wireframe(style, tokens))
                         .child(
@@ -6258,11 +6275,12 @@ fn render_agent_layout_preset_gallery(
 fn render_agent_appearance_preview(
     settings: &AppSettings,
     tokens: &crate::theme::ThemeTokens,
+    cx: &mut Context<ShellView>,
 ) -> AnyElement {
     let is_dark = tokens.is_dark;
     let base_bg = tokens.term_bg.opacity(0.92);
     let chat_style = settings.agent_chat_style;
-    let is_console = chat_style == AgentChatStyle::Console;
+    let uses_mono = settings.agent_font_style.uses_mono(chat_style);
     let font_sz = (settings.agent_font_size - 2.0).clamp(10.0, 13.5);
     let inner_max_w = match settings.agent_transcript_width {
         AgentTranscriptWidth::Focused => px(320.0),
@@ -6279,7 +6297,8 @@ fn render_agent_appearance_preview(
     let composer_layout = settings.agent_composer_layout;
     let is_full_extended = composer_shape == AgentComposerShape::FullExtended;
     let is_chat_bubble = composer_shape == AgentComposerShape::ChatBubble;
-    let framed_tools = settings.agent_tool_display == AgentToolDisplay::DetailedCards;
+    let framed_tools = settings.agent_tool_visual_style == AgentToolVisualStyle::FramedCards
+        || settings.agent_tool_display == AgentToolDisplay::DetailedCards;
     let mini_composer_bg = match composer_shape {
         AgentComposerShape::FullExtended => {
             if is_dark {
@@ -6488,9 +6507,12 @@ fn render_agent_appearance_preview(
         })
         .when(!is_full_extended, |d| {
             let r = match composer_shape {
-                AgentComposerShape::FloatingCard => 11.0,
-                AgentComposerShape::ChatBubble => 18.0,
-                AgentComposerShape::DockedFlat => 6.0,
+                AgentComposerShape::ChatBubble => {
+                    (settings.agent_composer_radius * 0.85).clamp(10.0, 22.0)
+                }
+                AgentComposerShape::FloatingCard | AgentComposerShape::DockedFlat => {
+                    (settings.agent_composer_radius * 0.78).clamp(0.0, 20.0)
+                }
                 AgentComposerShape::FullExtended => 0.0,
             };
             d.px(px(if is_chat_bubble { 12.0 } else { 10.0 }))
@@ -6558,13 +6580,14 @@ fn render_agent_appearance_preview(
         // Mini agent header bar
         .child(
             div()
-                .h(px(28.0))
+                .h(px(32.0))
                 .px(px(12.0))
                 .border_b_1()
                 .border_color(tokens.border_subtle)
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap(px(8.0))
                 .child(
                     div()
                         .flex()
@@ -6585,15 +6608,37 @@ fn render_agent_appearance_preview(
                 )
                 .child(
                     div()
-                        .font_family(tokens.ui_mono.clone())
-                        .text_size(px(9.8))
-                        .text_color(tokens.text_faint)
-                        .child(format!(
-                            "{} · {} · {}",
-                            settings.agent_chat_style.label(),
-                            composer_shape.label(),
-                            composer_layout.label()
-                        )),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(9.8))
+                                .text_color(tokens.text_faint)
+                                .child(format!(
+                                    "{} · {} · {}",
+                                    settings.agent_chat_style.label(),
+                                    composer_shape.label(),
+                                    composer_layout.label()
+                                )),
+                        )
+                        .child(
+                            Button::new("reset-agent-appearance-defaults")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::RotateCcw)
+                                .label("Reset Agent Defaults")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.mutate_settings(
+                                        |s| s.reset_agent_appearance_defaults(),
+                                        cx,
+                                    );
+                                    let next = cx.global::<AppThemeState>().settings.clone();
+                                    this.settings_controls
+                                        .sync_from_settings(&next, window, cx);
+                                })),
+                        ),
                 ),
         )
         // Mini transcript area
@@ -6677,6 +6722,26 @@ fn render_agent_appearance_preview(
                                 Icon::new(IconName::ChevronRight)
                                     .size(px(11.0))
                                     .text_color(tokens.accent),
+                            )
+                            .child(user_text)
+                            .into_any_element(),
+                        AgentUserBubbleStyle::ConsoleRule => div()
+                            .w_full()
+                            .py(px(4.5))
+                            .border_t_1()
+                            .border_b_1()
+                            .border_color(tokens.border_subtle)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(font_sz))
+                            .text_color(tokens.text)
+                            .child(
+                                div()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.accent)
+                                    .child(">"),
                             )
                             .child(user_text)
                             .into_any_element(),
@@ -7164,11 +7229,22 @@ fn render_agent_appearance_preview(
                     .into_any_element(),
             };
 
+            let show_tape_strip = settings.agent_show_live_workers
+                && settings.agent_subagent_dock_style == AgentSubagentDockStyle::TapeStrip;
+            let show_subagent_pills = settings.agent_show_live_workers
+                && settings.agent_subagent_dock_style == AgentSubagentDockStyle::CompactPills;
+            let show_context_progress = matches!(
+                settings.agent_context_bar_style,
+                AgentContextBarStyle::ProgressBar | AgentContextBarStyle::Both
+            ) || (settings.agent_show_context_line
+                && settings.agent_context_bar_style != AgentContextBarStyle::Hidden
+                && settings.agent_context_bar_style != AgentContextBarStyle::RingChip);
+
             div()
                 .w_full()
                 .px(px(16.0))
                 .py(px(12.0))
-                .when(is_console, |d| d.font_family(tokens.ui_mono.clone()))
+                .when(uses_mono, |d| d.font_family(tokens.ui_mono.clone()))
                 .child(
                     div()
                         .w_full()
@@ -7178,22 +7254,227 @@ fn render_agent_appearance_preview(
                         .flex_col()
                         .gap(px(gap_px))
                         .child(preview_turns)
-                        // Mini Context Line
-                        .when(settings.agent_show_context_line, |el| {
+                        // Mini Subagent Tape Strip preview
+                        .when(show_tape_strip, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_stretch()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(7.0))
+                                            .py(px(4.5))
+                                            .rounded(px(6.0))
+                                            .bg(card_surface)
+                                            .border_1()
+                                            .border_color(tokens.border_subtle)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .child(
+                                                                div()
+                                                                    .w(px(5.0))
+                                                                    .h(px(5.0))
+                                                                    .rounded_full()
+                                                                    .bg(rgb_hex(0x4ADE80)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(tokens.ui_mono.clone())
+                                                                    .text_size(px(8.8))
+                                                                    .text_color(tokens.text)
+                                                                    .child("Explore"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(tokens.ui_mono.clone())
+                                                            .text_size(px(8.2))
+                                                            .text_color(tokens.text_faint)
+                                                            .child("4.2s"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(rgb_hex(0x4ADE80).opacity(0.65)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(7.0))
+                                            .py(px(4.5))
+                                            .rounded(px(6.0))
+                                            .bg(card_surface)
+                                            .border_1()
+                                            .border_color(tokens.accent.opacity(0.45))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .child(
+                                                                div()
+                                                                    .w(px(5.0))
+                                                                    .h(px(5.0))
+                                                                    .rounded_full()
+                                                                    .bg(tokens.accent),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .font_family(tokens.ui_mono.clone())
+                                                                    .text_size(px(8.8))
+                                                                    .text_color(tokens.text)
+                                                                    .child("Verify"),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(tokens.ui_mono.clone())
+                                                            .text_size(px(8.2))
+                                                            .text_color(tokens.accent)
+                                                            .child("live"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(Hsla::white().opacity(0.10))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(gpui_kit::relative(0.62))
+                                                            .rounded_full()
+                                                            .bg(tokens.accent),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                        })
+                        // Mini Subagent Compact Pills preview
+                        .when(show_subagent_pills, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .px(px(6.5))
+                                            .py(px(2.5))
+                                            .rounded_full()
+                                            .bg(card_surface)
+                                            .border_1()
+                                            .border_color(tokens.border_subtle)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(8.5))
+                                            .text_color(tokens.text_muted)
+                                            .child(
+                                                div()
+                                                    .w(px(4.5))
+                                                    .h(px(4.5))
+                                                    .rounded_full()
+                                                    .bg(rgb_hex(0x4ADE80)),
+                                            )
+                                            .child("Explore 4.2s"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.5))
+                                            .py(px(2.5))
+                                            .rounded_full()
+                                            .bg(card_surface)
+                                            .border_1()
+                                            .border_color(tokens.accent.opacity(0.45))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(8.5))
+                                            .text_color(tokens.text)
+                                            .child(
+                                                div()
+                                                    .w(px(4.5))
+                                                    .h(px(4.5))
+                                                    .rounded_full()
+                                                    .bg(tokens.accent),
+                                            )
+                                            .child("Verify · live"),
+                                    ),
+                            )
+                        })
+                        // Mini Context Progress Bar
+                        .when(show_context_progress, |el| {
                             el.child(
                                 div()
                                     .pt(px(2.0))
                                     .w_full()
-                                    .h(px(2.5))
-                                    .rounded_full()
-                                    .bg(Hsla::white().opacity(0.10))
-                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .child(
                                         div()
-                                            .h_full()
-                                            .w(gpui_kit::relative(0.32))
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(8.5))
+                                            .text_color(tokens.text_faint)
+                                            .child("14%"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .h(px(2.5))
                                             .rounded_full()
-                                            .bg(tokens.accent),
+                                            .bg(Hsla::white().opacity(if is_dark { 0.10 } else { 0.14 }))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(gpui_kit::relative(0.28))
+                                                    .rounded_full()
+                                                    .bg(tokens.accent),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(8.5))
+                                            .text_color(tokens.text_faint)
+                                            .child("1M"),
                                     ),
                             )
                         })
@@ -7211,6 +7492,61 @@ fn render_agent_appearance_preview(
                 )
         })
         .when_some(full_bleed_composer, |el, box_el| el.child(box_el))
+        .when(
+            settings.agent_status_bar_style == AgentStatusBarStyle::DockedFooter,
+            |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .border_t_1()
+                        .border_color(tokens.border_subtle)
+                        .bg(if is_dark {
+                            mix_hsla(tokens.term_bg, Hsla::black(), 0.25).opacity(0.92)
+                        } else {
+                            mix_hsla(tokens.term_bg, tokens.text, 0.04).opacity(0.95)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(9.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_color(tokens.text_muted)
+                                .child("Gemini 4 Neon")
+                                .child(div().text_color(tokens.text_faint).child("·"))
+                                .child(div().text_color(tokens.accent).child("main")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .when(settings.agent_show_token_counts, |d| {
+                                    d.child(
+                                        div()
+                                            .text_color(tokens.text_faint)
+                                            .child("↓ 14.2k  ↑ 3.8k"),
+                                    )
+                                })
+                                .when(settings.agent_show_session_cost, |d| {
+                                    d.child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb_hex(0x4ADE80))
+                                            .child("$0.42"),
+                                    )
+                                }),
+                        ),
+                )
+            },
+        )
         .into_any_element()
 }
 
@@ -8114,7 +8450,7 @@ fn render_agent_page(
             .flex()
             .flex_col()
             .gap(px(20.0))
-            .child(render_agent_appearance_preview(settings, tokens))
+            .child(render_agent_appearance_preview(settings, tokens, cx))
             .child(section_block(
                 "Agent layout presets",
                 Some("Switch between 8 radically distinct conversation layouts, spacing rhythms, tool styles, and composer shapes."),
@@ -8325,8 +8661,215 @@ fn render_agent_page(
                                         )),
                                 ),
                         )
+                        .child(card_divider(tokens))
+                        .child(setting_slider_row(
+                            "Composer corner radius",
+                            Some("Roundness of the floating chat box container (0–28px)."),
+                            format!("{:.0}px", settings.agent_composer_radius),
+                            &c.agent_composer_radius,
+                            false,
+                            tokens,
+                        ))
                         .into_any_element()
                 },
+            ))
+            .child(section_block(
+                "Telemetry, Docks & Status Bar",
+                Some("Configure the bottom status bar, context window meter, subagent dock, live activity ticker, and quick controls."),
+                tokens,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(setting_row(
+                        "Status bar style",
+                        Some("Keep telemetry inline in the composer, dock a full-width Console footer bar, or stay minimal."),
+                        tokens,
+                        segmented_control(
+                            "agent-status-bar-style",
+                            [
+                                (
+                                    "Inline",
+                                    settings.agent_status_bar_style
+                                        == AgentStatusBarStyle::InlineComposer,
+                                ),
+                                (
+                                    "Docked Bar",
+                                    settings.agent_status_bar_style
+                                        == AgentStatusBarStyle::DockedFooter,
+                                ),
+                                (
+                                    "Minimal",
+                                    settings.agent_status_bar_style == AgentStatusBarStyle::Minimal,
+                                ),
+                            ],
+                            |this, idx, cx| {
+                                let st = match idx {
+                                    0 => AgentStatusBarStyle::InlineComposer,
+                                    1 => AgentStatusBarStyle::DockedFooter,
+                                    _ => AgentStatusBarStyle::Minimal,
+                                };
+                                this.mutate_settings(|s| s.agent_status_bar_style = st, cx);
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Context meter style",
+                        Some("Display context window usage as a full-width progress bar, compact ring chip, both, or hidden."),
+                        tokens,
+                        segmented_control(
+                            "agent-context-bar-style",
+                            [
+                                (
+                                    "Progress Bar",
+                                    settings.agent_context_bar_style
+                                        == AgentContextBarStyle::ProgressBar,
+                                ),
+                                (
+                                    "Ring",
+                                    settings.agent_context_bar_style
+                                        == AgentContextBarStyle::RingChip,
+                                ),
+                                (
+                                    "Both",
+                                    settings.agent_context_bar_style == AgentContextBarStyle::Both,
+                                ),
+                                (
+                                    "Hidden",
+                                    settings.agent_context_bar_style
+                                        == AgentContextBarStyle::Hidden,
+                                ),
+                            ],
+                            |this, idx, cx| {
+                                let st = match idx {
+                                    0 => AgentContextBarStyle::ProgressBar,
+                                    1 => AgentContextBarStyle::RingChip,
+                                    2 => AgentContextBarStyle::Both,
+                                    _ => AgentContextBarStyle::Hidden,
+                                };
+                                this.mutate_settings(
+                                    |s| {
+                                        s.agent_context_bar_style = st;
+                                        s.agent_show_context_ring = matches!(
+                                            st,
+                                            AgentContextBarStyle::RingChip
+                                                | AgentContextBarStyle::Both
+                                        );
+                                        s.agent_show_context_line = matches!(
+                                            st,
+                                            AgentContextBarStyle::ProgressBar
+                                                | AgentContextBarStyle::Both
+                                        );
+                                    },
+                                    cx,
+                                );
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Subagent dock style",
+                        Some("Show active subagents and background jobs as a multi-column tape strip, compact pills, or hidden."),
+                        tokens,
+                        segmented_control(
+                            "agent-subagent-dock-style",
+                            [
+                                (
+                                    "Tape Strip",
+                                    settings.agent_subagent_dock_style
+                                        == AgentSubagentDockStyle::TapeStrip,
+                                ),
+                                (
+                                    "Pills",
+                                    settings.agent_subagent_dock_style
+                                        == AgentSubagentDockStyle::CompactPills,
+                                ),
+                                (
+                                    "Hidden",
+                                    settings.agent_subagent_dock_style
+                                        == AgentSubagentDockStyle::Hidden,
+                                ),
+                            ],
+                            |this, idx, cx| {
+                                let st = match idx {
+                                    0 => AgentSubagentDockStyle::TapeStrip,
+                                    1 => AgentSubagentDockStyle::CompactPills,
+                                    _ => AgentSubagentDockStyle::Hidden,
+                                };
+                                this.mutate_settings(
+                                    |s| {
+                                        s.agent_subagent_dock_style = st;
+                                        s.agent_show_live_workers =
+                                            st != AgentSubagentDockStyle::Hidden;
+                                    },
+                                    cx,
+                                );
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Live activity ticker",
+                        Some("Display a subtle streaming status ticker with live tool & thinking progress."),
+                        tokens,
+                        Switch::new("agent-activity-ticker")
+                            .checked(settings.agent_show_activity_ticker)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(
+                                    |s| s.agent_show_activity_ticker = val,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Show token counters (↓ / ↑)",
+                        Some("Display live input and output token counts in the Agent footer."),
+                        tokens,
+                        Switch::new("agent-token-counts")
+                            .checked(settings.agent_show_token_counts)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_show_token_counts = val, cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Show session cost ($)",
+                        Some("Show estimated cumulative session cost alongside token usage."),
+                        tokens,
+                        Switch::new("agent-session-cost")
+                            .checked(settings.agent_show_session_cost)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_show_session_cost = val, cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Quick Reader/Console & Customize controls",
+                        Some("Show quick Reader/Console view toggle and live Customize drawer buttons in the Agent header."),
+                        tokens,
+                        Switch::new("agent-view-toggle")
+                            .checked(settings.agent_show_view_toggle)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_show_view_toggle = val, cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .into_any_element(),
             ))
             .child(section_block(
                 "Canvas & Hero",
@@ -8460,12 +9003,54 @@ fn render_agent_page(
             ))
             .child(section_block(
                 "Typography, Layout & Cards",
-                Some("Customize transcript width, reading rhythm, user prompt framing, and tool/diff cards."),
+                Some("Customize transcript typography, reading rhythm, user prompt framing, thinking blocks, and tool/diff cards."),
                 tokens,
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
+                    .child(setting_row(
+                        "Font style",
+                        Some("Use Auto (follows layout preset), clean Sans prose, or full Monospace terminal reading."),
+                        tokens,
+                        segmented_control(
+                            "agent-font-style",
+                            [
+                                ("Auto", settings.agent_font_style == AgentFontStyle::Auto),
+                                ("Sans", settings.agent_font_style == AgentFontStyle::Sans),
+                                ("Mono", settings.agent_font_style == AgentFontStyle::Mono),
+                            ],
+                            |this, idx, cx| {
+                                let st = match idx {
+                                    0 => AgentFontStyle::Auto,
+                                    1 => AgentFontStyle::Sans,
+                                    _ => AgentFontStyle::Mono,
+                                };
+                                this.mutate_settings(|s| s.agent_font_style = st, cx);
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_slider_row(
+                        "Transcript font size",
+                        Some("Base reading size for Agent messages and prompts (11.5–16.5px)."),
+                        format!("{:.1}px", settings.agent_font_size),
+                        &c.agent_font_size,
+                        false,
+                        tokens,
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_slider_row(
+                        "Line height",
+                        Some("Line spacing multiplier for Agent transcript prose (1.25–1.85×)."),
+                        format!("{:.2}×", settings.agent_line_height),
+                        &c.agent_line_height,
+                        false,
+                        tokens,
+                    ))
+                    .child(card_divider(tokens))
                     .child(setting_row(
                         "Transcript width",
                         Some("Maximum reading measure for messages and the composer dock."),
@@ -8531,13 +9116,30 @@ fn render_agent_page(
                         ),
                     ))
                     .child(card_divider(tokens))
-                    .child(setting_slider_row(
-                        "Transcript font size",
-                        Some("Base reading size for Agent messages and prompts (11.5–16.5px)."),
-                        format!("{:.1}px", settings.agent_font_size),
-                        &c.agent_font_size,
-                        false,
+                    .child(setting_row(
+                        "Show heading ## markers",
+                        Some("Prefix Markdown headings with subtle monospace `#` / `##` glyphs."),
                         tokens,
+                        Switch::new("agent-heading-hashes")
+                            .checked(settings.agent_show_heading_hashes)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_show_heading_hashes = val, cx);
+                            }))
+                            .into_any_element(),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Inline Git commit SHA chips",
+                        Some("Render commit hashes in responses as clickable diff-inspect chips."),
+                        tokens,
+                        Switch::new("agent-inline-git-chips")
+                            .checked(settings.agent_show_inline_git_chips)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_show_inline_git_chips = val, cx);
+                            }))
+                            .into_any_element(),
                     ))
                     .child(card_divider(tokens))
                     .child(setting_row(
@@ -8562,12 +9164,18 @@ fn render_agent_page(
                                     settings.agent_user_bubble_style
                                         == AgentUserBubbleStyle::MinimalText,
                                 ),
+                                (
+                                    "Console >",
+                                    settings.agent_user_bubble_style
+                                        == AgentUserBubbleStyle::ConsoleRule,
+                                ),
                             ],
                             |this, idx, cx| {
                                 let st = match idx {
                                     0 => AgentUserBubbleStyle::RightPill,
                                     1 => AgentUserBubbleStyle::EditorialLeft,
-                                    _ => AgentUserBubbleStyle::MinimalText,
+                                    2 => AgentUserBubbleStyle::MinimalText,
+                                    _ => AgentUserBubbleStyle::ConsoleRule,
                                 };
                                 this.mutate_settings(|s| s.agent_user_bubble_style = st, cx);
                             },
@@ -8577,32 +9185,112 @@ fn render_agent_page(
                     ))
                     .child(card_divider(tokens))
                     .child(setting_row(
-                        "Completed tool calls",
-                        Some("Render completed tools as quiet borderless rows or subtle framed cards."),
+                        "Thinking display",
+                        Some("Present reasoning steps as a milestone timeline, compact row, narrative, or hidden."),
                         tokens,
                         segmented_control(
-                            "agent-tool-display",
+                            "agent-thinking-style",
                             [
                                 (
-                                    "Compact Rows",
-                                    settings.agent_tool_display == AgentToolDisplay::CompactRows,
+                                    "Timeline",
+                                    settings.agent_thinking_style == AgentThinkingStyle::Timeline,
                                 ),
                                 (
-                                    "Framed Cards",
-                                    settings.agent_tool_display == AgentToolDisplay::DetailedCards,
+                                    "Compact",
+                                    settings.agent_thinking_style == AgentThinkingStyle::CompactRow,
+                                ),
+                                (
+                                    "Narrative",
+                                    settings.agent_thinking_style == AgentThinkingStyle::Narrative,
+                                ),
+                                (
+                                    "Hidden",
+                                    settings.agent_thinking_style == AgentThinkingStyle::Hidden,
                                 ),
                             ],
                             |this, idx, cx| {
-                                let td = if idx == 0 {
-                                    AgentToolDisplay::CompactRows
-                                } else {
-                                    AgentToolDisplay::DetailedCards
+                                let st = match idx {
+                                    0 => AgentThinkingStyle::Timeline,
+                                    1 => AgentThinkingStyle::CompactRow,
+                                    2 => AgentThinkingStyle::Narrative,
+                                    _ => AgentThinkingStyle::Hidden,
                                 };
-                                this.mutate_settings(|s| s.agent_tool_display = td, cx);
+                                this.mutate_settings(|s| s.agent_thinking_style = st, cx);
                             },
                             tokens,
                             cx,
                         ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Tool block style",
+                        Some("Render Grep, Read, Bash, and MCP calls as rich inline blocks, compact rows, framed cards, or minimal logs."),
+                        tokens,
+                        segmented_control(
+                            "agent-tool-visual-style",
+                            [
+                                (
+                                    "Rich Inline",
+                                    settings.agent_tool_visual_style
+                                        == AgentToolVisualStyle::RichInline,
+                                ),
+                                (
+                                    "Compact",
+                                    settings.agent_tool_visual_style
+                                        == AgentToolVisualStyle::CompactRows,
+                                ),
+                                (
+                                    "Framed",
+                                    settings.agent_tool_visual_style
+                                        == AgentToolVisualStyle::FramedCards,
+                                ),
+                                (
+                                    "Minimal",
+                                    settings.agent_tool_visual_style
+                                        == AgentToolVisualStyle::Minimal,
+                                ),
+                            ],
+                            |this, idx, cx| {
+                                let st = match idx {
+                                    0 => AgentToolVisualStyle::RichInline,
+                                    1 => AgentToolVisualStyle::CompactRows,
+                                    2 => AgentToolVisualStyle::FramedCards,
+                                    _ => AgentToolVisualStyle::Minimal,
+                                };
+                                this.mutate_settings(
+                                    |s| {
+                                        s.agent_tool_visual_style = st;
+                                        match st {
+                                            AgentToolVisualStyle::CompactRows => {
+                                                s.agent_tool_display =
+                                                    AgentToolDisplay::CompactRows;
+                                            }
+                                            AgentToolVisualStyle::FramedCards => {
+                                                s.agent_tool_display =
+                                                    AgentToolDisplay::DetailedCards;
+                                            }
+                                            _ => {}
+                                        }
+                                    },
+                                    cx,
+                                );
+                            },
+                            tokens,
+                            cx,
+                        ),
+                    ))
+                    .child(card_divider(tokens))
+                    .child(setting_row(
+                        "Show tool timings",
+                        Some("Display elapsed execution duration badges beside completed tool calls."),
+                        tokens,
+                        Switch::new("agent-tool-timings")
+                            .checked(settings.agent_show_tool_timings)
+                            .on_click(cx.listener(|this, v: &bool, _, cx| {
+                                let val = *v;
+                                this.mutate_settings(|s| s.agent_show_tool_timings = val, cx);
+                            }))
+                            .into_any_element(),
                     ))
                     .child(card_divider(tokens))
                     .child(setting_row(

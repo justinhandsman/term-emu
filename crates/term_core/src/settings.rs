@@ -554,16 +554,201 @@ pub enum AgentUserBubbleStyle {
     RightPill,
     EditorialLeft,
     MinimalText,
+    /// Full-width hairline rules above and below with a `>` terminal prompt prefix.
+    ConsoleRule,
 }
 
 impl AgentUserBubbleStyle {
-    pub const ALL: &[Self] = &[Self::RightPill, Self::EditorialLeft, Self::MinimalText];
+    pub const ALL: &[Self] = &[
+        Self::RightPill,
+        Self::EditorialLeft,
+        Self::MinimalText,
+        Self::ConsoleRule,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::RightPill => "Right Pill",
             Self::EditorialLeft => "Editorial Bar",
             Self::MinimalText => "Minimal",
+            Self::ConsoleRule => "Console >",
+        }
+    }
+}
+
+/// Font family style for Agent transcript prose and tool narratives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentFontStyle {
+    /// Follows the active `AgentChatStyle` (`Mono` for Console/Notebook, `Sans` otherwise).
+    #[default]
+    Auto,
+    /// Clean proportional sans-serif for Reader/Editorial prose.
+    Sans,
+    /// Monospace throughout the entire transcript for terminal-native Console reading.
+    Mono,
+}
+
+impl AgentFontStyle {
+    pub const ALL: &[Self] = &[Self::Auto, Self::Sans, Self::Mono];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Sans => "Sans",
+            Self::Mono => "Mono",
+        }
+    }
+
+    pub fn uses_mono(self, chat_style: AgentChatStyle) -> bool {
+        match self {
+            Self::Auto => matches!(chat_style, AgentChatStyle::Console | AgentChatStyle::Notebook),
+            Self::Sans => false,
+            Self::Mono => true,
+        }
+    }
+}
+
+/// How thinking / reasoning blocks render inside the Agent transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentThinkingStyle {
+    /// Vertical milestone timeline with bold section headings, status dots, and subtle spine.
+    #[default]
+    Timeline,
+    /// Single quiet collapsible italic row.
+    CompactRow,
+    /// Classic indented italic narrative paragraph.
+    Narrative,
+    /// Hide reasoning blocks completely for distraction-free reading.
+    Hidden,
+}
+
+impl AgentThinkingStyle {
+    pub const ALL: &[Self] = &[
+        Self::Timeline,
+        Self::CompactRow,
+        Self::Narrative,
+        Self::Hidden,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Timeline => "Timeline",
+            Self::CompactRow => "Compact",
+            Self::Narrative => "Narrative",
+            Self::Hidden => "Hidden",
+        }
+    }
+}
+
+/// Visual presentation for tool calls (Grep, Read, Bash, MCP, etc.) in the transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentToolVisualStyle {
+    /// Rich inline grouped Grep results, line-numbered Read previews, and left-accent Bash blocks.
+    #[default]
+    RichInline,
+    /// Quiet single-line expandable tool rows.
+    CompactRows,
+    /// Elevated bordered cards for every tool call.
+    FramedCards,
+    /// Ultra-minimal monochrome log lines.
+    Minimal,
+}
+
+impl AgentToolVisualStyle {
+    pub const ALL: &[Self] = &[
+        Self::RichInline,
+        Self::CompactRows,
+        Self::FramedCards,
+        Self::Minimal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RichInline => "Rich Inline",
+            Self::CompactRows => "Compact",
+            Self::FramedCards => "Framed",
+            Self::Minimal => "Minimal",
+        }
+    }
+}
+
+/// How live subagents and background jobs dock above the composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentSubagentDockStyle {
+    /// Horizontal multi-column Tape cards showing live status, timing, model, and progress bar.
+    #[default]
+    TapeStrip,
+    /// Compact horizontal pill strip above the composer.
+    CompactPills,
+    /// Hide the subagent dock (subagents stay inspectable inline in the transcript).
+    Hidden,
+}
+
+impl AgentSubagentDockStyle {
+    pub const ALL: &[Self] = &[Self::TapeStrip, Self::CompactPills, Self::Hidden];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TapeStrip => "Tape Strip",
+            Self::CompactPills => "Pills",
+            Self::Hidden => "Hidden",
+        }
+    }
+}
+
+/// How context window usage renders near the composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentContextBarStyle {
+    /// Full-width thin colored progress bar above the composer (`14%` … `1M`).
+    #[default]
+    ProgressBar,
+    /// Compact circular ring chip with percentage.
+    RingChip,
+    /// Show both the full-width progress bar and circular ring chip.
+    Both,
+    /// Hide context usage indicators.
+    Hidden,
+}
+
+impl AgentContextBarStyle {
+    pub const ALL: &[Self] = &[Self::ProgressBar, Self::RingChip, Self::Both, Self::Hidden];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ProgressBar => "Progress Bar",
+            Self::RingChip => "Ring",
+            Self::Both => "Both",
+            Self::Hidden => "Hidden",
+        }
+    }
+}
+
+/// Bottom telemetry & status bar arrangement around the Agent composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatusBarStyle {
+    /// Model, tokens, and cost integrated cleanly inside the composer with a quiet footer below.
+    #[default]
+    InlineComposer,
+    /// Full-width docked bottom status bar (Console View: model, workspace, branch, tokens, cost, toggles).
+    DockedFooter,
+    /// Ultra-quiet minimal footer chrome.
+    Minimal,
+}
+
+impl AgentStatusBarStyle {
+    pub const ALL: &[Self] = &[Self::InlineComposer, Self::DockedFooter, Self::Minimal];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::InlineComposer => "Inline",
+            Self::DockedFooter => "Docked Bar",
+            Self::Minimal => "Minimal",
         }
     }
 }
@@ -669,6 +854,14 @@ fn default_agent_font_size() -> f32 {
     13.5
 }
 
+fn default_agent_line_height() -> f32 {
+    1.52
+}
+
+fn default_agent_composer_radius() -> f32 {
+    14.0
+}
+
 fn default_agent_thought_lines() -> u8 {
     2
 }
@@ -737,9 +930,9 @@ impl AgentChatStyle {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Reader => "Editorial",
+            Self::Reader => "Reader",
             Self::Spine => "Timeline",
-            Self::Console => "Terminal",
+            Self::Console => "Console",
             Self::Messenger => "Dialogue",
             Self::Studio => "Cards",
             Self::SplitColumn => "Ledger",
@@ -750,9 +943,9 @@ impl AgentChatStyle {
 
     pub fn tagline(self) -> &'static str {
         match self {
-            Self::Reader => "Centered prose essay, hairline rules, quiet tools",
+            Self::Reader => "Editorial prose, rich Grep/Bash cards, floating glass composer",
             Self::Spine => "Connected vertical milestone spine & stepped nodes",
-            Self::Console => "Full-width monospace log with ❯ prompts & [tool] tags",
+            Self::Console => "Full-width monospace stream, > rule prompts, Tape dock & footer bar",
             Self::Messenger => "Asymmetric right/left chat bubbles with role avatars",
             Self::Studio => "Elevated surface cards per turn with headers & framed tools",
             Self::SplitColumn => "Two-column magazine grid: left metadata rail + right content",
@@ -766,68 +959,138 @@ impl AgentChatStyle {
         settings.agent_chat_style = self;
         match self {
             Self::Reader => {
-                settings.agent_transcript_width = AgentTranscriptWidth::Focused;
-                settings.agent_density = AgentDensity::Spacious;
-                settings.agent_user_bubble_style = AgentUserBubbleStyle::EditorialLeft;
+                settings.agent_font_style = AgentFontStyle::Sans;
+                settings.agent_transcript_width = AgentTranscriptWidth::Wide;
+                settings.agent_density = AgentDensity::Comfortable;
+                settings.agent_user_bubble_style = AgentUserBubbleStyle::RightPill;
                 settings.agent_tool_display = AgentToolDisplay::CompactRows;
-                settings.agent_composer_shape = AgentComposerShape::ChatBubble;
-                settings.agent_fold_work = true;
+                settings.agent_tool_visual_style = AgentToolVisualStyle::RichInline;
+                settings.agent_thinking_style = AgentThinkingStyle::Timeline;
+                settings.agent_subagent_dock_style = AgentSubagentDockStyle::TapeStrip;
+                settings.agent_context_bar_style = AgentContextBarStyle::ProgressBar;
+                settings.agent_composer_shape = AgentComposerShape::FloatingCard;
+                settings.agent_composer_layout = AgentComposerLayout::Standard;
+                settings.agent_status_bar_style = AgentStatusBarStyle::InlineComposer;
+                settings.agent_composer_radius = 16.0;
+                settings.agent_fold_work = false;
+                settings.agent_show_heading_hashes = false;
+                settings.agent_show_token_counts = true;
+                settings.agent_show_session_cost = true;
+                settings.agent_show_activity_ticker = true;
+                settings.agent_show_tool_timings = true;
+                settings.agent_show_inline_git_chips = true;
             }
             Self::Spine => {
+                settings.agent_font_style = AgentFontStyle::Auto;
                 settings.agent_transcript_width = AgentTranscriptWidth::Balanced;
                 settings.agent_density = AgentDensity::Comfortable;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::EditorialLeft;
                 settings.agent_tool_display = AgentToolDisplay::CompactRows;
+                settings.agent_tool_visual_style = AgentToolVisualStyle::RichInline;
+                settings.agent_thinking_style = AgentThinkingStyle::Timeline;
+                settings.agent_subagent_dock_style = AgentSubagentDockStyle::TapeStrip;
+                settings.agent_context_bar_style = AgentContextBarStyle::ProgressBar;
                 settings.agent_composer_shape = AgentComposerShape::FloatingCard;
+                settings.agent_status_bar_style = AgentStatusBarStyle::InlineComposer;
                 settings.agent_fold_work = false;
+                settings.agent_show_heading_hashes = false;
             }
             Self::Console => {
+                settings.agent_font_style = AgentFontStyle::Mono;
                 settings.agent_transcript_width = AgentTranscriptWidth::Full;
                 settings.agent_density = AgentDensity::Compact;
-                settings.agent_user_bubble_style = AgentUserBubbleStyle::MinimalText;
+                settings.agent_user_bubble_style = AgentUserBubbleStyle::ConsoleRule;
                 settings.agent_tool_display = AgentToolDisplay::CompactRows;
+                settings.agent_tool_visual_style = AgentToolVisualStyle::RichInline;
+                settings.agent_thinking_style = AgentThinkingStyle::Timeline;
+                settings.agent_subagent_dock_style = AgentSubagentDockStyle::TapeStrip;
+                settings.agent_context_bar_style = AgentContextBarStyle::ProgressBar;
                 settings.agent_composer_shape = AgentComposerShape::DockedFlat;
+                settings.agent_composer_layout = AgentComposerLayout::BubbleInline;
+                settings.agent_status_bar_style = AgentStatusBarStyle::DockedFooter;
+                settings.agent_composer_radius = 6.0;
                 settings.agent_fold_work = false;
+                settings.agent_show_heading_hashes = true;
+                settings.agent_show_token_counts = true;
+                settings.agent_show_session_cost = true;
+                settings.agent_show_activity_ticker = true;
+                settings.agent_show_tool_timings = true;
+                settings.agent_show_inline_git_chips = true;
             }
             Self::Messenger => {
+                settings.agent_font_style = AgentFontStyle::Sans;
                 settings.agent_transcript_width = AgentTranscriptWidth::Balanced;
                 settings.agent_density = AgentDensity::Comfortable;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::RightPill;
                 settings.agent_tool_display = AgentToolDisplay::DetailedCards;
+                settings.agent_tool_visual_style = AgentToolVisualStyle::FramedCards;
+                settings.agent_thinking_style = AgentThinkingStyle::CompactRow;
+                settings.agent_subagent_dock_style = AgentSubagentDockStyle::CompactPills;
+                settings.agent_context_bar_style = AgentContextBarStyle::RingChip;
                 settings.agent_composer_shape = AgentComposerShape::ChatBubble;
+                settings.agent_status_bar_style = AgentStatusBarStyle::InlineComposer;
                 settings.agent_fold_work = true;
+                settings.agent_show_heading_hashes = false;
             }
             Self::Studio => {
+                settings.agent_font_style = AgentFontStyle::Sans;
                 settings.agent_transcript_width = AgentTranscriptWidth::Wide;
                 settings.agent_density = AgentDensity::Comfortable;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::RightPill;
                 settings.agent_tool_display = AgentToolDisplay::DetailedCards;
+                settings.agent_tool_visual_style = AgentToolVisualStyle::FramedCards;
+                settings.agent_thinking_style = AgentThinkingStyle::Timeline;
+                settings.agent_subagent_dock_style = AgentSubagentDockStyle::TapeStrip;
+                settings.agent_context_bar_style = AgentContextBarStyle::Both;
                 settings.agent_composer_shape = AgentComposerShape::FloatingCard;
+                settings.agent_status_bar_style = AgentStatusBarStyle::InlineComposer;
                 settings.agent_fold_work = true;
+                settings.agent_show_heading_hashes = false;
             }
             Self::SplitColumn => {
+                settings.agent_font_style = AgentFontStyle::Auto;
                 settings.agent_transcript_width = AgentTranscriptWidth::Wide;
                 settings.agent_density = AgentDensity::Comfortable;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::MinimalText;
                 settings.agent_tool_display = AgentToolDisplay::DetailedCards;
+                settings.agent_tool_visual_style = AgentToolVisualStyle::RichInline;
+                settings.agent_thinking_style = AgentThinkingStyle::Timeline;
+                settings.agent_subagent_dock_style = AgentSubagentDockStyle::TapeStrip;
+                settings.agent_context_bar_style = AgentContextBarStyle::ProgressBar;
                 settings.agent_composer_shape = AgentComposerShape::FloatingCard;
+                settings.agent_status_bar_style = AgentStatusBarStyle::InlineComposer;
                 settings.agent_fold_work = false;
+                settings.agent_show_heading_hashes = false;
             }
             Self::Notebook => {
+                settings.agent_font_style = AgentFontStyle::Mono;
                 settings.agent_transcript_width = AgentTranscriptWidth::Wide;
                 settings.agent_density = AgentDensity::Compact;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::EditorialLeft;
                 settings.agent_tool_display = AgentToolDisplay::DetailedCards;
+                settings.agent_tool_visual_style = AgentToolVisualStyle::FramedCards;
+                settings.agent_thinking_style = AgentThinkingStyle::Narrative;
+                settings.agent_subagent_dock_style = AgentSubagentDockStyle::TapeStrip;
+                settings.agent_context_bar_style = AgentContextBarStyle::ProgressBar;
                 settings.agent_composer_shape = AgentComposerShape::DockedFlat;
+                settings.agent_status_bar_style = AgentStatusBarStyle::DockedFooter;
                 settings.agent_fold_work = false;
+                settings.agent_show_heading_hashes = false;
             }
             Self::Zen => {
+                settings.agent_font_style = AgentFontStyle::Sans;
                 settings.agent_transcript_width = AgentTranscriptWidth::Focused;
                 settings.agent_density = AgentDensity::Spacious;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::MinimalText;
                 settings.agent_tool_display = AgentToolDisplay::CompactRows;
+                settings.agent_tool_visual_style = AgentToolVisualStyle::Minimal;
+                settings.agent_thinking_style = AgentThinkingStyle::CompactRow;
+                settings.agent_subagent_dock_style = AgentSubagentDockStyle::CompactPills;
+                settings.agent_context_bar_style = AgentContextBarStyle::RingChip;
                 settings.agent_composer_shape = AgentComposerShape::ChatBubble;
+                settings.agent_status_bar_style = AgentStatusBarStyle::Minimal;
                 settings.agent_fold_work = true;
+                settings.agent_show_heading_hashes = false;
             }
         }
     }
@@ -1853,18 +2116,34 @@ pub struct AppSettings {
     pub agent_transcript_width: AgentTranscriptWidth,
     #[serde(default)]
     pub agent_density: AgentDensity,
+    #[serde(default)]
+    pub agent_font_style: AgentFontStyle,
     #[serde(default = "default_agent_font_size")]
     pub agent_font_size: f32,
+    #[serde(default = "default_agent_line_height")]
+    pub agent_line_height: f32,
     #[serde(default)]
     pub agent_user_bubble_style: AgentUserBubbleStyle,
+    #[serde(default)]
+    pub agent_thinking_style: AgentThinkingStyle,
     #[serde(default)]
     pub agent_composer_shape: AgentComposerShape,
     #[serde(default)]
     pub agent_composer_layout: AgentComposerLayout,
+    #[serde(default = "default_agent_composer_radius")]
+    pub agent_composer_radius: f32,
     #[serde(default)]
     pub agent_tool_display: AgentToolDisplay,
     #[serde(default)]
+    pub agent_tool_visual_style: AgentToolVisualStyle,
+    #[serde(default)]
     pub agent_diff_style: AgentDiffViewStyle,
+    #[serde(default)]
+    pub agent_subagent_dock_style: AgentSubagentDockStyle,
+    #[serde(default)]
+    pub agent_context_bar_style: AgentContextBarStyle,
+    #[serde(default)]
+    pub agent_status_bar_style: AgentStatusBarStyle,
     #[serde(default = "default_true")]
     pub agent_show_live_workers: bool,
     #[serde(default = "default_true")]
@@ -1873,6 +2152,20 @@ pub struct AppSettings {
     pub agent_show_prompt_rail: bool,
     #[serde(default = "default_true")]
     pub agent_show_context_ring: bool,
+    #[serde(default = "default_true")]
+    pub agent_show_token_counts: bool,
+    #[serde(default = "default_true")]
+    pub agent_show_session_cost: bool,
+    #[serde(default = "default_true")]
+    pub agent_show_activity_ticker: bool,
+    #[serde(default = "default_true")]
+    pub agent_show_tool_timings: bool,
+    #[serde(default = "default_true")]
+    pub agent_show_inline_git_chips: bool,
+    #[serde(default)]
+    pub agent_show_heading_hashes: bool,
+    #[serde(default = "default_true")]
+    pub agent_show_view_toggle: bool,
     #[serde(default)]
     pub agent_permission_mode: AgentPermissionMode,
     #[serde(default)]
@@ -2001,16 +2294,31 @@ impl Default for AppSettings {
             agent_hero_style: AgentHeroStyle::DotMatrixCards,
             agent_transcript_width: AgentTranscriptWidth::Balanced,
             agent_density: AgentDensity::Comfortable,
+            agent_font_style: AgentFontStyle::Auto,
             agent_font_size: default_agent_font_size(),
+            agent_line_height: default_agent_line_height(),
             agent_user_bubble_style: AgentUserBubbleStyle::RightPill,
+            agent_thinking_style: AgentThinkingStyle::Timeline,
             agent_composer_shape: AgentComposerShape::FloatingCard,
             agent_composer_layout: AgentComposerLayout::Standard,
+            agent_composer_radius: default_agent_composer_radius(),
             agent_tool_display: AgentToolDisplay::CompactRows,
+            agent_tool_visual_style: AgentToolVisualStyle::RichInline,
             agent_diff_style: AgentDiffViewStyle::Unified,
+            agent_subagent_dock_style: AgentSubagentDockStyle::TapeStrip,
+            agent_context_bar_style: AgentContextBarStyle::ProgressBar,
+            agent_status_bar_style: AgentStatusBarStyle::InlineComposer,
             agent_show_live_workers: true,
             agent_group_file_reads: true,
             agent_show_prompt_rail: true,
             agent_show_context_ring: true,
+            agent_show_token_counts: true,
+            agent_show_session_cost: true,
+            agent_show_activity_ticker: true,
+            agent_show_tool_timings: true,
+            agent_show_inline_git_chips: true,
+            agent_show_heading_hashes: false,
+            agent_show_view_toggle: true,
             agent_permission_mode: AgentPermissionMode::FullAccess,
             agent_sandbox_mode: AgentSandboxMode::WorkspaceWrite,
             agent_sandbox_network_access: true,
@@ -2041,6 +2349,50 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Resets only the Agent UI & appearance customization fields back to defaults
+    /// while preserving terminal, provider, MCP, sandbox, and workspace settings.
+    pub fn reset_agent_appearance_defaults(&mut self) {
+        let d = Self::default();
+        self.agent_chat_style = d.agent_chat_style;
+        self.agent_fold_work = d.agent_fold_work;
+        self.agent_fold_finished_work = d.agent_fold_finished_work;
+        self.agent_fold_thinking = d.agent_fold_thinking;
+        self.agent_thought_lines = d.agent_thought_lines;
+        self.agent_visible_turns = d.agent_visible_turns;
+        self.agent_show_context_line = d.agent_show_context_line;
+        self.agent_keep_composer_open = d.agent_keep_composer_open;
+        self.agent_show_provider_icon = d.agent_show_provider_icon;
+        self.agent_backdrop_style = d.agent_backdrop_style;
+        self.agent_hero_style = d.agent_hero_style;
+        self.agent_transcript_width = d.agent_transcript_width;
+        self.agent_density = d.agent_density;
+        self.agent_font_style = d.agent_font_style;
+        self.agent_font_size = d.agent_font_size;
+        self.agent_line_height = d.agent_line_height;
+        self.agent_user_bubble_style = d.agent_user_bubble_style;
+        self.agent_thinking_style = d.agent_thinking_style;
+        self.agent_composer_shape = d.agent_composer_shape;
+        self.agent_composer_layout = d.agent_composer_layout;
+        self.agent_composer_radius = d.agent_composer_radius;
+        self.agent_tool_display = d.agent_tool_display;
+        self.agent_tool_visual_style = d.agent_tool_visual_style;
+        self.agent_diff_style = d.agent_diff_style;
+        self.agent_subagent_dock_style = d.agent_subagent_dock_style;
+        self.agent_context_bar_style = d.agent_context_bar_style;
+        self.agent_status_bar_style = d.agent_status_bar_style;
+        self.agent_show_live_workers = d.agent_show_live_workers;
+        self.agent_group_file_reads = d.agent_group_file_reads;
+        self.agent_show_prompt_rail = d.agent_show_prompt_rail;
+        self.agent_show_context_ring = d.agent_show_context_ring;
+        self.agent_show_token_counts = d.agent_show_token_counts;
+        self.agent_show_session_cost = d.agent_show_session_cost;
+        self.agent_show_activity_ticker = d.agent_show_activity_ticker;
+        self.agent_show_tool_timings = d.agent_show_tool_timings;
+        self.agent_show_inline_git_chips = d.agent_show_inline_git_chips;
+        self.agent_show_heading_hashes = d.agent_show_heading_hashes;
+        self.agent_show_view_toggle = d.agent_show_view_toggle;
+    }
+
     pub fn agent_binary_override(&self, kind: crate::agent::AgentKind) -> Option<&str> {
         let slot = match kind {
             crate::agent::AgentKind::Omp => &self.agent_omp_binary,
@@ -2107,6 +2459,14 @@ impl AppSettings {
             self.agent_font_size = default_agent_font_size();
         }
         self.agent_font_size = self.agent_font_size.clamp(11.5, 16.5);
+        if !self.agent_line_height.is_finite() {
+            self.agent_line_height = default_agent_line_height();
+        }
+        self.agent_line_height = (self.agent_line_height.clamp(1.25, 1.85) * 100.0).round() / 100.0;
+        if !self.agent_composer_radius.is_finite() {
+            self.agent_composer_radius = default_agent_composer_radius();
+        }
+        self.agent_composer_radius = self.agent_composer_radius.clamp(0.0, 28.0).round();
         self.agent_thought_lines = self.agent_thought_lines.clamp(1, 12);
         self.agent_visible_turns = self.agent_visible_turns.clamp(2, 100);
         self.editor_tab_size = match self.editor_tab_size {
@@ -2287,5 +2647,40 @@ mod tests {
             serde_json::from_str::<AgentChatStyle>("\"console\"").unwrap(),
             AgentChatStyle::Console
         );
+
+        // New Agent customization enums roundtrip cleanly.
+        for &v in AgentFontStyle::ALL {
+            let enc = serde_json::to_string(&v).unwrap();
+            assert_eq!(serde_json::from_str::<AgentFontStyle>(&enc).unwrap(), v);
+        }
+        for &v in AgentThinkingStyle::ALL {
+            let enc = serde_json::to_string(&v).unwrap();
+            assert_eq!(serde_json::from_str::<AgentThinkingStyle>(&enc).unwrap(), v);
+        }
+        for &v in AgentToolVisualStyle::ALL {
+            let enc = serde_json::to_string(&v).unwrap();
+            assert_eq!(serde_json::from_str::<AgentToolVisualStyle>(&enc).unwrap(), v);
+        }
+        for &v in AgentSubagentDockStyle::ALL {
+            let enc = serde_json::to_string(&v).unwrap();
+            assert_eq!(serde_json::from_str::<AgentSubagentDockStyle>(&enc).unwrap(), v);
+        }
+        for &v in AgentContextBarStyle::ALL {
+            let enc = serde_json::to_string(&v).unwrap();
+            assert_eq!(serde_json::from_str::<AgentContextBarStyle>(&enc).unwrap(), v);
+        }
+        for &v in AgentStatusBarStyle::ALL {
+            let enc = serde_json::to_string(&v).unwrap();
+            assert_eq!(serde_json::from_str::<AgentStatusBarStyle>(&enc).unwrap(), v);
+        }
+        for &v in AgentUserBubbleStyle::ALL {
+            let enc = serde_json::to_string(&v).unwrap();
+            assert_eq!(serde_json::from_str::<AgentUserBubbleStyle>(&enc).unwrap(), v);
+        }
+
+        assert!(AgentFontStyle::Auto.uses_mono(AgentChatStyle::Console));
+        assert!(!AgentFontStyle::Auto.uses_mono(AgentChatStyle::Reader));
+        assert!(AgentFontStyle::Mono.uses_mono(AgentChatStyle::Reader));
+        assert!(!AgentFontStyle::Sans.uses_mono(AgentChatStyle::Console));
     }
 }
