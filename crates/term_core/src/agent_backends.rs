@@ -4004,9 +4004,12 @@ pub fn apply_pi_rpc_line(
             let mut queued = Vec::new();
             if let Some(arr) = val.get("steering").and_then(Value::as_array) {
                 for s in arr.iter().filter_map(Value::as_str) {
+                    let clean = crate::agent::sanitize_user_message_for_display(s).into_owned();
+                    let wire = (clean != s).then(|| s.to_string());
                     queued.push(AgentQueuedMessage {
                         id: Uuid::new_v4().to_string(),
-                        text: s.to_string(),
+                        text: clean,
+                        wire_text: wire,
                         images: Vec::new(),
                         is_steering: true,
                     });
@@ -4014,9 +4017,12 @@ pub fn apply_pi_rpc_line(
             }
             if let Some(arr) = val.get("followUp").and_then(Value::as_array) {
                 for s in arr.iter().filter_map(Value::as_str) {
+                    let clean = crate::agent::sanitize_user_message_for_display(s).into_owned();
+                    let wire = (clean != s).then(|| s.to_string());
                     queued.push(AgentQueuedMessage {
                         id: Uuid::new_v4().to_string(),
-                        text: s.to_string(),
+                        text: clean,
+                        wire_text: wire,
                         images: Vec::new(),
                         is_steering: false,
                     });
@@ -4381,8 +4387,14 @@ fn extract_pi_tool_text(result: Option<&Value>) -> String {
 fn replay_pi_history_message(st: &mut AgentTranscriptState, msg: &Value) {
     let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
     match role {
-        "user" => {
-            let text = if let Some(s) = msg.get("content").and_then(Value::as_str) {
+        "user" | "custom" => {
+            if role == "custom" {
+                let display = msg.get("display").and_then(Value::as_bool).unwrap_or(false);
+                if !display {
+                    return;
+                }
+            }
+            let raw_text = if let Some(s) = msg.get("content").and_then(Value::as_str) {
                 s.to_string()
             } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
                 arr.iter()
@@ -4392,6 +4404,7 @@ fn replay_pi_history_message(st: &mut AgentTranscriptState, msg: &Value) {
             } else {
                 String::new()
             };
+            let text = crate::agent::sanitize_user_message_for_display(&raw_text).into_owned();
             if !text.trim().is_empty() {
                 st.items.push(AgentTranscriptItem::User {
                     id: Uuid::new_v4().to_string(),

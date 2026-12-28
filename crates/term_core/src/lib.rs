@@ -39,7 +39,8 @@ pub use agent::{
     AgentToolCategory, AgentToolStatus, AgentTranscriptItem, AgentTranscriptState,
     AgentUsageMetrics, ContextBreakdown, ContextSlice, ContextSliceRole,
     MAX_IMAGE_ATTACHMENT_BYTES, McpConfigScope, McpServerEntry, McpTransport, OmpSessionSummary,
-    ParsedIrcBlock, SubagentLiveActivity, WordDiffSpan, WorkerRecentTool, apply_acp_method,
+    ParsedIrcBlock, ParsedSkillInvocation, SubagentLiveActivity, WordDiffSpan, WorkerRecentTool,
+    apply_acp_method,
     build_acp_prompt_blocks, build_agent_cli_command, build_agent_cli_command_with_mcp,
     build_omp_cli_command, build_omp_cli_command_with_mcp, compute_context_breakdown,
     compute_word_diff, decode_base64_bytes, default_plan_save_path,
@@ -49,8 +50,9 @@ pub use agent::{
     image_attachment_from_bytes, is_generic_agent_title, is_plan_file_path, list_omp_sessions,
     list_omp_sessions_in_dir, load_image_attachment_from_path, lookup_agent_session_title,
     parse_agent_shell_invocation, parse_mcp_config_json, parse_omp_subagent_jsonl_str,
-    plan_filename_for_title, read_omp_subagent_live_activity, resolve_agent_binary,
-    resolve_omp_binary, resolve_plan_disk_path, save_plan_markdown, spawn_local_bash_into_state,
+    parse_skill_invocation_message, plan_filename_for_title, read_omp_subagent_live_activity,
+    resolve_agent_binary, resolve_omp_binary, resolve_plan_disk_path,
+    sanitize_user_message_for_display, save_plan_markdown, spawn_local_bash_into_state,
     summarize_omp_session_jsonl,
 };
 pub use automations::{

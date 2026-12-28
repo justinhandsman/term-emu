@@ -67,8 +67,9 @@ use term_core::{
     git_unified_patch, image_attachment_from_bytes, is_os_sandbox_supported, isolation_env_vars,
     layerfs_mount_isolated_workspace, layerfs_publish_and_export, layerfs_workspace_cleanup,
     layerfs_workspace_commit, layerfs_workspace_status, list_omp_sessions,
-    load_image_attachment_from_path, load_omp_live_config, now_unix_ms, resolve_agent_binary,
-    resolve_plan_disk_path, save_plan_markdown, scan_installed_omp_skills,
+    load_image_attachment_from_path, load_omp_live_config, now_unix_ms,
+    parse_skill_invocation_message, resolve_agent_binary, resolve_plan_disk_path,
+    sanitize_user_message_for_display, save_plan_markdown, scan_installed_omp_skills,
 };
 
 #[derive(Clone)]
@@ -2337,8 +2338,10 @@ impl AgentPaneView {
                 self.overlay = ActiveOverlay::None;
                 if send_immediately || has_running_subagent {
                     self.last_queued_msg = None;
-                    sess.send_steering_with_images(&final_wire, images, true);
-                } else if let Some(queued_id) = sess.queue_message_with_images(&final_wire, images) {
+                    sess.send_steering_with_display(&final_display, &final_wire, images, true);
+                } else if let Some(queued_id) =
+                    sess.queue_message_with_display(&final_display, &final_wire, images)
+                {
                     self.last_queued_msg = Some((queued_id, Instant::now()));
                     self.queue_expanded = true;
                 }
@@ -5330,6 +5333,156 @@ impl AgentPaneView {
             .into_any_element()
     }
 
+    fn resolve_skill_doc_path(&self, skill_name: &str, hinted_path: Option<&str>) -> Option<PathBuf> {
+        if let Some(raw) = hinted_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(raw);
+            if p.is_file() {
+                return Some(p);
+            }
+            for candidate in [p.join("SKILL.md"), p.join("skill.md")] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        let matched = self.installed_skills.iter().find(|s| {
+            s.skill_id.eq_ignore_ascii_case(skill_name) || s.name.eq_ignore_ascii_case(skill_name)
+        })?;
+        for candidate in [
+            matched.path.join("SKILL.md"),
+            matched.path.join("skill.md"),
+            matched.path.clone(),
+        ] {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn render_user_message_body(
+        &self,
+        id: &str,
+        text: &str,
+        tokens: &ThemeTokens,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        if let Some(inv) = parse_skill_invocation_message(text) {
+            let is_dark = tokens.is_dark;
+            let skill_ink = if is_dark {
+                rgb_hex(0x6EE7B7)
+            } else {
+                rgb_hex(0x047857)
+            };
+            let pill_bg = if is_dark {
+                rgb_hex(0x6EE7B7).opacity(0.13)
+            } else {
+                rgb_hex(0x10B981).opacity(0.12)
+            };
+            let pill_hover_bg = if is_dark {
+                rgb_hex(0x6EE7B7).opacity(0.22)
+            } else {
+                rgb_hex(0x10B981).opacity(0.20)
+            };
+            let pill_border = if is_dark {
+                rgb_hex(0x6EE7B7).opacity(0.30)
+            } else {
+                rgb_hex(0x059669).opacity(0.34)
+            };
+            let doc_path = self.resolve_skill_doc_path(&inv.name, inv.path.as_deref());
+            let tip = if doc_path.is_some() {
+                format!("Skill: {} · Click to inspect SKILL.md", inv.name)
+            } else {
+                format!("Skill: {}", inv.name)
+            };
+            let pill_label = format!("/{}", inv.name);
+            let pill = div()
+                .id(SharedString::from(format!("u-skill-{id}")))
+                .px(px(8.0))
+                .py(px(2.5))
+                .rounded(px(6.5))
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .when_some(doc_path, |el, open_path| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(pill_hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(AgentPaneEvent::OpenFile {
+                                path: open_path.clone(),
+                            });
+                            cx.stop_propagation();
+                        }))
+                })
+                .child(
+                    Icon::new(IconName::Sparkles)
+                        .size(px(11.0))
+                        .text_color(skill_ink),
+                )
+                .child(
+                    div()
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(skill_ink)
+                        .child(pill_label),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(skill_ink.opacity(0.72))
+                        .child("Skill"),
+                );
+
+            let has_prefix = !inv.prefix_context.trim().is_empty();
+            let has_prompt = !inv.user_prompt.trim().is_empty();
+            return Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .when(has_prefix, |d| {
+                        d.child(
+                            SelectableText::new(
+                                SharedString::from(format!("u-pre-{id}")),
+                                inv.prefix_context.clone(),
+                            )
+                            .in_paint_order(),
+                        )
+                    })
+                    .child(div().flex().flex_wrap().items_center().gap(px(6.0)).child(pill))
+                    .when(has_prompt, |d| {
+                        d.child(
+                            SelectableText::new(
+                                SharedString::from(format!("u-txt-{id}")),
+                                inv.user_prompt.clone(),
+                            )
+                            .in_paint_order(),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
+        Some(
+            SelectableText::new(
+                SharedString::from(format!("u-txt-{id}")),
+                text.to_string(),
+            )
+            .in_paint_order()
+            .into_any_element(),
+        )
+    }
+
     fn render_user_bubble(
         &self,
         id: &str,
@@ -5347,7 +5500,7 @@ impl AgentPaneView {
         let style = settings.agent_user_bubble_style;
         let bg = translucent_theme_surface(tokens, 0.08, 0.62);
         let border = mix_hsla(tokens.border_subtle, tokens.accent, 0.22);
-        let has_text = !text.trim().is_empty();
+        let body_el = self.render_user_message_body(id, text, tokens, cx);
 
         let images_strip = (!images.is_empty()).then(|| {
             let align_end = style == AgentUserBubbleStyle::RightPill;
@@ -5414,15 +5567,7 @@ impl AgentPaneView {
                         .line_height(px(line_h))
                         .text_color(tokens.text)
                         .when_some(images_strip, |d, strip| d.child(strip))
-                        .when(has_text, |d| {
-                            d.child(
-                                SelectableText::new(
-                                    SharedString::from(format!("u-txt-{id}")),
-                                    text.to_string(),
-                                )
-                                .in_paint_order(),
-                            )
-                        }),
+                        .when_some(body_el, |d, body| d.child(body)),
                 )
                 .into_any_element(),
             AgentUserBubbleStyle::EditorialLeft => div()
@@ -5443,15 +5588,7 @@ impl AgentPaneView {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(tokens.text)
                 .when_some(images_strip, |d, strip| d.child(strip))
-                .when(has_text, |d| {
-                    d.child(
-                        SelectableText::new(
-                            SharedString::from(format!("u-txt-{id}")),
-                            text.to_string(),
-                        )
-                        .in_paint_order(),
-                    )
-                })
+                .when_some(body_el, |d, body| d.child(body))
                 .into_any_element(),
             AgentUserBubbleStyle::MinimalText => div()
                 .id(SharedString::from(format!("u-{id}")))
@@ -5478,15 +5615,7 @@ impl AgentPaneView {
                         .flex_col()
                         .gap(px(7.0))
                         .when_some(images_strip, |d, strip| d.child(strip))
-                        .when(has_text, |d| {
-                            d.child(
-                                SelectableText::new(
-                                    SharedString::from(format!("u-txt-{id}")),
-                                    text.to_string(),
-                                )
-                                .in_paint_order(),
-                            )
-                        }),
+                        .when_some(body_el, |d, body| d.child(body)),
                 )
                 .into_any_element(),
         };
@@ -9462,9 +9591,10 @@ impl AgentPaneView {
     fn last_user_prompt_text(&self) -> Option<String> {
         self.snapshot.items.iter().rev().find_map(|item| {
             if let AgentTranscriptItem::User { text, .. } = item {
-                let trimmed = text.trim();
+                let clean = sanitize_user_message_for_display(text);
+                let trimmed = clean.trim();
                 if !trimmed.is_empty() {
-                    return Some(text.clone());
+                    return Some(trimmed.to_string());
                 }
             }
             None
@@ -10822,7 +10952,8 @@ impl AgentPaneView {
                                                 .child(if q.text.trim().is_empty() {
                                                     "[Image attachment]".to_string()
                                                 } else {
-                                                    q.text.clone()
+                                                    sanitize_user_message_for_display(&q.text)
+                                                        .into_owned()
                                                 }),
                                         ),
                                 )
@@ -11529,7 +11660,7 @@ impl AgentPaneView {
                 let first_preview = if first_q.text.trim().is_empty() {
                     "[Image attachment]".to_string()
                 } else {
-                    first_q.text.clone()
+                    sanitize_user_message_for_display(&first_q.text).into_owned()
                 };
                 let pill_bg = if is_dark {
                     Hsla::white().opacity(0.035)
@@ -17747,8 +17878,10 @@ fn compute_user_turns_index(items: &[AgentTranscriptItem]) -> (Vec<(usize, Strin
     let mut user_turns: Vec<(usize, String)> = Vec::new();
     for (i, item) in items.iter().enumerate() {
         if let AgentTranscriptItem::User { text, images, .. } = item {
-            let snippet = if !text.trim().is_empty() {
-                text.lines()
+            let clean = sanitize_user_message_for_display(text);
+            let snippet = if !clean.trim().is_empty() {
+                clean
+                    .lines()
                     .next()
                     .unwrap_or("")
                     .trim()
@@ -18243,8 +18376,10 @@ fn resolve_composer_mention_context(
 
 fn transcript_item_contains(item: &AgentTranscriptItem, needle_lower: &str) -> bool {
     match item {
-        AgentTranscriptItem::User { text, .. }
-        | AgentTranscriptItem::Thinking { text, .. }
+        AgentTranscriptItem::User { text, .. } => sanitize_user_message_for_display(text)
+            .to_ascii_lowercase()
+            .contains(needle_lower),
+        AgentTranscriptItem::Thinking { text, .. }
         | AgentTranscriptItem::Assistant { text, .. }
         | AgentTranscriptItem::Notice { text, .. } => {
             text.to_ascii_lowercase().contains(needle_lower)
@@ -18277,9 +18412,13 @@ fn build_handoff_brief(snap: &AgentTranscriptState, cwd: &std::path::Path) -> St
         .items
         .iter()
         .find_map(|it| match it {
-            AgentTranscriptItem::User { text, .. } if !text.trim().is_empty() => {
-                Some(text.trim().chars().take(1_200).collect::<String>())
-            }
+            AgentTranscriptItem::User { text, .. } if !text.trim().is_empty() => Some(
+                sanitize_user_message_for_display(text)
+                    .trim()
+                    .chars()
+                    .take(1_200)
+                    .collect::<String>(),
+            ),
             _ => None,
         })
         .unwrap_or_default();
@@ -18289,7 +18428,11 @@ fn build_handoff_brief(snap: &AgentTranscriptState, cwd: &std::path::Path) -> St
             AgentTranscriptItem::User { text, .. } if !text.trim().is_empty() => {
                 recent.push(format!(
                     "User: {}",
-                    text.trim().chars().take(500).collect::<String>()
+                    sanitize_user_message_for_display(text)
+                        .trim()
+                        .chars()
+                        .take(500)
+                        .collect::<String>()
                 ));
             }
             AgentTranscriptItem::Assistant { text, .. } if !text.trim().is_empty() => {
@@ -19088,7 +19231,11 @@ fn build_forked_context_from_snapshot(
         match item {
             AgentTranscriptItem::User { text, .. } => {
                 turns += 1;
-                let clean: String = text.trim().chars().take(600).collect();
+                let clean: String = sanitize_user_message_for_display(text)
+                    .trim()
+                    .chars()
+                    .take(600)
+                    .collect();
                 if !clean.is_empty() {
                     lines.push(format!("User: {clean}"));
                 }

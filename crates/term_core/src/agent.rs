@@ -1522,9 +1522,369 @@ pub fn build_acp_prompt_blocks(text: &str, images: &[AgentImageAttachment]) -> V
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentQueuedMessage {
     pub id: String,
+    /// Concise user-facing display text shown in queue strips and user transcript bubbles.
     pub text: String,
+    /// Optional wire payload sent to the backend when distinct from `text`
+    /// (e.g. expanded `<skill>` instructions or `@mention` context).
+    pub wire_text: Option<String>,
     pub images: Vec<AgentImageAttachment>,
     pub is_steering: bool,
+}
+
+impl AgentQueuedMessage {
+    /// Returns the wire payload to transmit to the agent backend.
+    pub fn wire_payload(&self) -> &str {
+        self.wire_text.as_deref().unwrap_or(&self.text)
+    }
+}
+
+/// Structured representation of a user skill invocation, whether typed concisely
+/// (`/skill:<name> [prompt]`) or expanded by OMP / Claude / Codex / Pi / TermEmu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSkillInvocation {
+    /// Canonical skill name (e.g. `ponytail`, `code-review`).
+    pub name: String,
+    /// Optional path to the skill directory or `SKILL.md` file.
+    pub path: Option<String>,
+    /// Optional leading context before the skill block (e.g. `@mentions` or quoted excerpts).
+    pub prefix_context: String,
+    /// User's prompt or arguments accompanying the skill invocation (empty for bare invoke).
+    pub user_prompt: String,
+    /// `true` when the raw message carried an expanded `SKILL.md` body.
+    pub was_expanded: bool,
+    /// `false` only while a streamed expanded skill prompt is still missing its closing delimiter.
+    pub is_complete: bool,
+}
+
+impl ParsedSkillInvocation {
+    /// Compact user-facing representation (`/skill:<name>` or `/skill:<name> <prompt>`,
+    /// preserving any leading `@mention` / quote prefix).
+    pub fn compact_display(&self) -> String {
+        let cmd = if self.user_prompt.trim().is_empty() {
+            format!("/skill:{}", self.name)
+        } else {
+            format!("/skill:{} {}", self.name, self.user_prompt.trim())
+        };
+        let prefix = self.prefix_context.trim();
+        if prefix.is_empty() {
+            cmd
+        } else {
+            format!("{prefix}\n{cmd}")
+        }
+    }
+}
+
+fn is_valid_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('/')
+        && !name.ends_with('/')
+        && !name.contains("..")
+        && name.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':')
+        })
+}
+
+fn extract_xml_attr(tag_body: &str, attr: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{attr}={quote}");
+        if let Some(pos) = tag_body.find(&needle) {
+            let after = &tag_body[pos + needle.len()..];
+            if let Some(end) = after.find(quote) {
+                let val = after[..end].trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn derive_skill_name_from_path(raw_path: &str) -> Option<String> {
+    let trimmed = raw_path.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let candidate = if file_name.eq_ignore_ascii_case("skill.md") {
+        p.parent()
+            .and_then(|par| par.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+    } else {
+        p.file_stem().and_then(|s| s.to_str()).unwrap_or(file_name)
+    };
+    let clean = candidate.trim();
+    is_valid_skill_name(clean).then(|| clean.to_string())
+}
+
+fn strip_synthetic_skill_tail<'a>(tail: &'a str, skill_name: &str) -> &'a str {
+    let trimmed = tail.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let expected = format!("Apply the `{skill_name}` skill.");
+    if trimmed.eq_ignore_ascii_case(&expected) {
+        return "";
+    }
+    trimmed
+}
+
+fn split_leading_context_and_slash_skill(s: &str) -> Option<(String, String, String)> {
+    // Handles both direct `/skill:<name> [args]` and mentions/quotes prepended before `/skill:<name>`.
+    let mut prefix_end = 0usize;
+    let mut offset = 0usize;
+    let bytes = s.as_bytes();
+    while offset < s.len() {
+        let line_end = s[offset..]
+            .find('\n')
+            .map(|rel| offset + rel)
+            .unwrap_or(s.len());
+        let line = s[offset..line_end].trim();
+        let is_prefix_line = line.is_empty()
+            || line.starts_with('>')
+            || (line.starts_with('[') && line.ends_with(']') && !line.starts_with("[IMPORTANT:"));
+        if !is_prefix_line {
+            prefix_end = offset;
+            break;
+        }
+        offset = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            bytes.len()
+        };
+        prefix_end = offset;
+    }
+
+    let prefix = s[..prefix_end].trim().to_string();
+    let rest = s[prefix_end..].trim();
+    if let Some(after_colon) = rest
+        .strip_prefix("/skill:")
+        .or_else(|| rest.strip_prefix("/SKILL:"))
+    {
+        let mut parts = after_colon.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("").trim();
+        if !is_valid_skill_name(name) {
+            return None;
+        }
+        let prompt = parts.next().unwrap_or("").trim().to_string();
+        return Some((prefix, name.to_string(), prompt));
+    }
+    if let Some(after_space) = rest
+        .strip_prefix("/skill ")
+        .or_else(|| rest.strip_prefix("/SKILL "))
+    {
+        let mut parts = after_space.trim_start().splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("").trim();
+        if !is_valid_skill_name(name) {
+            return None;
+        }
+        let prompt = parts.next().unwrap_or("").trim().to_string();
+        return Some((prefix, name.to_string(), prompt));
+    }
+    None
+}
+
+/// Parses a user message that represents a skill invocation — either concise (`/skill:<name>`)
+/// or expanded by OMP, TermEmu, Pi, Codex, or Claude Code — so UI surfaces can render a compact
+/// skill badge and user prompt instead of dumping the entire `SKILL.md` into the chat transcript.
+pub fn parse_skill_invocation_message(raw: &str) -> Option<ParsedSkillInvocation> {
+    let without_reminders = strip_system_reminder_blocks(raw);
+    let cleaned = strip_leading_pua_prefix(&without_reminders).trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    // 1. OMP user-invocation template:
+    //    `[IMPORTANT: User invoked the "<name>" skill; follow its instructions. Full skill below.]`
+    //    followed by `{{body}}`, `---`, `[Skill directory: <baseDir>]`, resolver note, and optional `User: <args>`.
+    const OMP_HEADER_PREFIX: &str = "[IMPORTANT: User invoked the \"";
+    if let Some(hdr_pos) = cleaned.find(OMP_HEADER_PREFIX) {
+        let prefix_context = cleaned[..hdr_pos].trim().to_string();
+        let after_prefix = &cleaned[hdr_pos + OMP_HEADER_PREFIX.len()..];
+        if let Some(name_end) = after_prefix.find("\" skill;") {
+            let name = after_prefix[..name_end].trim();
+            if is_valid_skill_name(name) {
+                let after_header = &after_prefix[name_end..];
+                let body_start = after_header
+                    .find(']')
+                    .map(|idx| idx + 1)
+                    .unwrap_or(after_header.len());
+                let tail = &after_header[body_start..];
+                if let Some(dir_pos) = tail.rfind("[Skill directory:") {
+                    let dir_section = &tail[dir_pos + "[Skill directory:".len()..];
+                    if let Some(close_bracket) = dir_section.find(']') {
+                        let path = dir_section[..close_bracket].trim();
+                        let after_dir = &dir_section[close_bracket + 1..];
+                        let mut user_prompt = String::new();
+                        let mut found_user_line = false;
+                        for line in after_dir.lines() {
+                            if found_user_line {
+                                user_prompt.push('\n');
+                                user_prompt.push_str(line);
+                            } else if let Some(u) = line.strip_prefix("User:") {
+                                found_user_line = true;
+                                user_prompt.push_str(u.trim_start());
+                            }
+                        }
+                        return Some(ParsedSkillInvocation {
+                            name: name.to_string(),
+                            path: (!path.is_empty()).then(|| path.to_string()),
+                            prefix_context,
+                            user_prompt: user_prompt.trim().to_string(),
+                            was_expanded: true,
+                            is_complete: true,
+                        });
+                    }
+                }
+                // Partial/in-progress stream or header-only variant: hide the body immediately.
+                return Some(ParsedSkillInvocation {
+                    name: name.to_string(),
+                    path: None,
+                    prefix_context,
+                    user_prompt: String::new(),
+                    was_expanded: true,
+                    is_complete: false,
+                });
+            }
+        }
+    }
+
+    // 2. XML `<skill name="..." path|location="...">\n...\n</skill>[\n\n<args>]`
+    //    (used by TermEmu non-OMP wire expansion and legacy OMP / Pi formats).
+    let xml_start = if cleaned.starts_with("<skill ") {
+        Some(0)
+    } else {
+        cleaned.find("\n<skill ").map(|idx| idx + 1)
+    };
+    if let Some(start) = xml_start {
+        let tag_slice = &cleaned[start..];
+        if let Some(open_end) = tag_slice.find('>') {
+            let open_tag = &tag_slice[..open_end];
+            if let Some(name) = extract_xml_attr(open_tag, "name")
+                && is_valid_skill_name(&name)
+            {
+                let path = extract_xml_attr(open_tag, "path")
+                    .or_else(|| extract_xml_attr(open_tag, "location"));
+                let prefix_context = cleaned[..start].trim().to_string();
+                let after_open = &tag_slice[open_end + 1..];
+                let close_pos = after_open
+                    .rfind("\n</skill>")
+                    .map(|p| (p + 1, p + "\n</skill>".len()))
+                    .or_else(|| {
+                        after_open
+                            .rfind("</skill>")
+                            .map(|p| (p, p + "</skill>".len()))
+                    });
+                if let Some((_, after_close_idx)) = close_pos {
+                    let user_prompt =
+                        strip_synthetic_skill_tail(&after_open[after_close_idx..], &name)
+                            .to_string();
+                    return Some(ParsedSkillInvocation {
+                        name,
+                        path,
+                        prefix_context,
+                        user_prompt,
+                        was_expanded: true,
+                        is_complete: true,
+                    });
+                }
+                return Some(ParsedSkillInvocation {
+                    name,
+                    path,
+                    prefix_context,
+                    user_prompt: String::new(),
+                    was_expanded: true,
+                    is_complete: false,
+                });
+            }
+        }
+    }
+
+    // 3. OMP autoload template: `{{body}}\n\n---\n\nSkill: <filePath>[\nUser: <args>]`
+    if let Some(sep_pos) = cleaned
+        .rfind("\n---\n\nSkill: ")
+        .or_else(|| cleaned.rfind("\n---\nSkill: "))
+    {
+        let after_sep = &cleaned[sep_pos..];
+        if let Some(skill_pos) = after_sep.find("Skill: ") {
+            let after_label = &after_sep[skill_pos + "Skill: ".len()..];
+            let mut lines = after_label.lines();
+            let path_line = lines.next().unwrap_or("").trim();
+            let looks_like_skill_path = path_line.ends_with("SKILL.md")
+                || path_line.ends_with("skill.md")
+                || path_line.contains("/skills/")
+                || path_line.contains("\\skills\\");
+            if looks_like_skill_path
+                && let Some(name) = derive_skill_name_from_path(path_line)
+            {
+                let mut user_prompt = String::new();
+                let mut found_user = false;
+                for line in lines {
+                    if found_user {
+                        user_prompt.push('\n');
+                        user_prompt.push_str(line);
+                    } else if let Some(u) = line.strip_prefix("User:") {
+                        found_user = true;
+                        user_prompt.push_str(u.trim_start());
+                    }
+                }
+                return Some(ParsedSkillInvocation {
+                    name,
+                    path: Some(path_line.to_string()),
+                    prefix_context: String::new(),
+                    user_prompt: user_prompt.trim().to_string(),
+                    was_expanded: true,
+                    is_complete: true,
+                });
+            }
+        }
+    }
+
+    // 4. Claude Code native skill expansion: `Base directory for this skill: <dir>\n...`
+    const CLAUDE_SKILL_PREFIX: &str = "Base directory for this skill:";
+    if let Some(rest) = cleaned.strip_prefix(CLAUDE_SKILL_PREFIX) {
+        let dir_line = rest.lines().next().unwrap_or("").trim();
+        if let Some(name) = derive_skill_name_from_path(dir_line) {
+            return Some(ParsedSkillInvocation {
+                name,
+                path: Some(dir_line.to_string()),
+                prefix_context: String::new(),
+                user_prompt: String::new(),
+                was_expanded: true,
+                is_complete: true,
+            });
+        }
+    }
+
+    // 5. Concise slash invocation (`/skill:<name> [prompt]` or `/skill <name> [prompt]`).
+    if let Some((prefix_context, name, user_prompt)) =
+        split_leading_context_and_slash_skill(cleaned)
+    {
+        return Some(ParsedSkillInvocation {
+            name,
+            path: None,
+            prefix_context,
+            user_prompt,
+            was_expanded: false,
+            is_complete: true,
+        });
+    }
+
+    None
+}
+
+/// Collapses any expanded skill prompt to its concise `/skill:<name> [prompt]` form,
+/// returning ordinary messages untouched without allocating.
+pub fn sanitize_user_message_for_display<'a>(raw: &'a str) -> std::borrow::Cow<'a, str> {
+    if let Some(inv) = parse_skill_invocation_message(raw)
+        && inv.was_expanded
+    {
+        return std::borrow::Cow::Owned(inv.compact_display());
+    }
+    std::borrow::Cow::Borrowed(raw)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1958,10 +2318,24 @@ impl AgentTranscriptState {
         text: &str,
         images: Vec<AgentImageAttachment>,
     ) -> String {
+        let display = sanitize_user_message_for_display(text);
+        let wire = (display.as_ref() != text).then(|| text.to_string());
+        self.enqueue_pending_message_with_display(&display, wire, images)
+    }
+
+    pub fn enqueue_pending_message_with_display(
+        &mut self,
+        display_text: &str,
+        wire_text: Option<String>,
+        images: Vec<AgentImageAttachment>,
+    ) -> String {
         let id = Uuid::new_v4().to_string();
+        let clean_display = sanitize_user_message_for_display(display_text).into_owned();
+        let distinct_wire = wire_text.filter(|w| w != &clean_display);
         self.queued_messages.push(AgentQueuedMessage {
             id: id.clone(),
-            text: text.to_string(),
+            text: clean_display,
+            wire_text: distinct_wire,
             images,
             is_steering: false,
         });
@@ -1990,7 +2364,11 @@ impl AgentTranscriptState {
             .or_else(|| self.queued_messages.iter().position(|q| !q.is_steering))?;
         let item = &mut self.queued_messages[idx];
         item.is_steering = true;
-        let promoted = (item.id.clone(), item.text.clone(), item.images.clone());
+        let promoted = (
+            item.id.clone(),
+            item.wire_payload().to_string(),
+            item.images.clone(),
+        );
         self.bump();
         Some(promoted)
     }
@@ -2034,7 +2412,34 @@ impl AgentTranscriptState {
         self.wakeup.notify();
     }
 
+    /// Compacts the trailing `User` item if it holds a completed expanded skill prompt
+    /// (e.g. replayed from OMP `skill-prompt` or `<skill>` wire payloads).
+    pub(crate) fn compact_trailing_expanded_skill_user(&mut self) {
+        if let Some(AgentTranscriptItem::User { text, .. }) = self.items.last_mut()
+            && let Some(inv) = parse_skill_invocation_message(text)
+            && inv.was_expanded
+            && inv.is_complete
+        {
+            *text = inv.compact_display();
+        }
+    }
+
+    /// Compacts any completed expanded skill prompts across all `User` items in the transcript
+    /// (called after `session/load` finishes replaying history).
+    pub(crate) fn compact_all_expanded_skill_users(&mut self) {
+        for item in &mut self.items {
+            if let AgentTranscriptItem::User { text, .. } = item
+                && let Some(inv) = parse_skill_invocation_message(text)
+                && inv.was_expanded
+                && inv.is_complete
+            {
+                *text = inv.compact_display();
+            }
+        }
+    }
+
     pub(crate) fn append_thinking(&mut self, delta: &str) {
+        self.compact_trailing_expanded_skill_user();
         if let Some(AgentTranscriptItem::Thinking { text, .. }) = self.items.last_mut() {
             text.push_str(delta);
         } else {
@@ -2048,6 +2453,7 @@ impl AgentTranscriptState {
     }
 
     pub(crate) fn append_assistant_text(&mut self, delta: &str) {
+        self.compact_trailing_expanded_skill_user();
         let has_user_turn = self
             .items
             .iter()
@@ -2088,6 +2494,7 @@ impl AgentTranscriptState {
                 text.push_str(delta);
             }
         } else {
+            self.compact_trailing_expanded_skill_user();
             self.items.push(AgentTranscriptItem::User {
                 id: mid
                     .map(str::to_string)
@@ -2151,6 +2558,7 @@ impl AgentTranscriptState {
     }
 
     pub(crate) fn upsert_tool(&mut self, incoming: AgentToolCall) {
+        self.compact_trailing_expanded_skill_user();
         let mut edit_capture: Option<(bool, Vec<(String, Option<AgentInlineDiff>)>)> = None;
         if let Some(existing) = self.items.iter_mut().rev().find_map(|item| match item {
             AgentTranscriptItem::Tool(tc) if tc.call_id == incoming.call_id => Some(tc),
@@ -3386,11 +3794,15 @@ impl AgentSession {
                 self.agent_kind,
                 AgentKind::Omp | AgentKind::Codex | AgentKind::Pi
             );
+            let clean_display = sanitize_user_message_for_display(display_text).into_owned();
             if busy {
                 if supports_mid_turn_steer {
+                    let distinct_wire =
+                        (effective_wire != clean_display).then(|| effective_wire.clone());
                     st.queued_messages.push(AgentQueuedMessage {
                         id: Uuid::new_v4().to_string(),
-                        text: display_text.to_string(),
+                        text: clean_display,
+                        wire_text: distinct_wire,
                         images: images.clone(),
                         is_steering: true,
                     });
@@ -3398,17 +3810,21 @@ impl AgentSession {
                     (st.session_id.clone(), true, None, None, None, effective_wire)
                 } else {
                     // Claude Code & Antigravity queue follow-ups locally and drain on turn end.
-                    st.enqueue_pending_message_with_images(&effective_wire, images);
+                    st.enqueue_pending_message_with_display(
+                        &clean_display,
+                        Some(effective_wire),
+                        images,
+                    );
                     return;
                 }
             } else {
                 st.items.push(AgentTranscriptItem::User {
                     id: Uuid::new_v4().to_string(),
-                    text: display_text.to_string(),
+                    text: clean_display.clone(),
                     images: images.clone(),
                     timestamp_ms: now_unix_ms(),
                 });
-                st.ensure_session_title_from_prompt(display_text);
+                st.ensure_session_title_from_prompt(&clean_display);
                 st.status = AgentRunStatus::Streaming;
                 st.usage.turn_started_ms = Some(now_unix_ms());
                 st.compaction = None;
@@ -3533,8 +3949,18 @@ impl AgentSession {
         raw_text: &str,
         images: Vec<AgentImageAttachment>,
     ) -> Option<String> {
-        let text = raw_text.trim();
-        if text.is_empty() && images.is_empty() {
+        self.queue_message_with_display(raw_text, raw_text, images)
+    }
+
+    pub fn queue_message_with_display(
+        &self,
+        display_raw: &str,
+        wire_raw: &str,
+        images: Vec<AgentImageAttachment>,
+    ) -> Option<String> {
+        let display_text = display_raw.trim();
+        let wire_text = wire_raw.trim();
+        if display_text.is_empty() && wire_text.is_empty() && images.is_empty() {
             return None;
         }
         let mut st = self.state.lock();
@@ -3543,10 +3969,14 @@ impl AgentSession {
             AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
         ) {
             drop(st);
-            self.send_prompt_with_images(text, images);
+            self.send_prompt_with_display(display_text, wire_text, images);
             return None;
         }
-        Some(st.enqueue_pending_message_with_images(text, images))
+        Some(st.enqueue_pending_message_with_display(
+            display_text,
+            Some(wire_text.to_string()),
+            images,
+        ))
     }
 
     /// Promotes a locally queued message to immediate mid-turn steering (second Enter
@@ -3572,8 +4002,17 @@ impl AgentSession {
                     }
                     return false;
                 }
-                st.promote_pending_message_with_images(target_id)
-                    .map(|(_, text, images)| (true, st.session_id.clone(), text, images))
+                st.promote_pending_message_with_images(target_id).map(
+                    |(_, wire_text, images)| {
+                        (
+                            true,
+                            st.session_id.clone(),
+                            wire_text.clone(),
+                            wire_text,
+                            images,
+                        )
+                    },
+                )
             } else {
                 let idx = target_id
                     .and_then(|tid| {
@@ -3584,13 +4023,14 @@ impl AgentSession {
                     .or_else(|| st.queued_messages.iter().position(|q| !q.is_steering));
                 idx.map(|i| {
                     let msg = st.queued_messages.remove(i);
+                    let wire = msg.wire_payload().to_string();
                     st.bump();
-                    (false, st.session_id.clone(), msg.text, msg.images)
+                    (false, st.session_id.clone(), msg.text, wire, msg.images)
                 })
             }
         };
 
-        let Some((is_busy, sid, text, images)) = action else {
+        let Some((is_busy, sid, display_text, wire_text, images)) = action else {
             return false;
         };
 
@@ -3600,22 +4040,22 @@ impl AgentSession {
                 match backend {
                     SessionBackend::Acp(wire) => {
                         if let Some(sid) = sid {
-                            let _ = wire.send_steering(&sid, &text, &images, true);
+                            let _ = wire.send_steering(&sid, &wire_text, &images, true);
                         }
                     }
                     SessionBackend::Claude(wire) => {
-                        let _ = wire.send_user_message(&text, &images);
+                        let _ = wire.send_user_message(&wire_text, &images);
                     }
                     SessionBackend::Codex(wire) => {
-                        let _ = wire.send_turn_steer(&text, &images);
+                        let _ = wire.send_turn_steer(&wire_text, &images);
                     }
                     SessionBackend::Pi(wire) => {
-                        let _ = wire.send_steering(&text, &images, true);
+                        let _ = wire.send_steering(&wire_text, &images, true);
                     }
                 }
             }
         } else {
-            self.send_prompt_with_images(&text, images);
+            self.send_prompt_with_display(&display_text, &wire_text, images);
         }
         true
     }
@@ -3668,7 +4108,8 @@ impl AgentSession {
             }
         }
 
-        self.send_prompt_with_images(&msg.text, msg.images);
+        let wire = msg.wire_payload().to_string();
+        self.send_prompt_with_display(&msg.text, &wire, msg.images);
         true
     }
 
@@ -3684,8 +4125,19 @@ impl AgentSession {
         images: Vec<AgentImageAttachment>,
         is_steering: bool,
     ) {
-        let text = raw_text.trim();
-        if text.is_empty() && images.is_empty() {
+        self.send_steering_with_display(raw_text, raw_text, images, is_steering);
+    }
+
+    pub fn send_steering_with_display(
+        &self,
+        display_raw: &str,
+        wire_raw: &str,
+        images: Vec<AgentImageAttachment>,
+        is_steering: bool,
+    ) {
+        let display_text = display_raw.trim();
+        let wire_text = wire_raw.trim();
+        if display_text.is_empty() && wire_text.is_empty() && images.is_empty() {
             return;
         }
         let sid = {
@@ -3695,18 +4147,25 @@ impl AgentSession {
                 AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
             ) {
                 drop(st);
-                self.send_prompt_with_images(text, images);
+                self.send_prompt_with_display(display_text, wire_text, images);
                 return;
             }
+            let clean_display = sanitize_user_message_for_display(display_text).into_owned();
             if matches!(self.agent_kind, AgentKind::Antigravity | AgentKind::ClaudeCode)
                 && !is_steering
             {
-                st.enqueue_pending_message_with_images(text, images);
+                st.enqueue_pending_message_with_display(
+                    &clean_display,
+                    Some(wire_text.to_string()),
+                    images,
+                );
                 return;
             }
+            let distinct_wire = (wire_text != clean_display).then(|| wire_text.to_string());
             st.queued_messages.push(AgentQueuedMessage {
                 id: Uuid::new_v4().to_string(),
-                text: text.to_string(),
+                text: clean_display,
+                wire_text: distinct_wire,
                 images: images.clone(),
                 is_steering,
             });
@@ -3720,17 +4179,17 @@ impl AgentSession {
                     if wire.agent_kind == AgentKind::Omp
                         && let Some(sid) = sid
                     {
-                        let _ = wire.send_steering(&sid, text, &images, is_steering);
+                        let _ = wire.send_steering(&sid, wire_text, &images, is_steering);
                     }
                 }
                 SessionBackend::Claude(wire) => {
-                    let _ = wire.send_user_message(text, &images);
+                    let _ = wire.send_user_message(wire_text, &images);
                 }
                 SessionBackend::Codex(wire) => {
-                    let _ = wire.send_turn_steer(text, &images);
+                    let _ = wire.send_turn_steer(wire_text, &images);
                 }
                 SessionBackend::Pi(wire) => {
-                    let _ = wire.send_steering(text, &images, is_steering);
+                    let _ = wire.send_steering(wire_text, &images, is_steering);
                 }
             }
         }
@@ -4873,7 +5332,7 @@ fn spawn_claude_reader(
                     next
                 };
                 if let Some(next) = next_queued {
-                    let _ = wire.send_user_message(&next.text, &next.images);
+                    let _ = wire.send_user_message(next.wire_payload(), &next.images);
                 }
             }
         }
@@ -4923,6 +5382,7 @@ fn spawn_codex_reader(
                         let mut st = state_bg.lock();
                         let next = st.take_next_queued_after_turn();
                         if let Some(q) = next {
+                            let wire_text = q.wire_payload().to_string();
                             st.items.push(AgentTranscriptItem::User {
                                 id: q.id,
                                 text: q.text.clone(),
@@ -4941,7 +5401,7 @@ fn spawn_codex_reader(
                                 .map(|c| c.current_value.clone());
                             let md = st.config_option("mode").map(|c| c.current_value.clone());
                             st.bump();
-                            Some((q.text, q.images, m, e, md))
+                            Some((wire_text, q.images, m, e, md))
                         } else {
                             None
                         }
@@ -5020,7 +5480,7 @@ fn spawn_pi_reader(
                     next
                 };
                 if let Some(next) = next_queued {
-                    let _ = wire.send_prompt(&next.text, &next.images);
+                    let _ = wire.send_prompt(next.wire_payload(), &next.images);
                 }
             }
         }
@@ -5225,11 +5685,11 @@ fn process_acp_line(
             if let Some(s) = sid.clone() {
                 st.session_id = Some(s);
             }
-            if wire.tried_load_session
-                && st.agent_kind == AgentKind::Omp
-                && !st.subagents.is_empty()
-            {
-                reconcile_omp_subagents_on_disk(&mut st);
+            if wire.tried_load_session {
+                st.compact_all_expanded_skill_users();
+                if st.agent_kind == AgentKind::Omp && !st.subagents.is_empty() {
+                    reconcile_omp_subagents_on_disk(&mut st);
+                }
             }
             if !parsed_opts.is_empty() {
                 for opt in &parsed_opts {
@@ -5329,6 +5789,7 @@ fn process_acp_line(
 
         let next_queued = st.take_next_queued_after_turn();
         if let (Some(next), Some(sid)) = (next_queued, st.session_id.clone()) {
+            let wire_text = next.wire_payload().to_string();
             st.items.push(AgentTranscriptItem::User {
                 id: next.id,
                 text: next.text.clone(),
@@ -5342,7 +5803,7 @@ fn process_acp_line(
             st.retry = None;
             st.bump();
             drop(st);
-            if !wire.send_prompt(&sid, &next.text, &next.images) {
+            if !wire.send_prompt(&sid, &wire_text, &next.images) {
                 let mut st_err = state_lock.lock();
                 st_err.status = AgentRunStatus::Error(format!(
                     "Failed to write prompt to {agent_name} ACP"
@@ -8243,7 +8704,8 @@ pub fn derive_session_title_from_prompt(raw: &str) -> String {
 }
 
 fn clean_session_prompt_preview(raw: &str) -> String {
-    let without_reminders = strip_system_reminder_blocks(raw);
+    let sanitized = sanitize_user_message_for_display(raw);
+    let without_reminders = strip_system_reminder_blocks(&sanitized);
     let stripped = strip_leading_pua_prefix(&without_reminders);
     let mut collapsed = String::with_capacity(stripped.len().min(160));
     let mut prev_ws = false;
@@ -8399,6 +8861,10 @@ pub fn summarize_omp_session_jsonl(path: &Path) -> Option<OmpSessionSummary> {
             || trimmed.contains("\"type\": \"model_change\"");
         let is_message =
             trimmed.contains("\"type\":\"message\"") || trimmed.contains("\"type\": \"message\"");
+        let is_skill_custom = (trimmed.contains("\"type\":\"custom_message\"")
+            || trimmed.contains("\"type\": \"custom_message\""))
+            && (trimmed.contains("\"customType\":\"skill-prompt\"")
+                || trimmed.contains("\"customType\": \"skill-prompt\""));
 
         if is_session_hdr {
             if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
@@ -8452,6 +8918,35 @@ pub fn summarize_omp_session_jsonl(path: &Path) -> Option<OmpSessionSummary> {
                     .filter(|s| !s.is_empty())
             {
                 model = Some(m.to_string());
+            }
+            continue;
+        }
+
+        if is_skill_custom {
+            user_turns += 1;
+            message_count += 1;
+            if first_user_prompt.is_none()
+                && trimmed.len() <= 256 * 1024
+                && let Ok(obj) = serde_json::from_str::<Value>(trimmed)
+            {
+                if let Some(ts) = obj.get("timestamp").and_then(parse_timestamp_ms) {
+                    updated_at_ms = updated_at_ms.max(ts);
+                }
+                let prompt_opt = obj
+                    .pointer("/details/prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        extract_user_message_text(&obj)
+                            .map(|t| sanitize_user_message_for_display(&t).into_owned())
+                    });
+                if let Some(text) = prompt_opt
+                    && !clean_session_prompt_preview(&text).is_empty()
+                {
+                    first_user_prompt = Some(text);
+                }
             }
             continue;
         }
@@ -12009,5 +12504,124 @@ mod tests {
         let aborted = parse_omp_subagent_jsonl_str(&aborted_jsonl);
         assert_eq!(aborted.finished_status, Some(AgentToolStatus::Failed));
         assert_eq!(aborted.finish_reason.as_deref(), Some("Cancelled"));
+    }
+
+    #[test]
+    fn parse_skill_invocation_message_handles_all_expanded_and_concise_formats() {
+        // 1. OMP user-invocation.md format (including internal `---` horizontal rules)
+        let omp_expanded = "[IMPORTANT: User invoked the \"ponytail\" skill; follow its instructions. Full skill below.]\n\n# Ponytail\n\nKeep it small.\n\n---\n\nInternal section.\n\n---\n\n[Skill directory: /Users/dev/.omp/agent/skills/ponytail]\nResolve relative paths in this skill against this absolute directory.\nUser: simplify the sidebar layout\nkeep tests green";
+        let inv = parse_skill_invocation_message(omp_expanded).expect("parse OMP skill");
+        assert_eq!(inv.name, "ponytail");
+        assert_eq!(
+            inv.path.as_deref(),
+            Some("/Users/dev/.omp/agent/skills/ponytail")
+        );
+        assert_eq!(inv.user_prompt, "simplify the sidebar layout\nkeep tests green");
+        assert!(inv.was_expanded);
+        assert!(inv.is_complete);
+        assert_eq!(
+            inv.compact_display(),
+            "/skill:ponytail simplify the sidebar layout\nkeep tests green"
+        );
+        assert_eq!(
+            derive_session_title_from_prompt(omp_expanded),
+            "simplify the sidebar layout keep tests green"
+        );
+
+        // 1b. Bare OMP invocation without User: args
+        let omp_bare = "[IMPORTANT: User invoked the \"code-review\" skill; follow its instructions. Full skill below.]\n\n# Code Review\n\n---\n\n[Skill directory: /tmp/skills/code-review]\nResolve relative paths.";
+        let inv_bare = parse_skill_invocation_message(omp_bare).expect("parse bare OMP skill");
+        assert_eq!(inv_bare.name, "code-review");
+        assert_eq!(inv_bare.user_prompt, "");
+        assert_eq!(inv_bare.compact_display(), "/skill:code-review");
+        assert_eq!(derive_session_title_from_prompt(omp_bare), "code-review");
+
+        // 1c. Partial/streaming OMP skill prompt hides body before footer arrives
+        let omp_partial = "[IMPORTANT: User invoked the \"ponytail\" skill; follow its instructions. Full skill below.]\n\n# Ponytail\nHalf streamed...";
+        let inv_partial = parse_skill_invocation_message(omp_partial).expect("parse partial OMP");
+        assert_eq!(inv_partial.name, "ponytail");
+        assert!(inv_partial.was_expanded);
+        assert!(!inv_partial.is_complete);
+
+        // 2. TermEmu / legacy OMP XML `<skill>` format (with leading mention prefix & synthetic tail)
+        let xml_bare = "<skill name=\"ponytail\" path=\"/tmp/ponytail/SKILL.md\">\n# Ponytail\nBody.\n</skill>\n\nApply the `ponytail` skill.";
+        let inv_xml = parse_skill_invocation_message(xml_bare).expect("parse XML skill");
+        assert_eq!(inv_xml.name, "ponytail");
+        assert_eq!(inv_xml.path.as_deref(), Some("/tmp/ponytail/SKILL.md"));
+        assert_eq!(inv_xml.user_prompt, "");
+        assert!(inv_xml.was_expanded);
+        assert!(inv_xml.is_complete);
+        assert_eq!(inv_xml.compact_display(), "/skill:ponytail");
+
+        let xml_with_prefix = "[src/main.rs]\n<skill name=\"ponytail\" location=\"/tmp/ponytail/SKILL.md\">\nBody\n</skill>\n\ntidy fn";
+        let inv_pref = parse_skill_invocation_message(xml_with_prefix).expect("parse prefixed XML");
+        assert_eq!(inv_pref.prefix_context, "[src/main.rs]");
+        assert_eq!(inv_pref.name, "ponytail");
+        assert_eq!(inv_pref.user_prompt, "tidy fn");
+        assert_eq!(inv_pref.compact_display(), "[src/main.rs]\n/skill:ponytail tidy fn");
+
+        // 3. OMP autoload.md format
+        let autoload = "# Variant Matrix\nChecklist body.\n\n---\n\nSkill: /Users/dev/.omp/agent/skills/variant-matrix/SKILL.md\nUser: check edge cases";
+        let inv_auto = parse_skill_invocation_message(autoload).expect("parse autoload");
+        assert_eq!(inv_auto.name, "variant-matrix");
+        assert_eq!(inv_auto.user_prompt, "check edge cases");
+        assert!(inv_auto.was_expanded);
+
+        // 4. Claude Code `Base directory for this skill:` format
+        let claude = "Base directory for this skill: /Users/dev/.claude/skills/file-pr\n\n# File PR\nFull markdown...";
+        let inv_claude = parse_skill_invocation_message(claude).expect("parse Claude skill");
+        assert_eq!(inv_claude.name, "file-pr");
+        assert!(inv_claude.was_expanded);
+        assert_eq!(inv_claude.compact_display(), "/skill:file-pr");
+
+        // 5. Concise live `/skill:` invocation
+        let concise = parse_skill_invocation_message("/skill:ponytail fix scroll")
+            .expect("parse concise skill");
+        assert_eq!(concise.name, "ponytail");
+        assert_eq!(concise.user_prompt, "fix scroll");
+        assert!(!concise.was_expanded);
+
+        // 6. Ordinary prompt is untouched
+        assert!(parse_skill_invocation_message("fix the skill parser bug").is_none());
+        assert_eq!(
+            sanitize_user_message_for_display("hello world"),
+            "hello world"
+        );
+    }
+
+    #[test]
+    fn queued_messages_preserve_concise_display_while_retaining_expanded_wire_text() {
+        let mut st = AgentTranscriptState::new(AgentKind::ClaudeCode, PathBuf::from("/tmp"), vec![]);
+        let expanded = "<skill name=\"ponytail\" path=\"/tmp/SKILL.md\">\n# Huge Skill\nLots of instructions.\n</skill>\n\nfix bug";
+        let id = st.enqueue_pending_message_with_display(
+            "/skill:ponytail fix bug",
+            Some(expanded.to_string()),
+            Vec::new(),
+        );
+        assert_eq!(st.queued_messages.len(), 1);
+        assert_eq!(st.queued_messages[0].text, "/skill:ponytail fix bug");
+        assert_eq!(st.queued_messages[0].wire_payload(), expanded);
+
+        let (promoted_id, wire, _) = st
+            .promote_pending_message_with_images(Some(&id))
+            .expect("should promote");
+        assert_eq!(promoted_id, id);
+        assert_eq!(wire, expanded);
+        assert_eq!(st.queued_messages[0].text, "/skill:ponytail fix bug");
+    }
+
+    #[test]
+    fn acp_replay_compacts_expanded_omp_skill_prompt() {
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), vec![]);
+        let expanded = "[IMPORTANT: User invoked the \"ponytail\" skill; follow its instructions. Full skill below.]\n\n# Ponytail\n500 lines...\n\n---\n\n[Skill directory: /tmp/skills/ponytail]\nResolve relative paths.\nUser: clean up warnings";
+        st.append_user_replay_with_id(expanded, Some("u-1"));
+        // Next assistant chunk compacts the trailing expanded user skill message.
+        st.append_assistant_text("Done.");
+        match &st.items[0] {
+            AgentTranscriptItem::User { text, .. } => {
+                assert_eq!(text, "/skill:ponytail clean up warnings");
+            }
+            other => panic!("expected User item, got {other:?}"),
+        }
     }
 }
