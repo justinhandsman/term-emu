@@ -941,8 +941,8 @@ impl GitPanelView {
 
         div()
             .w_full()
+            .h(px(28.0))
             .px(px(10.0))
-            .py(px(7.0))
             .flex_none()
             .border_b_1()
             .border_color(tokens.border_subtle)
@@ -1132,30 +1132,23 @@ impl GitPanelView {
 
         div()
             .w_full()
-            .px(px(8.0))
-            .py(px(5.0))
+            .h(px(26.0))
+            .px(px(10.0))
             .flex_none()
             .border_b_1()
             .border_color(tokens.border_subtle)
             .flex()
             .items_center()
-            .gap(px(2.0))
+            .gap(px(10.0))
             .children(tabs.into_iter().map(|tab| {
                 let active = self.active_tab == tab;
                 let count_badge = (tab == GitPanelTab::Changes && dirty > 0).then_some(dirty);
                 div()
                     .id(SharedString::from(format!("git-subtab-{:?}", tab)))
-                    .flex_1()
+                    .relative()
+                    .h_full()
                     .min_w_0()
-                    .h(px(22.0))
-                    .px(px(4.0))
-                    .rounded(px(5.0))
                     .cursor(CursorStyle::PointingHand)
-                    .when(active, |d| {
-                        d.bg(tokens.active_bg)
-                            .border_1()
-                            .border_color(tokens.border_subtle)
-                    })
                     .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
                     .flex()
                     .items_center()
@@ -1176,7 +1169,7 @@ impl GitPanelView {
                                 FontWeight::MEDIUM
                             })
                             .text_color(if active {
-                                tokens.text
+                                tokens.text.opacity(0.92)
                             } else {
                                 tokens.text_muted
                             })
@@ -1186,14 +1179,26 @@ impl GitPanelView {
                         d.child(
                             div()
                                 .flex_none()
-                                .px(px(4.0))
-                                .rounded_full()
-                                .bg(tokens.accent.opacity(0.20))
                                 .font_family(tokens.ui_mono.clone())
-                                .text_size(px(9.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.accent)
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if active {
+                                    tokens.accent
+                                } else {
+                                    tokens.text_faint
+                                })
                                 .child(count.to_string()),
+                        )
+                    })
+                    .when(active, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(1.5))
+                                .bg(tokens.accent),
                         )
                     })
             }))
@@ -1300,13 +1305,14 @@ impl GitPanelView {
         let hover_bg = tokens.hover_bg;
         let can_commit = !self.busy && !commit_msg_empty && (self.amend || staged_count > 0);
 
+        let glass = glass_fill(tokens);
         let composer = div()
             .mx(px(8.0))
             .mt(px(7.0))
             .p(px(7.0))
             .flex_none()
-            .rounded(px(8.0))
-            .bg(tokens.pane_bg.opacity(if tokens.is_dark { 0.58 } else { 0.72 }))
+            .rounded(px(7.0))
+            .bg(glass)
             .border_1()
             .border_color(tokens.border_subtle)
             .flex()
@@ -1318,7 +1324,6 @@ impl GitPanelView {
                     .px(px(4.0))
                     .py(px(2.0))
                     .rounded(px(5.0))
-                    .bg(tokens.rail_bg.opacity(0.45))
                     .border_1()
                     .border_color(tokens.border_subtle)
                     .child(Textarea::new(&self.commit_msg_input).appearance(false)),
@@ -1357,7 +1362,7 @@ impl GitPanelView {
                                     .bg(if self.amend {
                                         tokens.accent.opacity(0.18)
                                     } else {
-                                        tokens.pane_header_bg
+                                        glass
                                     })
                                     .border_1()
                                     .border_color(if self.amend {
@@ -1413,7 +1418,7 @@ impl GitPanelView {
                     .px(px(7.0))
                     .h(px(26.0))
                     .rounded(px(6.0))
-                    .bg(tokens.pane_bg.opacity(0.55))
+                    .bg(glass)
                     .border_1()
                     .border_color(tokens.border_subtle)
                     .flex()
@@ -1490,13 +1495,9 @@ impl GitPanelView {
             };
             list_content = list_content.child(
                 div()
-                    .mx(px(8.0))
-                    .mt(px(8.0))
-                    .p(px(14.0))
-                    .rounded(px(8.0))
-                    .bg(tokens.pane_bg.opacity(0.4))
-                    .border_1()
-                    .border_color(tokens.border_subtle)
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(16.0))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -1618,16 +1619,13 @@ impl GitPanelView {
                             .text_color(if group == GitChangeGroup::Conflicted {
                                 rgb_hex(0xE06C75)
                             } else {
-                                tokens.text_muted
+                                tokens.text.opacity(0.68)
                             })
-                            .child(title),
+                            .child(title.to_ascii_uppercase()),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .px(px(5.0))
-                            .rounded_full()
-                            .bg(tokens.pane_header_bg)
                             .font_family(tokens.ui_mono.clone())
                             .text_size(px(9.5))
                             .text_color(tokens.text_faint)
@@ -1720,15 +1718,15 @@ impl GitPanelView {
         let repo_root_for_diff = self.repo_root.clone();
         let repo_root_for_open = self.repo_root.clone();
 
+        let row_height = (tokens.row_height - px(4.0)).max(px(21.0));
         let row = div()
             .id(SharedString::from(format!(
                 "git-file-{:?}-{idx}-{}",
                 entry.group, entry.path
             )))
             .w_full()
-            .h(px(26.0))
-            .pl(px(14.0))
-            .pr(px(8.0))
+            .h(row_height)
+            .px(px(10.0))
             .cursor(CursorStyle::PointingHand)
             .hover(move |s| s.bg(hover_bg))
             .flex()
@@ -1771,7 +1769,7 @@ impl GitPanelView {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(11.5))
+                            .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if is_conflicted {
                                 rgb_hex(0xE06C75)
@@ -1946,7 +1944,7 @@ impl GitPanelView {
             .h(px(26.0))
             .flex_none()
             .rounded(px(6.0))
-            .bg(tokens.pane_bg.opacity(0.55))
+            .bg(glass_fill(tokens))
             .border_1()
             .border_color(tokens.border_subtle)
             .flex()
@@ -2117,7 +2115,7 @@ impl GitPanelView {
                     .h(px(26.0))
                     .px(px(7.0))
                     .rounded(px(6.0))
-                    .bg(tokens.pane_bg.opacity(0.55))
+                    .bg(glass_fill(tokens))
                     .border_1()
                     .border_color(tokens.border_subtle)
                     .flex()
@@ -2292,8 +2290,8 @@ impl GitPanelView {
             .mt(px(7.0))
             .p(px(8.0))
             .flex_none()
-            .rounded(px(8.0))
-            .bg(tokens.pane_bg.opacity(0.55))
+            .rounded(px(7.0))
+            .bg(glass_fill(tokens))
             .border_1()
             .border_color(tokens.border_subtle)
             .flex()
@@ -2331,7 +2329,6 @@ impl GitPanelView {
                     .h(px(26.0))
                     .px(px(7.0))
                     .rounded(px(6.0))
-                    .bg(tokens.rail_bg.opacity(0.5))
                     .border_1()
                     .border_color(tokens.border_subtle)
                     .flex()
@@ -2356,11 +2353,9 @@ impl GitPanelView {
             .min_h_0()
             .w_full()
             .overflow_y_scrollbar()
-            .py(px(6.0))
-            .px(px(8.0))
+            .py(px(4.0))
             .flex()
             .flex_col()
-            .gap(px(6.0))
             .when(self.worktrees.is_empty(), |d| {
                 d.child(render_empty_card(
                     IconName::FolderGit2,
@@ -2383,11 +2378,11 @@ impl GitPanelView {
                 div()
                     .id(SharedString::from(format!("git-wt-{idx}")))
                     .w_full()
-                    .p(px(8.0))
-                    .rounded(px(7.0))
-                    .bg(tokens.pane_bg.opacity(0.5))
-                    .border_1()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .border_b_1()
                     .border_color(tokens.border_subtle)
+                    .hover(move |s| s.bg(hover_bg))
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
@@ -2562,7 +2557,7 @@ impl GitPanelView {
                     .h(px(26.0))
                     .px(px(7.0))
                     .rounded(px(6.0))
-                    .bg(tokens.pane_bg.opacity(0.55))
+                    .bg(glass_fill(tokens))
                     .border_1()
                     .border_color(tokens.border_subtle)
                     .flex()
@@ -2587,11 +2582,9 @@ impl GitPanelView {
             .min_h_0()
             .w_full()
             .overflow_y_scrollbar()
-            .py(px(6.0))
-            .px(px(8.0))
+            .py(px(4.0))
             .flex()
             .flex_col()
-            .gap(px(5.0))
             .when(self.stashes.is_empty(), |d| {
                 d.child(render_empty_card(
                     IconName::Archive,
@@ -2605,11 +2598,11 @@ impl GitPanelView {
                 div()
                     .id(SharedString::from(format!("git-stash-{stash_index}")))
                     .w_full()
-                    .p(px(8.0))
-                    .rounded(px(7.0))
-                    .bg(tokens.pane_bg.opacity(0.5))
-                    .border_1()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .border_b_1()
                     .border_color(tokens.border_subtle)
+                    .hover(move |s| s.bg(hover_bg))
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
@@ -2639,7 +2632,7 @@ impl GitPanelView {
                                                 .px(px(4.5))
                                                 .py(px(0.5))
                                                 .rounded(px(4.0))
-                                                .bg(tokens.pane_header_bg)
+                                                .bg(glass_fill(tokens))
                                                 .text_size(px(9.5))
                                                 .text_color(tokens.text_muted)
                                                 .child(entry.branch.clone()),
@@ -2726,7 +2719,7 @@ impl Render for GitPanelView {
                         .w(px(34.0))
                         .h(px(34.0))
                         .rounded_full()
-                        .bg(tokens.pane_bg.opacity(0.6))
+                        .bg(glass_fill(&tokens))
                         .border_1()
                         .border_color(tokens.border_subtle)
                         .flex()
@@ -2780,6 +2773,14 @@ impl Render for GitPanelView {
     }
 }
 
+fn glass_fill(tokens: &ThemeTokens) -> Hsla {
+    if tokens.is_dark {
+        Hsla::white().opacity(0.04)
+    } else {
+        Hsla::black().opacity(0.035)
+    }
+}
+
 fn header_icon_btn(
     id: &'static str,
     icon: IconName,
@@ -2791,8 +2792,8 @@ fn header_icon_btn(
 ) -> AnyElement {
     div()
         .id(id)
-        .w(px(21.0))
-        .h(px(21.0))
+        .w(px(20.0))
+        .h(px(20.0))
         .rounded(px(4.0))
         .flex_none()
         .cursor(if disabled {
@@ -2809,7 +2810,7 @@ fn header_icon_btn(
         .when(!disabled, |d| d.on_click(on_click))
         .child(
             Icon::new(icon)
-                .size(px(11.5))
+                .size(px(11.0))
                 .text_color(if disabled { color.opacity(0.4) } else { color }),
         )
         .into_any_element()
@@ -2843,13 +2844,9 @@ fn row_action_btn(
 
 fn render_empty_card(icon: IconName, label: &'static str, tokens: &ThemeTokens) -> AnyElement {
     div()
-        .mx(px(8.0))
-        .mt(px(8.0))
-        .p(px(14.0))
-        .rounded(px(8.0))
-        .bg(tokens.pane_bg.opacity(0.4))
-        .border_1()
-        .border_color(tokens.border_subtle)
+        .w_full()
+        .px(px(10.0))
+        .py(px(16.0))
         .flex()
         .flex_col()
         .items_center()

@@ -24,7 +24,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
+use gpui_kit::{FollowMode, ListAlignment, ListOffset, ListState, list};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::switch::Switch;
@@ -333,12 +333,19 @@ pub struct AgentPaneView {
     snapshot: AgentTranscriptState,
     last_revision: u64,
     last_content_fingerprint: (usize, usize),
-    scroller_state: Entity<MessageScrollerState>,
+    transcript_list_state: ListState,
     render_rows: Vec<TranscriptRowSpec>,
+    render_row_fingerprints: Vec<u64>,
     user_turn_row_indices: HashMap<usize, usize>,
+    last_rows_session_id: Option<String>,
     cached_rows_revision: u64,
-    cached_rows_settings_sig: (bool, bool, bool),
-    last_tail_remeasure: Instant,
+    cached_rows_settings_sig: (bool, bool, bool, bool, u8, u8, u16, u8),
+    cached_rows_toggle_gen: u64,
+    cached_rows_stream_gen: u64,
+    cached_rows_rich_gen: u64,
+    work_group_toggle_gen: u64,
+    stream_reveal_gen: u64,
+    rich_ui_gen: u64,
     active_rail_turn: Option<usize>,
     last_emitted_sid: Option<String>,
     last_emitted_title: Option<String>,
@@ -401,6 +408,7 @@ pub struct AgentPaneView {
     diff_style_override: Option<AgentDiffViewStyle>,
     elicitation_answers: HashMap<String, HashMap<String, ElicitationFieldAnswer>>,
     elicitation_text_inputs: HashMap<(String, String), Entity<InputState>>,
+    elicitation_input_subs: HashMap<(String, String), Subscription>,
     elicitation_validation_error: HashMap<String, String>,
     plan_active_id: Option<String>,
     plan_card_mode: PlanCardMode,
@@ -505,7 +513,24 @@ impl AgentPaneView {
         let transcript_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Find in conversation…")
         });
-        let scroller_state = cx.new(|cx| MessageScrollerState::new(0, cx));
+        let transcript_list_state = ListState::new(0, ListAlignment::Top, px(600.)).measure_all();
+        transcript_list_state.set_follow_mode(FollowMode::Tail);
+        {
+            let weak_self = cx.weak_entity();
+            let last_scrolled_up = Rc::new(Cell::new(false));
+            transcript_list_state.set_scroll_handler(move |event, _, cx| {
+                // `ListState` holds a mutable borrow while invoking `scroll_handler`, so
+                // inspect only `ListScrollEvent` fields here (never re-borrow `ListState`).
+                let now_scrolled_up = !event.is_following_tail
+                    && (event.is_scrolled || event.visible_range.end < event.count);
+                if last_scrolled_up.replace(now_scrolled_up) != now_scrolled_up {
+                    let weak = weak_self.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            });
+        }
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(
@@ -857,12 +882,19 @@ impl AgentPaneView {
             snapshot,
             last_revision,
             last_content_fingerprint,
-            scroller_state,
+            transcript_list_state,
             render_rows: Vec::new(),
+            render_row_fingerprints: Vec::new(),
             user_turn_row_indices: HashMap::new(),
+            last_rows_session_id: None,
             cached_rows_revision: u64::MAX,
-            cached_rows_settings_sig: (false, false, false),
-            last_tail_remeasure: Instant::now(),
+            cached_rows_settings_sig: (false, false, false, false, 0, 0, 0, 0),
+            cached_rows_toggle_gen: u64::MAX,
+            cached_rows_stream_gen: u64::MAX,
+            cached_rows_rich_gen: u64::MAX,
+            work_group_toggle_gen: 0,
+            stream_reveal_gen: 0,
+            rich_ui_gen: 0,
             active_rail_turn: None,
             last_emitted_sid: None,
             last_emitted_title: None,
@@ -925,6 +957,7 @@ impl AgentPaneView {
             diff_style_override: None,
             elicitation_answers: HashMap::new(),
             elicitation_text_inputs: HashMap::new(),
+            elicitation_input_subs: HashMap::new(),
             elicitation_validation_error: HashMap::new(),
             plan_active_id: None,
             plan_card_mode: PlanCardMode::Preview,
@@ -969,6 +1002,7 @@ impl AgentPaneView {
     }
 
     pub(crate) fn rich_ui_mut(&mut self) -> &mut RichBlockUiState {
+        self.rich_ui_gen = self.rich_ui_gen.wrapping_add(1);
         &mut self.rich_ui
     }
 
@@ -1125,7 +1159,8 @@ impl AgentPaneView {
         self.stream_reveal_bytes.clear();
         self.last_emitted_sid = None;
         self.last_emitted_title = None;
-        self.scroller_state.update(cx, |s, cx| s.scroll_to_end(cx));
+        self.transcript_list_state.set_follow_mode(FollowMode::Tail);
+        self.transcript_list_state.scroll_to_end();
         let (binary_override, servers) =
             collect_effective_mcp_servers(self.agent_kind, &self.cwd, cx);
 
@@ -1390,8 +1425,9 @@ impl AgentPaneView {
             }
         }
         if let Some(&first_row) = self.transcript_search_matches.first() {
-            self.scroller_state.update(cx, |s, cx| {
-                s.scroll_to_item(first_row, cx);
+            self.transcript_list_state.scroll_to(ListOffset {
+                item_ix: first_row,
+                offset_in_item: px(0.0),
             });
         }
     }
@@ -1408,8 +1444,9 @@ impl AgentPaneView {
         };
         self.transcript_search_cursor = next;
         let row_idx = self.transcript_search_matches[next];
-        self.scroller_state.update(cx, |s, cx| {
-            s.scroll_to_item(row_idx, cx);
+        self.transcript_list_state.scroll_to(ListOffset {
+            item_ix: row_idx,
+            offset_in_item: px(0.0),
         });
         cx.notify();
     }
@@ -1551,23 +1588,22 @@ impl AgentPaneView {
 
     fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
         self.active_rail_turn = None;
-        self.scroller_state.update(cx, |s, cx| {
-            s.scroll_to_end(cx);
-        });
+        self.transcript_list_state.set_follow_mode(FollowMode::Tail);
+        self.transcript_list_state.scroll_to_end();
         cx.notify();
     }
 
     /// Called by `ShellView` whenever a tab containing this agent pane becomes active.
-    /// Clears any unread `Done` badge and snaps the virtualized scroller to the live tail.
+    /// Clears any unread `Done` badge while preserving the user's scroll position if scrolled up.
     pub fn on_tab_activated(&mut self, cx: &mut Context<Self>) {
         self.is_tab_visible = true;
         self.has_unread_completion = false;
         self.active_rail_turn = None;
         let _ = self.sync_session_snapshot(cx);
         self.emit_activity_if_changed(cx);
-        self.scroller_state.update(cx, |s, cx| {
-            s.scroll_to_end(cx);
-        });
+        if self.transcript_list_state.is_following_tail() {
+            self.transcript_list_state.scroll_to_end();
+        }
         cx.notify();
     }
 
@@ -1764,12 +1800,7 @@ impl AgentPaneView {
                     });
                 }
                 let new_fp = transcript_content_fingerprint(&self.snapshot);
-                let content_grew = new_fp.0 > self.last_content_fingerprint.0
-                    || new_fp.1 > self.last_content_fingerprint.1;
                 self.last_content_fingerprint = new_fp;
-                if content_grew {
-                    self.sync_transcript_rows(cx);
-                }
                 // Auto-expand the fused Tasks shelf smoothly when a new subagent or background
                 // job spawns, without fighting manual collapse for already-seen threads.
                 let total_tasks =
@@ -1819,6 +1850,7 @@ impl AgentPaneView {
         let mut first_unsettled = len;
         let mut catching_up = false;
 
+        let mut any_byte_changed = false;
         for (idx, item) in self.snapshot.items.iter().enumerate().skip(start) {
             let (id, full_len) = match item {
                 AgentTranscriptItem::Assistant { id, text }
@@ -1829,10 +1861,12 @@ impl AgentPaneView {
             if reduce_motion {
                 if self.stream_reveal_bytes.get(id.as_str()).copied() != Some(target) {
                     self.stream_reveal_bytes.insert(id.clone(), target);
+                    any_byte_changed = true;
                 }
                 continue;
             }
             if let Some(cur) = self.stream_reveal_bytes.get_mut(id.as_str()) {
+                let prev_floor = cur.floor() as usize;
                 if *cur > target {
                     *cur = target;
                 } else if *cur < target {
@@ -1846,14 +1880,21 @@ impl AgentPaneView {
                         first_unsettled = first_unsettled.min(idx);
                     }
                 }
+                if cur.floor() as usize != prev_floor {
+                    any_byte_changed = true;
+                }
             } else {
                 let init = if is_streaming { 0.0 } else { target };
                 self.stream_reveal_bytes.insert(id.clone(), init);
+                any_byte_changed = true;
                 if init < target {
                     catching_up = true;
                     first_unsettled = first_unsettled.min(idx);
                 }
             }
+        }
+        if any_byte_changed {
+            self.stream_reveal_gen = self.stream_reveal_gen.wrapping_add(1);
         }
 
         self.has_catching_up_stream = catching_up;
@@ -2161,7 +2202,8 @@ impl AgentPaneView {
                     bash.include_in_context,
                 );
                 self.poll_session(cx);
-                self.scroller_state.update(cx, |s, cx| s.scroll_to_end(cx));
+                self.transcript_list_state.set_follow_mode(FollowMode::Tail);
+                self.transcript_list_state.scroll_to_end();
             } else {
                 cx.emit(AgentPaneEvent::RunInTerminal {
                     command: bash.command,
@@ -2406,7 +2448,8 @@ impl AgentPaneView {
             };
             sess.send_prompt_with_display(display_text, &effective_wire, images);
             self.poll_session(cx);
-            self.scroller_state.update(cx, |s, cx| s.scroll_to_end(cx));
+            self.transcript_list_state.set_follow_mode(FollowMode::Tail);
+            self.transcript_list_state.scroll_to_end();
             cx.notify();
         }
     }
@@ -3038,13 +3081,18 @@ impl AgentPaneView {
     }
 
     fn has_secondary_input_focused(&self, window: &Window, cx: &App) -> bool {
-        self.model_search_input.read(cx).focus_handle(cx).is_focused(window)
+        self.transcript_search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.model_search_input.read(cx).focus_handle(cx).is_focused(window)
             || self.history_search_input.read(cx).focus_handle(cx).is_focused(window)
             || self.mcp_name_input.read(cx).focus_handle(cx).is_focused(window)
             || self.mcp_target_input.read(cx).focus_handle(cx).is_focused(window)
             || self.plan_edit_input.read(cx).focus_handle(cx).is_focused(window)
             || self.plan_revise_input.read(cx).focus_handle(cx).is_focused(window)
             || self.plan_save_path_input.read(cx).focus_handle(cx).is_focused(window)
+            || self
+                .elicitation_text_inputs
+                .values()
+                .any(|inp| inp.read(cx).focus_handle(cx).is_focused(window))
     }
 
     /// Focuses the composer and inserts a printable character when keyboard input arrives
@@ -3196,6 +3244,9 @@ impl AgentPaneView {
             }
         }
         if !self.composer.read(cx).focus_handle(cx).is_focused(window) {
+            if self.has_secondary_input_focused(window, cx) {
+                return;
+            }
             if self.inspecting_worker_id.is_some() || self.inspecting_bg_job_id.is_some() {
                 let k = ev.keystroke.key.as_str();
                 if k == "[" || (k == "left" && ev.keystroke.modifiers.alt) {
@@ -3572,60 +3623,276 @@ impl AgentPaneView {
         )
     }
 
-    // ── Virtualized Editorial Transcript (`MessageScroller` + Semantic Folding + Search + Positional Jump Rail) ───
+    // ── Virtualized Editorial Transcript (`ListState::measure_all` + Minimal Splice + Per-Row Fingerprints) ───
+
+    fn compute_row_fingerprint(&self, spec: &TranscriptRowSpec, fold_finished: bool) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(spec).hash(&mut h);
+        let hash_item = |item: &AgentTranscriptItem, h: &mut std::collections::hash_map::DefaultHasher| {
+            std::mem::discriminant(item).hash(h);
+            match item {
+                AgentTranscriptItem::User { id, text, images, .. } => {
+                    id.hash(h);
+                    text.len().hash(h);
+                    images.len().hash(h);
+                }
+                AgentTranscriptItem::Assistant { id, text } => {
+                    id.hash(h);
+                    text.len().hash(h);
+                    self.visible_stream_text(id, text).0.len().hash(h);
+                    self.rich_ui_gen.hash(h);
+                }
+                AgentTranscriptItem::Thinking { id, text, collapsed } => {
+                    id.hash(h);
+                    text.len().hash(h);
+                    self.visible_stream_text(id, text).0.len().hash(h);
+                    collapsed.hash(h);
+                }
+                AgentTranscriptItem::Tool(tc) => {
+                    tc.call_id.hash(h);
+                    std::mem::discriminant(&tc.status).hash(h);
+                    tc.expanded.hash(h);
+                    tc.title.len().hash(h);
+                    tc.output_text.len().hash(h);
+                    tc.terminal_output.len().hash(h);
+                    tc.diff.is_some().hash(h);
+                    tc.extra_diffs.len().hash(h);
+                    tc.sources.len().hash(h);
+                    tc.exit_code.hash(h);
+                    self.rich_ui_gen.hash(h);
+                }
+                AgentTranscriptItem::Permission(p) => {
+                    p.id.hash(h);
+                    p.resolved.is_some().hash(h);
+                }
+                AgentTranscriptItem::Elicitation(e) => {
+                    e.id.hash(h);
+                    e.resolved.is_some().hash(h);
+                }
+                AgentTranscriptItem::Notice { id, text, is_error } => {
+                    id.hash(h);
+                    text.len().hash(h);
+                    is_error.hash(h);
+                }
+                AgentTranscriptItem::Compaction {
+                    id,
+                    tokens_before,
+                    tokens_after,
+                    error,
+                } => {
+                    id.hash(h);
+                    tokens_before.hash(h);
+                    tokens_after.hash(h);
+                    error.as_ref().map(String::len).hash(h);
+                }
+                AgentTranscriptItem::Irc { id, body, status, .. } => {
+                    id.hash(h);
+                    body.len().hash(h);
+                    status.as_ref().map(String::len).hash(h);
+                }
+            }
+        };
+
+        match spec {
+            TranscriptRowSpec::BottomPad => {}
+            TranscriptRowSpec::Item { item_idx, turn_idx } => {
+                item_idx.hash(&mut h);
+                turn_idx.hash(&mut h);
+                if let Some(item) = self.snapshot.items.get(*item_idx) {
+                    hash_item(item, &mut h);
+                }
+            }
+            TranscriptRowSpec::FoldedWorkGroup {
+                start_idx,
+                end_idx,
+                is_finished,
+                turn_idx,
+            } => {
+                start_idx.hash(&mut h);
+                end_idx.hash(&mut h);
+                is_finished.hash(&mut h);
+                turn_idx.hash(&mut h);
+                if let Some(run) = self.snapshot.items.get(*start_idx..*end_idx) {
+                    let group_key = match run.first() {
+                        Some(AgentTranscriptItem::Thinking { id, .. }) => format!("wg-{id}"),
+                        Some(AgentTranscriptItem::Tool(tc)) => format!("wg-{}", tc.call_id),
+                        _ => format!("wg-{start_idx}"),
+                    };
+                    let default_open = !(*is_finished && fold_finished);
+                    let is_open = if default_open {
+                        !self.collapsed_work_groups.contains(&group_key)
+                    } else {
+                        self.expanded_work_groups.contains(&group_key)
+                    };
+                    is_open.hash(&mut h);
+                    if is_open {
+                        for it in run {
+                            hash_item(it, &mut h);
+                        }
+                    } else {
+                        for it in run {
+                            if let AgentTranscriptItem::Tool(tc) = it {
+                                std::mem::discriminant(&tc.status).hash(&mut h);
+                                tc.duration_ms.hash(&mut h);
+                            }
+                        }
+                    }
+                }
+            }
+            TranscriptRowSpec::GroupedReads {
+                start_idx,
+                end_idx,
+                turn_idx,
+            } => {
+                start_idx.hash(&mut h);
+                end_idx.hash(&mut h);
+                turn_idx.hash(&mut h);
+                if let Some(run) = self.snapshot.items.get(*start_idx..*end_idx) {
+                    let group_key = match run.first() {
+                        Some(AgentTranscriptItem::Tool(tc)) => format!("rg-{}", tc.call_id),
+                        _ => format!("rg-{start_idx}"),
+                    };
+                    let expanded = self.expanded_read_groups.contains(&group_key);
+                    expanded.hash(&mut h);
+                    if expanded {
+                        for it in run {
+                            hash_item(it, &mut h);
+                        }
+                    }
+                }
+            }
+        }
+        h.finish()
+    }
 
     fn sync_transcript_rows(&mut self, cx: &mut Context<Self>) {
         let settings = cx.global::<AppThemeState>().settings.clone();
+        let style_sig = (
+            settings.agent_chat_style as u8,
+            settings.agent_density as u8,
+            (settings.agent_font_size * 10.0).round() as u16,
+            settings.agent_transcript_width as u8,
+        );
         let sig = (
             settings.agent_fold_work,
+            settings.agent_fold_finished_work,
             settings.agent_group_file_reads,
             self.snapshot.status.is_busy(),
+            style_sig.0,
+            style_sig.1,
+            style_sig.2,
+            style_sig.3,
         );
-        if self.cached_rows_revision == self.snapshot.revision
+        let session_changed = self.last_rows_session_id != self.snapshot.session_id
+            && !self.render_rows.is_empty();
+        if !session_changed
+            && self.cached_rows_revision == self.snapshot.revision
             && self.cached_rows_settings_sig == sig
+            && self.cached_rows_toggle_gen == self.work_group_toggle_gen
+            && self.cached_rows_stream_gen == self.stream_reveal_gen
+            && self.cached_rows_rich_gen == self.rich_ui_gen
             && !self.render_rows.is_empty()
         {
             return;
         }
+
+        let prev_style_sig = (
+            self.cached_rows_settings_sig.4,
+            self.cached_rows_settings_sig.5,
+            self.cached_rows_settings_sig.6,
+            self.cached_rows_settings_sig.7,
+        );
+        let style_changed = !self.render_rows.is_empty() && prev_style_sig != style_sig;
+
         let (new_rows, new_user_map) = build_transcript_row_specs(
             &self.snapshot.items,
             sig.0,
-            sig.1,
             sig.2,
+            sig.3,
         );
+        let new_fps: Vec<u64> = new_rows
+            .iter()
+            .map(|spec| self.compute_row_fingerprint(spec, sig.1))
+            .collect();
+
         let old_len = self.render_rows.len();
         let new_len = new_rows.len();
-        let pure_append = new_len > old_len
-            && old_len > 0
-            && self.render_rows[..old_len.saturating_sub(1)]
-                == new_rows[..old_len.saturating_sub(1)];
-        let same_shape = new_len == old_len && self.render_rows == new_rows;
+        let list_len = self.transcript_list_state.item_count();
 
-        self.render_rows = new_rows;
-        self.user_turn_row_indices = new_user_map;
-        self.cached_rows_revision = self.snapshot.revision;
-        self.cached_rows_settings_sig = sig;
-
-        if same_shape {
-            if new_len >= 2 && self.last_tail_remeasure.elapsed() >= Duration::from_millis(66) {
-                self.last_tail_remeasure = Instant::now();
-                let tail_start = new_len.saturating_sub(2);
-                self.scroller_state.update(cx, |s, cx| {
-                    s.remeasure_items(tail_start..new_len, cx);
-                });
-            }
-        } else if pure_append {
-            let added = new_len - old_len;
-            let tail_start = old_len.saturating_sub(2);
-            self.scroller_state.update(cx, |s, cx| {
-                s.append(added, cx);
-                s.remeasure_items(tail_start..new_len, cx);
-            });
+        if session_changed || old_len == 0 || new_len == 0 || list_len != old_len {
+            self.render_rows = new_rows;
+            self.render_row_fingerprints = new_fps;
+            self.user_turn_row_indices = new_user_map;
+            self.last_rows_session_id = self.snapshot.session_id.clone();
+            self.cached_rows_revision = self.snapshot.revision;
+            self.cached_rows_settings_sig = sig;
+            self.cached_rows_toggle_gen = self.work_group_toggle_gen;
+            self.cached_rows_stream_gen = self.stream_reveal_gen;
+            self.cached_rows_rich_gen = self.rich_ui_gen;
+            self.transcript_list_state.reset(new_len);
+            self.transcript_list_state.set_follow_mode(FollowMode::Tail);
+            self.transcript_list_state.scroll_to_end();
         } else {
-            self.scroller_state.update(cx, |s, cx| {
-                s.reset(new_len, cx);
-            });
+            let (prefix, suffix) = compute_minimal_row_diff(&self.render_rows, &new_rows);
+            let old_end = old_len - suffix;
+            let new_end = new_len - suffix;
+            let structure_changed = prefix < old_end || prefix < new_end;
+
+            let old_fps = std::mem::replace(&mut self.render_row_fingerprints, new_fps);
+            self.render_rows = new_rows;
+            self.user_turn_row_indices = new_user_map;
+            self.last_rows_session_id = self.snapshot.session_id.clone();
+            self.cached_rows_revision = self.snapshot.revision;
+            self.cached_rows_settings_sig = sig;
+            self.cached_rows_toggle_gen = self.work_group_toggle_gen;
+            self.cached_rows_stream_gen = self.stream_reveal_gen;
+            self.cached_rows_rich_gen = self.rich_ui_gen;
+
+            if structure_changed {
+                self.transcript_list_state
+                    .splice(prefix..old_end, new_end - prefix);
+                if new_end > prefix {
+                    self.transcript_list_state.remeasure_items(prefix..new_end);
+                }
+            }
+
+            if style_changed {
+                self.transcript_list_state.remeasure();
+            } else {
+                // Remeasure ONLY surviving rows whose content/expanded fingerprint changed.
+                let remeasure_run = |indices: Vec<usize>| {
+                    let mut i = 0;
+                    while i < indices.len() {
+                        let start = indices[i];
+                        let mut end = start + 1;
+                        while i + 1 < indices.len() && indices[i + 1] == end {
+                            i += 1;
+                            end += 1;
+                        }
+                        self.transcript_list_state.remeasure_items(start..end);
+                        i += 1;
+                    }
+                };
+                let mut changed_indices = Vec::new();
+                for i in 0..prefix {
+                    if old_fps.get(i) != self.render_row_fingerprints.get(i) {
+                        changed_indices.push(i);
+                    }
+                }
+                for k in 0..suffix {
+                    let old_i = old_end + k;
+                    let new_i = new_end + k;
+                    if old_fps.get(old_i) != self.render_row_fingerprints.get(new_i) {
+                        changed_indices.push(new_i);
+                    }
+                }
+                if !changed_indices.is_empty() {
+                    remeasure_run(changed_indices);
+                }
+            }
         }
+
         if self.transcript_search_open {
             self.recompute_transcript_search_matches(cx);
         }
@@ -4135,10 +4402,8 @@ impl AgentPaneView {
 
         let entity = cx.entity();
         let tokens_for_rows = tokens.clone();
-        let pane_key = self.pane_id.0.as_u128() as usize;
-        let scroller = MessageScroller::new(
-            ("agent-msg-scroller", pane_key),
-            self.scroller_state.clone(),
+        let list_el = list(
+            self.transcript_list_state.clone(),
             move |row_idx, window, app| {
                 entity.update(app, |this, cx| {
                     this.render_transcript_row(row_idx, &tokens_for_rows, window, cx)
@@ -4146,10 +4411,61 @@ impl AgentPaneView {
             },
         )
         .size_full()
-        .scrollbar(true)
-        .jump_button(true)
-        .with_jump_button_label("Jump to latest")
-        .with_bottom_fade(tokens.pane_bg);
+        .min_h_0();
+
+        let is_scrolled_up = self.transcript_list_state.max_offset_for_scrollbar().y > px(0.0)
+            && !self.transcript_list_state.is_following_tail()
+            && !self.transcript_list_state.is_scrolled_to_end().unwrap_or(false);
+        let jump_pill = is_scrolled_up.then(|| {
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(12.0))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("agent-jump-latest-pill")
+                        .cursor_pointer()
+                        .px(px(11.0))
+                        .py(px(5.0))
+                        .rounded_full()
+                        .bg(translucent_theme_surface(tokens, 0.04, 0.94))
+                        .border_1()
+                        .border_color(tokens.border_strong)
+                        .shadow(popover_shadows(tokens.is_dark))
+                        .hover(|s| s.border_color(tokens.accent.opacity(0.65)))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.jump_to_latest(cx);
+                            cx.stop_propagation();
+                        }))
+                        .child(
+                            Icon::new(IconName::ArrowDown)
+                                .size(px(11.5))
+                                .text_color(tokens.accent),
+                        )
+                        .child("Jump to latest"),
+                )
+        });
+
+        let scroller = div()
+            .id(("agent-transcript-viewport", self.pane_id.0.as_u128() as usize))
+            .relative()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .child(list_el)
+            .vertical_scrollbar(&self.transcript_list_state)
+            .when_some(jump_pill, |el, pill| el.child(pill));
 
         let search_bar = self.transcript_search_open.then(|| {
             let total = self.transcript_search_matches.len();
@@ -4234,7 +4550,9 @@ impl AgentPaneView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.focus_handle.focus(window, cx);
+                    if !this.has_secondary_input_focused(window, cx) {
+                        this.focus_handle.focus(window, cx);
+                    }
                 }),
             )
             .child(scroller)
@@ -4288,8 +4606,9 @@ impl AgentPaneView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.active_rail_turn = Some(ti);
                                     if let Some(r_idx) = maybe_row_idx {
-                                        this.scroller_state.update(cx, |s, cx| {
-                                            s.scroll_to_item(r_idx, cx);
+                                        this.transcript_list_state.scroll_to(ListOffset {
+                                            item_ix: r_idx,
+                                            offset_in_item: px(0.0),
                                         });
                                     }
                                     cx.notify();
@@ -4468,6 +4787,7 @@ impl AgentPaneView {
                         } else if !this.expanded_work_groups.remove(&key_click) {
                             this.expanded_work_groups.insert(key_click.clone());
                         }
+                        this.work_group_toggle_gen = this.work_group_toggle_gen.wrapping_add(1);
                         cx.notify();
                     }))
                     .when(has_running, |el| el.child(render_working_ring(self.anim_phase, 12.0, tokens)))
@@ -5473,6 +5793,7 @@ impl AgentPaneView {
                         if !this.expanded_read_groups.remove(&key_click) {
                             this.expanded_read_groups.insert(key_click.clone());
                         }
+                        this.work_group_toggle_gen = this.work_group_toggle_gen.wrapping_add(1);
                         cx.notify();
                     }))
                     .child(Icon::new(IconName::FileText).size(px(12.5)))
@@ -6351,6 +6672,16 @@ impl AgentPaneView {
                     .text_size(px(10.8))
                     .line_height(px(15.8))
                     .when(!pretty_input.trim().is_empty(), |el| {
+                        let in_lines: Vec<&str> = pretty_input.lines().collect();
+                        let in_total = in_lines.len();
+                        let in_key = format!("io-in-{}", tc.call_id);
+                        let in_collapsed = self.rich_ui.is_output_collapsed(&in_key, in_total > 6);
+                        let in_text = if in_collapsed && in_total > 6 {
+                            in_lines[..6].join("\n")
+                        } else {
+                            pretty_input.clone()
+                        };
+                        let in_key_click = in_key.clone();
                         el.child(
                             div()
                                 .flex()
@@ -6358,16 +6689,41 @@ impl AgentPaneView {
                                 .gap(px(3.0))
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(tokens.text_faint)
-                                        .child("ARGUMENTS"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(tokens.text_faint)
+                                                .child("ARGUMENTS"),
+                                        )
+                                        .when(in_total > 6, |r| {
+                                            r.child(
+                                                div()
+                                                    .id(SharedString::from(format!("io-in-tog-{}", tc.call_id)))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.0))
+                                                    .text_color(tokens.accent)
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.rich_ui_mut()
+                                                            .toggle_output_collapsed(in_key_click.clone(), true);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if in_collapsed {
+                                                        format!("Show all {in_total} lines")
+                                                    } else {
+                                                        "Collapse".to_string()
+                                                    }),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("io-in-{}", tc.call_id)))
-                                        .max_h(px(150.0))
-                                        .overflow_y_scrollbar()
+                                        .overflow_hidden()
                                         .text_color(tokens.text_muted)
                                         .child(
                                             SelectableText::new(
@@ -6375,7 +6731,7 @@ impl AgentPaneView {
                                                     "io-in-txt-{}",
                                                     tc.call_id
                                                 )),
-                                                pretty_input,
+                                                in_text,
                                             )
                                             .in_paint_order(),
                                         ),
@@ -6383,6 +6739,16 @@ impl AgentPaneView {
                         )
                     })
                     .when(!output_clip.trim().is_empty(), |el| {
+                        let out_lines: Vec<&str> = output_clip.lines().collect();
+                        let out_total = out_lines.len();
+                        let out_key = format!("io-out-{}", tc.call_id);
+                        let out_collapsed = self.rich_ui.is_output_collapsed(&out_key, out_total > 8);
+                        let out_text = if out_collapsed && out_total > 8 {
+                            out_lines[..8].join("\n")
+                        } else {
+                            output_clip.clone()
+                        };
+                        let out_key_click = out_key.clone();
                         el.child(
                             div()
                                 .flex()
@@ -6390,16 +6756,41 @@ impl AgentPaneView {
                                 .gap(px(3.0))
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(tokens.text_faint)
-                                        .child("RESULT"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(tokens.text_faint)
+                                                .child("RESULT"),
+                                        )
+                                        .when(out_total > 8, |r| {
+                                            r.child(
+                                                div()
+                                                    .id(SharedString::from(format!("io-out-tog-{}", tc.call_id)))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.0))
+                                                    .text_color(tokens.accent)
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.rich_ui_mut()
+                                                            .toggle_output_collapsed(out_key_click.clone(), true);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if out_collapsed {
+                                                        format!("Show all {out_total} lines")
+                                                    } else {
+                                                        "Collapse".to_string()
+                                                    }),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
                                         .id(SharedString::from(format!("io-out-{}", tc.call_id)))
-                                        .max_h(px(220.0))
-                                        .overflow_y_scrollbar()
+                                        .overflow_hidden()
                                         .text_color(tokens.text)
                                         .child(
                                             SelectableText::new(
@@ -6407,7 +6798,7 @@ impl AgentPaneView {
                                                     "io-out-txt-{}",
                                                     tc.call_id
                                                 )),
-                                                output_clip,
+                                                out_text,
                                             )
                                             .in_paint_order(),
                                         ),
@@ -7574,7 +7965,7 @@ impl AgentPaneView {
             ) || f.allow_other;
             if needs_input {
                 let key = (pid.clone(), f.key.clone());
-                self.elicitation_text_inputs.entry(key).or_insert_with(|| {
+                if !self.elicitation_text_inputs.contains_key(&key) {
                     let placeholder = match f.kind {
                         AgentElicitationFieldKind::Number => "Enter a number…",
                         AgentElicitationFieldKind::Text => "Type your answer…",
@@ -7588,14 +7979,23 @@ impl AgentPaneView {
                     } else {
                         String::new()
                     };
-                    cx.new(|cx| {
+                    let input_ent = cx.new(|cx| {
                         let mut st = InputState::new(window, cx).placeholder(placeholder);
                         if !init_val.is_empty() {
                             st.set_value(init_val, window, cx);
                         }
                         st
-                    })
-                });
+                    });
+                    let pid_sub = pid.clone();
+                    let sub = cx.subscribe(&input_ent, move |this, _, ev: &InputEvent, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            this.elicitation_validation_error.remove(&pid_sub);
+                            cx.notify();
+                        }
+                    });
+                    self.elicitation_text_inputs.insert(key.clone(), input_ent);
+                    self.elicitation_input_subs.insert(key, sub);
+                }
             }
         }
     }
@@ -7604,6 +8004,7 @@ impl AgentPaneView {
         self.elicitation_answers.remove(pid);
         self.elicitation_validation_error.remove(pid);
         self.elicitation_text_inputs.retain(|(p, _), _| p != pid);
+        self.elicitation_input_subs.retain(|(p, _), _| p != pid);
     }
 
     fn count_answered_fields(&self, pid: &str, fields: &[AgentElicitationField], cx: &App) -> usize {
@@ -8925,7 +9326,6 @@ impl AgentPaneView {
         let is_copied = self.is_copied(&copy_key);
         let pulse_alpha = 0.45 + 0.45 * (self.anim_phase * 1.5).sin().abs();
 
-        let top_pad_px = content_top_clearance(&cx.global::<AppThemeState>().settings);
         let settle_px = if reduce_motion {
             0.0
         } else {
@@ -8942,15 +9342,20 @@ impl AgentPaneView {
             .flex_1()
             .min_h_0()
             .w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
             .opacity(stage_opacity)
             .child(
                 div()
                     .id("agent-worker-inspector")
-                    .size_full()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.worker_scroll)
-                    .px(px(28.0))
-                    .pt(px(top_pad_px + settle_px + 6.0))
+                    .px(px(22.0))
+                    .pt(px(14.0 + settle_px))
                     .pb(px(24.0))
                     .child(
                         div()
@@ -9341,7 +9746,6 @@ impl AgentPaneView {
         let reduce_motion = cx.reduce_motion();
         let card_bg = translucent_theme_surface(tokens, 0.03, 0.72);
         let border_c = tokens.border_subtle;
-        let top_pad_px = content_top_clearance(&cx.global::<AppThemeState>().settings);
         let settle_px = if reduce_motion {
             0.0
         } else {
@@ -9367,16 +9771,21 @@ impl AgentPaneView {
             .flex_1()
             .min_h_0()
             .w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
             .opacity(stage_opacity)
             .child(
                 div()
                     .id("agent-bg-job-inspector")
-                    .size_full()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.worker_scroll)
-                    .px(px(24.0))
-                    .pt(px(top_pad_px + settle_px))
-                    .pb(px(16.0))
+                    .px(px(20.0))
+                    .pt(px(14.0 + settle_px))
+                    .pb(px(20.0))
                     .child(
                         div()
                             .w_full()
@@ -10104,7 +10513,7 @@ impl AgentPaneView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb_hex(0xFACC15))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.scroller_state.update(cx, |s, cx| s.scroll_to_end(cx));
+                                                this.jump_to_latest(cx);
                                             }))
                                             .child(Icon::new(IconName::ShieldAlert).size(px(10.5)))
                                             .child(format!("{pending_perms} approval")),
@@ -10126,7 +10535,7 @@ impl AgentPaneView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb_hex(0x93C5FD))
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.scroller_state.update(cx, |s, cx| s.scroll_to_end(cx));
+                                                this.jump_to_latest(cx);
                                             }))
                                             .child("Needs input"),
                                     )
@@ -14862,6 +15271,7 @@ impl AgentPaneView {
 
         div()
             .id("agent-history-overlay-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .px(px(20.0))
@@ -14870,6 +15280,7 @@ impl AgentPaneView {
             .flex()
             .items_start()
             .justify_center()
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -15721,7 +16132,7 @@ impl AgentPaneView {
                     space_above < est_card_h && space_below > space_above
                 };
 
-                let mut container = div().absolute().left(px(left)).opacity(open_t);
+                let mut container = div().occlude().absolute().left(px(left)).opacity(open_t);
                 if open_below {
                     let max_top = (pane_h - est_card_h - edge_pad).max(edge_pad);
                     let top = (trig_bottom + gap).min(max_top) - slide;
@@ -15976,6 +16387,7 @@ impl Render for AgentPaneView {
             Some(
                 div()
                     .id("agent-worker-peek-backdrop")
+                    .occlude()
                     .absolute()
                     .inset_0()
                     .bg(Hsla::black().opacity(if is_dark_pk { 0.34 } else { 0.18 }))
@@ -15985,6 +16397,7 @@ impl Render for AgentPaneView {
                     .pt(px(content_top_clearance(&cx.global::<AppThemeState>().settings) + 10.0))
                     .pr(px(16.0))
                     .pb(px(120.0))
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.inspecting_worker_id = None;
@@ -15994,6 +16407,7 @@ impl Render for AgentPaneView {
                     .child(
                         div()
                             .id("agent-worker-peek-sheet")
+                            .occlude()
                             .w(px(620.0))
                             .max_w(relative(0.88))
                             .h_full()
@@ -16076,6 +16490,7 @@ impl Render for AgentPaneView {
             Some(
                 div()
                     .id("agent-bgjob-peek-backdrop")
+                    .occlude()
                     .absolute()
                     .inset_0()
                     .bg(Hsla::black().opacity(if is_dark_pk { 0.34 } else { 0.18 }))
@@ -16085,6 +16500,7 @@ impl Render for AgentPaneView {
                     .pt(px(content_top_clearance(&cx.global::<AppThemeState>().settings) + 10.0))
                     .pr(px(16.0))
                     .pb(px(120.0))
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.inspecting_bg_job_id = None;
@@ -16094,6 +16510,7 @@ impl Render for AgentPaneView {
                     .child(
                         div()
                             .id("agent-bgjob-peek-sheet")
+                            .occlude()
                             .w(px(620.0))
                             .max_w(relative(0.88))
                             .h_full()
@@ -16251,6 +16668,7 @@ impl Render for AgentPaneView {
             let is_dark = tokens.is_dark;
             div()
                 .id("agent-image-lightbox")
+                .occlude()
                 .absolute()
                 .inset_0()
                 .bg(Hsla::black().opacity(if is_dark { 0.72 } else { 0.52 }))
@@ -16258,6 +16676,7 @@ impl Render for AgentPaneView {
                 .items_center()
                 .justify_center()
                 .p(px(28.0))
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.lightbox_image = None;
@@ -16355,7 +16774,9 @@ impl Render for AgentPaneView {
                         this.overlay = ActiveOverlay::None;
                         this.composer.read(cx).focus_handle(cx).focus(window, cx);
                         cx.notify();
-                    } else if !this.composer.read(cx).focus_handle(cx).is_focused(window) {
+                    } else if !this.composer.read(cx).focus_handle(cx).is_focused(window)
+                        && !this.has_secondary_input_focused(window, cx)
+                    {
                         this.focus_handle.focus(window, cx);
                     }
                 }),
@@ -16792,6 +17213,24 @@ fn compute_user_turns_index(items: &[AgentTranscriptItem]) -> (Vec<(usize, Strin
         acc_w += w;
     }
     (user_turns, user_positions)
+}
+
+/// Computes `(common_prefix, common_suffix)` between two row slices so incremental
+/// transcript updates splice only the minimal changed window and never reset scroll state.
+fn compute_minimal_row_diff<T: PartialEq>(old: &[T], new: &[T]) -> (usize, usize) {
+    let mut prefix = 0usize;
+    let min_len = old.len().min(new.len());
+    while prefix < min_len && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    let rem_old = old.len() - prefix;
+    let rem_new = new.len() - prefix;
+    let max_suffix = rem_old.min(rem_new);
+    while suffix < max_suffix && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    (prefix, suffix)
 }
 
 /// Builds the virtualized `MessageScroller` row specification from `snapshot.items`,
@@ -18878,6 +19317,21 @@ mod tests {
         assert_eq!(extract_active_mention_query("@src/main"), Some((0, "src/main".to_string())));
         assert_eq!(extract_active_mention_query("foo@bar.com"), None);
         assert_eq!(extract_active_mention_query("hello @diff world"), None);
+    }
+
+    #[test]
+    fn compute_minimal_row_diff_preserves_prefix_and_suffix_for_splice() {
+        let old = vec![1, 2, 3, 99];
+        let new = vec![1, 2, 10, 11, 99];
+        let (prefix, suffix) = compute_minimal_row_diff(&old, &new);
+        assert_eq!((prefix, suffix), (2, 1));
+        assert_eq!(prefix..(old.len() - suffix), 2..3);
+        assert_eq!(new.len() - prefix - suffix, 2);
+
+        // Identical slices produce empty middle range
+        let (p2, s2) = compute_minimal_row_diff(&old, &old);
+        assert_eq!(p2, old.len());
+        assert_eq!(s2, 0);
     }
 
     #[test]

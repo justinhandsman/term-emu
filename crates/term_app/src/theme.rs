@@ -50,26 +50,6 @@ pub fn window_background_for_material(material: WindowMaterial) -> WindowBackgro
     }
 }
 
-/// Subtle ambient elevation for the active sidebar tab card in Rail mode.
-pub fn rail_card_shadows() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow {
-            color: Hsla::black().opacity(0.24),
-            offset: point(gpui_kit::px(0.0), gpui_kit::px(3.0)),
-            blur_radius: gpui_kit::px(12.0),
-            spread_radius: gpui_kit::px(-2.0),
-            inset: false,
-        },
-        BoxShadow {
-            color: Hsla::black().opacity(0.14),
-            offset: point(gpui_kit::px(0.0), gpui_kit::px(1.0)),
-            blur_radius: gpui_kit::px(3.0),
-            spread_radius: gpui_kit::px(0.0),
-            inset: false,
-        },
-    ]
-}
-
 /// Calm native macOS elevation for floating glass pills, sheets, and trays.
 pub fn floating_shadows() -> Vec<BoxShadow> {
     vec![

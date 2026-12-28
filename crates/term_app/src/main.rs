@@ -10,6 +10,7 @@ mod diff_review_pane;
 mod file_preview_pane;
 mod files_panel;
 mod git_panel;
+mod macos_notifications;
 mod mcp_marketplace;
 mod memory_pane;
 mod motion;

@@ -651,23 +651,20 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Toggle Git & Changes".into(),
-                detail: if shell.companion_open
-                    && shell.companion_tab != crate::companion_panel::CompanionPanelTab::Files
-                {
+                detail: if shell.companion_open {
                     "open".into()
                 } else {
-                    "companion".into()
+                    "sidebar".into()
                 },
                 icon: PaletteIcon::Glyph(IconName::GitBranch),
                 shortcut: sc("toggle_git"),
-                is_active: shell.companion_open
-                    && shell.companion_tab != crate::companion_panel::CompanionPanelTab::Files,
+                is_active: shell.companion_open,
                 action: PaletteAction::ToggleGit,
             },
             PaletteItem {
                 section: PaletteSection::Actions,
                 label: "Toggle File Explorer".into(),
-                detail: if shell.files_open { "open".into() } else { "companion".into() },
+                detail: if shell.files_open { "open".into() } else { "sidebar".into() },
                 icon: PaletteIcon::Glyph(IconName::PanelLeft),
                 shortcut: sc("toggle_files"),
                 is_active: shell.files_open,

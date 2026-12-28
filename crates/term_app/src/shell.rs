@@ -51,8 +51,8 @@ use crate::skills_marketplace::{SkillsMarketplaceState, render_skills_marketplac
 use crate::terminal_element::set_defer_pty_resize;
 use crate::terminal_pane::{TerminalPaneEvent, TerminalPaneView};
 use crate::theme::{
-    AppThemeState, DESIGN_SCHEMAS, ThemeTokens, app_zoom, floating_shadows, mix_hsla, px,
-    rail_card_shadows, rgb_hex, sync_kit_theme, theme_pack_by_id, window_background_for_material,
+    AppThemeState, DESIGN_SCHEMAS, ThemeTokens, app_zoom, floating_shadows, px, rgb_hex,
+    sync_kit_theme, theme_pack_by_id, window_background_for_material,
 };
 use crate::usage_insights_view::{UsageInsightsEvent, UsageInsightsView};
 use gpui_kit::assets::IconName;
@@ -81,7 +81,7 @@ use term_core::{
     WorkspaceIpcRequest, WorkspaceResponse, WorkspaceState, build_agent_cli_command_with_mcp,
     check_for_update, classify_notification_kind, default_automations_path,
     default_browser_socket_path, default_notify_socket_path, default_session_path,
-    default_settings_path, default_workspace_socket_path, deliver_os_notification,
+    default_settings_path, default_workspace_socket_path,
     detect_agent_name, detect_all_agent_hooks, detect_isolation_infra, detect_provider_snapshot,
     discover_mcp_servers_with_enabled, download_and_install_update, git_repo_root,
     install_agent_hook,
@@ -329,7 +329,9 @@ pub struct ShellView {
     pub companion_open: bool,
     pub companion_tab: CompanionPanelTab,
     live_companion_width: Option<f32>,
-    rail_attention_only: bool,
+
+    horizontal_tab_scroll: gpui_kit::ScrollHandle,
+    _macos_notif_click_task: Task<()>,
     resizing_side_panel: Option<ActiveSidePanelResize>,
     resizing_split: Option<ActiveSplitResize>,
     split_bounds: Rc<RefCell<HashMap<SplitId, Bounds<Pixels>>>>,
@@ -439,6 +441,7 @@ impl ShellView {
         let skills_marketplace = SkillsMarketplaceState::new(window, cx);
         let mcp_marketplace = McpMarketplaceState::new(window, cx);
         let rename_tab = RenameTabState::new(window, cx);
+
         let focus_handle = cx.focus_handle();
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
@@ -496,6 +499,44 @@ impl ShellView {
             None
         };
 
+        let (macos_notif_tx, macos_notif_rx) = smol::channel::unbounded::<()>();
+        crate::macos_notifications::set_click_wake_callback(move || {
+            let _ = macos_notif_tx.try_send(());
+        });
+        let macos_notif_click_task = cx.spawn_in(window, async move |this, cx| {
+            while macos_notif_rx.recv().await.is_ok() {
+                let clicks = crate::macos_notifications::drain_clicked_notifications();
+                if clicks.is_empty() {
+                    continue;
+                }
+                let res = this.update_in(cx, |view, window, cx| {
+                    window.activate_window();
+                    for (tab_id, pane_id) in clicks {
+                        let resolved_tab = tab_id.or_else(|| {
+                            pane_id.and_then(|pid| {
+                                view.workspace
+                                    .tabs
+                                    .iter()
+                                    .find(|t| t.root.pane_ids().contains(&pid))
+                                    .map(|t| t.id)
+                            })
+                        });
+                        if let Some(tid) = resolved_tab {
+                            view.select_tab(tid, window, cx);
+                        }
+                        if let Some(pid) = pane_id {
+                            view.workspace.focus_pane(pid);
+                            view.notifications.mark_pane_read(pid);
+                            view.focus_active_pane(window, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        });
         let automation_runtime = AutomationRuntime::new(
             if is_driver {
                 None
@@ -728,7 +769,9 @@ impl ShellView {
             companion_open: false,
             companion_tab: CompanionPanelTab::Git,
             live_companion_width: None,
-            rail_attention_only: false,
+
+            horizontal_tab_scroll: gpui_kit::ScrollHandle::new(),
+            _macos_notif_click_task: macos_notif_click_task,
             resizing_side_panel: None,
             resizing_split: None,
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -4242,7 +4285,13 @@ impl ShellView {
                     (None, Some(t)) => t.clone(),
                     (None, None) => "TermEmu".to_string(),
                 };
-                deliver_os_notification(title, subtitle, body);
+                crate::macos_notifications::deliver_macos_notification(
+                    title,
+                    subtitle,
+                    body,
+                    resolved_tab_id,
+                    pane_id,
+                );
             }
         }
         cx.notify();
@@ -5307,11 +5356,7 @@ impl ShellView {
     pub fn set_companion_tab(&mut self, tab: CompanionPanelTab, cx: &mut Context<Self>) {
         self.companion_tab = tab;
         self.companion_open = true;
-        self.files_open = tab == CompanionPanelTab::Files;
         self.sync_files_root_to_active_pane(cx);
-        if tab == CompanionPanelTab::Files {
-            self.refresh_files_panel(cx);
-        }
         self.git_panel
             .update(cx, |g, cx| g.set_visible(tab == CompanionPanelTab::Git, cx));
         cx.notify();
@@ -5319,13 +5364,12 @@ impl ShellView {
 
     pub fn close_companion_panel(&mut self, cx: &mut Context<Self>) {
         self.companion_open = false;
-        self.files_open = false;
         self.git_panel.update(cx, |g, cx| g.set_visible(false, cx));
         cx.notify();
     }
 
     pub fn toggle_git_panel(&mut self, cx: &mut Context<Self>) {
-        if self.companion_open && self.companion_tab == CompanionPanelTab::Git {
+        if self.companion_open {
             self.close_companion_panel(cx);
         } else {
             self.set_companion_tab(CompanionPanelTab::Git, cx);
@@ -5333,11 +5377,12 @@ impl ShellView {
     }
 
     pub fn toggle_files_panel(&mut self, cx: &mut Context<Self>) {
-        if self.companion_open && self.companion_tab == CompanionPanelTab::Files {
-            self.close_companion_panel(cx);
-        } else {
-            self.set_companion_tab(CompanionPanelTab::Files, cx);
+        self.files_open = !self.files_open;
+        if self.files_open {
+            self.sync_files_root_to_active_pane(cx);
+            self.refresh_files_panel(cx);
         }
+        cx.notify();
     }
 
     fn handle_companion_changes_action(
@@ -6287,8 +6332,39 @@ impl ShellView {
         }
     }
 
+    fn scroll_active_tab_into_view(&self) {
+        if let Some(idx) = self
+            .workspace
+            .tabs
+            .iter()
+            .position(|t| t.id == self.workspace.active_tab_id)
+        {
+            self.horizontal_tab_scroll.scroll_to_item(idx);
+        }
+    }
+
+    fn handle_horizontal_tab_wheel(
+        scroll: &gpui_kit::ScrollHandle,
+        ev: &gpui_kit::ScrollEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let delta = ev.delta.pixel_delta(px(28.0));
+        // Translate vertical wheel over horizontal tab bars into smooth left/right scrolling;
+        // native horizontal trackpad swipes (`delta.x != 0`) are already handled by `overflow_x_scroll`.
+        if delta.x == px(0.0) && delta.y != px(0.0) {
+            let max_x = f32::from(scroll.max_offset().x).max(0.0);
+            if max_x > 0.5 {
+                let cur = scroll.offset();
+                let next_x = (f32::from(cur.x) + f32::from(delta.y)).clamp(-max_x, 0.0);
+                scroll.set_offset(gpui_kit::point(px(next_x), cur.y));
+                cx.stop_propagation();
+            }
+        }
+    }
+
     fn select_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.select_tab(tab_id) {
+            self.scroll_active_tab_into_view();
             if let Some(pid) = self.workspace.focused_pane_id() {
                 self.notifications.mark_pane_read(pid);
             }
@@ -6348,6 +6424,9 @@ impl ShellView {
     ) {
         let settings = &cx.global::<AppThemeState>().settings;
         let start_width = match target {
+            SidePanelResizeTarget::Explorer => {
+                self.live_files_width.unwrap_or(settings.files_panel_width)
+            }
             SidePanelResizeTarget::Companion => self
                 .live_companion_width
                 .unwrap_or(settings.companion_panel_width),
@@ -6412,6 +6491,9 @@ impl ShellView {
         if let Some(drag) = self.resizing_side_panel {
             let dx = (f32::from(ev.position.x) - drag.start_x) / app_zoom().max(0.5);
             match drag.target {
+                SidePanelResizeTarget::Explorer => {
+                    self.live_files_width = Some((drag.start_width + dx).clamp(170.0, 420.0));
+                }
                 SidePanelResizeTarget::Companion => {
                     self.live_companion_width =
                         Some((drag.start_width - dx).clamp(240.0, 560.0));
@@ -6429,6 +6511,11 @@ impl ShellView {
         }
         if let Some(drag) = self.resizing_side_panel.take() {
             match drag.target {
+                SidePanelResizeTarget::Explorer => {
+                    if let Some(w) = self.live_files_width.take() {
+                        self.mutate_settings(|s| s.files_panel_width = w, cx);
+                    }
+                }
                 SidePanelResizeTarget::Companion => {
                     if let Some(w) = self.live_companion_width.take() {
                         self.mutate_settings(|s| s.companion_panel_width = w, cx);
@@ -7676,14 +7763,71 @@ impl ShellView {
 
     fn render_files_sidebar(
         &mut self,
-        _top_clearance_px: f32,
-        _rounded: bool,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        top_clearance_px: f32,
+        rounded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        // Unified into the right-docked Companion Panel (`Git | Changes | Files`)
-        // to avoid double-sidebar clutter across Rail, Studio, Dock, Float, and Focus layouts.
-        None
+        let settings = cx.global::<AppThemeState>().settings.clone();
+        let tokens = cx.global::<AppThemeState>().tokens.clone();
+
+        let dragging_explorer = self
+            .resizing_side_panel
+            .is_some_and(|r| r.target == SidePanelResizeTarget::Explorer);
+        let full_files_w = self.live_files_width.unwrap_or(settings.files_panel_width);
+        let seamless = !rounded;
+        let gap = if seamless { 0.0 } else { 6.0 };
+        let target_files_w = if self.files_open {
+            full_files_w + gap
+        } else {
+            0.0
+        };
+
+        let anim_files_w = spring_f32(
+            "files-drawer-w",
+            target_files_w,
+            panel_spring(dragging_explorer),
+            window,
+            cx,
+        );
+
+        set_defer_pty_resize((anim_files_w - target_files_w).abs() > 0.7);
+        if anim_files_w <= 1.0 {
+            return None;
+        }
+
+        let panel = render_file_explorer_panel(
+            &self.files,
+            full_files_w,
+            tokens.pane_radius,
+            seamless,
+            top_clearance_px,
+            dragging_explorer,
+            |this, dir, cx| {
+                let show_hidden = cx.global::<AppThemeState>().settings.show_hidden_files;
+                this.files.toggle_dir(&dir, show_hidden);
+                cx.notify();
+            },
+            |this, path, window, cx| {
+                this.open_file_in_viewer(path, window, cx);
+            },
+            |this, cx| this.refresh_files_panel(cx),
+            |this, cx| this.toggle_files_panel(cx),
+            |this, start_x, cx| {
+                this.begin_side_panel_resize(SidePanelResizeTarget::Explorer, start_x, cx);
+            },
+            cx,
+        );
+
+        Some(
+            div()
+                .w(px(anim_files_w.max(0.0)))
+                .h_full()
+                .flex_none()
+                .overflow_hidden()
+                .child(panel)
+                .into_any_element(),
+        )
     }
 
     fn render_companion_sidebar(
@@ -7719,7 +7863,9 @@ impl ShellView {
             cx,
         );
 
-        set_defer_pty_resize((anim_w - target_w).abs() > 0.7);
+        if (anim_w - target_w).abs() > 0.7 {
+            set_defer_pty_resize(true);
+        }
         if anim_w <= 1.0 {
             return None;
         }
@@ -7771,79 +7917,110 @@ impl ShellView {
                     },
                 )
             }
-            CompanionPanelTab::Files => render_file_explorer_panel(
-                &self.files,
-                full_w,
-                tokens.pane_radius,
-                true,
-                0.0,
-                false,
-                |this, dir, cx| {
-                    let show_hidden = cx.global::<AppThemeState>().settings.show_hidden_files;
-                    this.files.toggle_dir(&dir, show_hidden);
-                    cx.notify();
-                },
-                |this, path, window, cx| {
-                    this.open_file_in_viewer(path, window, cx);
-                },
-                |this, cx| this.refresh_files_panel(cx),
-                |this, cx| this.close_companion_panel(cx),
-                |this, start_x, cx| {
-                    this.begin_side_panel_resize(SidePanelResizeTarget::Companion, start_x, cx);
-                },
-                cx,
-            ),
         };
 
-        let accent = tokens.accent;
+        let border_strong = tokens.border_strong;
         let card = div()
-            .relative()
             .w(px(full_w))
             .h_full()
             .flex_none()
+            .when(!seamless, |d| d.rounded(tokens.pane_radius))
             .bg(tokens.rail_bg)
-            .when(rounded, |d| {
-                d.ml(px(gap))
-                    .rounded(tokens.pane_radius)
-                    .border_1()
-                    .border_color(tokens.border_subtle)
-            })
             .when(seamless, |d| {
                 d.border_l_1().border_color(tokens.border_subtle)
             })
-            .overflow_hidden()
+            .when(!seamless, |d| {
+                d.border_1().border_color(tokens.border_subtle)
+            })
             .flex()
             .flex_col()
-            .when(top_clearance_px > 0.0, |d| {
-                d.child(div().w_full().h(px(top_clearance_px)).flex_none())
+            .overflow_hidden()
+            .when(top_clearance_px > 0.5, |d| {
+                d.child(div().h(px(top_clearance_px)).w_full().flex_none())
             })
             .child(tab_bar)
-            .child(body)
-            .child(
-                div()
-                    .id("companion-resize-handle")
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left_0()
-                    .w(px(5.0))
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .when(dragging_companion, |d| d.bg(accent.opacity(0.45)))
-                    .when(!dragging_companion, |d| {
-                        d.hover(move |s| s.bg(accent.opacity(0.30)))
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                            this.begin_side_panel_resize(
-                                SidePanelResizeTarget::Companion,
-                                f32::from(ev.position.x),
-                                cx,
-                            );
-                            cx.stop_propagation();
-                        }),
-                    ),
-            );
+            .child(body);
+
+        let handle = if seamless {
+            div()
+                .id("companion-resize-handle")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(6.0))
+                .cursor(CursorStyle::ResizeLeftRight)
+                .flex()
+                .justify_start()
+                .group("companion-resize")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                        this.begin_side_panel_resize(
+                            SidePanelResizeTarget::Companion,
+                            f32::from(ev.position.x),
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h_full()
+                        .when(dragging_companion, |d| d.bg(border_strong))
+                        .group_hover("companion-resize", move |s| s.bg(border_strong)),
+                )
+        } else {
+            div()
+                .id("companion-resize-handle")
+                .w(px(6.0))
+                .h_full()
+                .flex_none()
+                .cursor(CursorStyle::ResizeLeftRight)
+                .flex()
+                .items_center()
+                .justify_center()
+                .group("companion-resize")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                        this.begin_side_panel_resize(
+                            SidePanelResizeTarget::Companion,
+                            f32::from(ev.position.x),
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(1.0))
+                        .h_full()
+                        .when(dragging_companion, |d| d.bg(border_strong))
+                        .group_hover("companion-resize", move |s| s.bg(border_strong)),
+                )
+        };
+
+        let panel = if seamless {
+            div()
+                .relative()
+                .h_full()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .child(card)
+                .child(handle)
+        } else {
+            div()
+                .relative()
+                .h_full()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .child(handle)
+                .child(card)
+        };
 
         Some(
             div()
@@ -7853,7 +8030,7 @@ impl ShellView {
                 .overflow_hidden()
                 .flex()
                 .justify_end()
-                .child(card)
+                .child(panel)
                 .into_any_element(),
         )
     }
@@ -8044,28 +8221,22 @@ impl ShellView {
             cx.global::<AppThemeState>().settings.appearance_mode,
             term_core::AppearanceMode::Dark
         );
-        let card_fill = if is_dark {
-            mix_hsla(tokens.term_bg, gpui_kit::Hsla::white(), 0.10)
-                .opacity((tokens.rail_bg.a + 0.14).clamp(0.72, 0.96))
+        let selected_bg = if is_dark {
+            gpui_kit::Hsla::white().opacity(0.09)
         } else {
-            gpui_kit::Hsla::white().opacity((tokens.rail_bg.a + 0.08).clamp(0.78, 0.96))
+            gpui_kit::Hsla::black().opacity(0.07)
         };
-        let card_rim = if is_dark {
-            gpui_kit::Hsla::white().opacity(0.14)
-        } else {
-            gpui_kit::Hsla::black().opacity(0.11)
-        };
-        let badge_bg = if is_dark {
-            gpui_kit::Hsla::black().opacity(0.45)
-        } else {
-            gpui_kit::Hsla::black().opacity(0.08)
-        };
+
 
         let settings = cx.global::<AppThemeState>().settings.clone();
         let is_right = settings.rail_side == RailSide::Right;
         let rail_w = spring_f32(
             "rail-sidebar-w",
-            220.0,
+            if !is_right && self.files_open {
+                52.0
+            } else {
+                228.0
+            },
             panel_spring(false),
             window,
             cx,
@@ -8073,460 +8244,421 @@ impl ShellView {
         let compact_rail = !is_right && rail_w < 130.0;
 
         let kt = cx.theme().clone();
-        let warning_col = kt.warning;
         let accent = tokens.accent;
+        let done_col = rgb_hex(0x22c55e);
         let sidebar_phase = self.sidebar_anim_phase;
-        let build_rail_tab_row = |tab_idx: usize, tab: &TerminalTab, cx: &mut Context<Self>| -> AnyElement {
-                let tid = tab.id;
-                let selected = tid == active_tab_id;
-                let pane_ids = tab.root.pane_ids();
-                let (tab_unread, tab_unread_kind) = self.notifications.unread_for_tab(tid, &pane_ids);
-                let (tab_activity, tab_working_count) = self.tab_activity(&pane_ids, cx);
-                let tab_is_working = tab_activity == AgentPaneActivity::Working;
-                let tab_needs_input = tab_activity == AgentPaneActivity::NeedsInput;
-                let tab_is_done = tab_activity == AgentPaneActivity::Done;
-                let done_col = rgb_hex(0x22c55e);
-                let multi = pane_ids.len() > 1;
-                let expanded = multi && !self.collapsed_pane_groups.contains(&tid);
-                let drag_label: SharedString = tab.display_title().into();
-                let subtitle = tab.subtitle();
-                let shortcut_hint = (tab_idx < 9).then(|| format!("⌘{}", tab_idx + 1));
 
-                let mut items = vec![
-                    div()
-                        .id(SharedString::from(format!("rail-tab-{}", tid.0)))
-                        .w_full()
-                        .h(px(if selected { 48.0 } else { 42.0 }))
-                        .px(px(10.0))
-                        .rounded(px(10.0))
-                        .when(selected, |d| {
-                            d.bg(card_fill)
-                                .border_1()
-                                .border_color(if tab_needs_input {
-                                    kt.warning.opacity(0.45)
-                                } else if tab_is_done {
-                                    done_col.opacity(0.45)
-                                } else if tab_is_working {
-                                    accent.opacity(0.40)
-                                } else {
-                                    card_rim
-                                })
-                                .shadow(rail_card_shadows())
+
+
+        let build_rail_tab_row = |tab_idx: usize, tab: &TerminalTab, cx: &mut Context<Self>| -> AnyElement {
+            let tid = tab.id;
+            let selected = tid == active_tab_id;
+            let pane_ids = tab.root.pane_ids();
+            let (tab_unread, tab_unread_kind) = self.notifications.unread_for_tab(tid, &pane_ids);
+            let (tab_activity, tab_working_count) = self.tab_activity(&pane_ids, cx);
+            let tab_is_working = tab_activity == AgentPaneActivity::Working;
+            let tab_needs_input = tab_activity == AgentPaneActivity::NeedsInput;
+            let tab_is_done = tab_activity == AgentPaneActivity::Done;
+            let multi = pane_ids.len() > 1;
+            let expanded = multi && !self.collapsed_pane_groups.contains(&tid);
+            let title = tab.display_title();
+            let drag_label: SharedString = title.clone().into();
+            let subtitle = tab.subtitle();
+            let shortcut_hint = (tab_idx < 9).then(|| format!("⌘{}", tab_idx + 1));
+            let tab_grp = SharedString::from(format!("rail-tab-{}", tid.0));
+
+            let status_part = if tab_needs_input {
+                Some("Needs input".to_string())
+            } else if tab_is_done {
+                Some("Done".to_string())
+            } else if tab_is_working {
+                if tab_working_count > 1 {
+                    Some(format!("Working ({tab_working_count})"))
+                } else {
+                    Some("Working".to_string())
+                }
+            } else {
+                None
+            };
+            let mut tip_parts = vec![title.clone()];
+            if let Some(st) = status_part {
+                tip_parts.push(st);
+            }
+            if !subtitle.is_empty() && subtitle != title {
+                tip_parts.push(subtitle);
+            }
+            let row_tooltip: SharedString = tip_parts.join(" · ").into();
+
+            let mut items = vec![
+                div()
+                    .id(tab_grp.clone())
+                    .group(tab_grp.clone())
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .when(selected, |d| {
+                        d.bg(selected_bg)
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                    })
+                    .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .tooltip(move |w, cx| Tooltip::new(row_tooltip.clone()).build(w, cx))
+                    .on_drag(DraggedTab { tab_id: tid }, move |_, _, _, cx| {
+                        cx.new(|_| DraggedTabGhost {
+                            label: drag_label.clone(),
                         })
-                        .when(!selected && tab_is_working, |d| {
-                            d.bg(accent.opacity(0.08))
-                                .border_1()
-                                .border_color(accent.opacity(0.24))
-                                .hover(move |s| s.bg(accent.opacity(0.14)))
-                        })
-                        .when(!selected && tab_needs_input, |d| {
-                            d.bg(warning_col.opacity(0.09))
-                                .border_1()
-                                .border_color(warning_col.opacity(0.32))
-                                .hover(move |s| s.bg(warning_col.opacity(0.15)))
-                        })
-                        .when(!selected && tab_is_done, |d| {
-                            d.bg(done_col.opacity(0.08))
-                                .border_1()
-                                .border_color(done_col.opacity(0.28))
-                                .hover(move |s| s.bg(done_col.opacity(0.14)))
-                        })
-                        .when(!selected && !tab_is_working && !tab_needs_input && !tab_is_done, |d| {
-                            d.hover(move |s| s.bg(hover_bg))
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(9.0))
-                        .on_drag(DraggedTab { tab_id: tid }, move |_, _, _, cx| {
-                            cx.new(|_| DraggedTabGhost {
-                                label: drag_label.clone(),
-                            })
-                        })
-                        .drag_over::<DraggedTab>(move |s, _, _, _| {
-                            s.bg(accent.opacity(0.16))
-                                .border_1()
-                                .border_color(accent.opacity(0.55))
-                        })
-                        .on_drop::<DraggedTab>(cx.listener(
-                            move |this, dragged: &DraggedTab, _, cx| {
-                                if dragged.tab_id != tid {
-                                    let target_group = this
-                                        .workspace
-                                        .tabs
-                                        .iter()
-                                        .find(|t| t.id == tid)
-                                        .and_then(|t| t.group.clone());
-                                    this.workspace.set_tab_group(dragged.tab_id, target_group);
-                                    this.workspace.reorder_tab(dragged.tab_id, tid);
-                                    this.schedule_session_save(cx);
-                                    cx.notify();
-                                }
-                                cx.stop_propagation();
-                            },
-                        ))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                                this.open_tab_context_menu(tid, ev.position, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_tab(tid, window, cx);
-                        }))
-                        .when_some(tab.color_tag, |d, tag| {
-                            d.child(
-                                div()
-                                    .w(px(7.0))
-                                    .h(px(7.0))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .bg(tab_color_hsla(tag)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(9.0))
-                                .child(
+                    })
+                    .drag_over::<DraggedTab>(move |s, _, _, _| {
+                        s.bg(accent.opacity(0.16))
+                            .border_1()
+                            .border_color(accent.opacity(0.55))
+                    })
+                    .on_drop::<DraggedTab>(cx.listener(
+                        move |this, dragged: &DraggedTab, _, cx| {
+                            if dragged.tab_id != tid {
+                                let target_group = this
+                                    .workspace
+                                    .tabs
+                                    .iter()
+                                    .find(|t| t.id == tid)
+                                    .and_then(|t| t.group.clone());
+                                this.workspace.set_tab_group(dragged.tab_id, target_group);
+                                this.workspace.reorder_tab(dragged.tab_id, tid);
+                                this.schedule_session_save(cx);
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        },
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                            this.open_tab_context_menu(tid, ev.position, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_tab(tid, window, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when_some(tab.color_tag, |d, tag| {
+                                d.child(
                                     div()
-                                        .relative()
-                                        .w(px(26.0))
-                                        .h(px(26.0))
+                                        .w(px(5.5))
+                                        .h(px(5.5))
                                         .flex_none()
-                                        .rounded(px(7.0))
-                                        .bg(if tab_needs_input {
-                                            kt.warning.opacity(0.16)
-                                        } else if tab_is_done {
-                                            done_col.opacity(0.16)
-                                        } else if tab_is_working {
-                                            accent.opacity(0.15)
-                                        } else {
-                                            badge_bg
-                                        })
-                                        .border_1()
-                                        .border_color(if tab_needs_input {
-                                            kt.warning.opacity(0.55)
-                                        } else if tab_is_done {
-                                            done_col.opacity(0.50)
-                                        } else if tab_is_working {
-                                            accent.opacity(0.45)
-                                        } else if selected {
-                                            card_rim
-                                        } else {
-                                            gpui_kit::transparent_black()
-                                        })
+                                        .rounded_full()
+                                        .bg(tab_color_hsla(tag)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .relative()
+                                    .w(px(15.0))
+                                    .h(px(15.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(if tab_is_working {
+                                        render_working_ring(sidebar_phase, 13.5, &tokens)
+                                    } else {
+                                        Self::tab_icon_element(
+                                            tab,
+                                            14.0,
+                                            if selected {
+                                                tokens.text
+                                            } else {
+                                                tokens.text_muted
+                                            },
+                                            &tokens,
+                                        )
+                                    })
+                                    .when(tab_needs_input || tab_is_done, |d| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(-1.5))
+                                                .right(px(-1.5))
+                                                .w(px(5.5))
+                                                .h(px(5.5))
+                                                .rounded_full()
+                                                .bg(if tab_needs_input {
+                                                    kt.warning
+                                                } else {
+                                                    done_col
+                                                }),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(if selected || tab_is_working || tab_needs_input {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if selected || tab_is_working || tab_needs_input {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_muted
+                                    })
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .flex_none()
+                            .when(tab_unread > 0, |d| {
+                                let c = kind_color(
+                                    tab_unread_kind.unwrap_or(NotificationKind::Info),
+                                    &kt,
+                                    &tokens,
+                                );
+                                d.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .h(px(15.0))
+                                        .rounded_full()
+                                        .bg(c.opacity(0.18))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(if tab_is_working {
-                                            render_working_ring(sidebar_phase, 14.5, &tokens)
-                                        } else {
-                                            Self::tab_icon_element(
-                                                tab,
-                                                13.5,
-                                                if tab_needs_input {
-                                                    kt.warning
-                                                } else if tab_is_done {
-                                                    done_col
-                                                } else if selected {
-                                                    tokens.text
-                                                } else {
-                                                    tokens.text_muted
-                                                },
-                                                &tokens,
-                                            )
-                                        })
-                                        .when(tab_needs_input || tab_is_done, |d| {
-                                            d.child(
-                                                div()
-                                                    .absolute()
-                                                    .top(px(-2.0))
-                                                    .right(px(-2.0))
-                                                    .w(px(7.0))
-                                                    .h(px(7.0))
-                                                    .rounded_full()
-                                                    .bg(if tab_needs_input {
-                                                        kt.warning
-                                                    } else {
-                                                        done_col
-                                                    }),
-                                            )
-                                        }),
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(c)
+                                        .child(format!("{tab_unread}")),
                                 )
-                                .child(
+                            })
+                            .when(multi, |d| {
+                                d.child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.5))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(if selected || tab_is_working || tab_needs_input {
-                                                    FontWeight::SEMIBOLD
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(if selected || tab_is_working || tab_needs_input {
-                                                    tokens.text
-                                                } else {
-                                                    tokens.text_muted
-                                                })
-                                                .truncate()
-                                                .child(tab.display_title()),
-                                        )
-                                        .child(if tab_is_working || tab_needs_input || tab_is_done {
-                                            let (status_txt, status_col) = if tab_needs_input {
-                                                ("Needs input".to_string(), kt.warning)
-                                            } else if tab_is_done {
-                                                ("Done".to_string(), done_col)
-                                            } else if tab_working_count > 1 {
-                                                (format!("Working ({tab_working_count})"), accent)
-                                            } else {
-                                                ("Working".to_string(), accent)
-                                            };
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .flex_none()
-                                                        .text_size(px(10.5))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(status_col)
-                                                        .child(status_txt),
-                                                )
-                                                .when(!subtitle.is_empty(), |d| {
-                                                    d.child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_size(px(10.5))
-                                                            .text_color(tokens.text_faint)
-                                                            .child(format!("· {subtitle}")),
-                                                    )
-                                                })
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(tokens.text_faint)
-                                                .truncate()
-                                                .child(subtitle)
-                                                .into_any_element()
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .flex_none()
-                                .when(tab_unread > 0, |d| {
-                                    let c = kind_color(
-                                        tab_unread_kind.unwrap_or(NotificationKind::Info),
-                                        &kt,
-                                        &tokens,
-                                    );
-                                    d.child(
-                                        div()
-                                            .px(px(5.5))
-                                            .h(px(16.0))
-                                            .rounded_full()
-                                            .bg(c.opacity(0.18))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(10.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(c)
-                                            .child(format!("{tab_unread}")),
-                                    )
-                                })
-                                .when(multi, |d| {
-                                    d.child(
-                                        div()
-                                            .id(SharedString::from(format!("rail-exp-{}", tid.0)))
-                                            .w(px(16.0))
-                                            .h(px(16.0))
-                                            .rounded(px(4.0))
-                                            .hover(move |s| s.bg(hover_bg))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_pane_group_expanded(tid, cx);
-                                                cx.stop_propagation();
-                                            }))
-                                            .child(
-                                                Icon::new(if expanded {
-                                                    IconName::ChevronDown
-                                                } else {
-                                                    IconName::ChevronRight
-                                                })
-                                                .size(px(10.5))
-                                                .text_color(tokens.text_faint),
-                                            ),
-                                    )
-                                })
-                                .when_some(shortcut_hint, |d, sc| {
-                                    d.child(
-                                        div()
-                                            .font_family(tokens.ui_sans.clone())
-                                            .text_size(px(11.0))
-                                            .text_color(tokens.text_faint.opacity(0.75))
-                                            .child(sc),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("rail-cls-{}", tid.0)))
-                                        .w(px(18.0))
-                                        .h(px(18.0))
-                                        .rounded(px(5.0))
+                                        .id(SharedString::from(format!("rail-exp-{}", tid.0)))
+                                        .w(px(16.0))
+                                        .h(px(16.0))
+                                        .rounded(px(4.0))
                                         .hover(move |s| s.bg(hover_bg))
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.close_tab_by_id(tid, window, cx);
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_pane_group_expanded(tid, cx);
                                             cx.stop_propagation();
                                         }))
                                         .child(
-                                            Icon::new(IconName::X)
-                                                .size(px(10.5))
-                                                .text_color(tokens.text_faint),
+                                            Icon::new(if expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .size(px(10.5))
+                                            .text_color(tokens.text_faint),
                                         ),
-                                ),
-                        )
-                        .into_any_element(),
-                ];
-
-                if expanded {
-                    for pid in pane_ids {
-                        let p_focused = selected && tab.focused_pane == pid;
-                        let p_title: SharedString = self.pane_title(pid).into();
-                        let p_activity = self.pane_activity(pid, cx);
-                        items.push(
-                            div()
-                                .id(SharedString::from(format!("rail-pane-{}", pid.0)))
-                                .w_full()
-                                .h(px(26.0))
-                                .pl(px(45.0))
-                                .pr(px(10.0))
-                                .rounded(px(7.0))
-                                .when(p_focused, |d| d.bg(active_bg.opacity(0.70)))
-                                .when(!p_focused, |d| d.hover(move |s| s.bg(hover_bg)))
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_tab(tid, window, cx);
-                                    this.workspace.focus_pane(pid);
-                                    this.focus_active_pane(window, cx);
-                                    cx.notify();
-                                }))
-                                .when(p_activity == AgentPaneActivity::Working, |d| {
-                                    d.child(render_working_ring(sidebar_phase, 11.0, &tokens))
-                                })
-                                .when(p_activity == AgentPaneActivity::NeedsInput, |d| {
-                                    d.child(
+                                )
+                            })
+                            .child(if selected {
+                                div()
+                                    .w(px(20.0))
+                                    .h(px(18.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(
                                         div()
-                                            .w(px(6.5))
-                                            .h(px(6.5))
-                                            .flex_none()
-                                            .rounded_full()
-                                            .bg(kt.warning),
+                                            .id(SharedString::from(format!("rail-cls-{}", tid.0)))
+                                            .w(px(18.0))
+                                            .h(px(18.0))
+                                            .rounded(px(4.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.close_tab_by_id(tid, window, cx);
+                                                cx.stop_propagation();
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::X)
+                                                    .size(px(10.5))
+                                                    .text_color(tokens.text_faint),
+                                            ),
                                     )
-                                })
-                                .child(
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .relative()
+                                    .w(px(20.0))
+                                    .h(px(18.0))
+                                    .flex_none()
+                                    .when_some(shortcut_hint, |d, sc| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .opacity(1.0)
+                                                .group_hover(tab_grp.clone(), |s| s.opacity(0.0))
+                                                .font_family(tokens.ui_sans.clone())
+                                                .text_size(px(11.0))
+                                                .text_color(tokens.text_faint.opacity(0.65))
+                                                .child(sc),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("rail-cls-{}", tid.0)))
+                                            .absolute()
+                                            .top_0()
+                                            .right_0()
+                                            .w(px(18.0))
+                                            .h(px(18.0))
+                                            .rounded(px(4.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .opacity(0.0)
+                                            .group_hover(tab_grp.clone(), |s| s.opacity(1.0))
+                                            .hover(move |s| s.bg(hover_bg))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.close_tab_by_id(tid, window, cx);
+                                                cx.stop_propagation();
+                                            }))
+                                            .child(
+                                                Icon::new(IconName::X)
+                                                    .size(px(10.5))
+                                                    .text_color(tokens.text_faint),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            }),
+                    )
+                    .into_any_element(),
+            ];
+
+            if expanded {
+                for pid in pane_ids {
+                    let p_focused = selected && tab.focused_pane == pid;
+                    let p_title: SharedString = self.pane_title(pid).into();
+                    let p_activity = self.pane_activity(pid, cx);
+                    items.push(
+                        div()
+                            .id(SharedString::from(format!("rail-pane-{}", pid.0)))
+                            .w_full()
+                            .h(px(24.0))
+                            .pl(px(28.0))
+                            .pr(px(8.0))
+                            .rounded(px(5.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .when(p_focused, |d| d.bg(selected_bg))
+                            .when(!p_focused, |d| d.hover(move |s| s.bg(hover_bg)))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_tab(tid, window, cx);
+                                this.workspace.focus_pane(pid);
+                                this.focus_active_pane(window, cx);
+                                cx.notify();
+                            }))
+                            .when(p_activity == AgentPaneActivity::Working, |d| {
+                                d.child(render_working_ring(sidebar_phase, 10.5, &tokens))
+                            })
+                            .when(p_activity == AgentPaneActivity::NeedsInput, |d| {
+                                d.child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(11.0))
-                                        .text_color(if p_focused || p_activity != AgentPaneActivity::Idle {
+                                        .w(px(5.5))
+                                        .h(px(5.5))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(kt.warning),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(11.0))
+                                    .text_color(
+                                        if p_focused || p_activity != AgentPaneActivity::Idle {
                                             tokens.text
                                         } else {
                                             tokens.text_faint
-                                        })
-                                        .child(p_title),
+                                        },
+                                    )
+                                    .child(p_title),
+                            )
+                            .when(p_activity == AgentPaneActivity::Working, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(accent)
+                                        .child("Working"),
                                 )
-                                .when(p_activity == AgentPaneActivity::Working, |d| {
-                                    d.child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(accent)
-                                            .child("Working"),
-                                    )
-                                })
-                                .when(p_activity == AgentPaneActivity::NeedsInput, |d| {
-                                    d.child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(kt.warning)
-                                            .child("Input"),
-                                    )
-                                })
-                                .into_any_element(),
-                        );
-                    }
+                            })
+                            .when(p_activity == AgentPaneActivity::NeedsInput, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(kt.warning)
+                                        .child("Input"),
+                                )
+                            })
+                            .into_any_element(),
+                    );
                 }
+            }
 
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .children(items)
-                    .into_any_element()
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(items)
+                .into_any_element()
         };
-
-        let tab_matches_attention = |tab: &TerminalTab, cx: &mut Context<Self>| -> bool {
-            if !self.rail_attention_only {
-                return true;
-            }
-            if tab.id == active_tab_id {
-                return true;
-            }
-            let pids = tab.root.pane_ids();
-            let (unread, _) = self.notifications.unread_for_tab(tab.id, &pids);
-            if unread > 0 {
-                return true;
-            }
-            let (act, _) = self.tab_activity(&pids, cx);
-            act != AgentPaneActivity::Idle
-        };
-        let active_attention_count = self
-            .workspace
-            .tabs
-            .iter()
-            .filter(|tab| {
-                let pids = tab.root.pane_ids();
-                let (unread, _) = self.notifications.unread_for_tab(tab.id, &pids);
-                let (act, _) = self.tab_activity(&pids, cx);
-                unread > 0 || act != AgentPaneActivity::Idle
-            })
-            .count();
 
         let mut tab_rows: Vec<AnyElement> = Vec::new();
         // 1. Ungrouped tabs appear cleanly at top
         for (tab_idx, tab) in self.workspace.tabs.iter().enumerate() {
-            if tab.group.is_none() && tab_matches_attention(tab, cx) {
+            if tab.group.is_none() {
                 tab_rows.push(build_rail_tab_row(tab_idx, tab, cx));
             }
         }
@@ -8539,13 +8671,8 @@ impl ShellView {
                 .tabs
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| {
-                    t.group.as_deref() == Some(group_name.as_str()) && tab_matches_attention(t, cx)
-                })
+                .filter(|(_, t)| t.group.as_deref() == Some(group_name.as_str()))
                 .collect();
-            if self.rail_attention_only && group_tabs.is_empty() {
-                continue;
-            }
             let mut group_unread = 0usize;
             let mut group_kind: Option<NotificationKind> = None;
             let mut group_working_tabs = 0usize;
@@ -8572,18 +8699,22 @@ impl ShellView {
             let gn_toggle = group_name.clone();
             let gn_drop = group_name.clone();
             let gn_new = group_name.clone();
+            let grp_key = SharedString::from(format!("rail-grp-{g_idx}"));
+            let show_expanded = !collapsed;
             let mut section = div()
-                .mt(px(8.0))
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(2.0))
                 .child(
                     div()
                         .id(SharedString::from(format!("rail-grp-hdr-{g_idx}")))
+                        .group(grp_key.clone())
                         .w_full()
                         .h(px(24.0))
-                        .px(px(6.0))
-                        .rounded(px(6.0))
+                        .px(px(8.0))
+                        .mt(px(8.0))
+                        .rounded(px(5.0))
+                        .cursor(CursorStyle::PointingHand)
                         .hover(move |s| s.bg(hover_bg))
                         .flex()
                         .items_center()
@@ -8615,31 +8746,21 @@ impl ShellView {
                                 .items_center()
                                 .gap(px(5.0))
                                 .child(
-                                    Icon::new(if collapsed {
-                                        IconName::ChevronRight
-                                    } else {
-                                        IconName::ChevronDown
-                                    })
-                                    .size(px(11.0))
-                                    .flex_none()
-                                    .text_color(tokens.text_faint),
-                                )
-                                .child(
                                     div()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(tokens.text_muted)
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.text_muted.opacity(0.85))
                                         .truncate()
                                         .child(group_name.clone()),
                                 )
                                 .when(collapsed && group_working_tabs > 0, |d| {
-                                    d.child(render_working_ring(sidebar_phase, 11.0, &tokens))
+                                    d.child(render_working_ring(sidebar_phase, 10.5, &tokens))
                                         .when(group_working_tabs > 1, |d2| {
                                             d2.child(
                                                 div()
                                                     .flex_none()
                                                     .text_size(px(10.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .font_weight(FontWeight::MEDIUM)
                                                     .text_color(accent)
                                                     .child(format!("{group_working_tabs}")),
                                             )
@@ -8648,8 +8769,8 @@ impl ShellView {
                                 .when(collapsed && group_needs_input, |d| {
                                     d.child(
                                         div()
-                                            .w(px(6.5))
-                                            .h(px(6.5))
+                                            .w(px(5.5))
+                                            .h(px(5.5))
                                             .flex_none()
                                             .rounded_full()
                                             .bg(kt.warning),
@@ -8658,56 +8779,93 @@ impl ShellView {
                                 .when(collapsed && group_has_done && !group_needs_input, |d| {
                                     d.child(
                                         div()
-                                            .w(px(6.5))
-                                            .h(px(6.5))
+                                            .w(px(5.5))
+                                            .h(px(5.5))
                                             .flex_none()
                                             .rounded_full()
-                                            .bg(rgb_hex(0x22c55e)),
+                                            .bg(done_col),
                                     )
                                 })
                                 .when(
-                                    collapsed && group_unread > 0 && !group_needs_input && !group_has_done,
+                                    collapsed
+                                        && group_unread > 0
+                                        && !group_needs_input
+                                        && !group_has_done,
                                     |d| {
-                                    let c = kind_color(
-                                        group_kind.unwrap_or(NotificationKind::Info),
-                                        &kt,
-                                        &tokens,
-                                    );
-                                    d.child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(c),
-                                    )
-                                }),
+                                        let c = kind_color(
+                                            group_kind.unwrap_or(NotificationKind::Info),
+                                            &kt,
+                                            &tokens,
+                                        );
+                                        d.child(
+                                            div()
+                                                .w(px(5.5))
+                                                .h(px(5.5))
+                                                .flex_none()
+                                                .rounded_full()
+                                                .bg(c),
+                                        )
+                                    },
+                                ),
                         )
                         .child(
                             div()
-                                .id(SharedString::from(format!("rail-grp-add-{g_idx}")))
-                                .w(px(20.0))
-                                .h(px(20.0))
                                 .flex_none()
-                                .rounded(px(5.0))
-                                .hover(move |s| s.bg(hover_bg))
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .tooltip(|w, cx| Tooltip::new("New tab in group").build(w, cx))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.new_tab_in_group(gn_new.clone(), window, cx);
-                                    cx.stop_propagation();
-                                }))
+                                .gap(px(4.0))
                                 .child(
-                                    Icon::new(IconName::Plus)
-                                        .size(px(11.5))
-                                        .text_color(tokens.text_faint),
+                                    div()
+                                        .id(SharedString::from(format!("rail-grp-add-{g_idx}")))
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .flex_none()
+                                        .rounded(px(4.0))
+                                        .opacity(0.0)
+                                        .group_hover(grp_key.clone(), |s| s.opacity(1.0))
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .tooltip(|w, cx| {
+                                            Tooltip::new("New tab in group").build(w, cx)
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.new_tab_in_group(gn_new.clone(), window, cx);
+                                            cx.stop_propagation();
+                                        }))
+                                        .child(
+                                            Icon::new(IconName::Plus)
+                                                .size(px(11.0))
+                                                .text_color(tokens.text_faint),
+                                        ),
+                                )
+                                .child(
+                                    Icon::new(if show_expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .size(px(10.5))
+                                    .flex_none()
+                                    .text_color(tokens.text_faint),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .min_w(px(12.0))
+                                        .text_right()
+                                        .text_size(px(11.0))
+                                        .text_color(tokens.text_faint)
+                                        .child(format!("{}", group_tabs.len())),
                                 ),
                         ),
                 );
 
-            if !collapsed {
+            if show_expanded {
                 let mut child_rows = Vec::with_capacity(group_tabs.len());
                 for (tab_idx, tab) in group_tabs {
                     child_rows.push(build_rail_tab_row(tab_idx, tab, cx));
@@ -8715,77 +8873,17 @@ impl ShellView {
                 section = section.child(
                     div()
                         .ml(px(6.0))
-                        .pl(px(8.0))
+                        .pl(px(6.0))
                         .border_l_1()
-                        .border_color(tokens.border_subtle)
+                        .border_color(tokens.border_subtle.opacity(0.65))
                         .flex()
                         .flex_col()
-                        .gap(px(3.0))
+                        .gap(px(2.0))
                         .children(child_rows),
                 );
             }
             tab_rows.push(section.into_any_element());
         }
-
-        let rail_action = |id: &'static str,
-                           icon: IconName,
-                           label: &'static str,
-                           shortcut: &'static str,
-                           active: bool,
-                           on_click: Box<dyn Fn(&mut ShellView, &mut Window, &mut Context<ShellView>)>| {
-            div()
-                .id(id)
-                .w_full()
-                .h(px(32.0))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .when(active, |d| d.bg(active_bg))
-                .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on_click(this, window, cx);
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            Icon::new(icon)
-                                .size(px(14.0))
-                                .text_color(if active {
-                                    tokens.text
-                                } else {
-                                    tokens.text_muted
-                                }),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(if active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if active {
-                                    tokens.text
-                                } else {
-                                    tokens.text_muted
-                                })
-                                .child(label),
-                        ),
-                )
-                .child(
-                    div()
-                        .font_family(tokens.ui_sans.clone())
-                        .text_size(px(11.0))
-                        .text_color(tokens.text_faint.opacity(0.70))
-                        .child(shortcut),
-                )
-        };
 
         let compact_icon_btn = |id: &'static str,
                                 icon: IconName,
@@ -8797,11 +8895,11 @@ impl ShellView {
                 .w(px(32.0))
                 .h(px(32.0))
                 .rounded(px(8.0))
+                .cursor(CursorStyle::PointingHand)
                 .when(active, |d| {
-                    d.bg(card_fill)
+                    d.bg(selected_bg)
                         .border_1()
-                        .border_color(card_rim)
-                        .shadow(rail_card_shadows())
+                        .border_color(tokens.border_subtle)
                 })
                 .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
                 .flex()
@@ -8831,6 +8929,7 @@ impl ShellView {
                 let (tab_activity, _) = self.tab_activity(&pane_ids, cx);
                 let tab_is_working = tab_activity == AgentPaneActivity::Working;
                 let tab_needs_input = tab_activity == AgentPaneActivity::NeedsInput;
+                let tab_is_done = tab_activity == AgentPaneActivity::Done;
                 let tip: SharedString = match tab_activity {
                     AgentPaneActivity::Working => format!("{} · Working", tab.display_title()).into(),
                     AgentPaneActivity::NeedsInput => {
@@ -8845,33 +8944,13 @@ impl ShellView {
                     .w(px(32.0))
                     .h(px(32.0))
                     .rounded(px(8.0))
+                    .cursor(CursorStyle::PointingHand)
                     .when(selected, |d| {
-                        d.bg(card_fill)
+                        d.bg(selected_bg)
                             .border_1()
-                            .border_color(if tab_needs_input {
-                                kt.warning.opacity(0.55)
-                            } else if tab_is_working {
-                                accent.opacity(0.45)
-                            } else {
-                                card_rim
-                            })
-                            .shadow(rail_card_shadows())
+                            .border_color(tokens.border_subtle)
                     })
-                    .when(!selected && tab_is_working, |d| {
-                        d.bg(accent.opacity(0.12))
-                            .border_1()
-                            .border_color(accent.opacity(0.35))
-                            .hover(move |s| s.bg(accent.opacity(0.20)))
-                    })
-                    .when(!selected && tab_needs_input, |d| {
-                        d.bg(warning_col.opacity(0.14))
-                            .border_1()
-                            .border_color(warning_col.opacity(0.45))
-                            .hover(move |s| s.bg(warning_col.opacity(0.22)))
-                    })
-                    .when(!selected && !tab_is_working && !tab_needs_input, |d| {
-                        d.hover(move |s| s.bg(hover_bg))
-                    })
+                    .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -8885,9 +8964,7 @@ impl ShellView {
                         Self::tab_icon_element(
                             tab,
                             14.5,
-                            if tab_needs_input {
-                                kt.warning
-                            } else if selected {
+                            if selected {
                                 tokens.text
                             } else {
                                 tokens.text_muted
@@ -8901,13 +8978,25 @@ impl ShellView {
                                 .absolute()
                                 .top(px(4.0))
                                 .right(px(4.0))
-                                .w(px(6.5))
-                                .h(px(6.5))
+                                .w(px(5.5))
+                                .h(px(5.5))
                                 .rounded_full()
                                 .bg(kt.warning),
                         )
                     })
-                    .when(tab_unread > 0 && !tab_needs_input, |d| {
+                    .when(tab_is_done && !tab_needs_input, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(4.0))
+                                .right(px(4.0))
+                                .w(px(5.5))
+                                .h(px(5.5))
+                                .rounded_full()
+                                .bg(done_col),
+                        )
+                    })
+                    .when(tab_unread > 0 && !tab_needs_input && !tab_is_done, |d| {
                         let c = kind_color(
                             tab_unread_kind.unwrap_or(NotificationKind::Info),
                             &kt,
@@ -8918,8 +9007,8 @@ impl ShellView {
                                 .absolute()
                                 .top(px(4.0))
                                 .right(px(4.0))
-                                .w(px(6.5))
-                                .h(px(6.5))
+                                .w(px(5.5))
+                                .h(px(5.5))
                                 .rounded_full()
                                 .bg(c),
                         )
@@ -8935,9 +9024,10 @@ impl ShellView {
                                on_click: Box<dyn Fn(&mut ShellView, &mut Window, &mut Context<ShellView>)>| {
             div()
                 .id(id)
-                .w(px(26.0))
-                .h(px(26.0))
-                .rounded(px(6.5))
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(5.0))
+                .cursor(CursorStyle::PointingHand)
                 .when(active, |d| d.bg(active_bg))
                 .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
                 .flex()
@@ -8948,12 +9038,28 @@ impl ShellView {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     on_click(this, window, cx);
                 }))
-                .child(Icon::new(icon).size(px(13.5)).text_color(if active {
+                .child(Icon::new(icon).size(px(13.0)).text_color(if active {
                     tokens.text
                 } else {
                     tokens.text_muted
                 }))
         };
+
+        let cwd = self.workspace.focused_cwd();
+        let workspace_label: SharedString = cwd
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                let full = cwd.to_string_lossy();
+                if full == "/" {
+                    "/".to_string()
+                } else {
+                    "Files".to_string()
+                }
+            })
+            .into();
 
         let rail_header = if compact_rail {
             self.window_drag_zone("rail-title-drag")
@@ -8962,53 +9068,98 @@ impl ShellView {
                 .into_any_element()
         } else {
             div()
-                .h(px(38.0))
-                .mb(px(6.0))
-                .w_full()
+                .w(px(228.0))
                 .flex_none()
-                .pr(px(10.0))
                 .flex()
-                .items_center()
+                .flex_col()
                 .child(
                     self.window_drag_zone("rail-title-drag")
-                        .flex_1()
-                        .h_full(),
+                        .h(px(if is_right { 6.0 } else { 30.0 }))
+                        .w_full(),
                 )
                 .child(
                     div()
-                        .flex_none()
+                        .h(px(30.0))
+                        .w_full()
+                        .px(px(10.0))
+                        .mb(px(4.0))
                         .flex()
                         .items_center()
-                        .gap(px(2.0))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(rail_header_btn(
-                            "rail-top-git-btn",
-                            IconName::GitBranch,
-                            "Git & Changes (⌃⌘G)",
-                            self.companion_open && self.companion_tab != CompanionPanelTab::Files,
-                            Box::new(|this, _, cx| this.toggle_git_panel(cx)),
-                        ))
-                        .child(rail_header_btn(
-                            "rail-top-files-btn",
-                            IconName::PanelLeft,
-                            "Files (⌃⌘E)",
-                            self.companion_open && self.companion_tab == CompanionPanelTab::Files,
-                            Box::new(|this, _, cx| this.toggle_files_panel(cx)),
-                        ))
-                        .child(self.notif_trigger_btn(
-                            "rail-top-notif-btn",
-                            26.0,
-                            6.5,
-                            &tokens,
-                            cx,
-                        ))
-                        .child(rail_header_btn(
-                            "rail-top-settings-btn",
-                            IconName::Settings,
-                            "Settings (⌘,)",
-                            self.is_settings_open(),
-                            Box::new(|this, w, cx| this.toggle_settings(w, cx)),
-                        )),
+                        .justify_between()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("rail-top-files-btn")
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(24.0))
+                                .px(px(6.0))
+                                .rounded(px(5.0))
+                                .cursor(CursorStyle::PointingHand)
+                                .when(self.files_open, |d| d.bg(active_bg))
+                                .when(!self.files_open, |d| d.hover(move |s| s.bg(hover_bg)))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .tooltip(|w, cx| Tooltip::new("Files (⌃⌘E)").build(w, cx))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_files_panel(cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::PanelLeft)
+                                        .size(px(13.0))
+                                        .flex_none()
+                                        .text_color(if self.files_open {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_muted
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if self.files_open {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_muted
+                                        })
+                                        .child(workspace_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(rail_header_btn(
+                                    "rail-top-new-tab-btn",
+                                    IconName::Plus,
+                                    "New tab (⌘T)",
+                                    false,
+                                    Box::new(|this, w, cx| this.new_tab(w, cx)),
+                                ))
+                                .child(self.notif_trigger_btn(
+                                    "rail-top-notif-btn",
+                                    24.0,
+                                    6.0,
+                                    &tokens,
+                                    cx,
+                                ))
+                                .child(rail_header_btn(
+                                    "rail-top-settings-btn",
+                                    IconName::Settings,
+                                    "Settings (⌘,)",
+                                    self.is_settings_open(),
+                                    Box::new(|this, w, cx| this.toggle_settings(w, cx)),
+                                )),
+                        ),
                 )
                 .into_any_element()
         };
@@ -9077,95 +9228,17 @@ impl ShellView {
             } else {
                 let has_groups = self.workspace.tabs.iter().any(|t| t.group.is_some());
                 let has_ungrouped = self.workspace.tabs.iter().any(|t| t.group.is_none());
-                let show_attention_filter = self.workspace.tabs.len() >= 4;
                 div()
                     .id("rail-tabs-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .w(px(220.0))
-                    .px(px(10.0))
+                    .w(px(228.0))
+                    .px(px(8.0))
                     .pb(px(12.0))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .when(show_attention_filter, |d| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .mb(px(4.0))
-                                .p(px(2.0))
-                                .rounded(px(7.0))
-                                .bg(tokens.pane_bg.opacity(0.55))
-                                .border_1()
-                                .border_color(tokens.border_subtle)
-                                .flex()
-                                .items_center()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .id("rail-filter-all")
-                                        .flex_1()
-                                        .h(px(20.0))
-                                        .rounded(px(5.0))
-                                        .cursor(CursorStyle::PointingHand)
-                                        .when(!self.rail_attention_only, |b| b.bg(active_bg))
-                                        .when(self.rail_attention_only, |b| {
-                                            b.hover(move |s| s.bg(hover_bg))
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(10.5))
-                                        .font_weight(if !self.rail_attention_only {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if !self.rail_attention_only {
-                                            tokens.text
-                                        } else {
-                                            tokens.text_muted
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.rail_attention_only = false;
-                                            cx.notify();
-                                        }))
-                                        .child(format!("All ({})", self.workspace.tabs.len())),
-                                )
-                                .child(
-                                    div()
-                                        .id("rail-filter-active")
-                                        .flex_1()
-                                        .h(px(20.0))
-                                        .rounded(px(5.0))
-                                        .cursor(CursorStyle::PointingHand)
-                                        .when(self.rail_attention_only, |b| b.bg(active_bg))
-                                        .when(!self.rail_attention_only, |b| {
-                                            b.hover(move |s| s.bg(hover_bg))
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(10.5))
-                                        .font_weight(if self.rail_attention_only {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if self.rail_attention_only {
-                                            tokens.text
-                                        } else {
-                                            tokens.text_muted
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.rail_attention_only = true;
-                                            cx.notify();
-                                        }))
-                                        .child(format!("Active ({active_attention_count})")),
-                                ),
-                        )
-                    })
+                    .gap(px(2.0))
                     .on_drop::<DraggedTab>(cx.listener(|this, dragged: &DraggedTab, _, cx| {
                         this.set_tab_group_name(dragged.tab_id, None, cx);
                     }))
@@ -9191,21 +9264,6 @@ impl ShellView {
                         )
                     })
                     .children(tab_rows)
-                    .child(
-                        div()
-                            .mt(px(8.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(rail_action(
-                                "rail-new-tab-btn",
-                                IconName::Plus,
-                                "New tab",
-                                "⌘T",
-                                false,
-                                Box::new(|this, w, cx| this.new_tab(w, cx)),
-                            )),
-                    )
                     .when(has_groups, |d| {
                         d.child(
                             div()
@@ -9236,7 +9294,7 @@ impl ShellView {
         let right_header_traffic_lights = is_right && !self.files_open && has_headers;
         let needs_top_drag = is_right && !self.files_open && !has_headers;
         let files_sidebar = self.render_files_sidebar(38.0, rounded_panes, window, cx);
-        let companion_sidebar = self.render_companion_sidebar(0.0, rounded_panes, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(38.0, rounded_panes, window, cx);
         let stage =
             self.render_terminal_stage(true, right_header_traffic_lights, window, cx);
 
@@ -9352,6 +9410,7 @@ impl ShellView {
                 let (tab_activity, _) = self.tab_activity(&pane_ids, cx);
                 div()
                     .id(SharedString::from(format!("studio-tab-{}", tid.0)))
+                    .flex_none()
                     .h(px(26.0))
                     .px(px(11.0))
                     .rounded(px(6.0))
@@ -9469,6 +9528,7 @@ impl ShellView {
             })
             .collect();
 
+        let studio_scroll = self.horizontal_tab_scroll.clone();
         let top_bar = div()
             .h(px(38.0))
             .pl(px(78.0))
@@ -9480,18 +9540,41 @@ impl ShellView {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .child(div().flex().items_center().gap(px(3.0)).children(tabs))
-            .child(self.icon_pill_btn(
-                "studio-new-tab-btn",
-                IconName::Plus,
-                "New tab (⌘T)",
-                false,
-                &tokens,
-                cx.listener(|this, _, window, cx| this.new_tab(window, cx)),
-            ))
-            .child(self.window_drag_zone("studio-bar-drag").flex_1().h_full())
             .child(
                 div()
+                    .id("studio-tabs-scroll")
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .h_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.horizontal_tab_scroll)
+                    .on_scroll(cx.listener(move |_, ev, _, cx| {
+                        Self::handle_horizontal_tab_wheel(&studio_scroll, ev, cx);
+                    }))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .children(tabs),
+            )
+            .child(
+                div().flex_none().child(self.icon_pill_btn(
+                    "studio-new-tab-btn",
+                    IconName::Plus,
+                    "New tab (⌘T)",
+                    false,
+                    &tokens,
+                    cx.listener(|this, _, window, cx| this.new_tab(window, cx)),
+                )),
+            )
+            .child(
+                self.window_drag_zone("studio-bar-drag")
+                    .flex_1()
+                    .min_w(px(24.0))
+                    .h_full(),
+            )
+            .child(
+                div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(3.0))
@@ -9517,7 +9600,7 @@ impl ShellView {
                         "studio-git-btn",
                         IconName::GitBranch,
                         "Toggle Git & Changes (⌃⌘G)",
-                        self.companion_open && self.companion_tab != CompanionPanelTab::Files,
+                        self.companion_open,
                         &tokens,
                         cx.listener(|this, _, _, cx| this.toggle_git_panel(cx)),
                     ))
@@ -9525,7 +9608,7 @@ impl ShellView {
                         "studio-files-btn",
                         IconName::PanelLeft,
                         "Toggle Files & viewer (⌃⌘E)",
-                        self.companion_open && self.companion_tab == CompanionPanelTab::Files,
+                        self.files_open,
                         &tokens,
                         cx.listener(|this, _, _, cx| this.toggle_files_panel(cx)),
                     ))
@@ -9716,6 +9799,7 @@ impl ShellView {
 
                 div()
                     .id(SharedString::from(format!("win-task-tab-{}", tid.0)))
+                    .flex_none()
                     .relative()
                     .h(px(34.0))
                     .px(px(10.0))
@@ -9935,6 +10019,7 @@ impl ShellView {
                 })
         };
 
+        let dock_scroll = self.horizontal_tab_scroll.clone();
         let taskbar = div()
             .id("win-taskbar")
             .w_full()
@@ -9947,31 +10032,49 @@ impl ShellView {
             .flex()
             .items_center()
             .justify_between()
-            .gap(px(12.0))
-            // Clean left spacer so taskbar tabs remain centered.
+            .gap(px(10.0))
+            // Clean left spacer (shrinks down to 0 when many tabs need space).
             .child(div().flex_1().min_w_0())
-            // Center strip: Windows 11 centered app tabs + expanding `+`
+            // Center strip: horizontally scrollable app tabs + pinned `+`
             .child(
                 div()
-                    .flex_none()
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .max_w(relative(0.72))
+                    .h_full()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
-                    .children(task_tabs)
                     .child(
                         div()
+                            .id("dock-tabs-scroll")
+                            .flex_shrink(1.0)
+                            .min_w_0()
+                            .h_full()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.horizontal_tab_scroll)
+                            .on_scroll(cx.listener(move |_, ev, _, cx| {
+                                Self::handle_horizontal_tab_wheel(&dock_scroll, ev, cx);
+                            }))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(task_tabs),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
                             .w(px(1.0))
                             .h(px(18.0))
                             .mx(px(4.0))
                             .bg(tokens.border_subtle),
                     )
-                    .child(plus_button),
+                    .child(div().flex_none().child(plus_button)),
             )
-            // Right system tray: clean Explorer, Search, and Settings buttons.
+            // Right system tray: pinned Explorer, Search, and Settings buttons.
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_end()
@@ -10020,7 +10123,7 @@ impl ShellView {
             32.0
         };
         let files_sidebar = self.render_files_sidebar(38.0, false, window, cx);
-        let companion_sidebar = self.render_companion_sidebar(0.0, false, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(38.0, false, window, cx);
         let stage = self.render_terminal_stage(false, dock_header_traffic_lights, window, cx);
 
         div()
@@ -10098,6 +10201,7 @@ impl ShellView {
                 let (tab_activity, _) = self.tab_activity(&pane_ids, cx);
                 div()
                     .id(SharedString::from(format!("float-tab-{}", tid.0)))
+                    .flex_none()
                     .h(px(28.0))
                     .px(px(11.0))
                     .rounded_full()
@@ -10207,27 +10311,52 @@ impl ShellView {
             )
             .when_some(inline_actions, |d, strip| d.child(strip));
 
+        let float_scroll = self.horizontal_tab_scroll.clone();
         // True floating glass island pill hovering over a full-bleed canvas.
         let pill_bar = div()
             .id("float-fixed-bar")
             .h(px(38.0))
+            .max_w(relative(0.92))
             .px(px(6.0))
             .rounded_full()
             .bg(tokens.pill_bg)
             .border_1()
             .border_color(tokens.pill_border)
             .shadow(floating_shadows())
+            .overflow_hidden()
             .flex()
             .items_center()
             .gap(px(3.0))
-            .children(tab_chips)
-            .child(div().w(px(1.0)).h(px(16.0)).mx(px(3.0)).bg(tokens.border_subtle))
-            .child(plus_button)
+            .child(
+                div()
+                    .id("float-tabs-scroll")
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .h_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.horizontal_tab_scroll)
+                    .on_scroll(cx.listener(move |_, ev, _, cx| {
+                        Self::handle_horizontal_tab_wheel(&float_scroll, ev, cx);
+                    }))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .children(tab_chips),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .mx(px(3.0))
+                    .bg(tokens.border_subtle),
+            )
+            .child(div().flex_none().child(plus_button))
             .child(self.icon_pill_btn(
                 "float-git-btn",
                 IconName::GitBranch,
                 "Toggle Git & Changes (⌃⌘G)",
-                self.companion_open && self.companion_tab != CompanionPanelTab::Files,
+                self.companion_open,
                 &tokens,
                 cx.listener(|this, _, _, cx| this.toggle_git_panel(cx)),
             ))
@@ -10235,7 +10364,7 @@ impl ShellView {
                 "float-files-btn",
                 IconName::PanelLeft,
                 "Toggle Files & viewer (⌃⌘E)",
-                self.companion_open && self.companion_tab == CompanionPanelTab::Files,
+                self.files_open,
                 &tokens,
                 cx.listener(|this, _, _, cx| this.toggle_files_panel(cx)),
             ))
@@ -10341,6 +10470,7 @@ impl ShellView {
 
                 div()
                     .id(SharedString::from(format!("focus-tab-{}", tid.0)))
+                    .flex_none()
                     .relative()
                     .h_full()
                     .px(px(9.0))
@@ -10465,6 +10595,7 @@ impl ShellView {
                 .child(label)
         };
 
+        let focus_scroll = self.horizontal_tab_scroll.clone();
         let status_bar = div()
             .id("focus-statusbar")
             .w_full()
@@ -10478,13 +10609,31 @@ impl ShellView {
             .justify_between()
             .child(
                 div()
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .max_w(relative(0.68))
                     .h_full()
                     .flex()
                     .items_center()
-                    .children(tab_segments)
+                    .child(
+                        div()
+                            .id("focus-tabs-scroll")
+                            .flex_shrink(1.0)
+                            .min_w_0()
+                            .h_full()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.horizontal_tab_scroll)
+                            .on_scroll(cx.listener(move |_, ev, _, cx| {
+                                Self::handle_horizontal_tab_wheel(&focus_scroll, ev, cx);
+                            }))
+                            .flex()
+                            .items_center()
+                            .children(tab_segments),
+                    )
                     .child(
                         div()
                             .id("focus-new-tab-btn")
+                            .flex_none()
                             .h_full()
                             .px(px(8.0))
                             .border_r_1()
@@ -10594,7 +10743,7 @@ impl ShellView {
             32.0
         };
         let files_sidebar = self.render_files_sidebar(38.0, false, window, cx);
-        let companion_sidebar = self.render_companion_sidebar(0.0, false, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(38.0, false, window, cx);
         let stage = self.render_terminal_stage(false, header_traffic_lights, window, cx);
 
         div()

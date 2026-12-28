@@ -103,7 +103,7 @@ impl AgentKind {
         match self {
             Self::Omp => "omp",
             Self::ClaudeCode => "anthropic",
-            Self::Antigravity => "google",
+            Self::Antigravity => "antigravity",
             Self::Codex => "codex",
             Self::Pi => "pi",
         }

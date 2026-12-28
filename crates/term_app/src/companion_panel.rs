@@ -7,7 +7,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, CursorStyle, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    AnyElement, App, CursorStyle, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 use std::path::{Path, PathBuf};
@@ -22,23 +22,13 @@ pub enum CompanionPanelTab {
     #[default]
     Git,
     Changes,
-    Files,
 }
 
 impl CompanionPanelTab {
     fn label(self) -> &'static str {
         match self {
-            Self::Git => "Git",
-            Self::Changes => "Changes",
-            Self::Files => "Files",
-        }
-    }
-
-    fn icon(self) -> IconName {
-        match self {
-            Self::Git => IconName::GitBranch,
-            Self::Changes => IconName::FileDiff,
-            Self::Files => IconName::Files,
+            Self::Git => "GIT",
+            Self::Changes => "CHANGES",
         }
     }
 }
@@ -69,13 +59,12 @@ where
     let tabs = [
         (CompanionPanelTab::Git, git_dirty),
         (CompanionPanelTab::Changes, agent_changes_count),
-        (CompanionPanelTab::Files, 0),
     ];
 
     div()
         .w_full()
-        .h(px(34.0))
-        .px(px(8.0))
+        .h(px(28.0))
+        .px(px(10.0))
         .flex_none()
         .border_b_1()
         .border_color(tokens.border_subtle)
@@ -85,36 +74,20 @@ where
         .gap(px(6.0))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .p(px(2.0))
-                .rounded(px(7.0))
-                .bg(tokens.pane_bg.opacity(if tokens.is_dark { 0.50 } else { 0.65 }))
-                .border_1()
-                .border_color(tokens.border_subtle)
+                .h_full()
                 .flex()
                 .items_center()
-                .gap(px(2.0))
+                .gap(px(12.0))
                 .children(tabs.into_iter().map(|(tab, count)| {
                     let is_active = active == tab;
                     let on_select = Rc::clone(&on_select);
                     div()
                         .id(SharedString::from(format!("companion-tab-{:?}", tab)))
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(22.0))
-                        .px(px(6.0))
-                        .rounded(px(5.0))
+                        .relative()
+                        .h_full()
                         .cursor(CursorStyle::PointingHand)
-                        .when(is_active, |d| {
-                            d.bg(tokens.active_bg)
-                                .border_1()
-                                .border_color(tokens.border_subtle)
-                        })
-                        .when(!is_active, |d| d.hover(move |s| s.bg(hover_bg)))
                         .flex()
                         .items_center()
-                        .justify_center()
                         .gap(px(4.5))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, window, cx| {
@@ -122,26 +95,11 @@ where
                             cx.stop_propagation();
                         })
                         .child(
-                            Icon::new(tab.icon())
-                                .size(px(11.0))
-                                .flex_none()
-                                .text_color(if is_active {
-                                    tokens.accent
-                                } else {
-                                    tokens.text_muted
-                                }),
-                        )
-                        .child(
                             div()
-                                .truncate()
-                                .text_size(px(11.0))
-                                .font_weight(if is_active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(if is_active {
-                                    tokens.text
+                                    tokens.text.opacity(0.92)
                                 } else {
                                     tokens.text_muted
                                 })
@@ -151,14 +109,26 @@ where
                             d.child(
                                 div()
                                     .flex_none()
-                                    .px(px(4.5))
-                                    .rounded_full()
-                                    .bg(tokens.accent.opacity(0.20))
                                     .font_family(tokens.ui_mono.clone())
-                                    .text_size(px(9.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(tokens.accent)
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_active {
+                                        tokens.accent
+                                    } else {
+                                        tokens.text_faint
+                                    })
                                     .child(count.to_string()),
+                            )
+                        })
+                        .when(is_active, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .h(px(1.5))
+                                    .bg(tokens.accent),
                             )
                         })
                 })),
@@ -166,9 +136,9 @@ where
         .child(
             div()
                 .id("companion-panel-close")
-                .w(px(21.0))
-                .h(px(21.0))
-                .rounded(px(5.0))
+                .w(px(20.0))
+                .h(px(20.0))
+                .rounded(px(4.0))
                 .flex_none()
                 .cursor(CursorStyle::PointingHand)
                 .hover(move |s| s.bg(hover_bg))
@@ -183,7 +153,7 @@ where
                 })
                 .child(
                     Icon::new(IconName::X)
-                        .size(px(11.5))
+                        .size(px(11.0))
                         .text_color(tokens.text_muted),
                 ),
         )
@@ -198,6 +168,12 @@ pub fn render_agent_changes_body<F>(
 where
     F: Fn(CompanionChangesAction, &mut Window, &mut App) + 'static,
 {
+    let glass_fill = if tokens.is_dark {
+        Hsla::white().opacity(0.04)
+    } else {
+        Hsla::black().opacity(0.035)
+    };
+
     let Some(store) = store else {
         return div()
             .w_full()
@@ -214,7 +190,7 @@ where
                     .w(px(34.0))
                     .h(px(34.0))
                     .rounded_full()
-                    .bg(tokens.pane_bg.opacity(0.6))
+                    .bg(glass_fill)
                     .border_1()
                     .border_color(tokens.border_subtle)
                     .flex()
@@ -246,6 +222,7 @@ where
 
     let on_action = Rc::new(on_action);
     let hover_bg = tokens.hover_bg;
+    let row_min_h = (tokens.row_height - px(4.0)).max(px(21.0));
     let (file_count, added_lines, removed_lines) = store.total_unreviewed_stats();
     let has_reviews = file_count > 0;
 
@@ -374,8 +351,9 @@ where
             div()
                 .id(SharedString::from(format!("companion-review-{idx}-{path_str}")))
                 .w_full()
+                .min_h(row_min_h)
                 .px(px(10.0))
-                .py(px(6.0))
+                .py(px(4.0))
                 .cursor(CursorStyle::PointingHand)
                 .hover(move |s| s.bg(hover_bg))
                 .flex()
@@ -414,7 +392,7 @@ where
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(11.5))
+                                        .text_size(px(12.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(tokens.text)
                                         .child(file_name),
@@ -468,7 +446,7 @@ where
                                         .flex_none()
                                         .px(px(4.5))
                                         .rounded_full()
-                                        .bg(tokens.pane_header_bg)
+                                        .bg(glass_fill)
                                         .font_family(tokens.ui_mono.clone())
                                         .text_size(px(9.0))
                                         .text_color(tokens.text_muted)
@@ -570,8 +548,8 @@ where
     let checkpoints_header = div()
         .id("companion-checkpoints-toggle")
         .w_full()
-        .mt(px(8.0))
-        .h(px(26.0))
+        .mt(px(6.0))
+        .h(px(24.0))
         .px(px(10.0))
         .border_t_1()
         .border_color(tokens.border_subtle)
@@ -596,27 +574,19 @@ where
                     } else {
                         IconName::ChevronRight
                     })
-                    .size(px(11.0))
+                    .size(px(10.5))
                     .text_color(tokens.text_faint),
-                )
-                .child(
-                    Icon::new(IconName::Clock)
-                        .size(px(11.5))
-                        .text_color(tokens.text_muted),
                 )
                 .child(
                     div()
                         .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_muted)
-                        .child("Turn Checkpoints"),
+                        .text_color(tokens.text.opacity(0.68))
+                        .child("TURN CHECKPOINTS"),
                 ),
         )
         .child(
             div()
-                .px(px(5.0))
-                .rounded_full()
-                .bg(tokens.pane_header_bg)
                 .font_family(tokens.ui_mono.clone())
                 .text_size(px(9.5))
                 .text_color(tokens.text_faint)
@@ -640,13 +610,10 @@ where
 
                 div()
                     .id(SharedString::from(format!("companion-cp-{turn_idx}")))
-                    .mx(px(8.0))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(7.0))
-                    .bg(tokens.pane_bg.opacity(0.45))
-                    .border_1()
-                    .border_color(tokens.border_subtle)
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .hover(move |s| s.bg(hover_bg))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -729,13 +696,9 @@ where
         .when(review_rows.is_empty(), |d| {
             d.child(
                 div()
-                    .mx(px(8.0))
-                    .mt(px(4.0))
-                    .p(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(tokens.pane_bg.opacity(0.4))
-                    .border_1()
-                    .border_color(tokens.border_subtle)
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(14.0))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -769,10 +732,10 @@ where
         .when(checkpoints_open && !checkpoint_rows.is_empty(), |d| {
             d.child(
                 div()
-                    .pt(px(4.0))
+                    .pt(px(2.0))
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
+                    .gap(px(1.0))
                     .children(checkpoint_rows),
             )
         });

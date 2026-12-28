@@ -10,7 +10,6 @@ use gpui_kit::component::chart::{
     AreaChart, BarChart, LineChart, PieChart, RadarChart, SankeyChart,
 };
 use gpui_kit::component::plot::shape::{BarAlignment, SankeyLink};
-use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::text::{
@@ -125,6 +124,7 @@ fn fast_str_hash(s: &str) -> u64 {
 pub struct RichBlockUiState {
     pub code_collapsed: HashMap<String, bool>,
     pub output_collapsed: HashMap<String, bool>,
+    pub output_full: HashSet<String>,
     pub code_runs: HashMap<String, InlineScriptRun>,
     pub chart_view_override: HashMap<String, ChartViewMode>,
     pub chart_hidden_series: HashMap<String, HashSet<usize>>,
@@ -270,6 +270,18 @@ impl RichBlockUiState {
     pub fn toggle_code_collapsed(&mut self, block_id: String, default_collapsed: bool) {
         let cur = self.is_code_collapsed(&block_id, default_collapsed);
         self.code_collapsed.insert(block_id, !cur);
+    }
+
+    pub fn is_output_collapsed(&self, block_id: &str, default_collapsed: bool) -> bool {
+        self.output_collapsed
+            .get(block_id)
+            .copied()
+            .unwrap_or(default_collapsed)
+    }
+
+    pub fn toggle_output_collapsed(&mut self, block_id: String, default_collapsed: bool) {
+        let cur = self.is_output_collapsed(&block_id, default_collapsed);
+        self.output_collapsed.insert(block_id, !cur);
     }
 
     pub fn start_script_run(
@@ -1391,8 +1403,8 @@ pub fn render_ready_chart_card(
                         ChartViewMode::Table => render_chart_table(spec, tokens, border_c),
                         ChartViewMode::Json => div()
                             .id(SharedString::from(format!("chart-json-{block_id}")))
-                            .max_h(px(260.0))
-                            .overflow_y_scrollbar()
+                            .w_full()
+                            .overflow_hidden()
                             .child(seamless_code_text_view(
                                 format!("chart-json-tv-{block_id}"),
                                 "json",
@@ -2171,8 +2183,8 @@ fn render_ready_diagram_card(
                 el.child(
                     div()
                         .id(SharedString::from(format!("diag-src-body-{block_id}")))
-                        .max_h(px(280.0))
-                        .overflow_y_scrollbar()
+                        .w_full()
+                        .overflow_hidden()
                         .p(px(12.0))
                         .child(seamless_code_text_view(
                             format!("diag-src-tv-{block_id}"),
@@ -2394,8 +2406,7 @@ fn render_interactive_flowchart(
             div()
                 .id(SharedString::from(format!("diag-scroll-{block_id}")))
                 .w_full()
-                .max_h(px(380.0))
-                .overflow_scroll()
+                .overflow_hidden()
                 .child(
                     div()
                         .relative()
@@ -2709,8 +2720,7 @@ fn render_interactive_sequence(
     div()
         .id(SharedString::from(format!("seq-scroll-{block_id}")))
         .w_full()
-        .max_h(px(360.0))
-        .overflow_scroll()
+        .overflow_hidden()
         .child(
             div()
                 .relative()
@@ -2893,6 +2903,34 @@ pub struct ToolOutputOverlay {
     pub duration_ms: Option<u64>,
 }
 
+/// Returns a clean `max_lines` preview snippet from the start or tail of `text`,
+/// truncating ultra-long single lines so collapsed cards stay compact and fast to lay out.
+fn slice_preview_lines(text: &str, max_lines: usize, from_tail: bool) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let slice: &[&str] = if lines.len() <= max_lines {
+        &lines
+    } else if from_tail {
+        &lines[lines.len() - max_lines..]
+    } else {
+        &lines[..max_lines]
+    };
+    slice
+        .iter()
+        .map(|l| {
+            if l.chars().count() > 140 {
+                let head: String = l.chars().take(139).collect();
+                format!("{head}…")
+            } else {
+                (*l).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn render_tool_script_card(
     view: &AgentPaneView,
     tc: &AgentToolCall,
@@ -2963,12 +3001,12 @@ pub fn render_code_script_card(
     let pal = tokens.chart_palette();
     let rich = view.rich_ui_ref();
 
-    // Long reusable scripts in tool calls default collapsed once finished so chat stays scannable;
-    // fenced markdown scripts stay expanded unless > 28 lines (still 1-click collapsible anytime).
-    let default_collapsed = if let Some(ov) = tool_overlay {
-        ov.status != AgentToolStatus::Running && spec.line_count > 10
+    // Default multi-line tool scripts and long markdown blocks to a compact 3-line visual preview
+    // so chat stays scannable and never traps vertical scrolling.
+    let default_collapsed = if tool_overlay.is_some() {
+        spec.line_count > 4
     } else {
-        spec.reusable_script && spec.line_count > 26 && !spec.is_streaming
+        spec.line_count > 16 && !spec.is_streaming
     };
     let code_collapsed = rich.is_code_collapsed(block_id, default_collapsed);
     let local_run = rich.code_runs.get(block_id);
@@ -3001,11 +3039,9 @@ pub fn render_code_script_card(
 
     let is_running = run_status == Some(ScriptRunStatus::Running);
     let show_output_panel = is_running || !out_text.trim().is_empty() || is_local_run;
-    let out_collapsed = rich
-        .output_collapsed
-        .get(block_id)
-        .copied()
-        .unwrap_or(false);
+    let out_line_count = out_text.lines().count();
+    let default_out_collapsed = !is_local_run && out_line_count > 4;
+    let out_collapsed = rich.is_output_collapsed(block_id, default_out_collapsed);
 
     let copy_key = format!("code-copy-{block_id}");
     let copied = view.is_copied_key(&copy_key);
@@ -3326,30 +3362,33 @@ pub fn render_code_script_card(
                         ),
                 ),
         )
-        // Collapsible Code Box Body
+        // Collapsible Code Box Body — visual 3-line preview when collapsed, scroll-trap-free inline expansion
         .when(code_collapsed, |el| {
-            let preview = spec.first_meaningful_line();
+            let preview_code = slice_preview_lines(&spec.code, 3, false);
+            let hidden_lines = spec.line_count.saturating_sub(3);
             let bid_exp = block_id.to_string();
+            let preview_hover = if tokens.is_dark {
+                Hsla::white().opacity(0.03)
+            } else {
+                Hsla::black().opacity(0.025)
+            };
+            let fade_bar_bg = if tokens.is_dark {
+                Hsla::white().opacity(0.025)
+            } else {
+                Hsla::black().opacity(0.02)
+            };
             el.child(
                 div()
                     .id(SharedString::from(format!("code-collapsed-bar-{block_id}")))
                     .cursor_pointer()
-                    .px(px(12.0))
-                    .py(px(6.0))
+                    .w_full()
+                    .overflow_hidden()
                     .when(show_output_panel, |d| {
                         d.border_b_1().border_color(border_c.opacity(0.75))
                     })
-                    .hover(|s| {
-                        s.bg(if tokens.is_dark {
-                            Hsla::white().opacity(0.035)
-                        } else {
-                            Hsla::black().opacity(0.03)
-                        })
-                    })
+                    .hover(move |s| s.bg(preview_hover))
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.0))
+                    .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.rich_ui_mut()
@@ -3359,43 +3398,147 @@ pub fn render_code_script_card(
                     }))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(tokens.ui_mono.clone())
-                            .text_size(px(10.8))
-                            .text_color(tokens.text_faint)
-                            .child(preview),
+                            .w_full()
+                            .px(px(12.0))
+                            .pt(px(7.0))
+                            .pb(px(5.0))
+                            .opacity(0.84)
+                            .child(seamless_code_text_view(
+                                format!("code-prev-tv-{block_id}"),
+                                &spec.language,
+                                &preview_code,
+                                tokens,
+                                cx,
+                            )),
                     )
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .text_size(px(10.2))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(tokens.accent)
-                            .child("Show code"),
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(4.5))
+                            .bg(fade_bar_bg)
+                            .border_t_1()
+                            .border_color(border_c.opacity(0.45))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.0))
+                                    .text_color(tokens.text_faint)
+                                    .child(if hidden_lines > 0 {
+                                        format!("+{hidden_lines} more line{}", if hidden_lines == 1 { "" } else { "s" })
+                                    } else {
+                                        "Preview".to_string()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(10.2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.accent)
+                                    .child("Show code")
+                                    .child(Icon::new(IconName::ChevronDown).size(px(10.5))),
+                            ),
                     ),
             )
         })
         .when(!code_collapsed, |el| {
+            let full_code_key = format!("code:{block_id}");
+            let show_all_code = spec.line_count <= 120 || rich.output_full.contains(&full_code_key);
+            let display_code = if show_all_code {
+                spec.code.clone()
+            } else {
+                slice_preview_lines(&spec.code, 120, false)
+            };
+            let bid_col = block_id.to_string();
+            let bid_all_code = full_code_key.clone();
+            let can_collapse_code = spec.line_count > 4;
+            let bar_bg = if tokens.is_dark {
+                Hsla::white().opacity(0.025)
+            } else {
+                Hsla::black().opacity(0.02)
+            };
             el.child(
                 div()
                     .id(SharedString::from(format!("code-body-{block_id}")))
                     .w_full()
-                    .max_h(px(320.0))
-                    .overflow_y_scrollbar()
-                    .px(px(13.0))
-                    .py(px(10.0))
+                    .overflow_hidden()
                     .when(show_output_panel, |d| {
                         d.border_b_1().border_color(border_c.opacity(0.75))
                     })
-                    .child(seamless_code_text_view(
-                        format!("code-tv-{block_id}"),
-                        &spec.language,
-                        &spec.code,
-                        tokens,
-                        cx,
-                    )),
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(13.0))
+                            .py(px(10.0))
+                            .child(seamless_code_text_view(
+                                format!("code-tv-{block_id}"),
+                                &spec.language,
+                                &display_code,
+                                tokens,
+                                cx,
+                            )),
+                    )
+                    .when(!show_all_code || can_collapse_code, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(4.5))
+                                .bg(bar_bg)
+                                .border_t_1()
+                                .border_color(border_c.opacity(0.45))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(if !show_all_code {
+                                    div()
+                                        .id(SharedString::from(format!("code-more-{block_id}")))
+                                        .cursor_pointer()
+                                        .text_size(px(10.2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.accent)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.rich_ui_mut().output_full.insert(bid_all_code.clone());
+                                            cx.notify();
+                                        }))
+                                        .child(format!("Showing 120 of {} lines · Show all", spec.line_count))
+                                        .into_any_element()
+                                } else {
+                                    div().into_any_element()
+                                })
+                                .when(can_collapse_code, |r| {
+                                    r.child(
+                                        div()
+                                            .id(SharedString::from(format!("code-collapse-{block_id}")))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .text_size(px(10.2))
+                                            .text_color(tokens.text_faint)
+                                            .hover(|s| s.text_color(tokens.text))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.rich_ui_mut()
+                                                    .code_collapsed
+                                                    .insert(bid_col.clone(), true);
+                                                cx.notify();
+                                            }))
+                                            .child("Collapse")
+                                            .child(Icon::new(IconName::ChevronUp).size(px(10.5))),
+                                    )
+                                }),
+                        )
+                    }),
             )
         })
         // Live Running / Completed Output Box Directly Underneath!
@@ -3463,15 +3606,10 @@ pub fn render_code_script_card(
                                         cx.stop_propagation()
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let cur = this
-                                            .rich_ui_mut()
-                                            .output_collapsed
-                                            .get(&bid_out_toggle)
-                                            .copied()
-                                            .unwrap_or(false);
-                                        this.rich_ui_mut()
-                                            .output_collapsed
-                                            .insert(bid_out_toggle.clone(), !cur);
+                                        this.rich_ui_mut().toggle_output_collapsed(
+                                            bid_out_toggle.clone(),
+                                            default_out_collapsed,
+                                        );
                                         cx.notify();
                                     }))
                                     .child(
@@ -3571,38 +3709,193 @@ pub fn render_code_script_card(
                                     }),
                             ),
                     )
+                    .when(out_collapsed && !out_text.trim().is_empty(), |d| {
+                        let from_tail =
+                            is_running || run_status == Some(ScriptRunStatus::Failed);
+                        let preview_out = slice_preview_lines(&out_text, 4, from_tail);
+                        let hidden_out = out_lines.saturating_sub(4);
+                        let bid_out_exp = block_id.to_string();
+                        let prev_hover = if tokens.is_dark {
+                            Hsla::white().opacity(0.03)
+                        } else {
+                            Hsla::black().opacity(0.025)
+                        };
+                        let fade_bar_bg = if tokens.is_dark {
+                            Hsla::white().opacity(0.025)
+                        } else {
+                            Hsla::black().opacity(0.02)
+                        };
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("code-out-preview-{block_id}")))
+                                .cursor_pointer()
+                                .w_full()
+                                .overflow_hidden()
+                                .border_t_1()
+                                .border_color(border_c.opacity(0.45))
+                                .hover(move |s| s.bg(prev_hover))
+                                .flex()
+                                .flex_col()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.rich_ui_mut()
+                                        .output_collapsed
+                                        .insert(bid_out_exp.clone(), false);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .px(px(12.0))
+                                        .pt(px(6.5))
+                                        .pb(px(5.0))
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.8))
+                                        .line_height(px(15.5))
+                                        .text_color(tokens.text_muted.opacity(0.84))
+                                        .child(preview_out),
+                                )
+                                .when(hidden_out > 0, |c| {
+                                    c.child(
+                                        div()
+                                            .w_full()
+                                            .px(px(12.0))
+                                            .py(px(4.5))
+                                            .bg(fade_bar_bg)
+                                            .border_t_1()
+                                            .border_color(border_c.opacity(0.4))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .font_family(tokens.ui_mono.clone())
+                                                    .text_size(px(10.0))
+                                                    .text_color(tokens.text_faint)
+                                                    .child(if from_tail {
+                                                        format!("↑ {hidden_out} earlier line{}", if hidden_out == 1 { "" } else { "s" })
+                                                    } else {
+                                                        format!("+{hidden_out} more line{}", if hidden_out == 1 { "" } else { "s" })
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .text_size(px(10.2))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(tokens.accent)
+                                                    .child(format!("Expand {out_lines} lines"))
+                                                    .child(Icon::new(IconName::ChevronDown).size(px(10.5))),
+                                            ),
+                                    )
+                                }),
+                        )
+                    })
                     .when(!out_collapsed, |d| {
+                        let show_all_out =
+                            out_lines <= 100 || rich.output_full.contains(block_id);
                         let body_text = if out_text.trim().is_empty() {
                             if is_running {
                                 "Waiting for output…".to_string()
                             } else {
                                 "(no output)".to_string()
                             }
-                        } else {
+                        } else if show_all_out {
                             out_text.clone()
+                        } else {
+                            slice_preview_lines(&out_text, 100, false)
+                        };
+                        let bid_out_all = block_id.to_string();
+                        let bid_out_col = block_id.to_string();
+                        let can_collapse_out = out_lines > 4;
+                        let bar_bg = if tokens.is_dark {
+                            Hsla::white().opacity(0.025)
+                        } else {
+                            Hsla::black().opacity(0.02)
                         };
                         d.child(
                             div()
                                 .id(SharedString::from(format!("code-out-body-{block_id}")))
-                                .max_h(px(220.0))
-                                .overflow_y_scrollbar()
-                                .px(px(13.0))
-                                .py(px(8.0))
-                                .font_family(tokens.ui_mono.clone())
-                                .text_size(px(11.1))
-                                .line_height(px(16.5))
-                                .text_color(if out_text.trim().is_empty() {
-                                    tokens.text_faint
-                                } else {
-                                    tokens.text_muted
-                                })
+                                .w_full()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
                                 .child(
-                                    SelectableText::new(
-                                        SharedString::from(format!("code-out-txt-{block_id}")),
-                                        body_text,
+                                    div()
+                                        .px(px(13.0))
+                                        .py(px(8.0))
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(11.1))
+                                        .line_height(px(16.5))
+                                        .text_color(if out_text.trim().is_empty() {
+                                            tokens.text_faint
+                                        } else {
+                                            tokens.text_muted
+                                        })
+                                        .child(
+                                            SelectableText::new(
+                                                SharedString::from(format!("code-out-txt-{block_id}")),
+                                                body_text,
+                                            )
+                                            .in_paint_order(),
+                                        ),
+                                )
+                                .when(!show_all_out || can_collapse_out, |c| {
+                                    c.child(
+                                        div()
+                                            .w_full()
+                                            .px(px(12.0))
+                                            .py(px(4.5))
+                                            .bg(bar_bg)
+                                            .border_t_1()
+                                            .border_color(border_c.opacity(0.4))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(if !show_all_out {
+                                                div()
+                                                    .id(SharedString::from(format!("code-out-more-{block_id}")))
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.2))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(tokens.accent)
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.rich_ui_mut()
+                                                            .output_full
+                                                            .insert(bid_out_all.clone());
+                                                        cx.notify();
+                                                    }))
+                                                    .child(format!("Showing 100 of {out_lines} lines · Show all"))
+                                                    .into_any_element()
+                                            } else {
+                                                div().into_any_element()
+                                            })
+                                            .when(can_collapse_out, |r| {
+                                                r.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("code-out-col-{block_id}")))
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .text_size(px(10.2))
+                                                        .text_color(tokens.text_faint)
+                                                        .hover(|s| s.text_color(tokens.text))
+                                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.rich_ui_mut()
+                                                                .output_collapsed
+                                                                .insert(bid_out_col.clone(), true);
+                                                            cx.notify();
+                                                        }))
+                                                        .child("Collapse")
+                                                        .child(Icon::new(IconName::ChevronUp).size(px(10.5))),
+                                                )
+                                            }),
                                     )
-                                    .in_paint_order(),
-                                ),
+                                }),
                         )
                     })
                     .when_some(auto_chart, |d, chart_spec| {
@@ -3903,5 +4196,16 @@ mod tests {
         assert_eq!(found_dir, Some(root.join("subrepo/src")));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slice_preview_lines_handles_head_tail_and_long_lines() {
+        let sample = "line1\nline2\nline3\nline4\nline5\nline6";
+        assert_eq!(slice_preview_lines(sample, 3, false), "line1\nline2\nline3");
+        assert_eq!(slice_preview_lines(sample, 3, true), "line4\nline5\nline6");
+        let wide = "a".repeat(200);
+        let clipped = slice_preview_lines(&wide, 2, false);
+        assert_eq!(clipped.chars().count(), 140);
+        assert!(clipped.ends_with('…'));
     }
 }
