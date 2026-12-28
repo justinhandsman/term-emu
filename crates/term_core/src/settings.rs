@@ -661,6 +661,10 @@ impl AgentToolDisplay {
     }
 }
 
+fn default_companion_panel_width() -> f32 {
+    332.0
+}
+
 fn default_agent_font_size() -> f32 {
     13.5
 }
@@ -1797,6 +1801,8 @@ pub struct AppSettings {
     // Files & Editor Side Panel
     pub show_hidden_files: bool,
     pub files_panel_width: f32,
+    #[serde(default = "default_companion_panel_width")]
+    pub companion_panel_width: f32,
     pub viewer_panel_width: f32,
     #[serde(default = "default_true")]
     pub viewer_line_numbers: bool,
@@ -1969,6 +1975,7 @@ impl Default for AppSettings {
             prompt: TerminalPromptSettings::default(),
             show_hidden_files: false,
             files_panel_width: 224.0,
+            companion_panel_width: default_companion_panel_width(),
             viewer_panel_width: 460.0,
             viewer_line_numbers: true,
             viewer_font_size: 12.0,
@@ -2093,6 +2100,7 @@ impl AppSettings {
         }
         self.prompt.sanitize();
         self.files_panel_width = self.files_panel_width.clamp(170.0, 420.0);
+        self.companion_panel_width = self.companion_panel_width.clamp(240.0, 560.0);
         self.viewer_panel_width = self.viewer_panel_width.clamp(280.0, 900.0);
         self.viewer_font_size = self.viewer_font_size.clamp(10.0, 22.0);
         if !self.agent_font_size.is_finite() {

@@ -1,6 +1,7 @@
 use crate::agent::{
     AgentCompactionStatus, AgentConfigChoice, AgentConfigOption, AgentElicitationField,
-    AgentElicitationPrompt, AgentImageAttachment, AgentInlineDiff, AgentKind, AgentPendingAlert,
+    AgentElicitationFieldKind, AgentElicitationOption, AgentElicitationPrompt,
+    AgentImageAttachment, AgentInlineDiff, AgentKind, AgentPendingAlert,
     AgentPermissionOption, AgentPermissionPrompt, AgentPlanEntry, AgentQueuedMessage,
     AgentRetryStatus, AgentRunStatus, AgentSlashCommand, AgentSubagentWorker, AgentToolCall,
     AgentToolCategory, AgentToolStatus, AgentTranscriptItem, AgentTranscriptState, McpConfigScope,
@@ -452,10 +453,15 @@ impl ClaudeWire {
                 let mut answers = Map::new();
                 if let Some(obj) = content.as_ref().and_then(Value::as_object) {
                     for (k, v) in obj {
-                        let s = v
-                            .as_str()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| v.to_string());
+                        let s = match v {
+                            Value::String(s) => s.clone(),
+                            Value::Array(arr) => arr
+                                .iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            other => other.to_string(),
+                        };
                         answers.insert(k.clone(), Value::String(s));
                     }
                 }
@@ -889,19 +895,39 @@ pub fn apply_claude_stream_json_line(
                             .and_then(Value::as_str)
                             .unwrap_or(&q_text)
                             .to_string();
-                        let options: Vec<String> = q
+                        let multi_select = q
+                            .get("multiSelect")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let options: Vec<AgentElicitationOption> = q
                             .get("options")
                             .and_then(Value::as_array)
                             .map(|arr| {
                                 arr.iter()
                                     .filter_map(|o| {
-                                        o.get("label")
+                                        let label = o.get("label").and_then(Value::as_str)?;
+                                        let description = o
+                                            .get("description")
                                             .and_then(Value::as_str)
-                                            .map(str::to_string)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string);
+                                        Some(AgentElicitationOption {
+                                            value: label.to_string(),
+                                            label: label.to_string(),
+                                            description,
+                                        })
                                     })
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let kind = if options.is_empty() {
+                            AgentElicitationFieldKind::Text
+                        } else if multi_select {
+                            AgentElicitationFieldKind::MultiSelect
+                        } else {
+                            AgentElicitationFieldKind::SingleSelect
+                        };
                         fields.push(AgentElicitationField {
                             key: q_text.clone(),
                             title: if header.is_empty() {
@@ -910,10 +936,11 @@ pub fn apply_claude_stream_json_line(
                                 header
                             },
                             description: Some(q_text),
+                            kind,
+                            allow_other: !options.is_empty(),
                             options,
                             required: true,
-                            is_bool: false,
-                            default_value: None,
+                            default_values: Vec::new(),
                         });
                     }
                     let msg = first_q.unwrap_or_else(|| "Claude Code has a question".to_string());
@@ -1952,11 +1979,19 @@ impl CodexWire {
                 {
                     for qid in question_ids {
                         if let Some(v) = obj.get(&qid) {
-                            let s = v
-                                .as_str()
-                                .map(str::to_string)
-                                .unwrap_or_else(|| v.to_string());
-                            answers.insert(qid, json!({ "answers": [s] }));
+                            let vals: Vec<String> = match v {
+                                Value::Array(arr) => arr
+                                    .iter()
+                                    .map(|x| {
+                                        x.as_str()
+                                            .map(str::to_string)
+                                            .unwrap_or_else(|| x.to_string())
+                                    })
+                                    .collect(),
+                                Value::String(s) => vec![s.clone()],
+                                other => vec![other.to_string()],
+                            };
+                            answers.insert(qid, json!({ "answers": vals }));
                         }
                     }
                 }
@@ -2853,28 +2888,43 @@ pub fn apply_codex_notification(
                             .get("question")
                             .and_then(Value::as_str)
                             .map(str::to_string);
-                        let options: Vec<String> = q
+                        let options: Vec<AgentElicitationOption> = q
                             .get("options")
                             .and_then(Value::as_array)
                             .map(|arr| {
                                 arr.iter()
                                     .filter_map(|o| {
-                                        o.get("label")
+                                        let label = o.get("label").and_then(Value::as_str)?;
+                                        let description = o
+                                            .get("description")
                                             .and_then(Value::as_str)
-                                            .map(str::to_string)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string);
+                                        Some(AgentElicitationOption {
+                                            value: label.to_string(),
+                                            label: label.to_string(),
+                                            description,
+                                        })
                                     })
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let kind = if options.is_empty() {
+                            AgentElicitationFieldKind::Text
+                        } else {
+                            AgentElicitationFieldKind::SingleSelect
+                        };
                         q_ids.push(qid.clone());
                         fields.push(AgentElicitationField {
                             key: qid,
                             title,
                             description: desc,
+                            kind,
+                            allow_other: !options.is_empty(),
                             options,
                             required: true,
-                            is_bool: false,
-                            default_value: None,
+                            default_values: Vec::new(),
                         });
                     }
                 }
@@ -4221,10 +4271,11 @@ pub fn apply_pi_rpc_line(
                                 key: "value".into(),
                                 title: title.clone(),
                                 description: None,
+                                kind: AgentElicitationFieldKind::Text,
                                 options: Vec::new(),
                                 required: true,
-                                is_bool: false,
-                                default_value: default_val,
+                                default_values: default_val.into_iter().collect(),
+                                allow_other: false,
                             }],
                             resolved: None,
                             plan_review: None,

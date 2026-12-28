@@ -1,5 +1,5 @@
 use crate::actions::{
-    AgentComposerBackTab, AgentComposerDown, AgentComposerTab, AgentComposerUp,
+    AgentComposerBackTab, AgentComposerDown, AgentComposerTab, AgentComposerUp, ToggleFind,
 };
 use crate::agent_canvas::{
     effort_index_for_ratio, effort_slider_ratio_from_x, render_ambient_agent_backdrop,
@@ -24,7 +24,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
@@ -46,28 +48,27 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use term_core::{
-    AgentChatStyle, AgentComposerLayout, AgentComposerShape, AgentConfigOption, AgentDiffViewStyle,
-    AgentElicitationPrompt, AgentHeroStyle, AgentImageAttachment, AgentInlineDiff,
-    AgentInterfaceMode, AgentIrcDirection, AgentIsolationMode, AgentKind, AgentPendingAlert,
-    AgentPermissionMode,
-    AgentPermissionPrompt, AgentPlanReviewMeta, AgentRunStatus, AgentSandboxMode,
-    AgentSandboxPolicy, AgentSession, AgentSlashCommand, AgentSubagentWorker, AgentToolCall,
-    AgentToolCategory, AgentToolDisplay, AgentToolStatus, AgentTranscriptItem,
-    AgentTranscriptState, AgentUserBubbleStyle, ContextSliceRole, CustomMcpServer,
-    EPHEMERAL_SANDBOX_INSTALL_CMD, GitDiffLine, GitDiffLineKind, GitFileDiff, GitFileStatus,
-    InstalledSkill, IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo,
-    McpServerEntry, OmpSessionSummary, PaneId, build_builtin_browser_mcp_server,
+    AgentChatStyle, AgentCheckpointHandle, AgentComposerLayout, AgentComposerShape,
+    AgentConfigOption, AgentDiffViewStyle,
+    AgentElicitationField, AgentElicitationFieldKind, AgentElicitationPrompt, AgentHeroStyle,
+    AgentImageAttachment, AgentInlineDiff, AgentInterfaceMode, AgentIrcDirection,
+    AgentIsolationMode, AgentKind, AgentPendingAlert, AgentPermissionMode, AgentPermissionPrompt,
+    AgentPlanReviewMeta, AgentRunStatus, AgentSandboxMode, AgentSandboxPolicy, AgentSession,
+    AgentSlashCommand, AgentSubagentWorker, AgentToolCall, AgentToolCategory, AgentToolDisplay,
+    AgentToolStatus, AgentTranscriptItem, AgentTranscriptState, AgentUserBubbleStyle,
+    ContextSliceRole, CustomMcpServer, EPHEMERAL_SANDBOX_INSTALL_CMD, GitDiffScope, InstalledSkill,
+    IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo, McpServerEntry,
+    OmpSessionSummary, PaneId, SessionCheckpointStore, build_builtin_browser_mcp_server,
     build_builtin_memory_mcp_server, build_builtin_workspace_mcp_server,
-    build_isolation_mcp_servers, collect_git_modified_paths, collect_git_working_diffs,
-    compute_context_breakdown, compute_word_diff, default_notify_socket_path,
-    default_plan_save_path, detect_git_context, detect_isolation_infra,
-    discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
-    ensure_layerfs_home_ready, format_relative_time, image_attachment_from_bytes,
-    is_os_sandbox_supported, isolation_env_vars, layerfs_mount_isolated_workspace,
-    layerfs_publish_and_export, layerfs_workspace_cleanup, layerfs_workspace_commit,
-    layerfs_workspace_status, list_omp_sessions, load_image_attachment_from_path,
-    load_omp_live_config, now_unix_ms, resolve_agent_binary, resolve_plan_disk_path,
-    save_plan_markdown, scan_installed_omp_skills,
+    build_isolation_mcp_servers, collect_git_modified_paths, compute_context_breakdown,
+    compute_word_diff, default_notify_socket_path, default_plan_save_path, detect_git_context,
+    detect_isolation_infra, discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
+    ensure_layerfs_home_ready, format_relative_time, git_list_commits, git_repo_root,
+    git_unified_patch, image_attachment_from_bytes, is_os_sandbox_supported, isolation_env_vars,
+    layerfs_mount_isolated_workspace, layerfs_publish_and_export, layerfs_workspace_cleanup,
+    layerfs_workspace_commit, layerfs_workspace_status, list_omp_sessions,
+    load_image_attachment_from_path, load_omp_live_config, now_unix_ms, resolve_agent_binary,
+    resolve_plan_disk_path, save_plan_markdown, scan_installed_omp_skills,
 };
 
 #[derive(Clone)]
@@ -91,6 +92,7 @@ pub enum AgentPaneActivity {
     #[default]
     Idle,
     Working,
+    Done,
     NeedsInput,
 }
 
@@ -167,6 +169,21 @@ pub enum AgentPaneEvent {
         forked_turns: usize,
         initial_prompt: Option<String>,
     },
+    OpenDiffReview {
+        repo_root: PathBuf,
+        focus_path: Option<String>,
+        agent_review: bool,
+        agent_pane_id: PaneId,
+    },
+    SpawnHandoffThread {
+        target_agent: AgentKind,
+        cwd: PathBuf,
+        title: String,
+        draft_prompt: String,
+    },
+    CheckpointsChanged {
+        pane_id: PaneId,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -179,18 +196,76 @@ enum ActiveOverlay {
     ModelAndProvider,
     ContextBreakdown,
     TodoPane,
-    DiffPane,
     McpDrawer,
     WorkspacePopover,
     SandboxPopover,
     SessionHistory,
+    HandoffPicker,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum DiffPaneSource {
-    #[default]
-    GitWorkingTree,
-    SessionEdits,
+#[derive(Debug, Clone, Default)]
+struct ElicitationFieldAnswer {
+    selected: Vec<String>,
+    other_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ComposerMention {
+    File { rel_path: String },
+    GitDiff { staged: bool },
+    GitBranch,
+    WorkspaceStatus,
+}
+
+impl ComposerMention {
+    fn label(&self) -> String {
+        match self {
+            Self::File { rel_path } => {
+                let short = rel_path.rsplit('/').next().unwrap_or(rel_path);
+                format!("@{short}")
+            }
+            Self::GitDiff { staged: false } => "@diff".to_string(),
+            Self::GitDiff { staged: true } => "@staged".to_string(),
+            Self::GitBranch => "@branch".to_string(),
+            Self::WorkspaceStatus => "@terminal".to_string(),
+        }
+    }
+
+    fn key(&self) -> String {
+        match self {
+            Self::File { rel_path } => format!("file:{rel_path}"),
+            Self::GitDiff { staged: false } => "diff".to_string(),
+            Self::GitDiff { staged: true } => "staged".to_string(),
+            Self::GitBranch => "branch".to_string(),
+            Self::WorkspaceStatus => "terminal".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct QuotedExcerpt {
+    id: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TranscriptRowSpec {
+    FoldedWorkGroup {
+        start_idx: usize,
+        end_idx: usize,
+        is_finished: bool,
+        turn_idx: usize,
+    },
+    GroupedReads {
+        start_idx: usize,
+        end_idx: usize,
+        turn_idx: usize,
+    },
+    Item {
+        item_idx: usize,
+        turn_idx: usize,
+    },
+    BottomPad,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -258,18 +333,28 @@ pub struct AgentPaneView {
     snapshot: AgentTranscriptState,
     last_revision: u64,
     last_content_fingerprint: (usize, usize),
-    auto_follow: bool,
-    last_scroll_top: f32,
-    last_scroll_max_y: f32,
-    pinned_start_item: Option<usize>,
-    last_render_start_idx: usize,
+    scroller_state: Entity<MessageScrollerState>,
+    render_rows: Vec<TranscriptRowSpec>,
+    user_turn_row_indices: HashMap<usize, usize>,
+    cached_rows_revision: u64,
+    cached_rows_settings_sig: (bool, bool, bool),
+    last_tail_remeasure: Instant,
     active_rail_turn: Option<usize>,
-    force_scroll_to_bottom: bool,
     last_emitted_sid: Option<String>,
     last_emitted_title: Option<String>,
     composer: Entity<TextareaState>,
     composer_focused: bool,
     pending_attachments: Vec<ComposerAttachment>,
+    attached_mentions: Vec<ComposerMention>,
+    mention_selected_idx: usize,
+    cached_workspace_files: Vec<String>,
+    workspace_files_loaded_cwd: Option<PathBuf>,
+    quoted_excerpts: Vec<QuotedExcerpt>,
+    confirm_restore_turn: Option<usize>,
+    transcript_search_open: bool,
+    transcript_search_input: Entity<InputState>,
+    transcript_search_matches: Vec<usize>,
+    transcript_search_cursor: usize,
     attachment_notice: Option<(String, Instant)>,
     transcript_image_cache: HashMap<String, Arc<GpuiImage>>,
     lightbox_image: Option<(String, Arc<GpuiImage>)>,
@@ -280,7 +365,6 @@ pub struct AgentPaneView {
     slash_cycle_query: Option<String>,
     slash_programmatic_edit: bool,
     slash_popover_scroll: ScrollHandle,
-    transcript_scroll: ScrollHandle,
     worker_scroll: ScrollHandle,
     workers_hscroll: ScrollHandle,
     overlay: ActiveOverlay,
@@ -312,16 +396,12 @@ pub struct AgentPaneView {
     expanded_read_groups: HashSet<String>,
     expanded_work_groups: HashSet<String>,
     collapsed_work_groups: HashSet<String>,
-    extra_visible_turns: usize,
-    pending_scroll_to_user_turn: Option<usize>,
     copied_item: Option<(String, Instant)>,
     _copied_clear_task: Option<Task<()>>,
     diff_style_override: Option<AgentDiffViewStyle>,
-    diff_pane_files: Vec<GitFileDiff>,
-    diff_pane_selected: Option<String>,
-    diff_pane_source: DiffPaneSource,
-    diff_pane_split: bool,
-    elicitation_answers: HashMap<String, HashMap<String, String>>,
+    elicitation_answers: HashMap<String, HashMap<String, ElicitationFieldAnswer>>,
+    elicitation_text_inputs: HashMap<(String, String), Entity<InputState>>,
+    elicitation_validation_error: HashMap<String, String>,
     plan_active_id: Option<String>,
     plan_card_mode: PlanCardMode,
     plan_edit_input: Entity<TextareaState>,
@@ -345,6 +425,8 @@ pub struct AgentPaneView {
     stream_reveal_scan_idx: usize,
     has_catching_up_stream: bool,
     is_tab_visible: bool,
+    has_unread_completion: bool,
+    was_working_last_check: bool,
     last_emitted_activity: AgentPaneActivity,
     cached_user_turns: Vec<(usize, String)>,
     cached_user_positions: Vec<f32>,
@@ -420,8 +502,26 @@ impl AgentPaneView {
         let plan_save_path_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(".omp/plans/PLAN.md")
         });
+        let transcript_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Find in conversation…")
+        });
+        let scroller_state = cx.new(|cx| MessageScrollerState::new(0, cx));
 
         let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &transcript_search_input,
+            window,
+            |this, _, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::Change => {
+                    this.recompute_transcript_search_matches(cx);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    this.step_transcript_search(if *shift { -1 } else { 1 }, cx);
+                }
+                _ => {}
+            },
+        ));
         subs.push(cx.subscribe_in(&composer, window, |this, _, ev: &InputEvent, window, cx| {
             match ev {
                 InputEvent::Focus => {
@@ -440,6 +540,11 @@ impl AgentPaneView {
                     } else {
                         this.slash_selected_idx = 0;
                         this.slash_cycle_query = None;
+                        this.mention_selected_idx = 0;
+                        let val = this.composer.read(cx).value().to_string();
+                        if extract_active_mention_query(&val).is_some() {
+                            this.ensure_workspace_files_loaded(cx);
+                        }
                     }
                     cx.notify();
                 }
@@ -752,18 +857,28 @@ impl AgentPaneView {
             snapshot,
             last_revision,
             last_content_fingerprint,
-            auto_follow: true,
-            last_scroll_top: 0.0,
-            last_scroll_max_y: 0.0,
-            pinned_start_item: None,
-            last_render_start_idx: 0,
+            scroller_state,
+            render_rows: Vec::new(),
+            user_turn_row_indices: HashMap::new(),
+            cached_rows_revision: u64::MAX,
+            cached_rows_settings_sig: (false, false, false),
+            last_tail_remeasure: Instant::now(),
             active_rail_turn: None,
-            force_scroll_to_bottom: false,
             last_emitted_sid: None,
             last_emitted_title: None,
             composer,
             composer_focused: true,
             pending_attachments: Vec::new(),
+            attached_mentions: Vec::new(),
+            mention_selected_idx: 0,
+            cached_workspace_files: Vec::new(),
+            workspace_files_loaded_cwd: None,
+            quoted_excerpts: Vec::new(),
+            confirm_restore_turn: None,
+            transcript_search_open: false,
+            transcript_search_input,
+            transcript_search_matches: Vec::new(),
+            transcript_search_cursor: 0,
             attachment_notice: None,
             transcript_image_cache: HashMap::new(),
             lightbox_image: None,
@@ -774,7 +889,6 @@ impl AgentPaneView {
             slash_cycle_query: None,
             slash_programmatic_edit: false,
             slash_popover_scroll: ScrollHandle::new(),
-            transcript_scroll: ScrollHandle::new(),
             worker_scroll: ScrollHandle::new(),
             workers_hscroll: ScrollHandle::new(),
             overlay: ActiveOverlay::None,
@@ -806,16 +920,12 @@ impl AgentPaneView {
             expanded_read_groups: HashSet::new(),
             expanded_work_groups: HashSet::new(),
             collapsed_work_groups: HashSet::new(),
-            extra_visible_turns: 0,
-            pending_scroll_to_user_turn: None,
             copied_item: None,
             _copied_clear_task: None,
             diff_style_override: None,
-            diff_pane_files: Vec::new(),
-            diff_pane_selected: None,
-            diff_pane_source: DiffPaneSource::GitWorkingTree,
-            diff_pane_split: false,
             elicitation_answers: HashMap::new(),
+            elicitation_text_inputs: HashMap::new(),
+            elicitation_validation_error: HashMap::new(),
             plan_active_id: None,
             plan_card_mode: PlanCardMode::Preview,
             plan_edit_input,
@@ -839,6 +949,8 @@ impl AgentPaneView {
             stream_reveal_scan_idx: initial_stream_scan_idx,
             has_catching_up_stream: false,
             is_tab_visible: true,
+            has_unread_completion: false,
+            was_working_last_check: false,
             last_emitted_activity: AgentPaneActivity::Idle,
             cached_user_turns,
             cached_user_positions,
@@ -1013,8 +1125,7 @@ impl AgentPaneView {
         self.stream_reveal_bytes.clear();
         self.last_emitted_sid = None;
         self.last_emitted_title = None;
-        self.auto_follow = true;
-        self.force_scroll_to_bottom = true;
+        self.scroller_state.update(cx, |s, cx| s.scroll_to_end(cx));
         let (binary_override, servers) =
             collect_effective_mcp_servers(self.agent_kind, &self.cwd, cx);
 
@@ -1191,53 +1302,116 @@ impl AgentPaneView {
         }
     }
 
-    fn is_transcript_near_bottom(&self) -> bool {
-        let max_y = f32::from(self.transcript_scroll.max_offset().y).abs();
-        let cur_y = (-f32::from(self.transcript_scroll.offset().y)).max(0.0);
-        (max_y - cur_y) <= 40.0
+    pub fn checkpoint_handle(&self) -> Option<AgentCheckpointHandle> {
+        self.session.as_ref().map(|s| s.checkpoint_handle())
     }
 
-    fn show_jump_to_latest(&self) -> bool {
-        let max_y = f32::from(self.transcript_scroll.max_offset().y).abs();
-        !self.auto_follow && max_y > 60.0 && !self.is_transcript_near_bottom()
+    pub fn checkpoints_snapshot(&self) -> &SessionCheckpointStore {
+        &self.snapshot.checkpoints
     }
 
-    /// Original TermEmu `TranscriptWindow` scroll-wheel behavior: scrolling up immediately
-    /// pauses `auto_follow` and pins the visible history window so streaming never yanks
-    /// what the user is reading; scrolling back within 28px of the end resumes following.
-    fn handle_transcript_scroll(
+    pub fn set_composer_draft(
         &mut self,
-        event: &ScrollEvent,
-        _window: &mut Window,
+        draft: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let delta_y_px = match event.delta {
-            ScrollDelta::Lines(delta) => delta.y * 28.0,
-            ScrollDelta::Pixels(delta) => f32::from(delta.y),
-        };
-        if delta_y_px.abs() < f32::EPSILON {
+        self.composer.update(cx, |st, cx| {
+            st.set_value(draft, window, cx);
+        });
+        self.composer.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_transcript_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.transcript_search_open = true;
+        self.recompute_transcript_search_matches(cx);
+        self.transcript_search_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    fn ensure_workspace_files_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_files_loaded_cwd.as_ref() == Some(&self.cwd)
+            && !self.cached_workspace_files.is_empty()
+        {
             return;
         }
-        let max_scroll_y = f32::from(self.transcript_scroll.max_offset().y).abs();
-        let scroll_top = (-f32::from(self.transcript_scroll.offset().y)).max(0.0);
-        if delta_y_px > 0.0 {
-            if max_scroll_y > 4.0 {
-                self.force_scroll_to_bottom = false;
-                if self.auto_follow {
-                    self.auto_follow = false;
-                    self.pinned_start_item = Some(self.last_render_start_idx);
-                    cx.notify();
-                }
-            }
-        } else if !self.auto_follow && scroll_top - delta_y_px >= max_scroll_y - 28.0 {
-            self.auto_follow = true;
-            self.pinned_start_item = None;
-            self.extra_visible_turns = 0;
-            self.active_rail_turn = None;
-            self.force_scroll_to_bottom = true;
-            self.transcript_scroll.scroll_to_bottom();
-            cx.notify();
+        self.workspace_files_loaded_cwd = Some(self.cwd.clone());
+        let cwd = self.cwd.clone();
+        cx.spawn(async move |this, cx| {
+            let files = cx
+                .background_executor()
+                .spawn(async move { collect_workspace_file_candidates(&cwd, 400) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.cached_workspace_files = files;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn recompute_transcript_search_matches(&mut self, cx: &mut Context<Self>) {
+        let q = self
+            .transcript_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
+        self.transcript_search_matches.clear();
+        self.transcript_search_cursor = 0;
+        if q.is_empty() {
+            return;
         }
+        for (row_idx, spec) in self.render_rows.iter().enumerate() {
+            let matches_row = match spec {
+                TranscriptRowSpec::Item { item_idx, .. } => self
+                    .snapshot
+                    .items
+                    .get(*item_idx)
+                    .is_some_and(|it| transcript_item_contains(it, &q)),
+                TranscriptRowSpec::FoldedWorkGroup {
+                    start_idx, end_idx, ..
+                }
+                | TranscriptRowSpec::GroupedReads {
+                    start_idx, end_idx, ..
+                } => self
+                    .snapshot
+                    .items
+                    .get(*start_idx..*end_idx)
+                    .is_some_and(|slice| slice.iter().any(|it| transcript_item_contains(it, &q))),
+                TranscriptRowSpec::BottomPad => false,
+            };
+            if matches_row {
+                self.transcript_search_matches.push(row_idx);
+            }
+        }
+        if let Some(&first_row) = self.transcript_search_matches.first() {
+            self.scroller_state.update(cx, |s, cx| {
+                s.scroll_to_item(first_row, cx);
+            });
+        }
+    }
+
+    fn step_transcript_search(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.transcript_search_matches.len();
+        if len == 0 {
+            return;
+        }
+        let next = if delta < 0 {
+            (self.transcript_search_cursor + len - 1) % len
+        } else {
+            (self.transcript_search_cursor + 1) % len
+        };
+        self.transcript_search_cursor = next;
+        let row_idx = self.transcript_search_matches[next];
+        self.scroller_state.update(cx, |s, cx| {
+            s.scroll_to_item(row_idx, cx);
+        });
+        cx.notify();
     }
 
     fn attach_session_wakeup(&self, sess: &AgentSession) {
@@ -1262,9 +1436,7 @@ impl AgentPaneView {
         self.stream_reveal_scan_idx = self.snapshot.items.len();
         self.has_catching_up_stream = false;
         self.image_cache_scanned_len = 0;
-        self.pinned_start_item = None;
-        self.last_render_start_idx = 0;
-        self.extra_visible_turns = 0;
+        self.cached_rows_revision = u64::MAX;
         self.tool_preview_cache.borrow_mut().clear();
         self.rich_ui.clear_render_caches();
         self.rebuild_transcript_caches();
@@ -1284,37 +1456,42 @@ impl AgentPaneView {
         }
     }
 
-    /// Returns the pane's live activity state (`NeedsInput` > `Working` > `Idle`).
+    /// Returns the pane's live activity state (`NeedsInput` > `Working` > `Done` > `Idle`).
     pub fn activity_state(&self) -> AgentPaneActivity {
         if matches!(self.snapshot.status, AgentRunStatus::WaitingApproval) {
             return AgentPaneActivity::NeedsInput;
         }
-        let has_running_tool = self
-            .snapshot
-            .items
-            .iter()
-            .rev()
-            .take(8)
-            .any(|it| {
-                matches!(
-                    it,
-                    AgentTranscriptItem::Tool(tc) if tc.status == AgentToolStatus::Running
-                )
-            });
-        if matches!(self.snapshot.status, AgentRunStatus::Streaming)
-            || has_running_tool
-            || self.snapshot.active_subagent_count() > 0
-            || self.running_background_jobs_count() > 0
-            || self.rich_ui.has_running_scripts()
-            || self.layerfs_busy
-        {
+        if self.is_actively_working() {
             AgentPaneActivity::Working
+        } else if self.has_unread_completion {
+            AgentPaneActivity::Done
         } else {
             AgentPaneActivity::Idle
         }
     }
 
+    fn is_actively_working(&self) -> bool {
+        let has_running_tool = self.snapshot.items.iter().rev().take(8).any(|it| {
+            matches!(
+                it,
+                AgentTranscriptItem::Tool(tc) if tc.status == AgentToolStatus::Running
+            )
+        });
+        matches!(self.snapshot.status, AgentRunStatus::Streaming)
+            || has_running_tool
+            || self.snapshot.active_subagent_count() > 0
+            || self.running_background_jobs_count() > 0
+            || self.rich_ui.has_running_scripts()
+            || self.layerfs_busy
+    }
+
     fn emit_activity_if_changed(&mut self, cx: &mut Context<Self>) {
+        let working_now = self.is_actively_working();
+        let needs_input = matches!(self.snapshot.status, AgentRunStatus::WaitingApproval);
+        if self.was_working_last_check && !working_now && !needs_input && !self.is_tab_visible {
+            self.has_unread_completion = true;
+        }
+        self.was_working_last_check = working_now;
         let cur = self.activity_state();
         if cur != self.last_emitted_activity {
             self.last_emitted_activity = cur;
@@ -1373,30 +1550,24 @@ impl AgentPaneView {
     }
 
     fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
-        self.auto_follow = true;
-        self.extra_visible_turns = 0;
-        self.pinned_start_item = None;
         self.active_rail_turn = None;
-        self.force_scroll_to_bottom = true;
-        self.transcript_scroll.scroll_to_bottom();
+        self.scroller_state.update(cx, |s, cx| {
+            s.scroll_to_end(cx);
+        });
         cx.notify();
     }
 
     /// Called by `ShellView` whenever a tab containing this agent pane becomes active.
-    /// Clears stale pre-unmount scroll telemetry so GPUI's fresh `ScrollHandle` remount
-    /// cannot falsely disable `auto_follow`, and snaps the transcript to the latest message.
+    /// Clears any unread `Done` badge and snaps the virtualized scroller to the live tail.
     pub fn on_tab_activated(&mut self, cx: &mut Context<Self>) {
         self.is_tab_visible = true;
-        self.auto_follow = true;
-        self.extra_visible_turns = 0;
-        self.pinned_start_item = None;
-        self.last_render_start_idx = 0;
+        self.has_unread_completion = false;
         self.active_rail_turn = None;
-        self.force_scroll_to_bottom = true;
-        self.last_scroll_top = 0.0;
-        self.last_scroll_max_y = 0.0;
         let _ = self.sync_session_snapshot(cx);
-        self.transcript_scroll.scroll_to_bottom();
+        self.emit_activity_if_changed(cx);
+        self.scroller_state.update(cx, |s, cx| {
+            s.scroll_to_end(cx);
+        });
         cx.notify();
     }
 
@@ -1422,6 +1593,15 @@ impl AgentPaneView {
         cx: &mut Context<Self>,
     ) {
         let cur_val = self.composer.read(cx).value().to_string();
+        if let Some((start_idx, mq)) = extract_active_mention_query(&cur_val) {
+            let candidates = self.matching_mention_candidates(&mq);
+            if !candidates.is_empty() {
+                let idx = self.mention_selected_idx.min(candidates.len() - 1);
+                let chosen = candidates[idx].0.clone();
+                self.accept_composer_mention(chosen, start_idx, window, cx);
+                return;
+            }
+        }
         let query = self
             .slash_cycle_query
             .clone()
@@ -1465,6 +1645,21 @@ impl AgentPaneView {
         cx: &mut Context<Self>,
     ) {
         let cur_val = self.composer.read(cx).value().to_string();
+        if let Some((_, mq)) = extract_active_mention_query(&cur_val) {
+            let candidates = self.matching_mention_candidates(&mq);
+            if !candidates.is_empty() {
+                let len = candidates.len();
+                let cur = self.mention_selected_idx.min(len - 1);
+                let next = if delta < 0 {
+                    (cur + len - 1) % len
+                } else {
+                    (cur + 1) % len
+                };
+                self.mention_selected_idx = next;
+                cx.notify();
+                return;
+            }
+        }
         let query = self
             .slash_cycle_query
             .clone()
@@ -1572,9 +1767,8 @@ impl AgentPaneView {
                 let content_grew = new_fp.0 > self.last_content_fingerprint.0
                     || new_fp.1 > self.last_content_fingerprint.1;
                 self.last_content_fingerprint = new_fp;
-                if self.force_scroll_to_bottom || (content_grew && self.auto_follow) {
-                    self.transcript_scroll.scroll_to_bottom();
-                    self.force_scroll_to_bottom = false;
+                if content_grew {
+                    self.sync_transcript_rows(cx);
                 }
                 // Auto-expand the fused Tasks shelf smoothly when a new subagent or background
                 // job spawns, without fighting manual collapse for already-seen threads.
@@ -1952,15 +2146,14 @@ impl AgentPaneView {
 
         // 1. Direct local bash execution (`!cmd`, `!!cmd`, `/bash cmd`, `/sh cmd`)
         if !has_images
+            && self.attached_mentions.is_empty()
+            && self.quoted_excerpts.is_empty()
             && let Some(bash) = parse_direct_bash_command(&text)
         {
             self.overlay = ActiveOverlay::None;
             self.inspecting_worker_id = None;
             self.inspecting_bg_job_id = None;
-            self.auto_follow = true;
-            self.pinned_start_item = None;
             self.active_rail_turn = None;
-            self.force_scroll_to_bottom = true;
             if let Some(sess) = &self.session {
                 sess.run_local_bash(
                     &bash.command,
@@ -1968,7 +2161,7 @@ impl AgentPaneView {
                     bash.include_in_context,
                 );
                 self.poll_session(cx);
-                self.transcript_scroll.scroll_to_bottom();
+                self.scroller_state.update(cx, |s, cx| s.scroll_to_end(cx));
             } else {
                 cx.emit(AgentPaneEvent::RunInTerminal {
                     command: bash.command,
@@ -2041,6 +2234,9 @@ impl AgentPaneView {
             (text.clone(), text.clone())
         };
 
+        let (final_display, final_wire) =
+            self.decorate_prompt_with_mentions_and_quotes(display_text, wire_text);
+
         let images: Vec<AgentImageAttachment> = self
             .pending_attachments
             .drain(..)
@@ -2057,8 +2253,8 @@ impl AgentPaneView {
                 self.overlay = ActiveOverlay::None;
                 if send_immediately || has_running_subagent {
                     self.last_queued_msg = None;
-                    sess.send_steering_with_images(&wire_text, images, true);
-                } else if let Some(queued_id) = sess.queue_message_with_images(&wire_text, images) {
+                    sess.send_steering_with_images(&final_wire, images, true);
+                } else if let Some(queued_id) = sess.queue_message_with_images(&final_wire, images) {
                     self.last_queued_msg = Some((queued_id, Instant::now()));
                     self.queue_expanded = true;
                 }
@@ -2067,8 +2263,120 @@ impl AgentPaneView {
             }
         } else {
             self.last_queued_msg = None;
-            self.send_prompt_with_display_and_images(&display_text, &wire_text, images, cx);
+            self.send_prompt_with_display_and_images(&final_display, &final_wire, images, cx);
         }
+    }
+
+    fn decorate_prompt_with_mentions_and_quotes(
+        &mut self,
+        display_text: String,
+        wire_text: String,
+    ) -> (String, String) {
+        let quotes = std::mem::take(&mut self.quoted_excerpts);
+        let mentions = std::mem::take(&mut self.attached_mentions);
+        if quotes.is_empty() && mentions.is_empty() {
+            return (display_text, wire_text);
+        }
+        let mut wire_prefix = String::new();
+        let mut display_prefix = String::new();
+        for q in &quotes {
+            let quoted_lines = q
+                .text
+                .lines()
+                .map(|l| format!("> {l}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            wire_prefix.push_str(&format!("{quoted_lines}\n\n"));
+            let preview_line = q.text.lines().next().unwrap_or("").trim();
+            let short: String = preview_line.chars().take(80).collect();
+            display_prefix.push_str(&format!("> {short}\n\n"));
+        }
+        if !mentions.is_empty() {
+            let tag_line = mentions
+                .iter()
+                .map(ComposerMention::label)
+                .collect::<Vec<_>>()
+                .join(" ");
+            display_prefix.push_str(&format!("[{tag_line}]\n"));
+            for m in &mentions {
+                if let Some(block) = resolve_composer_mention_context(m, &self.cwd) {
+                    wire_prefix.push_str(&block);
+                    wire_prefix.push_str("\n\n");
+                }
+            }
+        }
+        (
+            format!("{display_prefix}{display_text}"),
+            format!("{wire_prefix}{wire_text}"),
+        )
+    }
+
+    fn matching_mention_candidates(&self, query: &str) -> Vec<(ComposerMention, String)> {
+        let q = query.trim().to_ascii_lowercase();
+        let mut out: Vec<(ComposerMention, String)> = Vec::new();
+        let builtins = [
+            (
+                ComposerMention::GitDiff { staged: false },
+                "diff",
+                "Working tree git diff",
+            ),
+            (
+                ComposerMention::GitDiff { staged: true },
+                "staged",
+                "Staged git diff",
+            ),
+            (
+                ComposerMention::GitBranch,
+                "branch",
+                "Current branch & recent commits",
+            ),
+            (
+                ComposerMention::WorkspaceStatus,
+                "terminal",
+                "Workspace directory & git status summary",
+            ),
+        ];
+        for (m, name, desc) in builtins {
+            if q.is_empty() || name.contains(&q) || desc.to_ascii_lowercase().contains(&q) {
+                out.push((m, desc.to_string()));
+            }
+        }
+        let mut file_hits = 0usize;
+        for rel in &self.cached_workspace_files {
+            if file_hits >= 16 {
+                break;
+            }
+            if q.is_empty() || rel.to_ascii_lowercase().contains(&q) {
+                out.push((
+                    ComposerMention::File {
+                        rel_path: rel.clone(),
+                    },
+                    rel.clone(),
+                ));
+                file_hits += 1;
+            }
+        }
+        out
+    }
+
+    fn accept_composer_mention(
+        &mut self,
+        mention: ComposerMention,
+        at_byte_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = self.composer.read(cx).value().to_string();
+        let prefix = cur.get(..at_byte_idx).unwrap_or("");
+        self.slash_programmatic_edit = true;
+        self.composer.update(cx, |st, cx| {
+            st.set_value(prefix.to_string(), window, cx);
+        });
+        if !self.attached_mentions.iter().any(|m| m.key() == mention.key()) {
+            self.attached_mentions.push(mention);
+        }
+        self.mention_selected_idx = 0;
+        cx.notify();
     }
 
     pub fn send_prompt_text_pub(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -2090,10 +2398,7 @@ impl AgentPaneView {
             self.overlay = ActiveOverlay::None;
             self.inspecting_worker_id = None;
             self.inspecting_bg_job_id = None;
-            self.auto_follow = true;
-            self.pinned_start_item = None;
             self.active_rail_turn = None;
-            self.force_scroll_to_bottom = true;
             let effective_wire = if let Some((fork_ctx, _)) = self.pending_forked_context.take() {
                 format!("{fork_ctx}\n\n{wire_text}")
             } else {
@@ -2101,7 +2406,7 @@ impl AgentPaneView {
             };
             sess.send_prompt_with_display(display_text, &effective_wire, images);
             self.poll_session(cx);
-            self.transcript_scroll.scroll_to_bottom();
+            self.scroller_state.update(cx, |s, cx| s.scroll_to_end(cx));
             cx.notify();
         }
     }
@@ -2321,11 +2626,18 @@ impl AgentPaneView {
                 }
             }
             LocalSlashAction::OpenDiff => {
-                if self.overlay == ActiveOverlay::DiffPane {
-                    self.overlay = ActiveOverlay::None;
+                self.open_diff_review(None, false, cx);
+                return;
+            }
+            LocalSlashAction::Handoff(maybe_agent) => {
+                if let Some(target_agent) = maybe_agent {
+                    self.emit_handoff_to_agent(target_agent, cx);
                 } else {
-                    self.open_diff_pane(None, cx);
-                    return;
+                    self.overlay = if self.overlay == ActiveOverlay::HandoffPicker {
+                        ActiveOverlay::None
+                    } else {
+                        ActiveOverlay::HandoffPicker
+                    };
                 }
             }
             LocalSlashAction::OpenBrowser { url, pip } => {
@@ -2364,113 +2676,41 @@ impl AgentPaneView {
         cx.notify();
     }
 
-    fn collect_session_file_diffs(&self) -> Vec<GitFileDiff> {
-        let mut by_path: BTreeMap<String, Vec<&AgentInlineDiff>> = BTreeMap::new();
-        for item in &self.snapshot.items {
-            if let AgentTranscriptItem::Tool(tc) = item {
-                if let Some(d) = &tc.diff {
-                    by_path
-                        .entry(self.relative_display_path(&d.path))
-                        .or_default()
-                        .push(d);
-                }
-                for d in &tc.extra_diffs {
-                    by_path
-                        .entry(self.relative_display_path(&d.path))
-                        .or_default()
-                        .push(d);
-                }
-            }
-        }
-        let mut out = Vec::with_capacity(by_path.len());
-        for (rel_path, edits) in by_path {
-            let mut added = 0usize;
-            let mut removed = 0usize;
-            let mut lines = Vec::new();
-            let mut old_ln = 1usize;
-            let mut new_ln = 1usize;
-            for (idx, d) in edits.iter().enumerate() {
-                if edits.len() > 1 {
-                    lines.push(GitDiffLine {
-                        kind: GitDiffLineKind::HunkHeader,
-                        old_line: None,
-                        new_line: None,
-                        text: format!("@@ edit {} of {} @@", idx + 1, edits.len()),
-                    });
-                }
-                let (a, r) = d.line_stats();
-                added += a;
-                removed += r;
-                for l in d.old_text.lines() {
-                    lines.push(GitDiffLine {
-                        kind: GitDiffLineKind::Removed,
-                        old_line: Some(old_ln),
-                        new_line: None,
-                        text: l.to_string(),
-                    });
-                    old_ln += 1;
-                }
-                for l in d.new_text.lines() {
-                    lines.push(GitDiffLine {
-                        kind: GitDiffLineKind::Added,
-                        old_line: None,
-                        new_line: Some(new_ln),
-                        text: l.to_string(),
-                    });
-                    new_ln += 1;
-                }
-            }
-            let status = if removed == 0 && added > 0 {
-                GitFileStatus::Added
-            } else if added == 0 && removed > 0 {
-                GitFileStatus::Deleted
-            } else {
-                GitFileStatus::Modified
-            };
-            out.push(GitFileDiff {
-                path: rel_path,
-                status,
-                added,
-                removed,
-                lines,
-                is_binary: false,
-            });
-        }
-        out
+    fn open_diff_review(
+        &mut self,
+        focus_path: Option<String>,
+        agent_review: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let repo_root = git_repo_root(&self.cwd).unwrap_or_else(|| self.cwd.clone());
+        let use_agent = agent_review
+            || (self.git_dirty_count == 0 && !self.snapshot.checkpoints.reviews.is_empty());
+        self.overlay = ActiveOverlay::None;
+        cx.emit(AgentPaneEvent::OpenDiffReview {
+            repo_root,
+            focus_path,
+            agent_review: use_agent,
+            agent_pane_id: self.pane_id,
+        });
+        cx.notify();
     }
 
-    fn open_diff_pane(&mut self, focus_path: Option<String>, cx: &mut Context<Self>) {
-        self.diff_pane_files = collect_git_working_diffs(&self.cwd);
-        self.git_dirty_count = collect_git_modified_paths(&self.cwd).len();
-        let session_diffs = self.collect_session_file_diffs();
-        if let Some(target) = &focus_path {
-            if self.diff_pane_files.iter().any(|f| f.path == *target) {
-                self.diff_pane_source = DiffPaneSource::GitWorkingTree;
-                self.diff_pane_selected = Some(target.clone());
-            } else if session_diffs.iter().any(|f| f.path == *target) {
-                self.diff_pane_source = DiffPaneSource::SessionEdits;
-                self.diff_pane_selected = Some(target.clone());
-            } else if !self.diff_pane_files.is_empty() {
-                self.diff_pane_source = DiffPaneSource::GitWorkingTree;
-                self.diff_pane_selected = self.diff_pane_files.first().map(|f| f.path.clone());
-            } else {
-                self.diff_pane_source = DiffPaneSource::SessionEdits;
-                self.diff_pane_selected = session_diffs.first().map(|f| f.path.clone());
-            }
-        } else if !self.diff_pane_files.is_empty() {
-            self.diff_pane_source = DiffPaneSource::GitWorkingTree;
-            if self
-                .diff_pane_selected
-                .as_ref()
-                .is_none_or(|sel| !self.diff_pane_files.iter().any(|f| &f.path == sel))
-            {
-                self.diff_pane_selected = self.diff_pane_files.first().map(|f| f.path.clone());
-            }
-        } else {
-            self.diff_pane_source = DiffPaneSource::SessionEdits;
-            self.diff_pane_selected = session_diffs.first().map(|f| f.path.clone());
-        }
-        self.overlay = ActiveOverlay::DiffPane;
+    fn emit_handoff_to_agent(&mut self, target_agent: AgentKind, cx: &mut Context<Self>) {
+        self.overlay = ActiveOverlay::None;
+        let brief = build_handoff_brief(&self.snapshot, &self.cwd);
+        let base_title = self
+            .snapshot
+            .session_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Handoff");
+        let title = format!("{} · {}", target_agent.short_name(), base_title);
+        cx.emit(AgentPaneEvent::SpawnHandoffThread {
+            target_agent,
+            cwd: self.cwd.clone(),
+            title,
+            draft_prompt: brief,
+        });
         cx.notify();
     }
 
@@ -2871,6 +3111,20 @@ impl AgentPaneView {
             return;
         }
         if ev.keystroke.key == "escape" {
+            if self.transcript_search_open {
+                self.transcript_search_open = false;
+                self.transcript_search_matches.clear();
+                self.composer.read(cx).focus_handle(cx).focus(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.confirm_restore_turn.is_some() {
+                self.confirm_restore_turn = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.lightbox_image.is_some() {
                 self.lightbox_image = None;
                 self.composer.read(cx).focus_handle(cx).focus(window, cx);
@@ -3318,217 +3572,90 @@ impl AgentPaneView {
         )
     }
 
-    // ── Editorial Transcript (Reader | Spine | Console + Folded Work + Windowed Turns + Positional User Jump Rail) ───
+    // ── Virtualized Editorial Transcript (`MessageScroller` + Semantic Folding + Search + Positional Jump Rail) ───
 
-    fn render_transcript(
+    fn sync_transcript_rows(&mut self, cx: &mut Context<Self>) {
+        let settings = cx.global::<AppThemeState>().settings.clone();
+        let sig = (
+            settings.agent_fold_work,
+            settings.agent_group_file_reads,
+            self.snapshot.status.is_busy(),
+        );
+        if self.cached_rows_revision == self.snapshot.revision
+            && self.cached_rows_settings_sig == sig
+            && !self.render_rows.is_empty()
+        {
+            return;
+        }
+        let (new_rows, new_user_map) = build_transcript_row_specs(
+            &self.snapshot.items,
+            sig.0,
+            sig.1,
+            sig.2,
+        );
+        let old_len = self.render_rows.len();
+        let new_len = new_rows.len();
+        let pure_append = new_len > old_len
+            && old_len > 0
+            && self.render_rows[..old_len.saturating_sub(1)]
+                == new_rows[..old_len.saturating_sub(1)];
+        let same_shape = new_len == old_len && self.render_rows == new_rows;
+
+        self.render_rows = new_rows;
+        self.user_turn_row_indices = new_user_map;
+        self.cached_rows_revision = self.snapshot.revision;
+        self.cached_rows_settings_sig = sig;
+
+        if same_shape {
+            if new_len >= 2 && self.last_tail_remeasure.elapsed() >= Duration::from_millis(66) {
+                self.last_tail_remeasure = Instant::now();
+                let tail_start = new_len.saturating_sub(2);
+                self.scroller_state.update(cx, |s, cx| {
+                    s.remeasure_items(tail_start..new_len, cx);
+                });
+            }
+        } else if pure_append {
+            let added = new_len - old_len;
+            let tail_start = old_len.saturating_sub(2);
+            self.scroller_state.update(cx, |s, cx| {
+                s.append(added, cx);
+                s.remeasure_items(tail_start..new_len, cx);
+            });
+        } else {
+            self.scroller_state.update(cx, |s, cx| {
+                s.reset(new_len, cx);
+            });
+        }
+        if self.transcript_search_open {
+            self.recompute_transcript_search_matches(cx);
+        }
+    }
+
+    fn render_transcript_row(
         &mut self,
+        row_idx: usize,
         tokens: &ThemeTokens,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let Some(spec) = self.render_rows.get(row_idx).cloned() else {
+            return div().into_any_element();
+        };
         let settings = cx.global::<AppThemeState>().settings.clone();
-        let group_reads = settings.agent_group_file_reads;
-        let show_rail = settings.agent_show_prompt_rail;
-        let chat_style = settings.agent_chat_style;
-        let fold_work = settings.agent_fold_work;
-        let fold_finished = settings.agent_fold_finished_work;
         let col_max_w = settings.agent_transcript_width.max_width_px();
         let item_gap = settings.agent_density.item_gap_px();
-        let base_visible_turns = settings.agent_visible_turns.clamp(2, 100) as usize;
-        let max_visible_turns = base_visible_turns.saturating_add(self.extra_visible_turns);
-        // Detect explicit scrollbar-thumb drags up or back to bottom without losing auto-follow
-        // when streaming content grows or collapses, or when GPUI remounts the scroll container
-        // at offset 0.0 after switching tabs.
-        let cur_top = (-f32::from(self.transcript_scroll.offset().y)).max(0.0);
-        let cur_max = f32::from(self.transcript_scroll.max_offset().y).abs();
-        let remount_reset_to_top = cur_top <= 0.5 && self.last_scroll_top > 48.0;
-        if self.auto_follow
-            && !self.force_scroll_to_bottom
-            && !remount_reset_to_top
-            && self.last_scroll_max_y > 4.0
-            && cur_max >= self.last_scroll_max_y - 2.0
-            && cur_top + 6.0 < self.last_scroll_top
-        {
-            self.auto_follow = false;
-        } else if !self.auto_follow
-            && self.pending_scroll_to_user_turn.is_none()
-            && cur_max > 4.0
-            && cur_top > self.last_scroll_top + 4.0
-            && (cur_max - cur_top) <= 10.0
-        {
-            self.auto_follow = true;
-            self.pinned_start_item = None;
-            self.extra_visible_turns = 0;
-            self.active_rail_turn = None;
-            self.force_scroll_to_bottom = true;
-        }
-        self.last_scroll_top = cur_top;
-        self.last_scroll_max_y = cur_max;
-
-        let show_jump = self.show_jump_to_latest();
-        let items = &self.snapshot.items;
-        let user_turns = &self.cached_user_turns;
-        let user_positions = &self.cached_user_positions;
-        let total_turns = user_turns.len();
-        let window_slice = compute_transcript_render_window(
-            items.len(),
-            user_turns,
-            max_visible_turns,
-            self.extra_visible_turns,
-            self.auto_follow,
-            &mut self.pinned_start_item,
-            self.last_render_start_idx,
-        );
-        let render_start_idx = window_slice.render_start_idx;
-        let hidden_turns = window_slice.hidden_turns;
-        let hidden_extra_items = window_slice.hidden_extra_items;
-        self.last_render_start_idx = render_start_idx;
-
-        // Build direct-child transcript blocks (each wrapped in centered width column so
-        // `ScrollHandle::scroll_to_item(block_idx)` maps 1-to-1 to the exact DOM child!)
-        let mut blocks: Vec<AnyElement> = Vec::new();
-        let mut user_turn_block_indices: HashMap<usize, usize> = HashMap::new();
-
-        let push_centered_block = |blocks: &mut Vec<AnyElement>, el: AnyElement| -> usize {
-            let idx = blocks.len();
-            blocks.push(
-                div()
-                    .w_full()
-                    .px(px(24.0))
-                    .pb(px(item_gap))
-                    .child(
-                        div()
-                            .w_full()
-                            .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
-                            .mx_auto()
-                            .child(el),
-                    )
-                    .into_any_element(),
-            );
-            idx
+        let top_pad_px = if row_idx == 0 {
+            content_top_clearance(&settings)
+        } else {
+            0.0
         };
-
-        // Top banner when earlier chats or tool steps are folded out of the DOM for performance
-        if hidden_turns > 0 || hidden_extra_items > 0 {
-            let show_more_start = if hidden_turns > 0 {
-                let target_turn = hidden_turns.saturating_sub(10);
-                user_turns.get(target_turn).map(|(i, _)| *i).unwrap_or(0)
-            } else if render_start_idx <= DEFAULT_VISIBLE_ITEM_BUDGET + 20 {
-                0
-            } else {
-                render_start_idx.saturating_sub(DEFAULT_VISIBLE_ITEM_BUDGET)
-            };
-            let show_more_label = if hidden_turns > 0 {
-                "Show 10 more"
-            } else {
-                "Show 60 more"
-            };
-            let is_dark = tokens.is_dark;
-            let hover_bg = if is_dark {
-                Hsla::white().opacity(0.08)
-            } else {
-                Hsla::black().opacity(0.06)
-            };
-            let banner = div()
-                .id("agent-hidden-turns-banner")
-                .mt(px(4.0))
-                .px(px(11.0))
-                .py(px(6.5))
-                .rounded(px(9.0))
-                .bg(if is_dark {
-                    Hsla::white().opacity(0.04)
-                } else {
-                    Hsla::black().opacity(0.035)
-                })
-                .border_1()
-                .border_color(if is_dark {
-                    Hsla::white().opacity(0.08)
-                } else {
-                    Hsla::black().opacity(0.08)
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(11.2))
-                        .text_color(tokens.text_muted)
-                        .child(
-                            Icon::new(IconName::Clock)
-                                .size(px(11.5))
-                                .text_color(tokens.text_faint),
-                        )
-                        .child(if hidden_turns > 0 && hidden_extra_items > 0 {
-                            format!(
-                                "{hidden_turns} earlier chat{} + {hidden_extra_items} steps collapsed",
-                                if hidden_turns == 1 { "" } else { "s" }
-                            )
-                        } else if hidden_turns > 0 {
-                            format!(
-                                "{hidden_turns} earlier chat{} collapsed for performance",
-                                if hidden_turns == 1 { "" } else { "s" }
-                            )
-                        } else {
-                            format!("{hidden_extra_items} earlier steps collapsed for performance")
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .id("agent-show-more-turns")
-                                .cursor_pointer()
-                                .px(px(7.5))
-                                .py(px(2.5))
-                                .rounded(px(5.5))
-                                .bg(hover_bg.opacity(0.75))
-                                .hover(move |s| s.bg(hover_bg))
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.text)
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.auto_follow = false;
-                                    this.force_scroll_to_bottom = false;
-                                    this.pinned_start_item = Some(show_more_start);
-                                    this.extra_visible_turns =
-                                        this.extra_visible_turns.saturating_add(10);
-                                    cx.notify();
-                                }))
-                                .child(show_more_label),
-                        )
-                        .child(
-                            div()
-                                .id("agent-show-all-turns")
-                                .cursor_pointer()
-                                .px(px(7.0))
-                                .py(px(2.5))
-                                .rounded(px(5.5))
-                                .hover(move |s| s.bg(hover_bg))
-                                .text_size(px(10.5))
-                                .text_color(rgb_hex(0x8AC5BD))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.auto_follow = false;
-                                    this.force_scroll_to_bottom = false;
-                                    this.pinned_start_item = Some(0);
-                                    this.extra_visible_turns = total_turns.max(1);
-                                    cx.notify();
-                                }))
-                                .child("Show all"),
-                        ),
-                )
-                .into_any_element();
-            push_centered_block(&mut blocks, banner);
+        if matches!(spec, TranscriptRowSpec::BottomPad) {
+            return div().w_full().h(px(16.0)).into_any_element();
         }
 
+        let chat_style = settings.agent_chat_style;
+        let fold_finished = settings.agent_fold_finished_work;
+        let group_reads = settings.agent_group_file_reads;
         let style_is_dark = tokens.is_dark;
         let style_border = tokens.border_subtle;
         let style_surface = if style_is_dark {
@@ -3677,13 +3804,7 @@ impl AgentPaneView {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .w(px(6.0))
-                                            .h(px(6.0))
-                                            .rounded_full()
-                                            .bg(dot_color),
-                                    )
+                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
                                     .child(
                                         div()
                                             .font_family(style_mono.clone())
@@ -3812,29 +3933,26 @@ impl AgentPaneView {
             }
         };
 
-        let mut cur_user_turn_idx = hidden_turns;
-        let mut idx = render_start_idx;
-        while idx < items.len() {
-            // Optional "Worked for Ns" work-group folding (matches Screenshot 11.32.52 & 11.33.18 PM!)
-            if fold_work && is_foldable_work_item(&items[idx]) {
-                let start = idx;
-                while idx < items.len() && is_foldable_work_item(&items[idx]) {
-                    idx += 1;
-                }
-                let run = &items[start..idx];
-                if run.len() >= 2 {
+        let is_search_hit = self.transcript_search_open
+            && self
+                .transcript_search_matches
+                .get(self.transcript_search_cursor)
+                .copied()
+                == Some(row_idx);
+
+        let content_el: AnyElement = match spec {
+            TranscriptRowSpec::FoldedWorkGroup {
+                start_idx,
+                end_idx,
+                is_finished,
+                turn_idx,
+            } => {
+                if let Some(run) = self.snapshot.items.get(start_idx..end_idx) {
                     let has_running = run.iter().any(|it| {
                         matches!(it, AgentTranscriptItem::Tool(t) if t.status == AgentToolStatus::Running)
                     });
-                    let has_following_final = items[idx..].iter().any(|it| {
-                        matches!(
-                            it,
-                            AgentTranscriptItem::Assistant { .. } | AgentTranscriptItem::User { .. }
-                        )
-                    }) || !self.snapshot.status.is_busy();
-                    let is_finished = !has_running && has_following_final;
-                    let group_el = self.render_folded_work_group(
-                        start,
+                    let el = self.render_folded_work_group(
+                        start_idx,
                         run,
                         is_finished,
                         fold_finished,
@@ -3848,171 +3966,85 @@ impl AgentPaneView {
                     } else {
                         rgb_hex(0x8AC5BD)
                     };
-                    push_centered_block(
-                        &mut blocks,
-                        wrap_for_chat_style(group_el, dot, false, "WORK", cur_user_turn_idx),
-                    );
-                    continue;
+                    wrap_for_chat_style(el, dot, false, "WORK", turn_idx)
+                } else {
+                    div().into_any_element()
                 }
-                idx = start;
             }
-
-            if group_reads
-                && let AgentTranscriptItem::Tool(tc) = &items[idx]
-                && tc.category == AgentToolCategory::Read
-                && tc.status == AgentToolStatus::Completed
-            {
-                let start = idx;
-                while idx < items.len() {
-                    if let AgentTranscriptItem::Tool(t) = &items[idx]
-                        && t.category == AgentToolCategory::Read
-                        && t.status == AgentToolStatus::Completed
-                    {
-                        idx += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let run: Vec<&AgentToolCall> = items[start..idx]
-                    .iter()
-                    .filter_map(|it| match it {
-                        AgentTranscriptItem::Tool(t) => Some(t),
-                        _ => None,
-                    })
-                    .collect();
-                if run.len() >= 2 {
+            TranscriptRowSpec::GroupedReads {
+                start_idx,
+                end_idx,
+                turn_idx,
+            } => {
+                if let Some(slice) = self.snapshot.items.get(start_idx..end_idx) {
+                    let run: Vec<&AgentToolCall> = slice
+                        .iter()
+                        .filter_map(|it| match it {
+                            AgentTranscriptItem::Tool(t) => Some(t),
+                            _ => None,
+                        })
+                        .collect();
                     let el = self.render_grouped_reads(&run, tokens, window, cx);
-                    push_centered_block(
-                        &mut blocks,
-                        wrap_for_chat_style(el, rgb_hex(0x8AC5BD), false, "READ", cur_user_turn_idx),
-                    );
-                } else if let Some(single) = run.first() {
-                    let el = self.render_tool_item(single, tokens, window, cx);
-                    push_centered_block(
-                        &mut blocks,
+                    wrap_for_chat_style(el, rgb_hex(0x8AC5BD), false, "READ", turn_idx)
+                } else {
+                    div().into_any_element()
+                }
+            }
+            TranscriptRowSpec::Item { item_idx, turn_idx } => {
+                let Some(item) = self.snapshot.items.get(item_idx) else {
+                    return div().into_any_element();
+                };
+                match item {
+                    AgentTranscriptItem::User {
+                        id, text, images, ..
+                    } => {
+                        let el = self.render_user_bubble(id, text, images, turn_idx, tokens, cx);
+                        wrap_for_chat_style(el, tokens.accent, true, "YOU", turn_idx)
+                    }
+                    AgentTranscriptItem::Thinking {
+                        id,
+                        text,
+                        collapsed,
+                    } => {
+                        let el = self.render_thinking_narrative(id, text, *collapsed, tokens, cx);
+                        wrap_for_chat_style(el, rgb_hex(0xD4A263), false, "THINK", turn_idx)
+                    }
+                    AgentTranscriptItem::Assistant { id, text } => {
+                        let el = self.render_assistant_editorial(id, text, tokens, cx);
+                        wrap_for_chat_style(el, rgb_hex(0x5EB878), false, "AGENT", turn_idx)
+                    }
+                    AgentTranscriptItem::Tool(tc) => {
+                        let el = self.render_tool_item(tc, tokens, window, cx);
                         wrap_for_chat_style(
                             el,
-                            tool_category_visual(single.category).1,
+                            tool_category_visual(tc.category).1,
                             false,
                             "TOOL",
-                            cur_user_turn_idx,
-                        ),
-                    );
-                }
-                continue;
-            }
-
-            match &items[idx] {
-                AgentTranscriptItem::User {
-                    id, text, images, ..
-                } => {
-                    let el = self.render_user_bubble(id, text, images, tokens, cx);
-                    let b_idx = push_centered_block(
-                        &mut blocks,
-                        wrap_for_chat_style(el, tokens.accent, true, "YOU", cur_user_turn_idx),
-                    );
-                    user_turn_block_indices.insert(cur_user_turn_idx, b_idx);
-                    cur_user_turn_idx += 1;
-                }
-                AgentTranscriptItem::Thinking { id, text, collapsed } => {
-                    let el = self.render_thinking_narrative(id, text, *collapsed, tokens, cx);
-                    push_centered_block(
-                        &mut blocks,
-                        wrap_for_chat_style(
-                            el,
-                            rgb_hex(0xD4A263),
-                            false,
-                            "THINK",
-                            cur_user_turn_idx,
-                        ),
-                    );
-                }
-                AgentTranscriptItem::Assistant { id, text } => {
-                    let el = self.render_assistant_editorial(id, text, tokens, cx);
-                    push_centered_block(
-                        &mut blocks,
-                        wrap_for_chat_style(
-                            el,
-                            rgb_hex(0x5EB878),
-                            false,
-                            "AGENT",
-                            cur_user_turn_idx,
-                        ),
-                    );
-                }
-                AgentTranscriptItem::Tool(tc) => {
-                    // Suppress redundant raw `write agent://...` tool rows when already shown
-                    // as a dedicated IRC Pushback block.
-                    let is_irc_write_tool = tc.name == "write"
-                        && tc
-                            .file_path
-                            .as_deref()
-                            .is_some_and(|p| p.starts_with("agent://"));
-                    if !is_irc_write_tool {
-                        let el = self.render_tool_item(tc, tokens, window, cx);
-                        push_centered_block(
-                            &mut blocks,
-                            wrap_for_chat_style(
-                                el,
-                                tool_category_visual(tc.category).1,
-                                false,
-                                "TOOL",
-                                cur_user_turn_idx,
-                            ),
-                        );
+                            turn_idx,
+                        )
                     }
-                }
-                AgentTranscriptItem::Permission(p) => {
-                    // Unresolved approvals render in the dedicated oldest-first approval queue
-                    // docked above the composer so bursts never bury the conversation.
-                    if p.resolved.is_some() {
+                    AgentTranscriptItem::Permission(p) => {
                         let el = self.render_permission_callout(p, tokens, cx);
-                        push_centered_block(
-                            &mut blocks,
-                            wrap_for_chat_style(
-                                el,
-                                rgb_hex(0xEAB308),
-                                false,
-                                "PERM",
-                                cur_user_turn_idx,
-                            ),
-                        );
+                        wrap_for_chat_style(el, rgb_hex(0xEAB308), false, "PERM", turn_idx)
                     }
-                }
-                AgentTranscriptItem::Elicitation(e) => {
-                    if e.resolved.is_some() {
+                    AgentTranscriptItem::Elicitation(e) => {
                         let el = self.render_elicitation_callout(e, tokens, cx);
-                        push_centered_block(
-                            &mut blocks,
-                            wrap_for_chat_style(
-                                el,
-                                rgb_hex(0x60A5FA),
-                                false,
-                                "ASK",
-                                cur_user_turn_idx,
-                            ),
-                        );
+                        wrap_for_chat_style(el, rgb_hex(0x60A5FA), false, "ASK", turn_idx)
                     }
-                }
-                AgentTranscriptItem::Compaction {
-                    id,
-                    tokens_before,
-                    tokens_after,
-                    error,
-                } => {
-                    let el = self.render_compaction_divider(
+                    AgentTranscriptItem::Compaction {
+                        id,
+                        tokens_before,
+                        tokens_after,
+                        error,
+                    } => self.render_compaction_divider(
                         id,
                         *tokens_before,
                         *tokens_after,
                         error.as_deref(),
                         tokens,
-                    );
-                    push_centered_block(&mut blocks, el);
-                }
-                AgentTranscriptItem::Notice { id, text, is_error } => {
-                    let el = self.render_notice_pill(id, text, *is_error, tokens, cx);
-                    push_centered_block(
-                        &mut blocks,
+                    ),
+                    AgentTranscriptItem::Notice { id, text, is_error } => {
+                        let el = self.render_notice_pill(id, text, *is_error, tokens, cx);
                         wrap_for_chat_style(
                             el,
                             if *is_error {
@@ -4022,70 +4054,76 @@ impl AgentPaneView {
                             },
                             false,
                             "NOTE",
-                            cur_user_turn_idx,
-                        ),
-                    );
-                }
-                AgentTranscriptItem::Irc {
-                    id,
-                    direction,
-                    from,
-                    to,
-                    body,
-                    status,
-                    ..
-                } => {
-                    let dot = match direction {
-                        AgentIrcDirection::PushbackToAgent => rgb_hex(0xE8B968),
-                        AgentIrcDirection::PushForwardToMain => rgb_hex(0x5EB878),
-                    };
-                    let el = self.render_irc_relay_block(
+                            turn_idx,
+                        )
+                    }
+                    AgentTranscriptItem::Irc {
                         id,
-                        *direction,
+                        direction,
                         from,
                         to,
                         body,
-                        status.as_deref(),
-                        tokens,
-                        cx,
-                    );
-                    push_centered_block(
-                        &mut blocks,
-                        wrap_for_chat_style(el, dot, false, "IRC", cur_user_turn_idx),
-                    );
+                        status,
+                        ..
+                    } => {
+                        let dot = match direction {
+                            AgentIrcDirection::PushbackToAgent => rgb_hex(0xE8B968),
+                            AgentIrcDirection::PushForwardToMain => rgb_hex(0x5EB878),
+                        };
+                        let el = self.render_irc_relay_block(
+                            id,
+                            *direction,
+                            from,
+                            to,
+                            body,
+                            status.as_deref(),
+                            tokens,
+                            cx,
+                        );
+                        wrap_for_chat_style(el, dot, false, "IRC", turn_idx)
+                    }
                 }
             }
-            idx += 1;
-        }
-        // Bottom breathing pad
-        blocks.push(div().w_full().h(px(14.0)).into_any_element());
+            TranscriptRowSpec::BottomPad => unreachable!(),
+        };
 
-        // Fulfill any deferred jump to an older turn that was just revealed; otherwise lock to
-        // the bottom on EVERY frame while `auto_follow` is true so newly generated tokens,
-        // expanded markdown, or resized panes are ALWAYS followed until the user scrolls up!
-        if let Some(target_turn) = self.pending_scroll_to_user_turn.take()
-            && let Some(&b_idx) = user_turn_block_indices.get(&target_turn)
-        {
-            self.auto_follow = false;
-            self.force_scroll_to_bottom = false;
-            self.transcript_scroll.scroll_to_item(b_idx);
-        } else if self.auto_follow || self.force_scroll_to_bottom {
-            self.transcript_scroll.scroll_to_bottom();
-            self.force_scroll_to_bottom = false;
-        }
+        div()
+            .w_full()
+            .px(px(24.0))
+            .pt(px(top_pad_px))
+            .pb(px(item_gap))
+            .child(
+                div()
+                    .w_full()
+                    .when_some(col_max_w, |d, mw| d.max_w(px(mw)))
+                    .mx_auto()
+                    .when(is_search_hit, |d| {
+                        d.rounded(px(8.0))
+                            .bg(tokens.accent.opacity(0.08))
+                            .border_1()
+                            .border_color(tokens.accent.opacity(0.45))
+                            .px(px(6.0))
+                            .py(px(3.0))
+                    })
+                    .child(content_el),
+            )
+            .into_any_element()
+    }
 
-        let pane_key = self.pane_id.0.as_u128() as u64;
-        let jump_pres = sample_presence(
-            ("agent-jump-latest-pres", pane_key),
-            show_jump,
-            popover_transition(),
-            window,
-            cx,
-        );
-        let jump_t = jump_pres.progress.clamp(0.0, 1.0);
+    fn render_transcript(
+        &mut self,
+        tokens: &ThemeTokens,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.sync_transcript_rows(cx);
 
-        // Select up to 40 evenly distributed prompt-rail ticks (always keeping first, active, last)
-        // with zero per-tick spring allocations on long chats.
+        let settings = cx.global::<AppThemeState>().settings.clone();
+        let show_rail = settings.agent_show_prompt_rail;
+        let top_pad_px = content_top_clearance(&settings);
+        let user_turns = &self.cached_user_turns;
+        let user_positions = &self.cached_user_positions;
+        let total_turns = user_turns.len();
         let active_turn = self
             .active_rail_turn
             .unwrap_or_else(|| total_turns.saturating_sub(1));
@@ -4095,72 +4133,113 @@ impl AgentPaneView {
             Vec::new()
         };
 
-        let top_pad_px = content_top_clearance(&settings);
+        let entity = cx.entity();
+        let tokens_for_rows = tokens.clone();
+        let pane_key = self.pane_id.0.as_u128() as usize;
+        let scroller = MessageScroller::new(
+            ("agent-msg-scroller", pane_key),
+            self.scroller_state.clone(),
+            move |row_idx, window, app| {
+                entity.update(app, |this, cx| {
+                    this.render_transcript_row(row_idx, &tokens_for_rows, window, cx)
+                })
+            },
+        )
+        .size_full()
+        .scrollbar(true)
+        .jump_button(true)
+        .with_jump_button_label("Jump to latest")
+        .with_bottom_fade(tokens.pane_bg);
+
+        let search_bar = self.transcript_search_open.then(|| {
+            let total = self.transcript_search_matches.len();
+            let count_lbl = if total == 0 {
+                "0 / 0".to_string()
+            } else {
+                format!("{} / {total}", self.transcript_search_cursor + 1)
+            };
+            div()
+                .id("agent-transcript-search")
+                .absolute()
+                .top(px(top_pad_px + 8.0))
+                .right(px(28.0))
+                .w(px(300.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(10.0))
+                .bg(translucent_theme_surface(tokens, 0.04, 0.92))
+                .border_1()
+                .border_color(tokens.border_strong)
+                .shadow(popover_shadows(tokens.is_dark))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    Icon::new(IconName::Search)
+                        .size(px(12.0))
+                        .text_color(tokens.text_faint),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&self.transcript_search_input).appearance(false).xsmall()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(10.5))
+                        .text_color(tokens.text_faint)
+                        .child(count_lbl),
+                )
+                .child(
+                    Button::new("agent-search-prev")
+                        .icon(IconName::ChevronUp)
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.step_transcript_search(-1, cx);
+                        })),
+                )
+                .child(
+                    Button::new("agent-search-next")
+                        .icon(IconName::ChevronDown)
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.step_transcript_search(1, cx);
+                        })),
+                )
+                .child(
+                    Button::new("agent-search-close")
+                        .icon(IconName::X)
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.transcript_search_open = false;
+                            this.transcript_search_matches.clear();
+                            this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        })),
+                )
+        });
+
         div()
             .relative()
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(
-                div()
-                    .id(("agent-scroll", self.pane_id.0.as_u128() as usize))
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.transcript_scroll)
-                    .on_scroll(cx.listener(Self::handle_transcript_scroll))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            // Blur composer on transcript click/drag so `Cmd+C` copies the
-                            // window text selection instead of any stale composer selection.
-                            this.focus_handle.focus(window, cx);
-                        }),
-                    )
-                    .pt(px(top_pad_px))
-                    .flex()
-                    .flex_col()
-                    .children(blocks),
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                }),
             )
-            .vertical_scrollbar(&self.transcript_scroll)
-            // Floating `Jump to latest` pill smoothly emerges when scrolled up and glides down on return
-            .when(jump_pres.should_render(), |el| {
-                el.child(
-                    div()
-                        .id("agent-jump-latest")
-                        .cursor_pointer()
-                        .absolute()
-                        .right(px(28.0))
-                        .bottom(px(12.0 - (1.0 - jump_t) * 10.0))
-                        .opacity(jump_t)
-                        .h(px(28.0))
-                        .px(px(11.0))
-                        .rounded_full()
-                        .bg(cx.theme().popover)
-                        .border_1()
-                        .border_color(tokens.border_strong)
-                        .shadow(popover_shadows(tokens.is_dark))
-                        .hover(|s| s.border_color(rgb_hex(0x8AC5BD).opacity(0.65)))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(px(11.2))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.text)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.jump_to_latest(cx);
-                            this.composer.read(cx).focus_handle(cx).focus(window, cx);
-                        }))
-                        .child(
-                            Icon::new(IconName::ArrowDown)
-                                .size(px(11.5))
-                                .text_color(rgb_hex(0x8AC5BD)),
-                        )
-                        .child("Jump to latest"),
-                )
-            })
-            // Positional Right-Edge User-Message Sidebar: each `-` represents ONE user message,
-            // spaced positionally matching where that chat lives vertically; hover previews `#N · text`, click jumps!
+            .child(scroller)
+            .when_some(search_bar, |el, bar| el.child(bar))
+            // Positional Right-Edge User-Message Sidebar (scrolls cleanly via MessageScrollerState)
             .when(show_rail && !rail_indices.is_empty(), |el| {
                 let is_dark = tokens.is_dark;
                 el.child(
@@ -4178,21 +4257,13 @@ impl AgentPaneView {
                             let pos_frac = user_positions.get(ti).copied().unwrap_or(0.05);
                             let is_active = ti == active_turn;
                             let tick_w = if is_active { 14.0 } else { 9.0 };
-                            let turn_item_idx = user_turns.get(ti).map(|(i, _)| *i).unwrap_or(0);
-                            let is_hidden = turn_item_idx < render_start_idx;
-                            let maybe_block_idx = user_turn_block_indices.get(&ti).copied();
+                            let maybe_row_idx = self.user_turn_row_indices.get(&ti).copied();
                             let bar_c = if is_active {
                                 rgb_hex(0xE8B968)
-                            } else if is_hidden {
-                                if is_dark {
-                                    Hsla::white().opacity(0.22)
-                                } else {
-                                    Hsla::black().opacity(0.22)
-                                }
                             } else if is_dark {
-                                Hsla::white().opacity(0.50)
+                                Hsla::white().opacity(0.48)
                             } else {
-                                Hsla::black().opacity(0.45)
+                                Hsla::black().opacity(0.42)
                             };
                             let tip = if snippet.is_empty() {
                                 format!("Chat #{}", ti + 1)
@@ -4215,20 +4286,11 @@ impl AgentPaneView {
                                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.auto_follow = false;
-                                    this.force_scroll_to_bottom = false;
                                     this.active_rail_turn = Some(ti);
-                                    if let Some(b_idx) = maybe_block_idx {
-                                        this.transcript_scroll.scroll_to_item(b_idx);
-                                    } else {
-                                        // Reveal hidden older turns up through `ti` and jump on next frame!
-                                        let needed_total = total_turns.saturating_sub(ti);
-                                        let needed_extra =
-                                            needed_total.saturating_sub(base_visible_turns);
-                                        this.extra_visible_turns =
-                                            this.extra_visible_turns.max(needed_extra.max(1));
-                                        this.pinned_start_item = Some(turn_item_idx);
-                                        this.pending_scroll_to_user_turn = Some(ti);
+                                    if let Some(r_idx) = maybe_row_idx {
+                                        this.scroller_state.update(cx, |s, cx| {
+                                            s.scroll_to_item(r_idx, cx);
+                                        });
                                     }
                                     cx.notify();
                                 }))
@@ -4306,19 +4368,15 @@ impl AgentPaneView {
                 _ => {}
             }
         }
+        let _ = tool_count;
         let extra_steps = run.len().saturating_sub(icons.len());
+        let semantic = summarize_work_group(run);
         let heading = if has_running {
-            format!("Working · {} steps", run.len())
+            format!("Working · {semantic}")
         } else if total_ms >= 300 {
-            format!("Worked for {}", format_duration_ms(total_ms))
-        } else if tool_count > 0 {
-            format!(
-                "Worked · {} tool{}",
-                tool_count,
-                if tool_count == 1 { "" } else { "s" }
-            )
+            format!("{semantic} · {}", format_duration_ms(total_ms))
         } else {
-            format!("Worked · {} steps", run.len())
+            semantic
         };
 
         let key_click = group_key.clone();
@@ -4413,7 +4471,18 @@ impl AgentPaneView {
                         cx.notify();
                     }))
                     .when(has_running, |el| el.child(render_working_ring(self.anim_phase, 12.0, tokens)))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(heading))
+                    .child(if has_running {
+                        ShimmerText::new(heading)
+                            .duration(Duration::from_millis(1800))
+                            .highlight_color(tokens.accent)
+                            .font_weight(FontWeight::MEDIUM)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(heading)
+                            .into_any_element()
+                    })
                     // Distinct Lucide tool icon strip (`🧠 📄 🖥 +4` like Screenshot 11.33.18 PM!)
                     .child(
                         div()
@@ -4843,9 +4912,12 @@ impl AgentPaneView {
         id: &str,
         text: &str,
         images: &[AgentImageAttachment],
+        turn_idx: usize,
         tokens: &ThemeTokens,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let turn_num = turn_idx + 1;
+        let has_checkpoint = self.snapshot.checkpoints.has_checkpoint_for_turn(turn_num);
         let settings = &cx.global::<AppThemeState>().settings;
         let font_sz = settings.agent_font_size;
         let line_h = font_sz * 1.48;
@@ -4895,7 +4967,7 @@ impl AgentPaneView {
                 }))
         });
 
-        match style {
+        let bubble = match style {
             AgentUserBubbleStyle::RightPill => div()
                 .id(SharedString::from(format!("u-{id}")))
                 .mt(px(6.0))
@@ -4994,7 +5066,57 @@ impl AgentPaneView {
                         }),
                 )
                 .into_any_element(),
+        };
+
+        if !has_checkpoint {
+            return bubble;
         }
+        let align_right = style == AgentUserBubbleStyle::RightPill;
+        let is_dark = tokens.is_dark;
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(bubble)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .when(align_right, |d| d.justify_end())
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("u-restore-{id}")))
+                            .cursor_pointer()
+                            .px(px(6.5))
+                            .py(px(1.5))
+                            .rounded(px(5.0))
+                            .hover(move |s| {
+                                s.bg(if is_dark {
+                                    Hsla::white().opacity(0.07)
+                                } else {
+                                    Hsla::black().opacity(0.05)
+                                })
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(10.0))
+                            .text_color(tokens.text_faint)
+                            .tooltip(|w, cx| {
+                                Tooltip::new("Restore files to checkpoint before this turn")
+                                    .build(w, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.confirm_restore_turn = Some(turn_num);
+                                cx.notify();
+                            }))
+                            .child(Icon::new(IconName::RotateCcw).size(px(10.0)))
+                            .child("Restore checkpoint"),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// Reference Screenshot 11.19.21 & 11.33.18 PM warm italic `Thought` / `Thinking…` narrative,
@@ -5081,7 +5203,14 @@ impl AgentPaneView {
                             .size(px(12.5))
                             .text_color(rgb_hex(0xD4A263)),
                     )
-                    .child(header_label)
+                    .child(if use_stream_fade && !effectively_folded {
+                        ShimmerText::new(header_label)
+                            .duration(Duration::from_millis(1800))
+                            .highlight_color(rgb_hex(0xD4A263))
+                            .into_any_element()
+                    } else {
+                        div().child(header_label).into_any_element()
+                    })
                     .child(
                         Icon::new(if effectively_folded {
                             IconName::ChevronRight
@@ -5186,7 +5315,41 @@ impl AgentPaneView {
                                     .size(px(10.5)),
                                 )
                                 .child(if copied { "Copied" } else { "Copy" }),
-                        ),
+                        )
+                        .child({
+                            let quote_id = id.to_string();
+                            let quote_text = text.trim().chars().take(600).collect::<String>();
+                            let is_dark = tokens.is_dark;
+                            div()
+                                .id(SharedString::from(format!("asst-quote-{id}")))
+                                .cursor_pointer()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .hover(move |s| {
+                                    s.bg(if is_dark {
+                                        Hsla::white().opacity(0.06)
+                                    } else {
+                                        Hsla::black().opacity(0.05)
+                                    })
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .text_size(px(10.5))
+                                .text_color(tokens.text_faint)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.quoted_excerpts.push(QuotedExcerpt {
+                                        id: format!("q-{}-{}", quote_id, this.quoted_excerpts.len()),
+                                        text: quote_text.clone(),
+                                    });
+                                    this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::Quote).size(px(10.5)))
+                                .child("Quote")
+                        }),
                 )
             })
             .into_any_element()
@@ -5576,7 +5739,7 @@ impl AgentPaneView {
                                         Tooltip::new("Open in Git Diff pane").build(w, cx)
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_diff_pane(Some(pane_rel.clone()), cx);
+                                        this.open_diff_review(Some(pane_rel.clone()), false, cx);
                                     }))
                                     .child("Diff Pane")
                             })
@@ -7380,6 +7543,96 @@ impl AgentPaneView {
             .into_any_element()
     }
 
+    fn sync_elicitation_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pending = self.snapshot.items.iter().find_map(|it| match it {
+            AgentTranscriptItem::Elicitation(e)
+                if e.resolved.is_none() && e.plan_review.is_none() =>
+            {
+                Some((e.id.clone(), e.fields.clone()))
+            }
+            _ => None,
+        });
+        let Some((pid, fields)) = pending else {
+            return;
+        };
+        let entry = self.elicitation_answers.entry(pid.clone()).or_default();
+        for f in &fields {
+            entry.entry(f.key.clone()).or_insert_with(|| {
+                let selected = if !f.default_values.is_empty() {
+                    f.default_values.clone()
+                } else {
+                    Vec::new()
+                };
+                ElicitationFieldAnswer {
+                    selected,
+                    other_enabled: false,
+                }
+            });
+            let needs_input = matches!(
+                f.kind,
+                AgentElicitationFieldKind::Text | AgentElicitationFieldKind::Number
+            ) || f.allow_other;
+            if needs_input {
+                let key = (pid.clone(), f.key.clone());
+                self.elicitation_text_inputs.entry(key).or_insert_with(|| {
+                    let placeholder = match f.kind {
+                        AgentElicitationFieldKind::Number => "Enter a number…",
+                        AgentElicitationFieldKind::Text => "Type your answer…",
+                        _ => "Enter custom answer…",
+                    };
+                    let init_val = if matches!(
+                        f.kind,
+                        AgentElicitationFieldKind::Text | AgentElicitationFieldKind::Number
+                    ) {
+                        f.default_values.first().cloned().unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    cx.new(|cx| {
+                        let mut st = InputState::new(window, cx).placeholder(placeholder);
+                        if !init_val.is_empty() {
+                            st.set_value(init_val, window, cx);
+                        }
+                        st
+                    })
+                });
+            }
+        }
+    }
+
+    fn clear_elicitation_state(&mut self, pid: &str) {
+        self.elicitation_answers.remove(pid);
+        self.elicitation_validation_error.remove(pid);
+        self.elicitation_text_inputs.retain(|(p, _), _| p != pid);
+    }
+
+    fn count_answered_fields(&self, pid: &str, fields: &[AgentElicitationField], cx: &App) -> usize {
+        let answers = self.elicitation_answers.get(pid);
+        fields
+            .iter()
+            .filter(|f| {
+                let ans = answers.and_then(|m| m.get(&f.key));
+                match f.kind {
+                    AgentElicitationFieldKind::Text | AgentElicitationFieldKind::Number => self
+                        .elicitation_text_inputs
+                        .get(&(pid.to_string(), f.key.clone()))
+                        .is_some_and(|i| !i.read(cx).value().trim().is_empty()),
+                    AgentElicitationFieldKind::Boolean
+                    | AgentElicitationFieldKind::SingleSelect
+                    | AgentElicitationFieldKind::MultiSelect => {
+                        let has_sel = ans.is_some_and(|a| !a.selected.is_empty());
+                        let has_other = ans.is_some_and(|a| a.other_enabled)
+                            && self
+                                .elicitation_text_inputs
+                                .get(&(pid.to_string(), f.key.clone()))
+                                .is_some_and(|i| !i.read(cx).value().trim().is_empty());
+                        has_sel || has_other
+                    }
+                }
+            })
+            .count()
+    }
+
     fn render_elicitation_callout(
         &self,
         e: &AgentElicitationPrompt,
@@ -7389,187 +7642,874 @@ impl AgentPaneView {
         if let Some(meta) = &e.plan_review {
             return self.render_plan_review_card(e, meta, tokens, cx);
         }
+
+        // Resolved Q&A in transcript: crisp 1-line summary pill
+        if let Some(resolved_lbl) = &e.resolved {
+            let short_q: String = e
+                .message
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("Question answered")
+                .trim()
+                .chars()
+                .take(72)
+                .collect();
+            return div()
+                .id(SharedString::from(format!("elicit-done-{}", e.id)))
+                .w_full()
+                .py(px(4.0))
+                .px(px(10.0))
+                .rounded(px(8.0))
+                .bg(translucent_theme_surface(tokens, 0.03, 0.55))
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            Icon::new(IconName::Check)
+                                .size(px(12.0))
+                                .text_color(rgb_hex(0x5EB878)),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(tokens.text_muted)
+                                .child(short_q),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb_hex(0x5EB878))
+                        .child(resolved_lbl.clone()),
+                )
+                .into_any_element();
+        }
+
         let prompt_id = e.id.clone();
-        let selections = self.elicitation_answers.get(&e.id);
-        let amber = rgb_hex(0xEAB308);
+        let answers_map = self.elicitation_answers.get(&e.id);
+        let is_dark = tokens.is_dark;
+        let card_surface = if is_dark {
+            Hsla::white().opacity(0.035)
+        } else {
+            Hsla::black().opacity(0.025)
+        };
+        let opt_bg = if is_dark {
+            Hsla::white().opacity(0.04)
+        } else {
+            Hsla::black().opacity(0.03)
+        };
+        let opt_hover = tokens.hover_bg;
+        let accent = tokens.accent;
+        let total_fields = e.fields.len();
+        let answered_fields = self.count_answered_fields(&e.id, &e.fields, cx);
+        let validation_err = self.elicitation_validation_error.get(&e.id).cloned();
+
+        let mut field_cards: Vec<AnyElement> = Vec::with_capacity(e.fields.len());
+        for (idx, field) in e.fields.iter().enumerate() {
+            let ans = answers_map.and_then(|m| m.get(&field.key));
+            let selected_vals: Vec<String> = ans
+                .map(|a| a.selected.clone())
+                .unwrap_or_else(|| field.default_values.clone());
+            let other_enabled = ans.is_some_and(|a| a.other_enabled);
+            let input_entity = self
+                .elicitation_text_inputs
+                .get(&(e.id.clone(), field.key.clone()))
+                .cloned();
+
+            let mut card = div()
+                .id(SharedString::from(format!("elicit-field-{}-{}", e.id, field.key)))
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(9.0))
+                .bg(card_surface)
+                .border_1()
+                .border_color(tokens.border_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .w(px(18.0))
+                                        .h(px(18.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(accent.opacity(0.16))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(accent)
+                                        .child(format!("{}", idx + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(12.2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(tokens.text)
+                                        .child(field.title.clone()),
+                                ),
+                        )
+                        .when(field.required, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb_hex(0xE8B968))
+                                    .child("Required"),
+                            )
+                        }),
+                )
+                .when_some(field.description.clone(), |c, desc| {
+                    c.child(
+                        div()
+                            .pl(px(24.0))
+                            .text_size(px(11.2))
+                            .line_height(px(16.0))
+                            .text_color(tokens.text_muted)
+                            .child(desc),
+                    )
+                });
+
+            match field.kind {
+                AgentElicitationFieldKind::SingleSelect => {
+                    let mut opts_col = div().pl(px(24.0)).flex().flex_col().gap(px(5.0));
+                    for opt in &field.options {
+                        let is_sel = !other_enabled && selected_vals.contains(&opt.value);
+                        let pid = e.id.clone();
+                        let fkey = field.key.clone();
+                        let val = opt.value.clone();
+                        opts_col = opts_col.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "elicit-radio-{}-{}-{}",
+                                    e.id, field.key, opt.value
+                                )))
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(7.5))
+                                .bg(if is_sel { accent.opacity(0.16) } else { opt_bg })
+                                .border_1()
+                                .border_color(if is_sel {
+                                    accent.opacity(0.65)
+                                } else {
+                                    tokens.border_subtle
+                                })
+                                .hover(move |s| s.bg(if is_sel { accent.opacity(0.20) } else { opt_hover }))
+                                .flex()
+                                .items_start()
+                                .gap(px(8.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let st = this
+                                        .elicitation_answers
+                                        .entry(pid.clone())
+                                        .or_default()
+                                        .entry(fkey.clone())
+                                        .or_default();
+                                    st.selected = vec![val.clone()];
+                                    st.other_enabled = false;
+                                    this.elicitation_validation_error.remove(&pid);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .mt(px(2.0))
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(if is_sel { accent } else { tokens.text_faint })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(is_sel, |d| {
+                                            d.child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(accent))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.5))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.8))
+                                                .font_weight(if is_sel {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(tokens.text)
+                                                .child(opt.label.clone()),
+                                        )
+                                        .when_some(opt.description.clone(), |d, odesc| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(10.8))
+                                                    .text_color(tokens.text_muted)
+                                                    .child(odesc),
+                                            )
+                                        }),
+                                ),
+                        );
+                    }
+                    if field.allow_other {
+                        let pid = e.id.clone();
+                        let fkey = field.key.clone();
+                        let other_input = input_entity.clone();
+                        opts_col = opts_col.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "elicit-other-{}-{}",
+                                            e.id, field.key
+                                        )))
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(7.5))
+                                        .bg(if other_enabled { accent.opacity(0.16) } else { opt_bg })
+                                        .border_1()
+                                        .border_color(if other_enabled {
+                                            accent.opacity(0.65)
+                                        } else {
+                                            tokens.border_subtle
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let st = this
+                                                .elicitation_answers
+                                                .entry(pid.clone())
+                                                .or_default()
+                                                .entry(fkey.clone())
+                                                .or_default();
+                                            st.other_enabled = !st.other_enabled;
+                                            if st.other_enabled {
+                                                st.selected.clear();
+                                                if let Some(inp) = this
+                                                    .elicitation_text_inputs
+                                                    .get(&(pid.clone(), fkey.clone()))
+                                                {
+                                                    inp.read(cx).focus_handle(cx).focus(window, cx);
+                                                }
+                                            }
+                                            this.elicitation_validation_error.remove(&pid);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(if other_enabled {
+                                                    accent
+                                                } else {
+                                                    tokens.text_faint
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(other_enabled, |d| {
+                                                    d.child(
+                                                        div().w(px(7.0)).h(px(7.0)).rounded_full().bg(accent),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(tokens.text_muted)
+                                                .child("Other…"),
+                                        ),
+                                )
+                                .when(other_enabled, |c| {
+                                    c.when_some(other_input, |c, inp| {
+                                        c.child(div().pl(px(22.0)).child(Input::new(&inp).xsmall()))
+                                    })
+                                }),
+                        );
+                    }
+                    card = card.child(opts_col);
+                }
+                AgentElicitationFieldKind::MultiSelect => {
+                    let mut opts_col = div().pl(px(24.0)).flex().flex_col().gap(px(5.0));
+                    for opt in &field.options {
+                        let is_checked = selected_vals.contains(&opt.value);
+                        let pid = e.id.clone();
+                        let fkey = field.key.clone();
+                        let val = opt.value.clone();
+                        let defaults = field.default_values.clone();
+                        opts_col = opts_col.child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "elicit-chk-{}-{}-{}",
+                                    e.id, field.key, opt.value
+                                )))
+                                .cursor_pointer()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(7.5))
+                                .bg(if is_checked { accent.opacity(0.16) } else { opt_bg })
+                                .border_1()
+                                .border_color(if is_checked {
+                                    accent.opacity(0.65)
+                                } else {
+                                    tokens.border_subtle
+                                })
+                                .hover(move |s| s.bg(if is_checked { accent.opacity(0.20) } else { opt_hover }))
+                                .flex()
+                                .items_start()
+                                .gap(px(8.0))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let st = this
+                                        .elicitation_answers
+                                        .entry(pid.clone())
+                                        .or_default()
+                                        .entry(fkey.clone())
+                                        .or_insert_with(|| ElicitationFieldAnswer {
+                                            selected: defaults.clone(),
+                                            other_enabled: false,
+                                        });
+                                    if let Some(pos) = st.selected.iter().position(|x| x == &val) {
+                                        st.selected.remove(pos);
+                                    } else {
+                                        st.selected.push(val.clone());
+                                    }
+                                    this.elicitation_validation_error.remove(&pid);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .mt(px(2.0))
+                                        .w(px(14.0))
+                                        .h(px(14.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.0))
+                                        .bg(if is_checked { accent } else { Hsla::transparent_black() })
+                                        .border_1()
+                                        .border_color(if is_checked { accent } else { tokens.text_faint })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(is_checked, |d| {
+                                            d.child(
+                                                Icon::new(IconName::Check)
+                                                    .size(px(10.0))
+                                                    .text_color(Hsla::white()),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.5))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.8))
+                                                .font_weight(if is_checked {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(tokens.text)
+                                                .child(opt.label.clone()),
+                                        )
+                                        .when_some(opt.description.clone(), |d, odesc| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(10.8))
+                                                    .text_color(tokens.text_muted)
+                                                    .child(odesc),
+                                            )
+                                        }),
+                                ),
+                        );
+                    }
+                    if field.allow_other {
+                        let pid = e.id.clone();
+                        let fkey = field.key.clone();
+                        let other_input = input_entity.clone();
+                        opts_col = opts_col.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "elicit-chk-other-{}-{}",
+                                            e.id, field.key
+                                        )))
+                                        .cursor_pointer()
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(7.5))
+                                        .bg(if other_enabled { accent.opacity(0.16) } else { opt_bg })
+                                        .border_1()
+                                        .border_color(if other_enabled {
+                                            accent.opacity(0.65)
+                                        } else {
+                                            tokens.border_subtle
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let st = this
+                                                .elicitation_answers
+                                                .entry(pid.clone())
+                                                .or_default()
+                                                .entry(fkey.clone())
+                                                .or_default();
+                                            st.other_enabled = !st.other_enabled;
+                                            if st.other_enabled
+                                                && let Some(inp) = this
+                                                    .elicitation_text_inputs
+                                                    .get(&(pid.clone(), fkey.clone()))
+                                            {
+                                                inp.read(cx).focus_handle(cx).focus(window, cx);
+                                            }
+                                            this.elicitation_validation_error.remove(&pid);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .rounded(px(4.0))
+                                                .bg(if other_enabled {
+                                                    accent
+                                                } else {
+                                                    Hsla::transparent_black()
+                                                })
+                                                .border_1()
+                                                .border_color(if other_enabled {
+                                                    accent
+                                                } else {
+                                                    tokens.text_faint
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(other_enabled, |d| {
+                                                    d.child(
+                                                        Icon::new(IconName::Check)
+                                                            .size(px(10.0))
+                                                            .text_color(Hsla::white()),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(tokens.text_muted)
+                                                .child("Other…"),
+                                        ),
+                                )
+                                .when(other_enabled, |c| {
+                                    c.when_some(other_input, |c, inp| {
+                                        c.child(div().pl(px(22.0)).child(Input::new(&inp).xsmall()))
+                                    })
+                                }),
+                        );
+                    }
+                    card = card.child(opts_col);
+                }
+                AgentElicitationFieldKind::Boolean => {
+                    let cur_bool = selected_vals.first().map(String::as_str);
+                    let row = div()
+                        .pl(px(24.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .children([("true", "Yes"), ("false", "No")].into_iter().map(|(v, lbl)| {
+                            let is_sel = cur_bool == Some(v);
+                            let pid = e.id.clone();
+                            let fkey = field.key.clone();
+                            div()
+                                .id(SharedString::from(format!(
+                                    "elicit-bool-{}-{}-{}",
+                                    e.id, field.key, v
+                                )))
+                                .cursor_pointer()
+                                .px(px(14.0))
+                                .py(px(5.5))
+                                .rounded(px(7.5))
+                                .bg(if is_sel { accent.opacity(0.20) } else { opt_bg })
+                                .border_1()
+                                .border_color(if is_sel {
+                                    accent.opacity(0.65)
+                                } else {
+                                    tokens.border_subtle
+                                })
+                                .text_size(px(11.8))
+                                .font_weight(if is_sel {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(tokens.text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let st = this
+                                        .elicitation_answers
+                                        .entry(pid.clone())
+                                        .or_default()
+                                        .entry(fkey.clone())
+                                        .or_default();
+                                    st.selected = vec![v.to_string()];
+                                    this.elicitation_validation_error.remove(&pid);
+                                    cx.notify();
+                                }))
+                                .child(lbl)
+                        }));
+                    card = card.child(row);
+                }
+                AgentElicitationFieldKind::Text | AgentElicitationFieldKind::Number => {
+                    if let Some(inp) = input_entity {
+                        card = card.child(div().pl(px(24.0)).child(Input::new(&inp).small()));
+                    }
+                }
+            }
+            field_cards.push(card.into_any_element());
+        }
+
+        let pid_accept = prompt_id.clone();
+        let fields_clone = e.fields.clone();
+        let pid_decline = prompt_id.clone();
 
         div()
-            .id(SharedString::from(format!("elicit-{}", e.id)))
+            .id(SharedString::from(format!("elicit-form-{}", e.id)))
             .w_full()
             .min_w_0()
-            .py(px(5.0))
+            .flex_1()
+            .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(10.0))
+            // Pinned Form Header
             .child(
                 div()
-                    .w_full()
-                    .min_w_0()
+                    .flex_shrink_0()
+                    .pb(px(8.0))
+                    .border_b_1()
+                    .border_color(tokens.border_subtle)
                     .flex()
-                    .items_start()
-                    .gap(px(7.0))
-                    .text_size(px(12.5))
-                    .line_height(px(18.0))
-                    .text_color(amber)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .child(
-                        Icon::new(IconName::Sparkles)
-                            .size(px(13.0))
-                            .mt(px(3.0))
-                            .flex_shrink_0()
-                            .text_color(amber),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                Icon::new(IconName::Sparkles)
+                                    .size(px(13.5))
+                                    .text_color(accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text)
+                                    .child("Needs your input"),
+                            ),
                     )
+                    .when(total_fields > 0, |hdr| {
+                        hdr.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(accent.opacity(0.14))
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(accent)
+                                .child(format!("{answered_fields}/{total_fields} answered")),
+                        )
+                    }),
+            )
+            // Scrollable Form Body (Markdown Preamble + Numbered Question Cards)
+            .child(
+                div()
+                    .id(SharedString::from(format!("elicit-body-{}", e.id)))
+                    .flex_1()
+                    .min_h_0()
+                    .max_h(px(370.0))
+                    .overflow_y_scrollbar()
+                    .pr(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .when(!e.message.trim().is_empty(), |body| {
+                        body.child(
+                            div()
+                                .w_full()
+                                .p(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(card_surface)
+                                .border_1()
+                                .border_color(tokens.border_subtle.opacity(0.75))
+                                .child(render_smart_markdown_view(
+                                    SharedString::from(format!("elicit-md-{}", e.id)),
+                                    e.message.clone(),
+                                    false,
+                                    self.cwd.clone(),
+                                    tokens,
+                                    cx.entity().downgrade(),
+                                )),
+                        )
+                    })
+                    .children(field_cards),
+            )
+            // Pinned Form Footer (Validation Error + Decline + Submit)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(tokens.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(
-                                SelectableText::new(
-                                    SharedString::from(format!("elicit-msg-{}", e.id)),
-                                    e.message.clone(),
-                                )
-                                .in_paint_order(),
-                            ),
+                            .text_size(px(11.0))
+                            .text_color(rgb_hex(0xF27983))
+                            .when_some(validation_err, |d, err| d.child(err)),
                     )
-                    .when_some(e.resolved.clone(), |el, r| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(11.0))
-                                .text_color(rgb_hex(0x5EB878))
-                                .child(format!("· {r}")),
-                        )
-                    }),
-            )
-            .when(e.resolved.is_none(), |el| {
-                let mut container = el;
-                for field in &e.fields {
-                    let current = selections
-                        .and_then(|m| m.get(&field.key))
-                        .cloned()
-                        .or_else(|| field.default_value.clone())
-                        .or_else(|| field.options.first().cloned())
-                        .unwrap_or_default();
-                    let choices: Vec<String> = if !field.options.is_empty() {
-                        field.options.clone()
-                    } else if field.is_bool {
-                        vec!["true".to_string(), "false".to_string()]
-                    } else {
-                        Vec::new()
-                    };
-                    if !choices.is_empty() {
-                        container = container.child(
-                            div()
-                                .pl(px(21.0))
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(6.0))
-                                .children(choices.into_iter().map(|opt| {
-                                    let selected = opt == current;
-                                    let pid = e.id.clone();
-                                    let fkey = field.key.clone();
-                                    let opt_val = opt.clone();
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "elicit-opt-{}-{}-{}",
-                                            e.id, field.key, opt
-                                        )))
-                                        .cursor_pointer()
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded_full()
-                                        .bg(if selected {
-                                            rgb_hex(0x4C847E).opacity(0.32)
-                                        } else {
-                                            Hsla::white().opacity(0.06)
-                                        })
-                                        .border_1()
-                                        .border_color(if selected {
-                                            rgb_hex(0x8AC5BD).opacity(0.65)
-                                        } else {
-                                            Hsla::white().opacity(0.12)
-                                        })
-                                        .text_size(px(11.5))
-                                        .text_color(tokens.text)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.elicitation_answers
-                                                .entry(pid.clone())
-                                                .or_default()
-                                                .insert(fkey.clone(), opt_val.clone());
-                                            cx.notify();
-                                        }))
-                                        .child(opt)
-                                })),
-                        );
-                    }
-                }
-                let pid_accept = prompt_id.clone();
-                let fields_clone = e.fields.clone();
-                let pid_decline = prompt_id.clone();
-                container.child(
-                    div()
-                        .pl(px(21.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .child(
-                            Button::new(SharedString::from(format!("elicit-ok-{}", e.id)))
-                                .label("Continue")
-                                .xsmall()
-                                .primary()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let mut obj = Map::new();
-                                    let chosen = this.elicitation_answers.get(&pid_accept);
-                                    let mut summary = Vec::new();
-                                    for f in &fields_clone {
-                                        let val = chosen
-                                            .and_then(|m| m.get(&f.key))
-                                            .cloned()
-                                            .or_else(|| f.default_value.clone())
-                                            .or_else(|| f.options.first().cloned())
-                                            .unwrap_or_default();
-                                        if f.is_bool {
-                                            obj.insert(f.key.clone(), json!(val == "true"));
-                                        } else {
-                                            obj.insert(f.key.clone(), json!(val));
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                Button::new(SharedString::from(format!("elicit-no-{}", e.id)))
+                                    .label("Cancel")
+                                    .small()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.clear_elicitation_state(&pid_decline);
+                                        if let Some(sess) = &this.session {
+                                            sess.respond_elicitation(
+                                                &pid_decline,
+                                                "decline",
+                                                None,
+                                                "Declined",
+                                            );
+                                            this.poll_session(cx);
                                         }
-                                        summary.push(val);
-                                    }
-                                    let lbl = if summary.is_empty() {
-                                        "Accepted".to_string()
-                                    } else {
-                                        summary.join(", ")
-                                    };
-                                    if let Some(sess) = &this.session {
-                                        sess.respond_elicitation(
-                                            &pid_accept,
-                                            "accept",
-                                            Some(Value::Object(obj)),
-                                            &lbl,
-                                        );
-                                        this.poll_session(cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("elicit-no-{}", e.id)))
-                                .label("Decline")
-                                .xsmall()
-                                .ghost()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(sess) = &this.session {
-                                        sess.respond_elicitation(
-                                            &pid_decline,
-                                            "decline",
-                                            None,
-                                            "Declined",
-                                        );
-                                        this.poll_session(cx);
-                                    }
-                                })),
-                        ),
-                )
-            })
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("elicit-ok-{}", e.id)))
+                                    .label("Submit")
+                                    .small()
+                                    .primary()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let mut obj = Map::new();
+                                        let mut summary = Vec::new();
+                                        for f in &fields_clone {
+                                            let ans = this
+                                                .elicitation_answers
+                                                .get(&pid_accept)
+                                                .and_then(|m| m.get(&f.key));
+                                            let text_val = this
+                                                .elicitation_text_inputs
+                                                .get(&(pid_accept.clone(), f.key.clone()))
+                                                .map(|i| i.read(cx).value().trim().to_string())
+                                                .unwrap_or_default();
+
+                                            match f.kind {
+                                                AgentElicitationFieldKind::MultiSelect => {
+                                                    let mut vals: Vec<String> = ans
+                                                        .map(|a| a.selected.clone())
+                                                        .unwrap_or_else(|| f.default_values.clone());
+                                                    if ans.is_some_and(|a| a.other_enabled)
+                                                        && !text_val.is_empty()
+                                                        && !vals.contains(&text_val)
+                                                    {
+                                                        vals.push(text_val);
+                                                    }
+                                                    if f.required && vals.is_empty() {
+                                                        this.elicitation_validation_error.insert(
+                                                            pid_accept.clone(),
+                                                            format!("Please select at least one option for \"{}\".", f.title),
+                                                        );
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    if !vals.is_empty() {
+                                                        summary.push(vals.join(", "));
+                                                        obj.insert(
+                                                            f.key.clone(),
+                                                            Value::Array(
+                                                                vals.into_iter().map(Value::String).collect(),
+                                                            ),
+                                                        );
+                                                    }
+                                                }
+                                                AgentElicitationFieldKind::SingleSelect => {
+                                                    let chosen = if ans.is_some_and(|a| a.other_enabled)
+                                                        && !text_val.is_empty()
+                                                    {
+                                                        Some(text_val)
+                                                    } else {
+                                                        ans.and_then(|a| a.selected.first().cloned())
+                                                            .or_else(|| f.default_values.first().cloned())
+                                                    };
+                                                    let Some(val) = chosen.filter(|s| !s.trim().is_empty()) else {
+                                                        if f.required {
+                                                            this.elicitation_validation_error.insert(
+                                                                pid_accept.clone(),
+                                                                format!("Please choose an option for \"{}\".", f.title),
+                                                            );
+                                                            cx.notify();
+                                                            return;
+                                                        }
+                                                        continue;
+                                                    };
+                                                    summary.push(val.clone());
+                                                    obj.insert(f.key.clone(), Value::String(val));
+                                                }
+                                                AgentElicitationFieldKind::Boolean => {
+                                                    let chosen = ans
+                                                        .and_then(|a| a.selected.first().cloned())
+                                                        .or_else(|| f.default_values.first().cloned());
+                                                    let Some(val) = chosen else {
+                                                        if f.required {
+                                                            this.elicitation_validation_error.insert(
+                                                                pid_accept.clone(),
+                                                                format!("Please choose Yes or No for \"{}\".", f.title),
+                                                            );
+                                                            cx.notify();
+                                                            return;
+                                                        }
+                                                        continue;
+                                                    };
+                                                    let b = val.eq_ignore_ascii_case("true");
+                                                    summary.push(if b { "Yes".into() } else { "No".into() });
+                                                    obj.insert(f.key.clone(), Value::Bool(b));
+                                                }
+                                                AgentElicitationFieldKind::Number => {
+                                                    if text_val.is_empty() {
+                                                        if f.required {
+                                                            this.elicitation_validation_error.insert(
+                                                                pid_accept.clone(),
+                                                                format!("Please enter a number for \"{}\".", f.title),
+                                                            );
+                                                            cx.notify();
+                                                            return;
+                                                        }
+                                                        continue;
+                                                    }
+                                                    if let Ok(n) = text_val.parse::<i64>() {
+                                                        summary.push(text_val);
+                                                        obj.insert(f.key.clone(), json!(n));
+                                                    } else if let Ok(n) = text_val.parse::<f64>() {
+                                                        summary.push(text_val);
+                                                        obj.insert(f.key.clone(), json!(n));
+                                                    } else {
+                                                        this.elicitation_validation_error.insert(
+                                                            pid_accept.clone(),
+                                                            format!("\"{}\" must be a valid number.", f.title),
+                                                        );
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                }
+                                                AgentElicitationFieldKind::Text => {
+                                                    if text_val.is_empty() {
+                                                        if f.required {
+                                                            this.elicitation_validation_error.insert(
+                                                                pid_accept.clone(),
+                                                                format!("Please complete \"{}\".", f.title),
+                                                            );
+                                                            cx.notify();
+                                                            return;
+                                                        }
+                                                        continue;
+                                                    }
+                                                    summary.push(text_val.clone());
+                                                    obj.insert(f.key.clone(), Value::String(text_val));
+                                                }
+                                            }
+                                        }
+                                        let lbl = if summary.is_empty() {
+                                            "Submitted".to_string()
+                                        } else {
+                                            let joined = summary.join(" · ");
+                                            if joined.chars().count() > 64 {
+                                                format!("{}…", joined.chars().take(63).collect::<String>())
+                                            } else {
+                                                joined
+                                            }
+                                        };
+                                        this.clear_elicitation_state(&pid_accept);
+                                        if let Some(sess) = &this.session {
+                                            sess.respond_elicitation(
+                                                &pid_accept,
+                                                "accept",
+                                                Some(Value::Object(obj)),
+                                                &lbl,
+                                            );
+                                            this.poll_session(cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -9163,8 +10103,8 @@ impl AgentPaneView {
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb_hex(0xFACC15))
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                this.transcript_scroll.scroll_to_bottom();
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.scroller_state.update(cx, |s, cx| s.scroll_to_end(cx));
                                             }))
                                             .child(Icon::new(IconName::ShieldAlert).size(px(10.5)))
                                             .child(format!("{pending_perms} approval")),
@@ -9185,8 +10125,8 @@ impl AgentPaneView {
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb_hex(0x93C5FD))
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                this.transcript_scroll.scroll_to_bottom();
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.scroller_state.update(cx, |s, cx| s.scroll_to_end(cx));
                                             }))
                                             .child("Needs input"),
                                     )
@@ -9242,10 +10182,7 @@ impl AgentPaneView {
             //     Shows exactly ONE request at a time with `1 of N pending` badge so approvals
             //     never flood or hide the conversation!
             .when_some(oldest_pending_approval, |el, item| {
-                let is_plan_card = matches!(
-                    item,
-                    AgentTranscriptItem::Elicitation(e) if e.plan_review.is_some()
-                );
+                let is_structured_form = matches!(item, AgentTranscriptItem::Elicitation(_));
                 let body = match item {
                     AgentTranscriptItem::Permission(p) => {
                         self.render_permission_callout(p, tokens, cx)
@@ -9255,36 +10192,35 @@ impl AgentPaneView {
                     }
                     _ => div().into_any_element(),
                 };
-                let dock_bg = if is_plan_card {
-                    if is_dark {
-                        rgb_hex(0x1D1E20).opacity(0.96)
-                    } else {
-                        cx.theme().popover
-                    }
+                let dock_bg = if is_structured_form {
+                    translucent_theme_surface(tokens, 0.04, 0.96)
                 } else if is_dark {
                     rgb_hex(0x1C1810).opacity(0.92)
                 } else {
                     rgb_hex(0xFFFBEB)
                 };
-                let dock_border = if is_plan_card {
+                let dock_border = if is_structured_form {
                     tokens.accent.opacity(0.42)
                 } else {
                     rgb_hex(0xEAB308).opacity(0.45)
                 };
                 let dock = div()
-                    .rounded(px(if is_plan_card { 12.0 } else { 11.0 }))
+                    .rounded(px(if is_structured_form { 12.0 } else { 11.0 }))
                     .bg(dock_bg)
                     .border_1()
                     .border_color(dock_border)
-                    .px(px(if is_plan_card { 14.0 } else { 12.0 }))
-                    .py(px(if is_plan_card { 12.0 } else { 8.0 }))
-                    .max_h(px(if is_plan_card { 460.0 } else { 210.0 }))
+                    .shadow(popover_shadows(is_dark))
+                    .px(px(if is_structured_form { 14.0 } else { 12.0 }))
+                    .py(px(if is_structured_form { 12.0 } else { 8.0 }))
+                    .max_h(px(if is_structured_form { 520.0 } else { 220.0 }))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
+                    .gap(px(6.0))
                     .when(total_pending_approvals > 1, |c| {
                         c.child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -9293,10 +10229,10 @@ impl AgentPaneView {
                                         .px(px(6.5))
                                         .py(px(1.5))
                                         .rounded_full()
-                                        .bg(rgb_hex(0xEAB308).opacity(0.20))
+                                        .bg(tokens.accent.opacity(0.18))
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb_hex(0xFACC15))
+                                        .text_color(tokens.accent)
                                         .child(format!(
                                             "1 of {total_pending_approvals} pending"
                                         )),
@@ -9305,18 +10241,275 @@ impl AgentPaneView {
                                     div()
                                         .text_size(px(10.0))
                                         .text_color(tokens.text_faint)
-                                        .child("Each choice resolves only this request"),
+                                        .child("Each submission resolves this request"),
                                 ),
                         )
                     })
                     .child(body);
-                let dock_el: AnyElement = if is_plan_card {
+                let dock_el: AnyElement = if is_structured_form {
                     dock.into_any_element()
                 } else {
                     dock.overflow_y_scrollbar().into_any_element()
                 };
                 el.child(dock_el)
             })
+            // 3b2. Per-turn Checkpoint Restore confirmation strip
+            .when_some(self.confirm_restore_turn, |el, turn_num| {
+                let preview = self.snapshot.checkpoints.preview_restore_turn(turn_num);
+                let summary_text = if preview.is_empty() {
+                    format!("No recorded edits to restore for turn #{turn_num}.")
+                } else {
+                    let list = preview
+                        .iter()
+                        .take(4)
+                        .map(|(p, op)| format!("{op} {}", p.display()))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if preview.len() > 4 {
+                        format!("{list} +{} more", preview.len() - 4)
+                    } else {
+                        list
+                    }
+                };
+                el.child(
+                    div()
+                        .rounded(px(9.0))
+                        .bg(rgb_hex(0xE8B968).opacity(0.12))
+                        .border_1()
+                        .border_color(rgb_hex(0xE8B968).opacity(0.40))
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(tokens.text)
+                                        .child(format!("Restore files before turn #{turn_num}?")),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(tokens.text_muted)
+                                        .child(summary_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    Button::new("restore-turn-cancel")
+                                        .label("Cancel")
+                                        .xsmall()
+                                        .ghost()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.confirm_restore_turn = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("restore-turn-confirm")
+                                        .label("Restore")
+                                        .xsmall()
+                                        .primary()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.confirm_restore_turn = None;
+                                            if let Some(sess) = &this.session {
+                                                let res = sess.with_checkpoints_mut(|store, cwd| {
+                                                    store.restore_turn(cwd, turn_num)
+                                                });
+                                                match res {
+                                                    Ok(paths) => {
+                                                        sess.push_notice(
+                                                            format!(
+                                                                "Restored {} file(s) to checkpoint before turn #{turn_num}.",
+                                                                paths.len()
+                                                            ),
+                                                            false,
+                                                        );
+                                                        cx.emit(AgentPaneEvent::CheckpointsChanged {
+                                                            pane_id: this.pane_id,
+                                                        });
+                                                    }
+                                                    Err(err) => {
+                                                        sess.push_notice(
+                                                            format!("Checkpoint restore failed: {err}"),
+                                                            true,
+                                                        );
+                                                    }
+                                                }
+                                                this.poll_session(cx);
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // 3b3. Attached `@` Context Mentions & Quoted Excerpts chips
+            .when(!self.attached_mentions.is_empty() || !self.quoted_excerpts.is_empty(), |el| {
+                let is_dark_chip = tokens.is_dark;
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.0))
+                        .children(self.attached_mentions.iter().map(|m| {
+                            let key = m.key();
+                            let lbl = m.label();
+                            div()
+                                .id(SharedString::from(format!("mention-chip-{key}")))
+                                .px(px(7.5))
+                                .py(px(2.5))
+                                .rounded_full()
+                                .bg(tokens.accent.opacity(0.14))
+                                .border_1()
+                                .border_color(tokens.accent.opacity(0.36))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.accent)
+                                .child(lbl)
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("mention-rm-{key}")))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.attached_mentions.retain(|x| x.key() != key);
+                                            cx.notify();
+                                        }))
+                                        .child(Icon::new(IconName::X).size(px(9.5))),
+                                )
+                        }))
+                        .children(self.quoted_excerpts.iter().map(|q| {
+                            let qid = q.id.clone();
+                            let preview: String = q
+                                .text
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .trim()
+                                .chars()
+                                .take(42)
+                                .collect();
+                            div()
+                                .id(SharedString::from(format!("quote-chip-{qid}")))
+                                .px(px(7.5))
+                                .py(px(2.5))
+                                .rounded_full()
+                                .bg(if is_dark_chip {
+                                    Hsla::white().opacity(0.06)
+                                } else {
+                                    Hsla::black().opacity(0.05)
+                                })
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(10.5))
+                                .text_color(tokens.text_muted)
+                                .child(Icon::new(IconName::Quote).size(px(9.5)).text_color(tokens.accent))
+                                .child(format!("\"{preview}…\""))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("quote-rm-{qid}")))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.quoted_excerpts.retain(|x| x.id != qid);
+                                            cx.notify();
+                                        }))
+                                        .child(Icon::new(IconName::X).size(px(9.5))),
+                                )
+                        })),
+                )
+            })
+            // 3b4. `@` Context Mention fuzzy completion popover
+            .when_some(
+                extract_active_mention_query(self.composer.read(cx).value().as_ref()),
+                |el, (at_byte, mq)| {
+                    let candidates = self.matching_mention_candidates(&mq);
+                    if candidates.is_empty() {
+                        return el;
+                    }
+                    let sel_idx = self.mention_selected_idx.min(candidates.len() - 1);
+                    el.child(
+                        div()
+                            .id("composer-mention-popover")
+                            .w_full()
+                            .max_h(px(180.0))
+                            .overflow_y_scrollbar()
+                            .p(px(5.0))
+                            .rounded(px(10.0))
+                            .bg(translucent_theme_surface(tokens, 0.04, 0.94))
+                            .border_1()
+                            .border_color(tokens.border_strong)
+                            .shadow(popover_shadows(is_dark))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(candidates.into_iter().enumerate().map(|(i, (m, desc))| {
+                                let is_sel = i == sel_idx;
+                                let lbl = m.label();
+                                let m_click = m.clone();
+                                div()
+                                    .id(SharedString::from(format!("mention-cand-{i}")))
+                                    .cursor_pointer()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.5))
+                                    .bg(if is_sel {
+                                        tokens.accent.opacity(0.16)
+                                    } else {
+                                        Hsla::transparent_black()
+                                    })
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.accept_composer_mention(m_click.clone(), at_byte, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(11.2))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_sel { tokens.accent } else { tokens.text })
+                                            .child(lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(tokens.text_faint)
+                                            .child(desc),
+                                    )
+                            })),
+                    )
+                },
+            )
             // 3c. Forked Context Banner (when started via `/btw` without an initial prompt)
             .when_some(self.pending_forked_context.as_ref().map(|(_, n)| *n), |el, turns| {
                 el.child(
@@ -10248,61 +11441,53 @@ impl AgentPaneView {
                     )
                     .child("History")
             })
-            // Dedicated Git Diff Pane trigger (only when repo has dirty files or session edits)
-            .when(self.git_dirty_count > 0 || diff_add > 0 || diff_del > 0, |el| {
-                let diff_open = self.overlay == ActiveOverlay::DiffPane;
-                let file_count = if self.git_dirty_count > 0 {
-                    self.git_dirty_count
-                } else {
-                    self.collect_session_file_diffs().len()
-                };
-                el.child(
-                    div()
-                        .id("composer-diff-btn")
-                        .h(px(24.0))
-                        .px(px(7.0))
-                        .rounded(px(6.0))
-                        .when(diff_open, |d| d.bg(trigger_active_bg))
-                        .hover(move |s| s.bg(if diff_open { trigger_active_bg } else { hover_bg }))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .text_size(px(11.5))
-                        .text_color(if diff_open {
-                            tokens.text
-                        } else {
-                            tokens.text_muted
-                        })
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Open Git Diff pane (/diff)").build(window, cx)
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.overlay == ActiveOverlay::DiffPane {
-                                this.overlay = ActiveOverlay::None;
-                                cx.notify();
-                            } else {
-                                this.open_diff_pane(None, cx);
-                            }
-                        }))
-                        .child(
-                            Icon::new(IconName::FilePen)
-                                .size(px(11.5))
-                                .text_color(if diff_open {
-                                    tokens.text
-                                } else {
-                                    tokens.text_muted
-                                }),
-                        )
-                        .child(if file_count > 0 {
-                            format!(
-                                "Diff · {file_count}"
+            // Dedicated Git & Agent Diff Review trigger (opens `PaneKind::DiffReview` split!)
+            .when(
+                self.git_dirty_count > 0
+                    || !self.snapshot.checkpoints.reviews.is_empty()
+                    || diff_add > 0
+                    || diff_del > 0,
+                |el| {
+                    let agent_unreviewed = self.snapshot.checkpoints.reviews.len();
+                    let file_count = if agent_unreviewed > 0 {
+                        agent_unreviewed
+                    } else {
+                        self.git_dirty_count
+                    };
+                    el.child(
+                        div()
+                            .id("composer-diff-btn")
+                            .cursor_pointer()
+                            .h(px(24.0))
+                            .px(px(7.0))
+                            .rounded(px(6.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .text_color(tokens.text_muted)
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Open Diff Review pane (/diff)").build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let prefer_agent = !this.snapshot.checkpoints.reviews.is_empty();
+                                this.open_diff_review(None, prefer_agent, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::FilePen)
+                                    .size(px(11.5))
+                                    .text_color(tokens.text_muted),
                             )
-                        } else {
-                            "Diff".to_string()
-                        }),
-                )
-            });
+                            .child(if file_count > 0 {
+                                format!("Diff · {file_count}")
+                            } else {
+                                "Diff".to_string()
+                            }),
+                    )
+                },
+            );
 
         // Assemble composer body according to selected AgentComposerLayout
         let (composer_body, bubble_footer_model): (AnyElement, Option<AnyElement>) =
@@ -11404,795 +12589,108 @@ impl AgentPaneView {
 
     // ── Dedicated Git Diff Pane Overlay ─────────────────────────────────────
 
-    fn render_git_diff_pane(
+    fn render_handoff_picker_overlay(
         &self,
         tokens: &ThemeTokens,
         open_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
-        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.78);
-        let border_subtle = tokens.border_subtle;
-        let row_hover = tokens.hover_bg;
-        let row_selected = tokens.active_bg;
-        let seg_track_bg = if is_dark {
-            Hsla::white().opacity(0.05)
-        } else {
-            Hsla::black().opacity(0.045)
-        };
-        let seg_active_bg = if is_dark {
-            Hsla::white().opacity(0.14)
-        } else {
-            Hsla::white()
-        };
-
-        let session_diffs = self.collect_session_file_diffs();
-        let active_list: &[GitFileDiff] = match self.diff_pane_source {
-            DiffPaneSource::GitWorkingTree => &self.diff_pane_files,
-            DiffPaneSource::SessionEdits => &session_diffs,
-        };
-        let total_added: usize = active_list.iter().map(|f| f.added).sum();
-        let total_removed: usize = active_list.iter().map(|f| f.removed).sum();
-        let selected_file = self
-            .diff_pane_selected
-            .as_deref()
-            .and_then(|p| active_list.iter().find(|f| f.path == p))
-            .or_else(|| active_list.first());
-
-        let top_pad = content_top_clearance(&cx.global::<AppThemeState>().settings);
-
-        let file_rows: Vec<AnyElement> = active_list
-            .iter()
-            .map(|f| {
-                let is_sel = selected_file.is_some_and(|s| s.path == f.path);
-                let path_click = f.path.clone();
-                let (dir_part, file_name) = match f.path.rsplit_once('/') {
-                    Some((d, n)) => (Some(d.to_string()), n.to_string()),
-                    None => (None, f.path.clone()),
-                };
-                let status_col = match f.status {
-                    GitFileStatus::Added | GitFileStatus::Untracked => rgb_hex(0x5EB878),
-                    GitFileStatus::Deleted => rgb_hex(0xF27983),
-                    GitFileStatus::Modified | GitFileStatus::Renamed => rgb_hex(0xE8B968),
-                };
-                div()
-                    .id(SharedString::from(format!("gdp-file-{}", f.path)))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .when(is_sel, |d| d.bg(row_selected))
-                    .hover(move |s| s.bg(if is_sel { row_selected } else { row_hover }))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.diff_pane_selected = Some(path_click.clone());
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .w(px(14.0))
-                                    .flex_shrink_0()
-                                    .font_family(tokens.ui_mono.clone())
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(status_col)
-                                    .child(f.status.badge()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.5))
-                                            .font_weight(if is_sel {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(tokens.text)
-                                            .child(file_name),
-                                    )
-                                    .when_some(dir_part, |el, dir| {
-                                        el.child(
-                                            div()
-                                                .truncate()
-                                                .font_family(tokens.ui_mono.clone())
-                                                .text_size(px(9.5))
-                                                .text_color(tokens.text_faint)
-                                                .child(dir),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .font_family(tokens.ui_mono.clone())
-                            .text_size(px(10.0))
-                            .when(f.added > 0, |el| {
-                                el.child(
-                                    div()
-                                        .text_color(rgb_hex(0x5EB878))
-                                        .child(format!("+{}", f.added)),
-                                )
-                            })
-                            .when(f.removed > 0, |el| {
-                                el.child(
-                                    div()
-                                        .text_color(rgb_hex(0xF27983))
-                                        .child(format!("−{}", f.removed)),
-                                )
-                            }),
-                    )
-                    .into_any_element()
-            })
-            .collect();
-
-        let diff_body: AnyElement = if let Some(file) = selected_file {
-            let open_path = self.resolve_path(&file.path);
-            let del_bg = rgb_hex(0xF27983).opacity(if is_dark { 0.13 } else { 0.11 });
-            let add_bg = rgb_hex(0x5EB878).opacity(if is_dark { 0.13 } else { 0.11 });
-            let hunk_bg = if is_dark {
-                Hsla::white().opacity(0.04)
-            } else {
-                Hsla::black().opacity(0.04)
-            };
-
-            let content_el: AnyElement = if file.is_binary {
-                div()
-                    .p(px(20.0))
-                    .text_size(px(12.0))
-                    .text_color(tokens.text_muted)
-                    .child("Binary file changed.")
-                    .into_any_element()
-            } else if file.lines.is_empty() {
-                div()
-                    .p(px(20.0))
-                    .text_size(px(12.0))
-                    .text_color(tokens.text_muted)
-                    .child("No textual diff lines.")
-                    .into_any_element()
-            } else if self.diff_pane_split {
-                let mut rows: Vec<(Option<&GitDiffLine>, Option<&GitDiffLine>)> = Vec::new();
-                let mut i = 0;
-                while i < file.lines.len() {
-                    let l = &file.lines[i];
-                    match l.kind {
-                        GitDiffLineKind::HunkHeader | GitDiffLineKind::Context => {
-                            rows.push((Some(l), Some(l)));
-                            i += 1;
-                        }
-                        GitDiffLineKind::Removed => {
-                            let start_r = i;
-                            while i < file.lines.len()
-                                && file.lines[i].kind == GitDiffLineKind::Removed
-                            {
-                                i += 1;
-                            }
-                            let start_a = i;
-                            while i < file.lines.len()
-                                && file.lines[i].kind == GitDiffLineKind::Added
-                            {
-                                i += 1;
-                            }
-                            let rem_slice = &file.lines[start_r..start_a];
-                            let add_slice = &file.lines[start_a..i];
-                            let n = rem_slice.len().max(add_slice.len());
-                            for k in 0..n {
-                                rows.push((rem_slice.get(k), add_slice.get(k)));
-                            }
-                        }
-                        GitDiffLineKind::Added => {
-                            rows.push((None, Some(l)));
-                            i += 1;
-                        }
-                    }
-                }
-                let del_word_bg = rgb_hex(0xF27983).opacity(0.28);
-                let add_word_bg = rgb_hex(0x5EB878).opacity(0.28);
-                div()
-                    .w_full()
-                    .font_family(tokens.ui_mono.clone())
-                    .text_size(px(11.0))
-                    .line_height(px(17.5))
-                    .flex()
-                    .flex_col()
-                    .children(rows.into_iter().take(600).map(|(left, right)| {
-                        if left.is_some_and(|l| l.kind == GitDiffLineKind::HunkHeader) {
-                            return div()
-                                .w_full()
-                                .px(px(10.0))
-                                .py(px(3.0))
-                                .bg(hunk_bg)
-                                .text_size(px(10.2))
-                                .text_color(tokens.text_faint)
-                                .child(left.unwrap().text.clone())
-                                .into_any_element();
-                        }
-                        let is_paired_change = left
-                            .is_some_and(|l| l.kind == GitDiffLineKind::Removed)
-                            && right.is_some_and(|r| r.kind == GitDiffLineKind::Added);
-                        let (l_spans, r_spans) = if is_paired_change {
-                            compute_word_diff(&left.unwrap().text, &right.unwrap().text)
-                        } else {
-                            (Vec::new(), Vec::new())
-                        };
-                        div()
-                            .w_full()
-                            .flex()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .border_r_1()
-                                    .border_color(border_subtle)
-                                    .px(px(6.0))
-                                    .bg(if left.is_some_and(|l| l.kind == GitDiffLineKind::Removed)
-                                    {
-                                        del_bg
-                                    } else {
-                                        Hsla::transparent_black()
-                                    })
-                                    .flex()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .w(px(32.0))
-                                            .flex_shrink_0()
-                                            .text_color(tokens.text_faint)
-                                            .child(
-                                                left.and_then(|l| l.old_line)
-                                                    .map(|n| format!("{n:>4}"))
-                                                    .unwrap_or_default(),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(
-                                                if left.is_some_and(|l| {
-                                                    l.kind == GitDiffLineKind::Removed
-                                                }) {
-                                                    rgb_hex(0xF27983)
-                                                } else {
-                                                    tokens.text_muted
-                                                },
-                                            )
-                                            .child(if is_paired_change {
-                                                render_word_spans(&l_spans, del_word_bg)
-                                            } else {
-                                                div().child(
-                                                    left.map(|l| l.text.clone())
-                                                        .unwrap_or_default(),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px(px(6.0))
-                                    .bg(if right.is_some_and(|r| r.kind == GitDiffLineKind::Added)
-                                    {
-                                        add_bg
-                                    } else {
-                                        Hsla::transparent_black()
-                                    })
-                                    .flex()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .w(px(32.0))
-                                            .flex_shrink_0()
-                                            .text_color(tokens.text_faint)
-                                            .child(
-                                                right
-                                                    .and_then(|r| r.new_line)
-                                                    .map(|n| format!("{n:>4}"))
-                                                    .unwrap_or_default(),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(
-                                                if right.is_some_and(|r| {
-                                                    r.kind == GitDiffLineKind::Added
-                                                }) {
-                                                    rgb_hex(0x5EB878)
-                                                } else {
-                                                    tokens.text_muted
-                                                },
-                                            )
-                                            .child(if is_paired_change {
-                                                render_word_spans(&r_spans, add_word_bg)
-                                            } else {
-                                                div().child(
-                                                    right
-                                                        .map(|r| r.text.clone())
-                                                        .unwrap_or_default(),
-                                                )
-                                            }),
-                                    ),
-                            )
-                            .into_any_element()
-                    }))
-                    .into_any_element()
-            } else {
-                div()
-                    .w_full()
-                    .font_family(tokens.ui_mono.clone())
-                    .text_size(px(11.2))
-                    .line_height(px(18.0))
-                    .flex()
-                    .flex_col()
-                    .children(file.lines.iter().take(800).map(|l| match l.kind {
-                        GitDiffLineKind::HunkHeader => div()
-                            .w_full()
-                            .px(px(10.0))
-                            .py(px(3.0))
-                            .bg(hunk_bg)
-                            .text_size(px(10.2))
-                            .text_color(tokens.text_faint)
-                            .child(l.text.clone())
-                            .into_any_element(),
-                        GitDiffLineKind::Added | GitDiffLineKind::Removed | GitDiffLineKind::Context => {
-                            let (bg, marker, fg) = match l.kind {
-                                GitDiffLineKind::Added => (add_bg, "+", rgb_hex(0x5EB878)),
-                                GitDiffLineKind::Removed => (del_bg, "−", rgb_hex(0xF27983)),
-                                _ => (Hsla::transparent_black(), " ", tokens.text_muted),
-                            };
-                            div()
-                                .w_full()
-                                .px(px(8.0))
-                                .bg(bg)
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .w(px(32.0))
-                                        .flex_shrink_0()
-                                        .text_size(px(10.0))
-                                        .text_color(tokens.text_faint)
-                                        .child(
-                                            l.old_line
-                                                .map(|n| format!("{n:>4}"))
-                                                .unwrap_or_default(),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(32.0))
-                                        .flex_shrink_0()
-                                        .text_size(px(10.0))
-                                        .text_color(tokens.text_faint)
-                                        .child(
-                                            l.new_line
-                                                .map(|n| format!("{n:>4}"))
-                                                .unwrap_or_default(),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(10.0))
-                                        .flex_shrink_0()
-                                        .text_color(fg)
-                                        .child(marker),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_color(if l.kind == GitDiffLineKind::Context {
-                                            tokens.text_muted
-                                        } else {
-                                            tokens.text
-                                        })
-                                        .child(l.text.clone()),
-                                )
-                                .into_any_element()
-                        }
-                    }))
-                    .into_any_element()
-            };
-
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .px(px(12.0))
-                        .py(px(7.0))
-                        .border_b_1()
-                        .border_color(border_subtle)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(tokens.text)
-                                        .child(file.path.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(10.5))
-                                        .when(file.added > 0, |e| {
-                                            e.child(
-                                                div()
-                                                    .text_color(rgb_hex(0x5EB878))
-                                                    .child(format!("+{}", file.added)),
-                                            )
-                                        })
-                                        .when(file.removed > 0, |e| {
-                                            e.child(
-                                                div()
-                                                    .text_color(rgb_hex(0xF27983))
-                                                    .child(format!("−{}", file.removed)),
-                                            )
-                                        }),
-                                ),
-                        )
-                        .child(
-                            Button::new("gdp-open-file")
-                                .label("Open File")
-                                .ghost()
-                                .xsmall()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.overlay = ActiveOverlay::None;
-                                    cx.emit(AgentPaneEvent::OpenFile {
-                                        path: open_path.clone(),
-                                    });
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("gdp-diff-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .py(px(6.0))
-                        .child(content_el),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .text_color(tokens.text_muted)
-                .child("No changes to display.")
-                .into_any_element()
-        };
-
-        let is_git_src = self.diff_pane_source == DiffPaneSource::GitWorkingTree;
-        let is_split = self.diff_pane_split;
-
+        let pop_bg = translucent_theme_surface(tokens, 0.04, 0.94);
+        let hover_bg = tokens.hover_bg;
+        let agents = [
+            AgentKind::Omp,
+            AgentKind::ClaudeCode,
+            AgentKind::Codex,
+            AgentKind::Pi,
+            AgentKind::Antigravity,
+        ];
         div()
-            .id("agent-git-diff-pane-backdrop")
+            .id("agent-handoff-overlay")
             .absolute()
             .inset_0()
-            .pt(px(top_pad))
-            .px(px(14.0))
-            .pb(px(14.0))
-            .opacity(open_t)
             .flex()
             .items_center()
             .justify_center()
+            .bg(Hsla::black().opacity((if is_dark { 0.35 } else { 0.20 }) * open_t))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.overlay = ActiveOverlay::None;
+                cx.notify();
+            }))
             .child(
                 div()
-                    .id("agent-git-diff-pane")
-                    .size_full()
-                    .max_w(px(1080.0))
-                    .rounded(px(12.0))
+                    .id("agent-handoff-card")
+                    .w(px(340.0))
+                    .p(px(14.0))
+                    .rounded(px(13.0))
                     .bg(pop_bg)
                     .border_1()
                     .border_color(tokens.border_strong)
                     .shadow(popover_shadows(is_dark))
-                    .overflow_hidden()
+                    .opacity(open_t)
                     .flex()
                     .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // Header
+                    .gap(px(8.0))
+                    .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .border_b_1()
-                            .border_color(border_subtle)
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(10.0))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        Icon::new(IconName::FilePen)
-                                            .size(px(13.5))
-                                            .text_color(tokens.text_muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(tokens.text)
-                                            .child("Changes"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(tokens.ui_mono.clone())
-                                            .text_size(px(10.5))
-                                            .text_color(tokens.text_faint)
-                                            .child(format!(
-                                                "{} file{}",
-                                                active_list.len(),
-                                                if active_list.len() == 1 { "" } else { "s" }
-                                            )),
-                                    )
-                                    .when(total_added > 0 || total_removed > 0, |el| {
-                                        el.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .font_family(tokens.ui_mono.clone())
-                                                .text_size(px(10.5))
-                                                .child(
-                                                    div()
-                                                        .text_color(rgb_hex(0x5EB878))
-                                                        .child(format!("+{total_added}")),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_color(rgb_hex(0xF27983))
-                                                        .child(format!("−{total_removed}")),
-                                                ),
-                                        )
-                                    }),
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text)
+                                    .child("Hand off thread to agent"),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    // Source segmented toggle: Git | Session
-                                    .child(
-                                        div()
-                                            .p(px(2.0))
-                                            .rounded(px(6.0))
-                                            .bg(seg_track_bg)
-                                            .border_1()
-                                            .border_color(border_subtle)
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(1.0))
-                                            .child(
-                                                div()
-                                                    .id("gdp-src-git")
-                                                    .h(px(20.0))
-                                                    .px(px(7.0))
-                                                    .rounded(px(4.0))
-                                                    .when(is_git_src, |d| d.bg(seg_active_bg))
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(10.5))
-                                                    .font_weight(if is_git_src {
-                                                        FontWeight::MEDIUM
-                                                    } else {
-                                                        FontWeight::NORMAL
-                                                    })
-                                                    .text_color(if is_git_src {
-                                                        tokens.text
-                                                    } else {
-                                                        tokens.text_muted
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.diff_pane_source =
-                                                            DiffPaneSource::GitWorkingTree;
-                                                        this.diff_pane_files =
-                                                            collect_git_working_diffs(&this.cwd);
-                                                        this.diff_pane_selected = this
-                                                            .diff_pane_files
-                                                            .first()
-                                                            .map(|f| f.path.clone());
-                                                        cx.notify();
-                                                    }))
-                                                    .child(format!(
-                                                        "Working Tree ({})",
-                                                        self.diff_pane_files.len()
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("gdp-src-session")
-                                                    .h(px(20.0))
-                                                    .px(px(7.0))
-                                                    .rounded(px(4.0))
-                                                    .when(!is_git_src, |d| d.bg(seg_active_bg))
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(10.5))
-                                                    .font_weight(if !is_git_src {
-                                                        FontWeight::MEDIUM
-                                                    } else {
-                                                        FontWeight::NORMAL
-                                                    })
-                                                    .text_color(if !is_git_src {
-                                                        tokens.text
-                                                    } else {
-                                                        tokens.text_muted
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.diff_pane_source =
-                                                            DiffPaneSource::SessionEdits;
-                                                        let sd = this.collect_session_file_diffs();
-                                                        this.diff_pane_selected =
-                                                            sd.first().map(|f| f.path.clone());
-                                                        cx.notify();
-                                                    }))
-                                                    .child(format!(
-                                                        "Session ({})",
-                                                        session_diffs.len()
-                                                    )),
-                                            ),
-                                    )
-                                    // View mode segmented toggle: Unified | Split
-                                    .child(
-                                        div()
-                                            .p(px(2.0))
-                                            .rounded(px(6.0))
-                                            .bg(seg_track_bg)
-                                            .border_1()
-                                            .border_color(border_subtle)
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(1.0))
-                                            .child(
-                                                div()
-                                                    .id("gdp-mode-unified")
-                                                    .h(px(20.0))
-                                                    .px(px(7.0))
-                                                    .rounded(px(4.0))
-                                                    .when(!is_split, |d| d.bg(seg_active_bg))
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(10.5))
-                                                    .text_color(if !is_split {
-                                                        tokens.text
-                                                    } else {
-                                                        tokens.text_muted
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.diff_pane_split = false;
-                                                        cx.notify();
-                                                    }))
-                                                    .child("Unified"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("gdp-mode-split")
-                                                    .h(px(20.0))
-                                                    .px(px(7.0))
-                                                    .rounded(px(4.0))
-                                                    .when(is_split, |d| d.bg(seg_active_bg))
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(10.5))
-                                                    .text_color(if is_split {
-                                                        tokens.text
-                                                    } else {
-                                                        tokens.text_muted
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.diff_pane_split = true;
-                                                        cx.notify();
-                                                    }))
-                                                    .child("Split"),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("gdp-refresh")
-                                            .icon(IconName::RotateCcw)
-                                            .ghost()
-                                            .xsmall()
-                                            .tooltip("Refresh git diff")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.diff_pane_files =
-                                                    collect_git_working_diffs(&this.cwd);
-                                                this.git_dirty_count =
-                                                    collect_git_modified_paths(&this.cwd).len();
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("gdp-close")
-                                            .icon(IconName::X)
-                                            .ghost()
-                                            .xsmall()
-                                            .tooltip("Close (Esc)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.overlay = ActiveOverlay::None;
-                                                cx.notify();
-                                            })),
-                                    ),
+                                Button::new("handoff-close")
+                                    .icon(IconName::X)
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.overlay = ActiveOverlay::None;
+                                        cx.notify();
+                                    })),
                             ),
                     )
-                    // Body: File Sidebar + Diff Viewer
                     .child(
                         div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
+                            .text_size(px(11.2))
+                            .text_color(tokens.text_muted)
+                            .child("Opens a new tab pre-filled with a concise brief & touched files for review before sending."),
+                    )
+                    .children(agents.into_iter().map(|kind| {
+                        div()
+                            .id(SharedString::from(format!("handoff-agent-{}", kind.short_name())))
+                            .cursor_pointer()
+                            .px(px(10.0))
+                            .py(px(7.5))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(tokens.border_subtle)
+                            .hover(move |s| s.bg(hover_bg))
                             .flex()
-                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.emit_handoff_to_agent(kind, cx);
+                            }))
                             .child(
                                 div()
-                                    .id("gdp-files-scroll")
-                                    .w(px(230.0))
-                                    .flex_shrink_0()
-                                    .h_full()
-                                    .border_r_1()
-                                    .border_color(border_subtle)
-                                    .overflow_y_scrollbar()
-                                    .p(px(6.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .children(file_rows),
+                                    .text_size(px(12.2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.text)
+                                    .child(kind.display_name()),
                             )
-                            .child(diff_body),
-                    ),
+                            .child(
+                                Icon::new(IconName::ArrowRight)
+                                    .size(px(12.0))
+                                    .text_color(tokens.text_faint),
+                            )
+                    })),
             )
             .into_any_element()
     }
@@ -15338,6 +15836,7 @@ impl Render for AgentPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Pull any freshly-arrived ACP streaming deltas directly on the 120Hz frame boundary.
         let _ = self.sync_session_snapshot(cx);
+        self.sync_elicitation_inputs(window, cx);
 
         let theme_state = cx.global::<AppThemeState>();
         let tokens = theme_state.tokens.clone();
@@ -15453,9 +15952,9 @@ impl Render for AgentPaneView {
             window,
             cx,
         );
-        let diff_pane_pres = sample_presence(
-            ("agent-ov-diff", pane_key),
-            self.overlay == ActiveOverlay::DiffPane,
+        let handoff_pres = sample_presence(
+            ("agent-ov-handoff", pane_key),
+            self.overlay == ActiveOverlay::HandoffPicker,
             popover_transition(),
             window,
             cx,
@@ -15468,6 +15967,187 @@ impl Render for AgentPaneView {
             cx,
         );
 
+        let worker_peek_overlay = if let Some(worker) = inspected_worker.as_ref() {
+            let is_dark_pk = tokens.is_dark;
+            let peek_bg = translucent_theme_surface(&tokens, 0.04, 0.95);
+            let split_sid = self.snapshot.session_id.clone();
+            let split_cwd = self.cwd.clone();
+            let split_agent = self.agent_kind;
+            Some(
+                div()
+                    .id("agent-worker-peek-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(Hsla::black().opacity(if is_dark_pk { 0.34 } else { 0.18 }))
+                    .flex()
+                    .items_start()
+                    .justify_end()
+                    .pt(px(content_top_clearance(&cx.global::<AppThemeState>().settings) + 10.0))
+                    .pr(px(16.0))
+                    .pb(px(120.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.inspecting_worker_id = None;
+                        this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .id("agent-worker-peek-sheet")
+                            .w(px(620.0))
+                            .max_w(relative(0.88))
+                            .h_full()
+                            .max_h(relative(0.88))
+                            .rounded(px(14.0))
+                            .bg(peek_bg)
+                            .border_1()
+                            .border_color(tokens.border_strong)
+                            .shadow(popover_shadows(is_dark_pk))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .border_b_1()
+                                    .border_color(tokens.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text_muted)
+                                            .child(Icon::new(IconName::Cpu).size(px(12.0)).text_color(tokens.accent))
+                                            .child("Worker Peek"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when_some(split_sid, |row, sid| {
+                                                row.child(
+                                                    Button::new("worker-peek-open-split")
+                                                        .icon(IconName::Columns2)
+                                                        .label("Open in Split")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.inspecting_worker_id = None;
+                                                            cx.emit(AgentPaneEvent::OpenHistoryInSplit {
+                                                                agent: split_agent,
+                                                                cwd: split_cwd.clone(),
+                                                                session_id: sid.clone(),
+                                                            });
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                            })
+                                            .child(
+                                                Button::new("worker-peek-close")
+                                                    .icon(IconName::X)
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .tooltip("Close Peek (Esc)")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.inspecting_worker_id = None;
+                                                        this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .child(self.render_worker_inspector(worker, &tokens, stage_t, window, cx)),
+                    )
+                    .into_any_element(),
+            )
+        } else if let Some(job) = inspected_bg_job.as_ref() {
+            let is_dark_pk = tokens.is_dark;
+            let peek_bg = translucent_theme_surface(&tokens, 0.04, 0.95);
+            Some(
+                div()
+                    .id("agent-bgjob-peek-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .bg(Hsla::black().opacity(if is_dark_pk { 0.34 } else { 0.18 }))
+                    .flex()
+                    .items_start()
+                    .justify_end()
+                    .pt(px(content_top_clearance(&cx.global::<AppThemeState>().settings) + 10.0))
+                    .pr(px(16.0))
+                    .pb(px(120.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.inspecting_bg_job_id = None;
+                        this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .id("agent-bgjob-peek-sheet")
+                            .w(px(620.0))
+                            .max_w(relative(0.88))
+                            .h_full()
+                            .max_h(relative(0.88))
+                            .rounded(px(14.0))
+                            .bg(peek_bg)
+                            .border_1()
+                            .border_color(tokens.border_strong)
+                            .shadow(popover_shadows(is_dark_pk))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .border_b_1()
+                                    .border_color(tokens.border_subtle)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .text_size(px(11.2))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(tokens.text_muted)
+                                            .child(Icon::new(IconName::SquareTerminal).size(px(12.0)).text_color(tokens.accent))
+                                            .child("Background Job Peek"),
+                                    )
+                                    .child(
+                                        Button::new("bgjob-peek-close")
+                                            .icon(IconName::X)
+                                            .ghost()
+                                            .xsmall()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.inspecting_bg_job_id = None;
+                                                this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(self.render_bg_job_inspector(job, &tokens, stage_t, cx)),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
         let stage_el = if is_hero {
             self.render_hero_stage(&tokens, window, cx)
         } else {
@@ -15477,13 +16157,7 @@ impl Render for AgentPaneView {
                 .w_full()
                 .flex()
                 .flex_col()
-                .child(if let Some(worker) = inspected_worker.as_ref() {
-                    self.render_worker_inspector(worker, &tokens, stage_t, window, cx)
-                } else if let Some(job) = inspected_bg_job.as_ref() {
-                    self.render_bg_job_inspector(job, &tokens, stage_t, cx)
-                } else {
-                    self.render_transcript(&tokens, window, cx)
-                })
+                .child(self.render_transcript(&tokens, window, cx))
                 .child({
                     let settings_ref = &cx.global::<AppThemeState>().settings;
                     let is_full_extended =
@@ -15566,8 +16240,8 @@ impl Render for AgentPaneView {
         let sandbox_overlay = sandbox_pres.should_render().then(|| {
             self.render_sandbox_popover(is_hero, &tokens, sandbox_pres.progress.clamp(0.0, 1.0), cx)
         });
-        let diff_pane_overlay = diff_pane_pres.should_render().then(|| {
-            self.render_git_diff_pane(&tokens, diff_pane_pres.progress.clamp(0.0, 1.0), cx)
+        let handoff_overlay = handoff_pres.should_render().then(|| {
+            self.render_handoff_picker_overlay(&tokens, handoff_pres.progress.clamp(0.0, 1.0), cx)
         });
         let history_overlay = history_pres.should_render().then(|| {
             self.render_history_drawer(&tokens, history_pres.progress.clamp(0.0, 1.0), cx)
@@ -15660,6 +16334,9 @@ impl Render for AgentPaneView {
         div()
             .id(("agent-pane-root", self.pane_id.0.as_u128() as usize))
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ToggleFind, window, cx| {
+                this.open_transcript_search(window, cx);
+            }))
             .capture_key_down(cx.listener(Self::handle_key_down))
             .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.attach_paths(paths.paths().to_vec(), window, cx);
@@ -15726,8 +16403,9 @@ impl Render for AgentPaneView {
             .when_some(ws_overlay, |el, ov| el.child(ov))
             .when_some(agent_switch_overlay, |el, ov| el.child(ov))
             .when_some(sandbox_overlay, |el, ov| el.child(ov))
-            .when_some(diff_pane_overlay, |el, ov| el.child(ov))
+            .when_some(handoff_overlay, |el, ov| el.child(ov))
             .when_some(history_overlay, |el, ov| el.child(ov))
+            .when_some(worker_peek_overlay, |el, ov| el.child(ov))
             .when_some(lightbox_overlay, |el, ov| el.child(ov))
     }
 }
@@ -16116,74 +16794,459 @@ fn compute_user_turns_index(items: &[AgentTranscriptItem]) -> (Vec<(usize, Strin
     (user_turns, user_positions)
 }
 
-const DEFAULT_VISIBLE_ITEM_BUDGET: usize = 60;
+/// Builds the virtualized `MessageScroller` row specification from `snapshot.items`,
+/// folding consecutive completed tool calls into semantic work groups while keeping
+/// the active/streaming tail unfolded.
+fn build_transcript_row_specs(
+    items: &[AgentTranscriptItem],
+    fold_work: bool,
+    group_reads: bool,
+    is_session_busy: bool,
+) -> (Vec<TranscriptRowSpec>, HashMap<usize, usize>) {
+    let mut rows: Vec<TranscriptRowSpec> = Vec::with_capacity(items.len() + 1);
+    let mut user_turn_rows: HashMap<usize, usize> = HashMap::new();
+    let mut cur_user_turn_idx = 0usize;
+    let mut idx = 0usize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TranscriptRenderWindow {
-    render_start_idx: usize,
-    hidden_turns: usize,
-    hidden_extra_items: usize,
-}
+    while idx < items.len() {
+        if fold_work && is_foldable_work_item(&items[idx]) {
+            let start = idx;
+            while idx < items.len() && is_foldable_work_item(&items[idx]) {
+                idx += 1;
+            }
+            // Keep any trailing running tool(s) visible outside the folded prefix!
+            let mut split_end = idx;
+            while split_end > start
+                && matches!(
+                    &items[split_end - 1],
+                    AgentTranscriptItem::Tool(t) if t.status == AgentToolStatus::Running
+                )
+            {
+                split_end -= 1;
+            }
+            if split_end.saturating_sub(start) >= 2 {
+                let has_following = items[split_end..].iter().any(|it| {
+                    matches!(
+                        it,
+                        AgentTranscriptItem::Assistant { .. } | AgentTranscriptItem::User { .. }
+                    )
+                }) || !is_session_busy;
+                let has_running_in_prefix = items[start..split_end].iter().any(|it| {
+                    matches!(it, AgentTranscriptItem::Tool(t) if t.status == AgentToolStatus::Running)
+                });
+                rows.push(TranscriptRowSpec::FoldedWorkGroup {
+                    start_idx: start,
+                    end_idx: split_end,
+                    is_finished: !has_running_in_prefix && has_following,
+                    turn_idx: cur_user_turn_idx,
+                });
+                for live_i in split_end..idx {
+                    rows.push(TranscriptRowSpec::Item {
+                        item_idx: live_i,
+                        turn_idx: cur_user_turn_idx,
+                    });
+                }
+                continue;
+            }
+            idx = start;
+        }
 
-/// Computes which slice of `snapshot.items` to render in the DOM.
-///
-/// While `auto_follow` is true, caps rendered items to the recent turn window and
-/// `DEFAULT_VISIBLE_ITEM_BUDGET` so long chats stay cool. The moment `auto_follow`
-/// turns false (user scrolls up), pins `render_start_idx` to `last_render_start_idx`
-/// so earlier items are NEVER prepended above the viewport while scrolling up.
-fn compute_transcript_render_window(
-    total_items: usize,
-    user_turns: &[(usize, String)],
-    max_visible_turns: usize,
-    extra_visible_turns: usize,
-    auto_follow: bool,
-    pinned_start_item: &mut Option<usize>,
-    last_render_start_idx: usize,
-) -> TranscriptRenderWindow {
-    let total_turns = user_turns.len();
-    let render_start_idx = if !auto_follow {
-        (*pinned_start_item.get_or_insert(last_render_start_idx)).min(total_items)
-    } else {
-        *pinned_start_item = None;
-        let default_hidden = total_turns.saturating_sub(max_visible_turns);
-        let mut start = if default_hidden > 0 {
-            user_turns[default_hidden].0
-        } else {
-            0
-        };
-        if extra_visible_turns == 0
-            && total_items.saturating_sub(start) > DEFAULT_VISIBLE_ITEM_BUDGET
+        if group_reads
+            && let AgentTranscriptItem::Tool(tc) = &items[idx]
+            && tc.category == AgentToolCategory::Read
+            && tc.status == AgentToolStatus::Completed
         {
-            let budget_start = total_items.saturating_sub(DEFAULT_VISIBLE_ITEM_BUDGET);
-            let snapped = user_turns
-                .iter()
-                .map(|(i, _)| *i)
-                .find(|&i| i >= budget_start)
-                .unwrap_or(budget_start);
-            if snapped > start {
-                start = snapped;
+            let start = idx;
+            while idx < items.len() {
+                if let AgentTranscriptItem::Tool(t) = &items[idx]
+                    && t.category == AgentToolCategory::Read
+                    && t.status == AgentToolStatus::Completed
+                {
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if idx - start >= 2 {
+                rows.push(TranscriptRowSpec::GroupedReads {
+                    start_idx: start,
+                    end_idx: idx,
+                    turn_idx: cur_user_turn_idx,
+                });
+            } else {
+                rows.push(TranscriptRowSpec::Item {
+                    item_idx: start,
+                    turn_idx: cur_user_turn_idx,
+                });
+            }
+            continue;
+        }
+
+        match &items[idx] {
+            AgentTranscriptItem::User { .. } => {
+                let r_idx = rows.len();
+                rows.push(TranscriptRowSpec::Item {
+                    item_idx: idx,
+                    turn_idx: cur_user_turn_idx,
+                });
+                user_turn_rows.insert(cur_user_turn_idx, r_idx);
+                cur_user_turn_idx += 1;
+            }
+            AgentTranscriptItem::Tool(tc) => {
+                let is_irc_write_tool = tc.name == "write"
+                    && tc
+                        .file_path
+                        .as_deref()
+                        .is_some_and(|p| p.starts_with("agent://"));
+                if !is_irc_write_tool {
+                    rows.push(TranscriptRowSpec::Item {
+                        item_idx: idx,
+                        turn_idx: cur_user_turn_idx,
+                    });
+                }
+            }
+            AgentTranscriptItem::Permission(p) if p.resolved.is_none() => {}
+            AgentTranscriptItem::Elicitation(e) if e.resolved.is_none() => {}
+            _ => {
+                rows.push(TranscriptRowSpec::Item {
+                    item_idx: idx,
+                    turn_idx: cur_user_turn_idx,
+                });
             }
         }
-        start.min(total_items)
-    };
-
-    let turns_before = user_turns.partition_point(|(i, _)| *i < render_start_idx);
-    let (hidden_turns, hidden_extra_items) = if render_start_idx == 0 {
-        (0, 0)
-    } else if user_turns.get(turns_before).map(|(i, _)| *i) == Some(render_start_idx) {
-        (turns_before, 0)
-    } else if turns_before > 0 {
-        let turn_start = user_turns[turns_before - 1].0;
-        (turns_before - 1, render_start_idx.saturating_sub(turn_start))
-    } else {
-        (0, render_start_idx)
-    };
-
-    TranscriptRenderWindow {
-        render_start_idx,
-        hidden_turns,
-        hidden_extra_items,
+        idx += 1;
     }
+
+    rows.push(TranscriptRowSpec::BottomPad);
+    (rows, user_turn_rows)
+}
+
+fn summarize_work_group(run: &[AgentTranscriptItem]) -> String {
+    let mut reads = 0usize;
+    let mut searches = 0usize;
+    let mut edits = 0usize;
+    let mut cmds = 0usize;
+    let mut web = 0usize;
+    let mut subagents = 0usize;
+    let mut other = 0usize;
+    let mut thoughts = 0usize;
+
+    for it in run {
+        match it {
+            AgentTranscriptItem::Thinking { .. } => thoughts += 1,
+            AgentTranscriptItem::Tool(tc) => match tc.category {
+                AgentToolCategory::Read => reads += 1,
+                AgentToolCategory::Search => searches += 1,
+                AgentToolCategory::Edit => edits += 1,
+                AgentToolCategory::Shell => cmds += 1,
+                AgentToolCategory::Web => web += 1,
+                AgentToolCategory::Subagent => subagents += 1,
+                _ => other += 1,
+            },
+            _ => {}
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if reads > 0 {
+        parts.push(format!(
+            "read {} file{}",
+            reads,
+            if reads == 1 { "" } else { "s" }
+        ));
+    }
+    if searches > 0 {
+        parts.push(format!(
+            "searched {}",
+            if searches == 1 {
+                "once".to_string()
+            } else {
+                format!("{searches}×")
+            }
+        ));
+    }
+    if edits > 0 {
+        parts.push(format!(
+            "edited {} file{}",
+            edits,
+            if edits == 1 { "" } else { "s" }
+        ));
+    }
+    if cmds > 0 {
+        parts.push(format!(
+            "ran {} command{}",
+            cmds,
+            if cmds == 1 { "" } else { "s" }
+        ));
+    }
+    if web > 0 {
+        parts.push(format!(
+            "checked {} web source{}",
+            web,
+            if web == 1 { "" } else { "s" }
+        ));
+    }
+    if subagents > 0 {
+        parts.push(format!(
+            "ran {} worker{}",
+            subagents,
+            if subagents == 1 { "" } else { "s" }
+        ));
+    }
+    if other > 0 {
+        parts.push(format!(
+            "ran {} tool{}",
+            other,
+            if other == 1 { "" } else { "s" }
+        ));
+    }
+    if parts.is_empty() {
+        return if thoughts > 0 {
+            format!("Reasoned ({thoughts} step{})", if thoughts == 1 { "" } else { "s" })
+        } else {
+            format!("Worked · {} steps", run.len())
+        };
+    }
+    let mut joined = parts.join(", ");
+    if let Some(first) = joined.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    joined
+}
+
+fn extract_active_mention_query(text: &str) -> Option<(usize, String)> {
+    let bytes = text.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        let b = bytes[i - 1];
+        if b.is_ascii_whitespace() {
+            return None;
+        }
+        if b == b'@' {
+            let at_idx = i - 1;
+            if at_idx == 0 || bytes[at_idx - 1].is_ascii_whitespace() {
+                let query = text[at_idx + 1..].to_string();
+                return Some((at_idx, query));
+            }
+            return None;
+        }
+        i -= 1;
+    }
+    None
+}
+
+fn collect_workspace_file_candidates(root: &std::path::Path, limit: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with('.')
+                || matches!(
+                    name_s.as_ref(),
+                    "target" | "node_modules" | "dist" | "build" | ".git" | "__pycache__"
+                )
+            {
+                continue;
+            }
+            if p.is_dir() {
+                if stack.len() < 256 {
+                    stack.push(p);
+                }
+            } else if p.is_file()
+                && let Ok(rel) = p.strip_prefix(root)
+            {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn resolve_composer_mention_context(
+    mention: &ComposerMention,
+    cwd: &std::path::Path,
+) -> Option<String> {
+    match mention {
+        ComposerMention::File { rel_path } => {
+            let full = cwd.join(rel_path);
+            let raw = std::fs::read_to_string(&full).ok()?;
+            let trimmed: String = raw.chars().take(12_000).collect();
+            Some(format!(
+                "<attached-context kind=\"file\" path=\"{rel_path}\">\n{trimmed}\n</attached-context>"
+            ))
+        }
+        ComposerMention::GitDiff { staged } => {
+            let root = git_repo_root(cwd)?;
+            let scope = if *staged {
+                GitDiffScope::Staged
+            } else {
+                GitDiffScope::WorkingTree
+            };
+            let patch = git_unified_patch(&root, &scope).ok()?;
+            let trimmed: String = patch.chars().take(12_000).collect();
+            let kind = if *staged { "staged-diff" } else { "git-diff" };
+            Some(format!(
+                "<attached-context kind=\"{kind}\">\n{trimmed}\n</attached-context>"
+            ))
+        }
+        ComposerMention::GitBranch => {
+            let root = git_repo_root(cwd)?;
+            let ctx = detect_git_context(&root);
+            let branch = ctx
+                .as_ref()
+                .and_then(|g| g.branch.clone())
+                .unwrap_or_else(|| "HEAD".to_string());
+            let commits = git_list_commits(&root, 8, None)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| format!("- {} {}", c.short_sha, c.subject))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(format!(
+                "<attached-context kind=\"git-branch\" branch=\"{branch}\">\n{commits}\n</attached-context>"
+            ))
+        }
+        ComposerMention::WorkspaceStatus => {
+            let dirty = collect_git_modified_paths(cwd);
+            let list = dirty
+                .iter()
+                .take(25)
+                .filter_map(|p| p.strip_prefix(cwd).ok())
+                .map(|p| format!("- {}", p.display()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(format!(
+                "<attached-context kind=\"workspace\" cwd=\"{}\">\nModified files ({}):\n{list}\n</attached-context>",
+                cwd.display(),
+                dirty.len()
+            ))
+        }
+    }
+}
+
+fn transcript_item_contains(item: &AgentTranscriptItem, needle_lower: &str) -> bool {
+    match item {
+        AgentTranscriptItem::User { text, .. }
+        | AgentTranscriptItem::Thinking { text, .. }
+        | AgentTranscriptItem::Assistant { text, .. }
+        | AgentTranscriptItem::Notice { text, .. } => {
+            text.to_ascii_lowercase().contains(needle_lower)
+        }
+        AgentTranscriptItem::Tool(tc) => {
+            tc.title.to_ascii_lowercase().contains(needle_lower)
+                || tc.output_text.to_ascii_lowercase().contains(needle_lower)
+                || tc
+                    .file_path
+                    .as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains(needle_lower))
+        }
+        AgentTranscriptItem::Permission(p) => {
+            p.summary.to_ascii_lowercase().contains(needle_lower)
+        }
+        AgentTranscriptItem::Elicitation(e) => {
+            e.message.to_ascii_lowercase().contains(needle_lower)
+        }
+        AgentTranscriptItem::Irc { body, from, to, .. } => {
+            body.to_ascii_lowercase().contains(needle_lower)
+                || from.to_ascii_lowercase().contains(needle_lower)
+                || to.to_ascii_lowercase().contains(needle_lower)
+        }
+        AgentTranscriptItem::Compaction { .. } => false,
+    }
+}
+
+fn build_handoff_brief(snap: &AgentTranscriptState, cwd: &std::path::Path) -> String {
+    let first_user = snap
+        .items
+        .iter()
+        .find_map(|it| match it {
+            AgentTranscriptItem::User { text, .. } if !text.trim().is_empty() => {
+                Some(text.trim().chars().take(1_200).collect::<String>())
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut recent: Vec<String> = Vec::new();
+    for it in snap.items.iter().rev() {
+        match it {
+            AgentTranscriptItem::User { text, .. } if !text.trim().is_empty() => {
+                recent.push(format!(
+                    "User: {}",
+                    text.trim().chars().take(500).collect::<String>()
+                ));
+            }
+            AgentTranscriptItem::Assistant { text, .. } if !text.trim().is_empty() => {
+                recent.push(format!(
+                    "Assistant: {}",
+                    text.trim().chars().take(800).collect::<String>()
+                ));
+            }
+            _ => {}
+        }
+        if recent.len() >= 6 {
+            break;
+        }
+    }
+    recent.reverse();
+
+    let mut touched: Vec<String> = snap
+        .checkpoints
+        .reviews
+        .keys()
+        .map(|p| p.display().to_string())
+        .collect();
+    if touched.is_empty() {
+        for it in &snap.items {
+            if let AgentTranscriptItem::Tool(tc) = it
+                && tc.category == AgentToolCategory::Edit
+                && let Some(fp) = &tc.file_path
+                && !touched.contains(fp)
+            {
+                touched.push(fp.clone());
+            }
+        }
+    }
+    touched.truncate(12);
+
+    let mut out = format!(
+        "Continuing work in `{}` handed off from {}.\n\n",
+        cwd.display(),
+        snap.agent_kind.display_name()
+    );
+    if !first_user.is_empty() {
+        out.push_str("## Original Goal\n");
+        out.push_str(&first_user);
+        out.push_str("\n\n");
+    }
+    if !touched.is_empty() {
+        out.push_str("## Touched Files\n");
+        for f in &touched {
+            out.push_str(&format!("- `{f}`\n"));
+        }
+        out.push('\n');
+    }
+    if !recent.is_empty() {
+        out.push_str("## Recent Progress\n");
+        for r in &recent {
+            out.push_str(r);
+            out.push_str("\n\n");
+        }
+    }
+    out.push_str("Please pick up from here and continue.");
+    out
 }
 
 fn sample_prompt_rail_indices(total: usize, active: usize, cap: usize) -> Vec<usize> {
@@ -16780,6 +17843,7 @@ enum LocalSlashAction {
     OpenSecretsVault,
     OpenMemory,
     Btw { prompt: Option<String> },
+    Handoff(Option<AgentKind>),
 }
 
 const LOCAL_SLASH_COMMANDS: &[(&str, &str)] = &[
@@ -16787,6 +17851,7 @@ const LOCAL_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("skill", "List or invoke skills (`/skill:<name>`, `/skill <name>`, or `/<name>`)"),
     ("bash", "Run a shell command directly in this workspace (`!cmd`, `!!cmd`, `/bash cmd`)"),
     ("btw", "Start a floating side thread with forked conversation context"),
+    ("handoff", "Hand off this thread brief to another agent (`/handoff [omp|claude|codex|pi|agy]`)"),
     ("browser", "Open built-in browser pane (`/browser [pip] [url]`)"),
     ("vault", "Open encrypted Secrets Vault (passwords, API keys, autofill)"),
     ("memory", "Open Shared OMP Memory synced across all agents"),
@@ -16869,6 +17934,17 @@ fn parse_local_slash_command(input: &str) -> Option<LocalSlashAction> {
         "context" | "ctx" => Some(LocalSlashAction::OpenContext),
         "tasks" | "todo" | "todos" => Some(LocalSlashAction::ToggleTasks),
         "diff" | "changes" => Some(LocalSlashAction::OpenDiff),
+        "handoff" => {
+            let target = tail.and_then(|t| match t.to_ascii_lowercase().as_str() {
+                "omp" => Some(AgentKind::Omp),
+                "claude" | "claudecode" => Some(AgentKind::ClaudeCode),
+                "codex" => Some(AgentKind::Codex),
+                "pi" => Some(AgentKind::Pi),
+                "agy" | "antigravity" => Some(AgentKind::Antigravity),
+                _ => None,
+            });
+            Some(LocalSlashAction::Handoff(target))
+        }
         "history" | "sessions" | "resume" => Some(LocalSlashAction::OpenHistory),
         _ => None,
     }
@@ -17697,89 +18773,111 @@ mod tests {
     }
 
     #[test]
-    fn transcript_render_window_pins_exact_start_item_when_scrolling_up() {
-        let turns = vec![
-            (0, "turn 1".to_string()),
-            (50, "turn 2".to_string()),
-            (110, "turn 3".to_string()),
-            (160, "turn 4".to_string()),
+    fn summarize_work_group_formats_semantic_counts() {
+        let mk = |cat: AgentToolCategory| {
+            AgentTranscriptItem::Tool(AgentToolCall {
+                call_id: "c".into(),
+                name: "t".into(),
+                mcp_server: None,
+                mcp_tool: None,
+                category: cat,
+                title: "t".into(),
+                intent: None,
+                status: AgentToolStatus::Completed,
+                input_json: String::new(),
+                output_text: String::new(),
+                terminal_output: String::new(),
+                exit_code: None,
+                language: None,
+                file_path: None,
+                diff: None,
+                extra_diffs: Vec::new(),
+                sources: Vec::new(),
+                match_count: None,
+                started_ms: 0,
+                duration_ms: None,
+                expanded: false,
+            })
+        };
+        let run = vec![
+            mk(AgentToolCategory::Read),
+            mk(AgentToolCategory::Read),
+            mk(AgentToolCategory::Read),
+            mk(AgentToolCategory::Read),
+            mk(AgentToolCategory::Edit),
+            mk(AgentToolCategory::Edit),
+            mk(AgentToolCategory::Shell),
         ];
-        let mut pinned = None;
-
-        // While auto_follow is true on a 200-item 4-turn chat, the 60-item budget trims to turn 4 (160).
-        let w_follow =
-            compute_transcript_render_window(200, &turns, 4, 0, true, &mut pinned, 0);
-        assert_eq!(w_follow.render_start_idx, 160);
-        assert_eq!(w_follow.hidden_turns, 3);
-        assert_eq!(w_follow.hidden_extra_items, 0);
-        assert_eq!(pinned, None);
-
-        // Scrolling up sets auto_follow=false: start index MUST stay pinned at 160 (never prepending 0..160!).
-        let w_scroll_up = compute_transcript_render_window(
-            200,
-            &turns,
-            4,
-            0,
-            false,
-            &mut pinned,
-            w_follow.render_start_idx,
+        assert_eq!(
+            summarize_work_group(&run),
+            "Read 4 files, edited 2 files, ran 1 command"
         );
-        assert_eq!(w_scroll_up.render_start_idx, 160);
-        assert_eq!(w_scroll_up.hidden_turns, 3);
-        assert_eq!(w_scroll_up.hidden_extra_items, 0);
-        assert_eq!(pinned, Some(160));
-
-        // Streaming 40 more items while scrolled up still keeps render_start_idx pinned at 160.
-        let w_stream = compute_transcript_render_window(
-            240,
-            &turns,
-            4,
-            0,
-            false,
-            &mut pinned,
-            w_scroll_up.render_start_idx,
-        );
-        assert_eq!(w_stream.render_start_idx, 160);
-
-        // Clicking "Show all" sets pinned=Some(0) and reveals everything even though total_turns <= 4.
-        pinned = Some(0);
-        let w_all = compute_transcript_render_window(240, &turns, 4, 4, false, &mut pinned, 160);
-        assert_eq!(w_all.render_start_idx, 0);
-        assert_eq!(w_all.hidden_turns, 0);
-        assert_eq!(w_all.hidden_extra_items, 0);
-
-        // Returning to bottom (auto_follow=true) clears pin and re-engages tail budget.
-        let w_back = compute_transcript_render_window(240, &turns, 4, 0, true, &mut pinned, 0);
-        assert_eq!(w_back.render_start_idx, 180);
-        assert_eq!(w_back.hidden_turns, 3);
-        assert_eq!(w_back.hidden_extra_items, 20);
-        assert_eq!(pinned, None);
     }
 
     #[test]
-    fn transcript_render_window_single_large_turn_pins_mid_turn_on_scroll_up() {
-        let turns = vec![(0, "giant turn".to_string())];
-        let mut pinned = None;
+    fn build_transcript_row_specs_keeps_trailing_running_tool_unfolded() {
+        let mk = |id: &str, cat: AgentToolCategory, status: AgentToolStatus| {
+            AgentTranscriptItem::Tool(AgentToolCall {
+                call_id: id.into(),
+                name: "t".into(),
+                mcp_server: None,
+                mcp_tool: None,
+                category: cat,
+                title: id.into(),
+                intent: None,
+                status,
+                input_json: String::new(),
+                output_text: String::new(),
+                terminal_output: String::new(),
+                exit_code: None,
+                language: None,
+                file_path: None,
+                diff: None,
+                extra_diffs: Vec::new(),
+                sources: Vec::new(),
+                match_count: None,
+                started_ms: 0,
+                duration_ms: None,
+                expanded: false,
+            })
+        };
+        let items = vec![
+            AgentTranscriptItem::User {
+                id: "u1".into(),
+                text: "fix bug".into(),
+                images: Vec::new(),
+                timestamp_ms: 1,
+            },
+            mk("r1", AgentToolCategory::Read, AgentToolStatus::Completed),
+            mk("r2", AgentToolCategory::Edit, AgentToolStatus::Completed),
+            mk("r3", AgentToolCategory::Shell, AgentToolStatus::Running),
+        ];
+        let (rows, turns) = build_transcript_row_specs(&items, true, true, true);
+        assert_eq!(turns.get(&0).copied(), Some(0));
+        assert!(matches!(
+            rows.get(1),
+            Some(TranscriptRowSpec::FoldedWorkGroup {
+                start_idx: 1,
+                end_idx: 3,
+                is_finished: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rows.get(2),
+            Some(TranscriptRowSpec::Item { item_idx: 3, .. })
+        ));
+    }
 
-        let w1 = compute_transcript_render_window(180, &turns, 4, 0, true, &mut pinned, 0);
-        assert_eq!(w1.render_start_idx, 120);
-        assert_eq!(w1.hidden_turns, 0);
-        assert_eq!(w1.hidden_extra_items, 120);
-
-        // Scrolling up must stay at 120 instead of jumping to 0.
-        let w2 = compute_transcript_render_window(
-            180,
-            &turns,
-            4,
-            0,
-            false,
-            &mut pinned,
-            w1.render_start_idx,
+    #[test]
+    fn extract_active_mention_query_detects_word_boundary() {
+        assert_eq!(
+            extract_active_mention_query("check @diff"),
+            Some((6, "diff".to_string()))
         );
-        assert_eq!(w2.render_start_idx, 120);
-        assert_eq!(w2.hidden_turns, 0);
-        assert_eq!(w2.hidden_extra_items, 120);
-        assert_eq!(pinned, Some(120));
+        assert_eq!(extract_active_mention_query("@src/main"), Some((0, "src/main".to_string())));
+        assert_eq!(extract_active_mention_query("foo@bar.com"), None);
+        assert_eq!(extract_active_mention_query("hello @diff world"), None);
     }
 
     #[test]

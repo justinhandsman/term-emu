@@ -104,6 +104,14 @@ pub enum PaneKind {
     },
     SecretsVault,
     Memory,
+    DiffReview {
+        #[serde(default)]
+        repo_root: PathBuf,
+        #[serde(default)]
+        focus_path: Option<String>,
+        #[serde(default)]
+        agent_pane_id: Option<PaneId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +153,13 @@ impl PaneInfo {
             }
             PaneKind::SecretsVault => return "Secrets Vault".to_string(),
             PaneKind::Memory => return "Shared Memory".to_string(),
+            PaneKind::DiffReview { focus_path, .. } => {
+                if let Some(p) = focus_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let short = p.rsplit('/').next().unwrap_or(p);
+                    return format!("Diff · {short}");
+                }
+                return "Diff Review".to_string();
+            }
             PaneKind::Terminal => {}
         }
         if let Some(t) = self.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -933,6 +948,52 @@ impl WorkspaceState {
 
     /// Replaces `pane_id` in-place with a `Terminal` pane (preserving position & cwd) for
     /// seamless Visual → CLI handoff. Returns `(new_pane_id, cwd)`.
+    /// Opens (or focuses an existing) `PaneKind::DiffReview` pane in the active tab,
+    /// splitting beside the focused pane when none exists yet.
+    pub fn open_diff_review_pane(
+        &mut self,
+        axis: SplitAxis,
+        repo_root: PathBuf,
+        focus_path: Option<String>,
+        agent_pane_id: Option<PaneId>,
+    ) -> Option<PaneId> {
+        let tab = self.active_tab_mut()?;
+        if let Some((&existing_id, info)) = tab
+            .panes
+            .iter_mut()
+            .find(|(_, info)| matches!(info.kind, PaneKind::DiffReview { .. }))
+        {
+            info.cwd = repo_root.clone();
+            info.kind = PaneKind::DiffReview {
+                repo_root,
+                focus_path,
+                agent_pane_id,
+            };
+            tab.focused_pane = existing_id;
+            return Some(existing_id);
+        }
+        let target = tab.focused_pane;
+        let new_id = PaneId::new();
+        if !tab.root.split_pane(target, axis, new_id) {
+            return None;
+        }
+        tab.panes.insert(
+            new_id,
+            PaneInfo {
+                id: new_id,
+                cwd: repo_root.clone(),
+                title: None,
+                kind: PaneKind::DiffReview {
+                    repo_root,
+                    focus_path,
+                    agent_pane_id,
+                },
+            },
+        );
+        tab.focused_pane = new_id;
+        Some(new_id)
+    }
+
     pub fn convert_pane_to_terminal(&mut self, pane_id: PaneId) -> Option<(PaneId, PathBuf)> {
         let tab = self.tabs.iter_mut().find(|t| t.panes.contains_key(&pane_id))?;
         let (cwd, cli_title) = {
@@ -1308,6 +1369,11 @@ impl WorkspaceState {
                 }
                 if let PaneKind::FilePreview { path } = &info.kind
                     && !path.is_file()
+                {
+                    info.kind = PaneKind::Terminal;
+                }
+                if let PaneKind::DiffReview { repo_root, .. } = &info.kind
+                    && !repo_root.is_dir()
                 {
                     info.kind = PaneKind::Terminal;
                 }

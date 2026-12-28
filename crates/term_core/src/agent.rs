@@ -1546,14 +1546,31 @@ pub struct AgentPermissionPrompt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentElicitationOption {
+    pub value: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentElicitationFieldKind {
+    SingleSelect,
+    MultiSelect,
+    Boolean,
+    Text,
+    Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentElicitationField {
     pub key: String,
     pub title: String,
     pub description: Option<String>,
-    pub options: Vec<String>,
+    pub kind: AgentElicitationFieldKind,
+    pub options: Vec<AgentElicitationOption>,
     pub required: bool,
-    pub is_bool: bool,
-    pub default_value: Option<String>,
+    pub default_values: Vec<String>,
+    pub allow_other: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1719,6 +1736,8 @@ pub struct AgentTranscriptState {
     /// Output captured from user-initiated `!cmd` bash commands waiting to be
     /// prepended as context on the next outbound agent prompt.
     pub pending_bash_context: Vec<String>,
+    pub checkpoints: crate::checkpoints::SessionCheckpointStore,
+    pending_pre_edit_files: HashMap<PathBuf, Option<String>>,
     pub revision: u64,
     pub pending_alert: Option<AgentPendingAlert>,
     wakeup: WakeupHook,
@@ -1726,6 +1745,7 @@ pub struct AgentTranscriptState {
 
 impl AgentTranscriptState {
     pub fn new(agent_kind: AgentKind, cwd: PathBuf, mcp_servers: Vec<McpServerEntry>) -> Self {
+        let checkpoints = crate::checkpoints::SessionCheckpointStore::new("", cwd.clone());
         Self {
             agent_kind,
             status: AgentRunStatus::Connecting,
@@ -1747,9 +1767,123 @@ impl AgentTranscriptState {
             startup_warnings: Vec::new(),
             active_mcp_servers: mcp_servers,
             pending_bash_context: Vec::new(),
+            checkpoints,
+            pending_pre_edit_files: HashMap::new(),
             revision: 0,
             pending_alert: None,
             wakeup: WakeupHook::default(),
+        }
+    }
+
+    fn resolve_edit_paths(&self, raw_path: &str) -> Option<(PathBuf, PathBuf)> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty()
+            || trimmed == "."
+            || trimmed == "file"
+            || trimmed.contains("://")
+        {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        let full = if p.is_absolute() {
+            p
+        } else {
+            self.cwd.join(&p)
+        };
+        let rel = full
+            .strip_prefix(&self.cwd)
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| full.clone());
+        Some((full, rel))
+    }
+
+    fn read_checkpoint_text(path: &Path) -> Option<String> {
+        const MAX_TEXT_BYTES: u64 = 512 * 1024;
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_TEXT_BYTES {
+            return None;
+        }
+        let bytes = std::fs::read(path).ok()?;
+        if bytes.contains(&0) {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    }
+
+    fn current_turn_meta(&self) -> (usize, String) {
+        let mut turn_idx = 0usize;
+        let mut label = String::new();
+        for item in &self.items {
+            if let AgentTranscriptItem::User { text, .. } = item {
+                turn_idx += 1;
+                label = text.trim().lines().next().unwrap_or("").trim().to_string();
+                if label.chars().count() > 64 {
+                    label = format!("{}…", label.chars().take(63).collect::<String>());
+                }
+            }
+        }
+        (turn_idx, if label.is_empty() { format!("Turn {turn_idx}") } else { label })
+    }
+
+    fn ensure_checkpoints_session_id(&mut self) {
+        if let Some(sid) = self.session_id.as_deref()
+            && !sid.is_empty()
+            && self.checkpoints.session_id != sid
+        {
+            if self.checkpoints.session_id.is_empty()
+                && self.checkpoints.checkpoints.is_empty()
+                && self.checkpoints.reviews.is_empty()
+            {
+                self.checkpoints = crate::checkpoints::SessionCheckpointStore::load_or_new(
+                    sid,
+                    self.cwd.clone(),
+                );
+            } else {
+                self.checkpoints.session_id = sid.to_string();
+                self.checkpoints.cwd = self.cwd.clone();
+            }
+        }
+    }
+
+    fn capture_pre_edit_snapshot(&mut self, raw_path: &str) {
+        let Some((full, rel)) = self.resolve_edit_paths(raw_path) else {
+            return;
+        };
+        self.pending_pre_edit_files
+            .entry(rel)
+            .or_insert_with(|| Self::read_checkpoint_text(&full));
+    }
+
+    fn record_completed_edit_tool(&mut self, raw_path: &str, inline_diff: Option<&AgentInlineDiff>) {
+        let Some((full, rel)) = self.resolve_edit_paths(raw_path) else {
+            return;
+        };
+        self.ensure_checkpoints_session_id();
+        let after = Self::read_checkpoint_text(&full);
+        let before = self
+            .pending_pre_edit_files
+            .remove(&rel)
+            .unwrap_or_else(|| {
+                inline_diff
+                    .and_then(|d| {
+                        let a = after.as_deref()?;
+                        if d.old_text.is_empty() && !d.new_text.is_empty() && a == d.new_text {
+                            None
+                        } else if !d.new_text.is_empty() && a.contains(&d.new_text) {
+                            Some(a.replacen(&d.new_text, &d.old_text, 1))
+                        } else {
+                            None
+                        }
+                    })
+            });
+        if before == after {
+            return;
+        }
+        let (turn_idx, turn_label) = self.current_turn_meta();
+        self.checkpoints
+            .record_file_edit(turn_idx, &turn_label, rel, before, after);
+        if !self.checkpoints.session_id.is_empty() {
+            let _ = self.checkpoints.save();
         }
     }
 
@@ -2012,10 +2146,12 @@ impl AgentTranscriptState {
     }
 
     pub(crate) fn upsert_tool(&mut self, incoming: AgentToolCall) {
+        let mut edit_capture: Option<(bool, Vec<(String, Option<AgentInlineDiff>)>)> = None;
         if let Some(existing) = self.items.iter_mut().rev().find_map(|item| match item {
             AgentTranscriptItem::Tool(tc) if tc.call_id == incoming.call_id => Some(tc),
             _ => None,
         }) {
+            let was_completed = existing.status == AgentToolStatus::Completed;
             if !incoming.title.is_empty() && incoming.title != "tool" {
                 existing.title = incoming.title;
             }
@@ -2084,8 +2220,69 @@ impl AgentTranscriptState {
                 }
             }
             existing.status = incoming.status;
+            let is_edit = existing.category == AgentToolCategory::Edit
+                || existing.diff.is_some()
+                || !existing.extra_diffs.is_empty();
+            if is_edit {
+                let mut targets: Vec<(String, Option<AgentInlineDiff>)> = Vec::new();
+                if let Some(d) = &existing.diff {
+                    targets.push((d.path.clone(), Some(d.clone())));
+                }
+                for d in &existing.extra_diffs {
+                    if !targets.iter().any(|(p, _)| p == &d.path) {
+                        targets.push((d.path.clone(), Some(d.clone())));
+                    }
+                }
+                if targets.is_empty()
+                    && let Some(fp) = &existing.file_path
+                {
+                    targets.push((fp.clone(), None));
+                }
+                if !targets.is_empty() {
+                    if existing.status == AgentToolStatus::Running {
+                        edit_capture = Some((false, targets));
+                    } else if existing.status == AgentToolStatus::Completed && !was_completed {
+                        edit_capture = Some((true, targets));
+                    }
+                }
+            }
         } else {
+            let is_edit = incoming.category == AgentToolCategory::Edit
+                || incoming.diff.is_some()
+                || !incoming.extra_diffs.is_empty();
+            if is_edit {
+                let mut targets: Vec<(String, Option<AgentInlineDiff>)> = Vec::new();
+                if let Some(d) = &incoming.diff {
+                    targets.push((d.path.clone(), Some(d.clone())));
+                }
+                for d in &incoming.extra_diffs {
+                    if !targets.iter().any(|(p, _)| p == &d.path) {
+                        targets.push((d.path.clone(), Some(d.clone())));
+                    }
+                }
+                if targets.is_empty()
+                    && let Some(fp) = &incoming.file_path
+                {
+                    targets.push((fp.clone(), None));
+                }
+                if !targets.is_empty() {
+                    if incoming.status == AgentToolStatus::Running {
+                        edit_capture = Some((false, targets));
+                    } else if incoming.status == AgentToolStatus::Completed {
+                        edit_capture = Some((true, targets));
+                    }
+                }
+            }
             self.items.push(AgentTranscriptItem::Tool(incoming));
+        }
+        if let Some((completed, targets)) = edit_capture {
+            for (path, diff_opt) in targets {
+                if completed {
+                    self.record_completed_edit_tool(&path, diff_opt.as_ref());
+                } else {
+                    self.capture_pre_edit_snapshot(&path);
+                }
+            }
         }
         self.bump();
     }
@@ -2689,6 +2886,34 @@ enum SessionBackend {
     Claude(ClaudeWire),
     Codex(CodexWire),
     Pi(PiWire),
+}
+
+/// Lightweight cloneable handle to an `AgentSession`'s checkpoint store without
+/// owning or extending the lifetime of the underlying agent child process.
+#[derive(Clone)]
+pub struct AgentCheckpointHandle {
+    state: Arc<Mutex<AgentTranscriptState>>,
+}
+
+impl AgentCheckpointHandle {
+    pub fn with_checkpoints_mut<R>(
+        &self,
+        f: impl FnOnce(&mut crate::checkpoints::SessionCheckpointStore, &Path) -> R,
+    ) -> R {
+        let mut st = self.state.lock();
+        st.ensure_checkpoints_session_id();
+        let cwd = st.cwd.clone();
+        let out = f(&mut st.checkpoints, &cwd);
+        if !st.checkpoints.session_id.is_empty() {
+            let _ = st.checkpoints.save();
+        }
+        st.bump();
+        out
+    }
+
+    pub fn checkpoints_snapshot(&self) -> crate::checkpoints::SessionCheckpointStore {
+        self.state.lock().checkpoints.clone()
+    }
 }
 
 pub struct AgentSession {
@@ -3451,6 +3676,19 @@ impl AgentSession {
                 }
             }
         }
+    }
+
+    pub fn checkpoint_handle(&self) -> AgentCheckpointHandle {
+        AgentCheckpointHandle {
+            state: Arc::clone(&self.state),
+        }
+    }
+
+    pub fn with_checkpoints_mut<R>(
+        &self,
+        f: impl FnOnce(&mut crate::checkpoints::SessionCheckpointStore, &Path) -> R,
+    ) -> R {
+        self.checkpoint_handle().with_checkpoints_mut(f)
     }
 
     pub fn respond_permission(&self, prompt_id: &str, option_id: Option<&str>, label: &str) {
@@ -5755,6 +5993,84 @@ pub(crate) fn parse_elicitation_prompt_for_agent(
         })
         .unwrap_or_default();
 
+    fn parse_schema_options(node: &Value) -> Vec<AgentElicitationOption> {
+        let mut out = Vec::new();
+        if let Some(arr) = node.get("oneOf").or_else(|| node.get("anyOf")).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(val_v) = item.get("const") {
+                    let value = val_v
+                        .as_str()
+                        .map(str::to_string)
+                        .or_else(|| val_v.as_bool().map(|b| b.to_string()))
+                        .or_else(|| val_v.as_i64().map(|n| n.to_string()))
+                        .or_else(|| val_v.as_f64().map(|n| n.to_string()))
+                        .unwrap_or_default();
+                    if value.is_empty() {
+                        continue;
+                    }
+                    let label = item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.clone());
+                    let description = item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    out.push(AgentElicitationOption {
+                        value,
+                        label,
+                        description,
+                    });
+                } else if let Some(arr_enum) = item.get("enum").and_then(Value::as_array) {
+                    for v in arr_enum {
+                        if let Some(s) = v.as_str() {
+                            out.push(AgentElicitationOption {
+                                value: s.to_string(),
+                                label: s.to_string(),
+                                description: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if out.is_empty()
+            && let Some(arr) = node.get("enum").and_then(Value::as_array)
+        {
+            let enum_names = node.get("enumNames").and_then(Value::as_array);
+            for (idx, v) in arr.iter().enumerate() {
+                if let Some(s) = v.as_str() {
+                    let label = enum_names
+                        .and_then(|ns| ns.get(idx))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or(s);
+                    out.push(AgentElicitationOption {
+                        value: s.to_string(),
+                        label: label.to_string(),
+                        description: None,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    fn value_to_string_opt(v: &Value) -> Option<String> {
+        v.as_str()
+            .map(str::to_string)
+            .or_else(|| v.as_bool().map(|b| b.to_string()))
+            .or_else(|| v.as_i64().map(|n| n.to_string()))
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+            .or_else(|| v.as_f64().map(|n| n.to_string()))
+    }
+
     let mut fields = Vec::new();
     if let Some(props) = params
         .pointer("/requestedSchema/properties")
@@ -5764,44 +6080,64 @@ pub(crate) fn parse_elicitation_prompt_for_agent(
             let title = schema
                 .get("title")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or(key)
                 .to_string();
             let description = schema
                 .get("description")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let is_bool = schema.get("type").and_then(Value::as_str) == Some("boolean");
-            let mut options: Vec<String> = Vec::new();
-            if let Some(arr) = schema.get("enum").and_then(Value::as_array) {
-                for v in arr {
-                    if let Some(s) = v.as_str() {
-                        options.push(s.to_string());
+            let schema_type = schema.get("type").and_then(Value::as_str);
+
+            let (kind, options) = match schema_type {
+                Some("array") => {
+                    let opts = schema
+                        .get("items")
+                        .map(parse_schema_options)
+                        .unwrap_or_else(|| parse_schema_options(schema));
+                    (AgentElicitationFieldKind::MultiSelect, opts)
+                }
+                Some("boolean") => (AgentElicitationFieldKind::Boolean, Vec::new()),
+                Some("number") | Some("integer") => (AgentElicitationFieldKind::Number, Vec::new()),
+                _ => {
+                    let opts = parse_schema_options(schema);
+                    if !opts.is_empty() {
+                        (AgentElicitationFieldKind::SingleSelect, opts)
+                    } else {
+                        (AgentElicitationFieldKind::Text, Vec::new())
                     }
                 }
-            } else if let Some(arr) = schema.get("oneOf").and_then(Value::as_array) {
-                for item in arr {
-                    if let Some(s) = item
-                        .get("const")
-                        .or_else(|| item.get("title"))
-                        .and_then(Value::as_str)
-                    {
-                        options.push(s.to_string());
-                    }
-                }
-            }
-            let default_value = schema.get("default").and_then(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .or_else(|| v.as_bool().map(|b| b.to_string()))
+            };
+
+            let default_values: Vec<String> = match schema.get("default") {
+                Some(Value::Array(arr)) => arr.iter().filter_map(value_to_string_opt).collect(),
+                Some(v) => value_to_string_opt(v).into_iter().collect(),
+                None => Vec::new(),
+            };
+
+            let explicit_other = schema
+                .get("x-allow-other")
+                .and_then(Value::as_bool);
+            let allow_other = explicit_other.unwrap_or_else(|| {
+                matches!(
+                    kind,
+                    AgentElicitationFieldKind::SingleSelect
+                        | AgentElicitationFieldKind::MultiSelect
+                ) && !options.is_empty()
             });
+
             fields.push(AgentElicitationField {
                 key: key.clone(),
                 title,
                 description,
+                kind,
                 options,
                 required: required_set.contains(key),
-                is_bool,
-                default_value,
+                default_values,
+                allow_other,
             });
         }
     }
@@ -6110,16 +6446,16 @@ fn detect_plan_review_meta(
 ) -> Option<AgentPlanReviewMeta> {
     let mut matched_field = None;
     for f in fields {
-        let approve = f
-            .options
-            .iter()
-            .find(|o| o.eq_ignore_ascii_case("Approve and execute"));
-        let refine = f
-            .options
-            .iter()
-            .find(|o| o.eq_ignore_ascii_case("Refine plan"));
+        let approve = f.options.iter().find(|o| {
+            o.value.eq_ignore_ascii_case("Approve and execute")
+                || o.label.eq_ignore_ascii_case("Approve and execute")
+        });
+        let refine = f.options.iter().find(|o| {
+            o.value.eq_ignore_ascii_case("Refine plan")
+                || o.label.eq_ignore_ascii_case("Refine plan")
+        });
         if let (Some(a), Some(r)) = (approve, refine) {
-            matched_field = Some((f.key.clone(), a.clone(), r.clone()));
+            matched_field = Some((f.key.clone(), a.value.clone(), r.value.clone()));
             break;
         }
     }
@@ -10096,5 +10432,98 @@ mod tests {
             st.session_title.as_deref(),
             Some("Fix sidebar colors over white windows")
         );
+    }
+
+    #[test]
+    fn parse_elicitation_supports_array_multiselect_anyof_oneof_defaults_and_numbers() {
+        let params = json!({
+            "message": "Choose options for the audit",
+            "requestedSchema": {
+                "type": "object",
+                "required": ["pillars", "backend"],
+                "properties": {
+                    "pillars": {
+                        "type": "array",
+                        "title": "Capability pillars",
+                        "description": "Pick one or more pillars",
+                        "default": ["git", "checkpoints"],
+                        "items": {
+                            "anyOf": [
+                                { "const": "git", "title": "Git Panel", "description": "Staging and diffs" },
+                                { "const": "checkpoints", "title": "Checkpoints", "description": "Per-turn rewind" }
+                            ]
+                        }
+                    },
+                    "backend": {
+                        "type": "string",
+                        "title": "Git backend",
+                        "default": "cli",
+                        "oneOf": [
+                            { "const": "cli", "title": "Batched Git CLI" },
+                            { "const": "git2", "title": "libgit2 crate" }
+                        ]
+                    },
+                    "include_tests": {
+                        "type": "boolean",
+                        "title": "Include integration tests",
+                        "default": true
+                    },
+                    "max_turns": {
+                        "type": "integer",
+                        "title": "Max checkpoints",
+                        "default": 50
+                    },
+                    "notes": {
+                        "type": "string",
+                        "title": "Extra notes"
+                    }
+                }
+            }
+        });
+
+        let prompt = parse_elicitation_prompt_for_agent(
+            &params,
+            Some(&json!(42)),
+            &AgentPlanDraft::default(),
+            Path::new("/tmp"),
+            AgentKind::Omp,
+        );
+        let find = |k: &str| {
+            prompt
+                .fields
+                .iter()
+                .find(|f| f.key == k)
+                .unwrap_or_else(|| panic!("missing field {k}"))
+        };
+
+        let pillars = find("pillars");
+        assert_eq!(pillars.kind, AgentElicitationFieldKind::MultiSelect);
+        assert!(pillars.required);
+        assert_eq!(pillars.default_values, vec!["git", "checkpoints"]);
+        assert_eq!(pillars.options.len(), 2);
+        assert_eq!(pillars.options[0].value, "git");
+        assert_eq!(pillars.options[0].label, "Git Panel");
+        assert_eq!(
+            pillars.options[0].description.as_deref(),
+            Some("Staging and diffs")
+        );
+
+        let backend = find("backend");
+        assert_eq!(backend.kind, AgentElicitationFieldKind::SingleSelect);
+        assert_eq!(backend.default_values, vec!["cli"]);
+        assert_eq!(backend.options[0].label, "Batched Git CLI");
+
+        let include_tests = find("include_tests");
+        assert_eq!(include_tests.kind, AgentElicitationFieldKind::Boolean);
+        assert_eq!(include_tests.default_values, vec!["true"]);
+
+        let max_turns = find("max_turns");
+        assert_eq!(max_turns.kind, AgentElicitationFieldKind::Number);
+        assert_eq!(max_turns.default_values, vec!["50"]);
+
+        let notes = find("notes");
+        assert_eq!(notes.kind, AgentElicitationFieldKind::Text);
+        assert!(!notes.required);
+        assert!(notes.options.is_empty());
     }
 }

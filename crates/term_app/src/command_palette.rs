@@ -137,6 +137,7 @@ pub enum PaletteAction {
     MovePane(Direction),
     RebalancePanes,
     ToggleMaximize,
+    ToggleGit,
     ToggleFiles,
     ToggleFind,
     ToggleNotifications,
@@ -401,6 +402,9 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                     term_core::PaneKind::Browser { .. } => PaletteIcon::Glyph(IconName::Globe),
                     term_core::PaneKind::SecretsVault => PaletteIcon::Glyph(IconName::ShieldCheck),
                     term_core::PaneKind::Memory => PaletteIcon::Glyph(IconName::Brain),
+                    term_core::PaneKind::DiffReview { .. } => {
+                        PaletteIcon::Glyph(IconName::FileDiff)
+                    }
                 })
                 .unwrap_or(PaletteIcon::Glyph(IconName::Terminal));
             push(PaletteItem {
@@ -646,8 +650,24 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
             },
             PaletteItem {
                 section: PaletteSection::Actions,
+                label: "Toggle Git & Changes".into(),
+                detail: if shell.companion_open
+                    && shell.companion_tab != crate::companion_panel::CompanionPanelTab::Files
+                {
+                    "open".into()
+                } else {
+                    "companion".into()
+                },
+                icon: PaletteIcon::Glyph(IconName::GitBranch),
+                shortcut: sc("toggle_git"),
+                is_active: shell.companion_open
+                    && shell.companion_tab != crate::companion_panel::CompanionPanelTab::Files,
+                action: PaletteAction::ToggleGit,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
                 label: "Toggle File Explorer".into(),
-                detail: if shell.files_open { "open".into() } else { "sidebar".into() },
+                detail: if shell.files_open { "open".into() } else { "companion".into() },
                 icon: PaletteIcon::Glyph(IconName::PanelLeft),
                 shortcut: sc("toggle_files"),
                 is_active: shell.files_open,

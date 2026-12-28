@@ -89,7 +89,7 @@ pub fn collect_git_modified_paths(root: &Path) -> HashSet<PathBuf> {
     let Ok(output) = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["status", "--porcelain", "-uall"])
+        .args(["--no-optional-locks", "status", "--porcelain", "-uall"])
         .output()
     else {
         return modified;

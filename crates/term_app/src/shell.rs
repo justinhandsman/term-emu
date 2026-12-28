@@ -6,8 +6,9 @@ use crate::actions::{
     PopOutPaneToPip, PrevTab, RebalancePanes, RenameTab, ResetZoom, SHORTCUT_DEFS, SaveFile,
     SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7,
     SelectTab8, SelectTab9, SplitDown, SplitRight, ToggleAgentInterface, ToggleAutomations,
-    ToggleCommandPalette, ToggleDoNotDisturb, ToggleFilesPanel, ToggleFind, ToggleMaximizePane,
-    ToggleMcpMarketplace, ToggleMemory, ToggleNotifications, ToggleSecretsVault, ToggleSettings,
+    ToggleCommandPalette, ToggleDoNotDisturb, ToggleFilesPanel, ToggleFind, ToggleGitPanel,
+    ToggleMaximizePane, ToggleMcpMarketplace, ToggleMemory, ToggleNotifications, ToggleSecretsVault,
+    ToggleSettings,
     ToggleSkillsMarketplace, ToggleUsageInsights, ZoomIn, ZoomOut,
     format_keystroke_display, keystroke_to_binding_spec, register_keybindings_with_overrides,
 };
@@ -15,6 +16,11 @@ use crate::agent_canvas::render_working_ring;
 use crate::agent_pane::{AgentPaneActivity, AgentPaneEvent, AgentPaneView};
 use crate::automations::{AutomationRuntime, AutomationsPaneEvent, AutomationsPaneView};
 use crate::browser_pane::{BrowserPaneEvent, BrowserPaneView};
+use crate::companion_panel::{
+    CompanionChangesAction, CompanionPanelTab, render_agent_changes_body, render_companion_tab_bar,
+};
+use crate::diff_review_pane::{DiffReviewEvent, DiffReviewMode, DiffReviewPaneView};
+use crate::git_panel::{GitPanelEvent, GitPanelView};
 use crate::memory_pane::{MemoryPaneEvent, MemoryPaneView};
 use crate::secrets_pane::{SecretsVaultEvent, SecretsVaultView};
 use crate::command_palette::{
@@ -69,14 +75,16 @@ use term_core::{
     IsolationInfraStatus, LayoutMode, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, NotificationCenter,
     NotificationFilter, NotificationId, NotificationKind, NotificationOrigin, NotifySocketGuard,
     OmpLiveConfig, OmpProviderCategory, OmpProviderSnapshot, OmpValueType, OscUrgency,
-    CreateTabSpec, PaneDropZone, PaneId, PaneInfo, PaneKind, RailSide, ReleaseInfo, ShellCommand,
-    SplitAxis, SplitId, SplitNode, TabId, TerminalTab, WorkspaceCommand, WorkspaceIpcGuard,
+    CreateTabSpec, GitDiffScope, PaneDropZone, PaneId, PaneInfo, PaneKind, RailSide, ReleaseInfo,
+    ShellCommand, SplitAxis, SplitId, SplitNode, TabId, TerminalTab, WorkspaceCommand,
+    WorkspaceIpcGuard,
     WorkspaceIpcRequest, WorkspaceResponse, WorkspaceState, build_agent_cli_command_with_mcp,
     check_for_update, classify_notification_kind, default_automations_path,
     default_browser_socket_path, default_notify_socket_path, default_session_path,
     default_settings_path, default_workspace_socket_path, deliver_os_notification,
     detect_agent_name, detect_all_agent_hooks, detect_isolation_infra, detect_provider_snapshot,
-    discover_mcp_servers_with_enabled, download_and_install_update, install_agent_hook,
+    discover_mcp_servers_with_enabled, download_and_install_update, git_repo_root,
+    install_agent_hook,
     is_generic_agent_title, load_omp_live_config, load_session, lookup_agent_session_title,
     normalize_browser_url, now_unix_ms,
     play_notification_sound, probe_omp_enum_options, reset_omp_config_value, resolve_agent_binary,
@@ -303,6 +311,8 @@ pub struct ShellView {
     secrets_subs: HashMap<PaneId, Subscription>,
     memory_panes: HashMap<PaneId, Entity<MemoryPaneView>>,
     memory_subs: HashMap<PaneId, Subscription>,
+    diff_review_panes: HashMap<PaneId, Entity<DiffReviewPaneView>>,
+    diff_review_subs: HashMap<PaneId, Subscription>,
     pip_pane: Option<PipPaneState>,
     resizing_pip: Option<ActivePipResize>,
     _browser_ipc: Option<BrowserIpcGuard>,
@@ -314,6 +324,12 @@ pub struct ShellView {
     pub files: FilesAndViewerState,
     pub files_open: bool,
     live_files_width: Option<f32>,
+    git_panel: Entity<GitPanelView>,
+    _git_panel_sub: Subscription,
+    pub companion_open: bool,
+    pub companion_tab: CompanionPanelTab,
+    live_companion_width: Option<f32>,
+    rail_attention_only: bool,
     resizing_side_panel: Option<ActiveSidePanelResize>,
     resizing_split: Option<ActiveSplitResize>,
     split_bounds: Rc<RefCell<HashMap<SplitId, Bounds<Pixels>>>>,
@@ -592,6 +608,90 @@ impl ShellView {
             (None, None)
         };
 
+        let initial_cwd = workspace.focused_cwd();
+        let git_panel = cx.new(|cx| {
+            GitPanelView::new(initial_cwd, Arc::new(settings.clone()), window, cx)
+        });
+        let git_panel_sub = cx.subscribe_in(&git_panel, window, |this, _panel, ev, window, cx| {
+            match ev {
+                GitPanelEvent::OpenFileDiff {
+                    repo_root,
+                    path,
+                    staged,
+                } => {
+                    let scope = GitDiffScope::File {
+                        path: path.clone(),
+                        staged: *staged,
+                    };
+                    this.open_diff_review_pane(
+                        repo_root.clone(),
+                        Some(path.clone()),
+                        DiffReviewMode::Git(scope),
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                GitPanelEvent::OpenWorkingDiff { repo_root, scope } => {
+                    this.open_diff_review_pane(
+                        repo_root.clone(),
+                        None,
+                        DiffReviewMode::Git(scope.clone()),
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                GitPanelEvent::OpenCommitDiff { repo_root, sha } => {
+                    this.open_diff_review_pane(
+                        repo_root.clone(),
+                        None,
+                        DiffReviewMode::Git(GitDiffScope::Commit(sha.clone())),
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                GitPanelEvent::OpenFile { path } => {
+                    this.open_file_in_viewer(path.clone(), window, cx);
+                }
+                GitPanelEvent::OpenAgentInWorktree {
+                    worktree_path,
+                    branch,
+                } => {
+                    let agent = cx.global::<AppThemeState>().settings.agent_default_kind;
+                    let title = branch
+                        .clone()
+                        .or_else(|| {
+                            worktree_path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                        })
+                        .unwrap_or_else(|| agent.display_name().to_string());
+                    this.open_agent_in_new_tab(
+                        agent,
+                        worktree_path.clone(),
+                        title,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                GitPanelEvent::OpenTerminalInWorktree { worktree_path } => {
+                    let (_tid, pid) = this.workspace.create_tab(worktree_path.clone());
+                    this.ensure_pane_spawned(pid, window, cx);
+                    this.sync_files_root_to_active_pane(cx);
+                    this.focus_active_pane(window, cx);
+                    this.schedule_session_save(cx);
+                    cx.notify();
+                }
+                GitPanelEvent::RepoMutated { repo_root } => {
+                    this.refresh_files_panel(cx);
+                    this.refresh_diff_review_panes_for_repo(Some(repo_root.as_path()), cx);
+                }
+            }
+        });
+
         let mut view = Self {
             workspace,
             panes: HashMap::new(),
@@ -610,6 +710,8 @@ impl ShellView {
             secrets_subs: HashMap::new(),
             memory_panes: HashMap::new(),
             memory_subs: HashMap::new(),
+            diff_review_panes: HashMap::new(),
+            diff_review_subs: HashMap::new(),
             pip_pane: None,
             resizing_pip: None,
             _browser_ipc: browser_ipc_guard,
@@ -621,6 +723,12 @@ impl ShellView {
             files,
             files_open: false,
             live_files_width: None,
+            git_panel,
+            _git_panel_sub: git_panel_sub,
+            companion_open: false,
+            companion_tab: CompanionPanelTab::Git,
+            live_companion_width: None,
+            rail_attention_only: false,
             resizing_side_panel: None,
             resizing_split: None,
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -731,6 +839,26 @@ impl ShellView {
                     PaneKind::Memory => {
                         let cwd = view.pane_cwd(pid);
                         view.ensure_memory_spawned(pid, cwd, window, cx);
+                    }
+                    PaneKind::DiffReview {
+                        repo_root,
+                        focus_path,
+                        agent_pane_id,
+                    } => {
+                        let mode = if let Some(aid) = agent_pane_id {
+                            DiffReviewMode::AgentReview { agent_pane_id: aid }
+                        } else {
+                            DiffReviewMode::Git(GitDiffScope::WorkingTree)
+                        };
+                        view.ensure_diff_review_spawned(
+                            pid,
+                            repo_root,
+                            mode,
+                            focus_path,
+                            agent_pane_id,
+                            window,
+                            cx,
+                        );
                     }
                     PaneKind::Settings => {}
                 }
@@ -1411,11 +1539,268 @@ impl ShellView {
                         cx,
                     );
                 }
+                AgentPaneEvent::OpenDiffReview {
+                    repo_root,
+                    focus_path,
+                    agent_review,
+                    agent_pane_id,
+                } => {
+                    let mode = if *agent_review {
+                        DiffReviewMode::AgentReview {
+                            agent_pane_id: *agent_pane_id,
+                        }
+                    } else {
+                        DiffReviewMode::Git(GitDiffScope::WorkingTree)
+                    };
+                    this.open_diff_review_pane(
+                        repo_root.clone(),
+                        focus_path.clone(),
+                        mode,
+                        Some(*agent_pane_id),
+                        window,
+                        cx,
+                    );
+                }
+                AgentPaneEvent::SpawnHandoffThread {
+                    target_agent,
+                    cwd,
+                    title,
+                    draft_prompt,
+                } => {
+                    this.open_agent_in_new_tab(
+                        *target_agent,
+                        cwd.clone(),
+                        title.clone(),
+                        Some(draft_prompt.clone()),
+                        window,
+                        cx,
+                    );
+                }
+                AgentPaneEvent::CheckpointsChanged { pane_id } => {
+                    let repo_hint = this.pane_cwd(*pane_id);
+                    this.refresh_diff_review_panes_for_repo(Some(repo_hint.as_path()), cx);
+                    this.git_panel.update(cx, |g, cx| g.refresh(cx));
+                    cx.notify();
+                }
             }
         });
         self.agent_subs.insert(pane_id, sub);
         self.agent_panes.insert(pane_id, entity.clone());
         entity
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_diff_review_spawned(
+        &mut self,
+        pane_id: PaneId,
+        repo_root: PathBuf,
+        mode: DiffReviewMode,
+        focus_path: Option<String>,
+        agent_pane_id: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<DiffReviewPaneView> {
+        if let Some(existing) = self.diff_review_panes.get(&pane_id) {
+            return existing.clone();
+        }
+        let agent_session = agent_pane_id
+            .or_else(|| self.active_agent_pane_id())
+            .and_then(|aid| self.agent_panes.get(&aid))
+            .and_then(|ap| ap.read(cx).checkpoint_handle());
+        let settings = Arc::new(cx.global::<AppThemeState>().settings.clone());
+        let entity = cx.new(|cx| {
+            DiffReviewPaneView::new(
+                pane_id,
+                repo_root,
+                mode,
+                focus_path,
+                agent_session,
+                settings,
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(&entity, window, |this, _pane, ev, window, cx| match ev {
+            DiffReviewEvent::Focused(pid) => {
+                this.workspace.focus_pane(*pid);
+                this.sync_files_root_to_active_pane(cx);
+                cx.notify();
+            }
+            DiffReviewEvent::OpenFile { path } => {
+                this.open_file_in_viewer(path.clone(), window, cx);
+            }
+            DiffReviewEvent::SendReviewComments {
+                agent_pane_id,
+                prompt,
+            } => {
+                let target = agent_pane_id.or_else(|| this.active_agent_pane_id());
+                if let Some(aid) = target
+                    && let Some(ap) = this.agent_panes.get(&aid).cloned()
+                {
+                    this.workspace.focus_pane(aid);
+                    ap.update(cx, |v, cx| v.set_composer_draft(prompt.clone(), window, cx));
+                    this.focus_active_pane(window, cx);
+                    this.show_toast(
+                        "Loaded diff review comments into Agent composer".to_string(),
+                        cx,
+                    );
+                    cx.notify();
+                } else {
+                    let agent = cx.global::<AppThemeState>().settings.agent_default_kind;
+                    let cwd = this.workspace.focused_cwd();
+                    this.open_agent_in_new_tab(
+                        agent,
+                        cwd,
+                        "Diff Review".to_string(),
+                        Some(prompt.clone()),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            DiffReviewEvent::GitChanged { repo_root } => {
+                let _ = repo_root;
+                this.git_panel.update(cx, |g, cx| g.refresh(cx));
+                this.refresh_files_panel(cx);
+                cx.notify();
+            }
+            DiffReviewEvent::AgentCheckpointsChanged { agent_pane_id } => {
+                let _ = agent_pane_id;
+                this.git_panel.update(cx, |g, cx| g.refresh(cx));
+                this.refresh_files_panel(cx);
+                cx.notify();
+            }
+        });
+        self.diff_review_subs.insert(pane_id, sub);
+        self.diff_review_panes.insert(pane_id, entity.clone());
+        entity
+    }
+
+    fn refresh_all_diff_review_panes(&mut self, cx: &mut Context<Self>) {
+        self.refresh_diff_review_panes_for_repo(None, cx);
+    }
+
+    fn refresh_diff_review_panes_for_repo(
+        &mut self,
+        repo_hint: Option<&std::path::Path>,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved_hint = repo_hint.map(|p| git_repo_root(p).unwrap_or_else(|| p.to_path_buf()));
+        for pane in self.diff_review_panes.values() {
+            let matches = match &resolved_hint {
+                Some(hint) => pane.read(cx).repo_root == *hint,
+                None => true,
+            };
+            if matches {
+                pane.update(cx, |v, cx| v.refresh(cx));
+            }
+        }
+    }
+
+    fn active_agent_pane_id(&self) -> Option<PaneId> {
+        let tab = self.workspace.active_tab()?;
+        if let Some(info) = tab.panes.get(&tab.focused_pane) {
+            match info.kind {
+                PaneKind::Agent { .. } => return Some(tab.focused_pane),
+                PaneKind::DiffReview {
+                    agent_pane_id: Some(aid),
+                    ..
+                } if tab.panes.contains_key(&aid) => return Some(aid),
+                _ => {}
+            }
+        }
+        tab.root.pane_ids().into_iter().find(|pid| {
+            tab.panes
+                .get(pid)
+                .is_some_and(|i| matches!(i.kind, PaneKind::Agent { .. }))
+        })
+    }
+
+    fn open_diff_review_pane(
+        &mut self,
+        repo_root: PathBuf,
+        focus_path: Option<String>,
+        mode: DiffReviewMode,
+        agent_pane_id: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dock_plus_menu_open = false;
+        self.pane_menu = None;
+        self.tab_menu = None;
+        self.overlay = ActiveOverlay::None;
+
+        let resolved_root = git_repo_root(&repo_root).unwrap_or(repo_root);
+        let linked_agent = agent_pane_id.or_else(|| self.active_agent_pane_id());
+        let agent_session = linked_agent
+            .and_then(|aid| self.agent_panes.get(&aid))
+            .and_then(|ap| ap.read(cx).checkpoint_handle());
+
+        if let Some(pid) = self.workspace.open_diff_review_pane(
+            SplitAxis::Horizontal,
+            resolved_root.clone(),
+            focus_path.clone(),
+            linked_agent,
+        ) {
+            if let Some(existing) = self.diff_review_panes.get(&pid).cloned() {
+                existing.update(cx, |v, cx| {
+                    v.set_mode_and_focus(
+                        resolved_root,
+                        mode,
+                        focus_path,
+                        agent_session,
+                        window,
+                        cx,
+                    );
+                });
+            } else {
+                self.ensure_diff_review_spawned(
+                    pid,
+                    resolved_root,
+                    mode,
+                    focus_path,
+                    linked_agent,
+                    window,
+                    cx,
+                );
+            }
+            self.focus_active_pane(window, cx);
+            self.schedule_session_save(cx);
+            cx.notify();
+        }
+    }
+
+    fn open_agent_in_new_tab(
+        &mut self,
+        agent: AgentKind,
+        cwd: PathBuf,
+        title: String,
+        draft_prompt: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_dock_plus_menu(cx);
+        let (tid, pid) = self.workspace.create_tab(cwd.clone());
+        if let Some(tab) = self.workspace.tabs.iter_mut().find(|t| t.id == tid) {
+            tab.custom_title = Some(title);
+            if let Some(info) = tab.panes.get_mut(&pid) {
+                info.kind = PaneKind::Agent {
+                    agent,
+                    session_id: None,
+                };
+                info.cwd = cwd.clone();
+                info.title = Some(agent.display_name().to_string());
+            }
+        }
+        let ent = self.ensure_agent_spawned(pid, agent, cwd, None, false, None, window, cx);
+        if let Some(draft) = draft_prompt {
+            ent.update(cx, |v, cx| v.set_composer_draft(draft, window, cx));
+        }
+        self.notify_active_tab_agents(cx);
+        self.sync_files_root_to_active_pane(cx);
+        self.focus_active_pane(window, cx);
+        self.schedule_session_save(cx);
+        cx.notify();
     }
 
     // ── Built-in Browser, Secrets Vault, Shared Memory & Floating PiP Windows ──
@@ -1799,6 +2184,8 @@ impl ShellView {
         self.secrets_subs.remove(&pid);
         self.memory_panes.remove(&pid);
         self.memory_subs.remove(&pid);
+        self.diff_review_panes.remove(&pid);
+        self.diff_review_subs.remove(&pid);
         cx.notify();
     }
 
@@ -2061,6 +2448,7 @@ impl ShellView {
                                     PaneKind::Automations => ("automations", None, None),
                                     PaneKind::SecretsVault => ("secrets", None, None),
                                     PaneKind::Memory => ("memory", None, None),
+                                    PaneKind::DiffReview { .. } => ("diff_review", None, None),
                                 };
                                 serde_json::json!({
                                     "pane_id": pid.0.to_string(),
@@ -2668,6 +3056,7 @@ impl ShellView {
             PaneKind::Agent { agent, .. } => (IconName::Sparkles, rgb_hex(agent.accent_hex())),
             PaneKind::SecretsVault => (IconName::ShieldCheck, tokens.accent),
             PaneKind::Memory => (IconName::Brain, tokens.accent),
+            PaneKind::DiffReview { .. } => (IconName::FileDiff, tokens.accent),
             PaneKind::FilePreview { path } => {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 language_icon_and_color(name, tokens)
@@ -2783,6 +3172,27 @@ impl ShellView {
             PaneKind::Automations => self
                 .ensure_automations_spawned(pip.pane_id, pip.info.cwd.clone(), window, cx)
                 .into_any_element(),
+            PaneKind::DiffReview {
+                repo_root,
+                focus_path,
+                agent_pane_id,
+            } => {
+                let mode = if let Some(aid) = agent_pane_id {
+                    DiffReviewMode::AgentReview { agent_pane_id: aid }
+                } else {
+                    DiffReviewMode::Git(GitDiffScope::WorkingTree)
+                };
+                self.ensure_diff_review_spawned(
+                    pip.pane_id,
+                    repo_root,
+                    mode,
+                    focus_path,
+                    agent_pane_id,
+                    window,
+                    cx,
+                )
+                .into_any_element()
+            }
             PaneKind::Settings => render_settings_pane(self, pip.pane_id, false, window, cx),
         };
 
@@ -4867,6 +5277,10 @@ impl ShellView {
                 let handle = mem.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
                 self.pending_focus_active_pane = false;
+            } else if let Some(diff) = self.diff_review_panes.get(&pid) {
+                let handle = diff.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+                self.pending_focus_active_pane = false;
             } else if matches!(self.pane_kind(pid), PaneKind::Settings) {
                 window.focus(&self.focus_handle, cx);
                 self.pending_focus_active_pane = false;
@@ -4880,7 +5294,8 @@ impl ShellView {
     fn sync_files_root_to_active_pane(&mut self, cx: &mut Context<Self>) {
         let cwd = self.workspace.focused_cwd();
         let show_hidden = cx.global::<AppThemeState>().settings.show_hidden_files;
-        self.files.set_root(cwd, show_hidden);
+        self.files.set_root(cwd.clone(), show_hidden);
+        self.git_panel.update(cx, |g, cx| g.set_root_dir(cwd, cx));
     }
 
     pub fn refresh_files_panel(&mut self, cx: &mut Context<Self>) {
@@ -4889,13 +5304,138 @@ impl ShellView {
         cx.notify();
     }
 
-    pub fn toggle_files_panel(&mut self, cx: &mut Context<Self>) {
-        self.files_open = !self.files_open;
-        if self.files_open {
-            self.sync_files_root_to_active_pane(cx);
+    pub fn set_companion_tab(&mut self, tab: CompanionPanelTab, cx: &mut Context<Self>) {
+        self.companion_tab = tab;
+        self.companion_open = true;
+        self.files_open = tab == CompanionPanelTab::Files;
+        self.sync_files_root_to_active_pane(cx);
+        if tab == CompanionPanelTab::Files {
             self.refresh_files_panel(cx);
         }
+        self.git_panel
+            .update(cx, |g, cx| g.set_visible(tab == CompanionPanelTab::Git, cx));
         cx.notify();
+    }
+
+    pub fn close_companion_panel(&mut self, cx: &mut Context<Self>) {
+        self.companion_open = false;
+        self.files_open = false;
+        self.git_panel.update(cx, |g, cx| g.set_visible(false, cx));
+        cx.notify();
+    }
+
+    pub fn toggle_git_panel(&mut self, cx: &mut Context<Self>) {
+        if self.companion_open && self.companion_tab == CompanionPanelTab::Git {
+            self.close_companion_panel(cx);
+        } else {
+            self.set_companion_tab(CompanionPanelTab::Git, cx);
+        }
+    }
+
+    pub fn toggle_files_panel(&mut self, cx: &mut Context<Self>) {
+        if self.companion_open && self.companion_tab == CompanionPanelTab::Files {
+            self.close_companion_panel(cx);
+        } else {
+            self.set_companion_tab(CompanionPanelTab::Files, cx);
+        }
+    }
+
+    fn handle_companion_changes_action(
+        &mut self,
+        action: CompanionChangesAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(agent_pid) = self.active_agent_pane_id() else {
+            return;
+        };
+        let Some(agent_ent) = self.agent_panes.get(&agent_pid).cloned() else {
+            return;
+        };
+        let cwd = self.pane_cwd(agent_pid);
+        let handle = agent_ent.read(cx).checkpoint_handle();
+        match action {
+            CompanionChangesAction::OpenDiffReview { path } => {
+                self.open_diff_review_pane(
+                    cwd,
+                    path,
+                    DiffReviewMode::AgentReview {
+                        agent_pane_id: agent_pid,
+                    },
+                    Some(agent_pid),
+                    window,
+                    cx,
+                );
+            }
+            CompanionChangesAction::KeepFile(rel_path) => {
+                let Some(handle) = handle else { return };
+                let kept = handle.with_checkpoints_mut(|store, _| store.keep_file(&rel_path));
+                if kept {
+                    self.show_toast(format!("Kept {}", rel_path.display()), cx);
+                    self.refresh_all_diff_review_panes(cx);
+                    cx.notify();
+                }
+            }
+            CompanionChangesAction::RejectFile(rel_path) => {
+                let Some(handle) = handle else { return };
+                match handle.with_checkpoints_mut(|store, cp_cwd| store.reject_file(cp_cwd, &rel_path)) {
+                    Ok(true) => {
+                        self.show_toast(format!("Reverted {}", rel_path.display()), cx);
+                        self.refresh_all_diff_review_panes(cx);
+                        self.git_panel.update(cx, |g, cx| g.refresh(cx));
+                        self.refresh_files_panel(cx);
+                        cx.notify();
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        self.show_toast(format!("Revert failed: {err}"), cx);
+                    }
+                }
+            }
+            CompanionChangesAction::KeepAll => {
+                let Some(handle) = handle else { return };
+                let count = handle.with_checkpoints_mut(|store, _| store.keep_all());
+                if count > 0 {
+                    self.show_toast(format!("Kept {count} file(s)"), cx);
+                    self.refresh_all_diff_review_panes(cx);
+                    cx.notify();
+                }
+            }
+            CompanionChangesAction::RejectAll => {
+                let Some(handle) = handle else { return };
+                match handle.with_checkpoints_mut(|store, cp_cwd| store.reject_all(cp_cwd)) {
+                    Ok(count) if count > 0 => {
+                        self.show_toast(format!("Reverted {count} file(s)"), cx);
+                        self.refresh_all_diff_review_panes(cx);
+                        self.git_panel.update(cx, |g, cx| g.refresh(cx));
+                        self.refresh_files_panel(cx);
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.show_toast(format!("Revert all failed: {err}"), cx);
+                    }
+                }
+            }
+            CompanionChangesAction::RestoreTurn(turn_idx) => {
+                let Some(handle) = handle else { return };
+                match handle.with_checkpoints_mut(|store, cp_cwd| store.restore_turn(cp_cwd, turn_idx)) {
+                    Ok(actions) => {
+                        self.show_toast(
+                            format!("Restored {} file(s) to turn {}", actions.len(), turn_idx + 1),
+                            cx,
+                        );
+                        self.refresh_all_diff_review_panes(cx);
+                        self.git_panel.update(cx, |g, cx| g.refresh(cx));
+                        self.refresh_files_panel(cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        self.show_toast(format!("Checkpoint restore failed: {err}"), cx);
+                    }
+                }
+            }
+        }
     }
 
     pub fn open_file_in_viewer(
@@ -5017,6 +5557,12 @@ impl ShellView {
                 next.scrollback_lines,
                 &next.semantic_escape_chars,
             );
+        }
+        let next_arc = Arc::new(next.clone());
+        self.git_panel
+            .update(cx, |g, cx| g.update_settings(Arc::clone(&next_arc), cx));
+        for diff in self.diff_review_panes.values() {
+            diff.update(cx, |d, cx| d.update_settings(Arc::clone(&next_arc), cx));
         }
         if persist && let Some(path) = default_settings_path() {
             let _ = save_settings(&path, &next);
@@ -5620,6 +6166,7 @@ impl ShellView {
             | PaneKind::Browser { .. }
             | PaneKind::SecretsVault
             | PaneKind::Memory
+            | PaneKind::DiffReview { .. }
             | PaneKind::Agent { .. } => return,
         };
         let item = RecentlyClosedItem {
@@ -5669,6 +6216,8 @@ impl ShellView {
             self.secrets_subs.remove(&pid);
             self.memory_panes.remove(&pid);
             self.memory_subs.remove(&pid);
+            self.diff_review_panes.remove(&pid);
+            self.diff_review_subs.remove(&pid);
         }
         if let Some(pid) = spawned {
             self.ensure_pane_spawned(pid, window, cx);
@@ -5709,6 +6258,8 @@ impl ShellView {
             self.secrets_subs.remove(&pid);
             self.memory_panes.remove(&pid);
             self.memory_subs.remove(&pid);
+            self.diff_review_panes.remove(&pid);
+            self.diff_review_subs.remove(&pid);
         }
         self.collapsed_pane_groups.remove(&tab_id);
         if let Some(pid) = spawned {
@@ -5797,9 +6348,9 @@ impl ShellView {
     ) {
         let settings = &cx.global::<AppThemeState>().settings;
         let start_width = match target {
-            SidePanelResizeTarget::Explorer => {
-                self.live_files_width.unwrap_or(settings.files_panel_width)
-            }
+            SidePanelResizeTarget::Companion => self
+                .live_companion_width
+                .unwrap_or(settings.companion_panel_width),
         };
         self.resizing_side_panel = Some(ActiveSidePanelResize {
             target,
@@ -5861,8 +6412,9 @@ impl ShellView {
         if let Some(drag) = self.resizing_side_panel {
             let dx = (f32::from(ev.position.x) - drag.start_x) / app_zoom().max(0.5);
             match drag.target {
-                SidePanelResizeTarget::Explorer => {
-                    self.live_files_width = Some((drag.start_width + dx).clamp(170.0, 420.0));
+                SidePanelResizeTarget::Companion => {
+                    self.live_companion_width =
+                        Some((drag.start_width - dx).clamp(240.0, 560.0));
                 }
             }
             cx.notify();
@@ -5877,9 +6429,9 @@ impl ShellView {
         }
         if let Some(drag) = self.resizing_side_panel.take() {
             match drag.target {
-                SidePanelResizeTarget::Explorer => {
-                    if let Some(w) = self.live_files_width.take() {
-                        self.mutate_settings(|s| s.files_panel_width = w, cx);
+                SidePanelResizeTarget::Companion => {
+                    if let Some(w) = self.live_companion_width.take() {
+                        self.mutate_settings(|s| s.companion_panel_width = w, cx);
                     }
                 }
             }
@@ -6054,6 +6606,7 @@ impl ShellView {
                 self.workspace.toggle_maximize_focused();
                 cx.notify();
             }
+            PaletteAction::ToggleGit => self.toggle_git_panel(cx),
             PaletteAction::ToggleFiles => self.toggle_files_panel(cx),
             PaletteAction::ToggleFind => {
                 if let Some(pid) = self.workspace.focused_pane_id() {
@@ -6357,6 +6910,7 @@ impl ShellView {
             PaneKind::Browser { .. } => (IconName::Globe, tokens.accent, None),
             PaneKind::SecretsVault => (IconName::ShieldCheck, tokens.accent, None),
             PaneKind::Memory => (IconName::Brain, tokens.accent, None),
+            PaneKind::DiffReview { .. } => (IconName::FileDiff, tokens.accent, None),
         };
         let hdr_agent_kind = match self.pane_kind(pane_id) {
             PaneKind::Agent { agent, .. } => Some(agent),
@@ -6695,6 +7249,7 @@ impl ShellView {
                     PaneKind::Browser { .. } => "browser",
                     PaneKind::SecretsVault => "secrets",
                     PaneKind::Memory => "memory",
+                    PaneKind::DiffReview { .. } => "diff",
                 };
                 let kind_t = sample_enter(
                     SharedString::from(format!("pane-kind-{}-{kind_tag}", pane_id.0)),
@@ -6746,6 +7301,27 @@ impl ShellView {
                         let cwd = self.pane_cwd(pane_id);
                         self.ensure_memory_spawned(pane_id, cwd, window, cx)
                             .into_any_element()
+                    }
+                    PaneKind::DiffReview {
+                        repo_root,
+                        focus_path,
+                        agent_pane_id,
+                    } => {
+                        let mode = if let Some(aid) = agent_pane_id {
+                            DiffReviewMode::AgentReview { agent_pane_id: aid }
+                        } else {
+                            DiffReviewMode::Git(GitDiffScope::WorkingTree)
+                        };
+                        self.ensure_diff_review_spawned(
+                            pane_id,
+                            repo_root,
+                            mode,
+                            focus_path,
+                            agent_pane_id,
+                            window,
+                            cx,
+                        )
+                        .into_any_element()
                     }
                 };
                 let is_focused = focused_pane == Some(pane_id);
@@ -7100,6 +7676,18 @@ impl ShellView {
 
     fn render_files_sidebar(
         &mut self,
+        _top_clearance_px: f32,
+        _rounded: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        // Unified into the right-docked Companion Panel (`Git | Changes | Files`)
+        // to avoid double-sidebar clutter across Rail, Studio, Dock, Float, and Focus layouts.
+        None
+    }
+
+    fn render_companion_sidebar(
+        &mut self,
         top_clearance_px: f32,
         rounded: bool,
         window: &mut Window,
@@ -7108,61 +7696,164 @@ impl ShellView {
         let settings = cx.global::<AppThemeState>().settings.clone();
         let tokens = cx.global::<AppThemeState>().tokens.clone();
 
-        let dragging_explorer = self
+        let dragging_companion = self
             .resizing_side_panel
-            .is_some_and(|r| r.target == SidePanelResizeTarget::Explorer);
-        let full_files_w = self.live_files_width.unwrap_or(settings.files_panel_width);
+            .is_some_and(|r| r.target == SidePanelResizeTarget::Companion);
+        let full_w = self
+            .live_companion_width
+            .unwrap_or(settings.companion_panel_width)
+            .clamp(240.0, 560.0);
         let seamless = !rounded;
         let gap = if seamless { 0.0 } else { 6.0 };
-        let target_files_w = if self.files_open {
-            full_files_w + gap
+        let target_w = if self.companion_open {
+            full_w + gap
         } else {
             0.0
         };
 
-        let anim_files_w = spring_f32(
-            "files-drawer-w",
-            target_files_w,
-            panel_spring(dragging_explorer),
+        let anim_w = spring_f32(
+            "companion-drawer-w",
+            target_w,
+            panel_spring(dragging_companion),
             window,
             cx,
         );
 
-        set_defer_pty_resize((anim_files_w - target_files_w).abs() > 0.7);
-        if anim_files_w <= 1.0 {
+        set_defer_pty_resize((anim_w - target_w).abs() > 0.7);
+        if anim_w <= 1.0 {
             return None;
         }
 
-        let panel = render_file_explorer_panel(
-            &self.files,
-            full_files_w,
-            tokens.pane_radius,
-            seamless,
-            top_clearance_px,
-            dragging_explorer,
-            |this, dir, cx| {
-                let show_hidden = cx.global::<AppThemeState>().settings.show_hidden_files;
-                this.files.toggle_dir(&dir, show_hidden);
-                cx.notify();
+        let git_dirty = self.git_panel.read(cx).dirty_count();
+        let active_store = self
+            .active_agent_pane_id()
+            .and_then(|aid| self.agent_panes.get(&aid))
+            .map(|ap| ap.read(cx).checkpoints_snapshot());
+        let agent_changes_count = active_store
+            .as_ref()
+            .map(|s| s.total_unreviewed_stats().0)
+            .unwrap_or(0);
+
+        let shell_entity = cx.entity().clone();
+        let shell_for_tab = shell_entity.clone();
+        let shell_for_close = shell_entity.clone();
+        let tab_bar = render_companion_tab_bar(
+            self.companion_tab,
+            git_dirty,
+            agent_changes_count,
+            &tokens,
+            move |tab, _w, cx| {
+                shell_for_tab.update(cx, |this, cx| this.set_companion_tab(tab, cx));
             },
-            |this, path, window, cx| {
-                this.open_file_in_viewer(path, window, cx);
+            move |_w, cx| {
+                shell_for_close.update(cx, |this, cx| this.close_companion_panel(cx));
             },
-            |this, cx| this.refresh_files_panel(cx),
-            |this, cx| this.toggle_files_panel(cx),
-            |this, start_x, cx| {
-                this.begin_side_panel_resize(SidePanelResizeTarget::Explorer, start_x, cx);
-            },
-            cx,
         );
+
+        let body: AnyElement = match self.companion_tab {
+            CompanionPanelTab::Git => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(self.git_panel.clone())
+                .into_any_element(),
+            CompanionPanelTab::Changes => {
+                let shell_for_changes = shell_entity.clone();
+                render_agent_changes_body(
+                    active_store,
+                    &tokens,
+                    move |action, window, cx| {
+                        shell_for_changes.update(cx, |this, cx| {
+                            this.handle_companion_changes_action(action, window, cx);
+                        });
+                    },
+                )
+            }
+            CompanionPanelTab::Files => render_file_explorer_panel(
+                &self.files,
+                full_w,
+                tokens.pane_radius,
+                true,
+                0.0,
+                false,
+                |this, dir, cx| {
+                    let show_hidden = cx.global::<AppThemeState>().settings.show_hidden_files;
+                    this.files.toggle_dir(&dir, show_hidden);
+                    cx.notify();
+                },
+                |this, path, window, cx| {
+                    this.open_file_in_viewer(path, window, cx);
+                },
+                |this, cx| this.refresh_files_panel(cx),
+                |this, cx| this.close_companion_panel(cx),
+                |this, start_x, cx| {
+                    this.begin_side_panel_resize(SidePanelResizeTarget::Companion, start_x, cx);
+                },
+                cx,
+            ),
+        };
+
+        let accent = tokens.accent;
+        let card = div()
+            .relative()
+            .w(px(full_w))
+            .h_full()
+            .flex_none()
+            .bg(tokens.rail_bg)
+            .when(rounded, |d| {
+                d.ml(px(gap))
+                    .rounded(tokens.pane_radius)
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+            })
+            .when(seamless, |d| {
+                d.border_l_1().border_color(tokens.border_subtle)
+            })
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .when(top_clearance_px > 0.0, |d| {
+                d.child(div().w_full().h(px(top_clearance_px)).flex_none())
+            })
+            .child(tab_bar)
+            .child(body)
+            .child(
+                div()
+                    .id("companion-resize-handle")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(5.0))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .when(dragging_companion, |d| d.bg(accent.opacity(0.45)))
+                    .when(!dragging_companion, |d| {
+                        d.hover(move |s| s.bg(accent.opacity(0.30)))
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                            this.begin_side_panel_resize(
+                                SidePanelResizeTarget::Companion,
+                                f32::from(ev.position.x),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
 
         Some(
             div()
-                .w(px(anim_files_w.max(0.0)))
+                .w(px(anim_w.max(0.0)))
                 .h_full()
                 .flex_none()
                 .overflow_hidden()
-                .child(panel)
+                .flex()
+                .justify_end()
+                .child(card)
                 .into_any_element(),
         )
     }
@@ -7334,6 +8025,7 @@ impl ShellView {
                 PaneKind::Browser { .. } => (IconName::Globe, tokens.accent),
                 PaneKind::SecretsVault => (IconName::ShieldCheck, tokens.accent),
                 PaneKind::Memory => (IconName::Brain, tokens.accent),
+                PaneKind::DiffReview { .. } => (IconName::FileDiff, tokens.accent),
             })
             .unwrap_or((IconName::Terminal, fallback_color));
         Icon::new(ico)
@@ -7373,11 +8065,7 @@ impl ShellView {
         let is_right = settings.rail_side == RailSide::Right;
         let rail_w = spring_f32(
             "rail-sidebar-w",
-            if !is_right && self.files_open {
-                52.0
-            } else {
-                220.0
-            },
+            220.0,
             panel_spring(false),
             window,
             cx,
@@ -7396,6 +8084,8 @@ impl ShellView {
                 let (tab_activity, tab_working_count) = self.tab_activity(&pane_ids, cx);
                 let tab_is_working = tab_activity == AgentPaneActivity::Working;
                 let tab_needs_input = tab_activity == AgentPaneActivity::NeedsInput;
+                let tab_is_done = tab_activity == AgentPaneActivity::Done;
+                let done_col = rgb_hex(0x22c55e);
                 let multi = pane_ids.len() > 1;
                 let expanded = multi && !self.collapsed_pane_groups.contains(&tid);
                 let drag_label: SharedString = tab.display_title().into();
@@ -7414,6 +8104,8 @@ impl ShellView {
                                 .border_1()
                                 .border_color(if tab_needs_input {
                                     kt.warning.opacity(0.45)
+                                } else if tab_is_done {
+                                    done_col.opacity(0.45)
                                 } else if tab_is_working {
                                     accent.opacity(0.40)
                                 } else {
@@ -7433,7 +8125,13 @@ impl ShellView {
                                 .border_color(warning_col.opacity(0.32))
                                 .hover(move |s| s.bg(warning_col.opacity(0.15)))
                         })
-                        .when(!selected && !tab_is_working && !tab_needs_input, |d| {
+                        .when(!selected && tab_is_done, |d| {
+                            d.bg(done_col.opacity(0.08))
+                                .border_1()
+                                .border_color(done_col.opacity(0.28))
+                                .hover(move |s| s.bg(done_col.opacity(0.14)))
+                        })
+                        .when(!selected && !tab_is_working && !tab_needs_input && !tab_is_done, |d| {
                             d.hover(move |s| s.bg(hover_bg))
                         })
                         .flex()
@@ -7503,6 +8201,8 @@ impl ShellView {
                                         .rounded(px(7.0))
                                         .bg(if tab_needs_input {
                                             kt.warning.opacity(0.16)
+                                        } else if tab_is_done {
+                                            done_col.opacity(0.16)
                                         } else if tab_is_working {
                                             accent.opacity(0.15)
                                         } else {
@@ -7511,6 +8211,8 @@ impl ShellView {
                                         .border_1()
                                         .border_color(if tab_needs_input {
                                             kt.warning.opacity(0.55)
+                                        } else if tab_is_done {
+                                            done_col.opacity(0.50)
                                         } else if tab_is_working {
                                             accent.opacity(0.45)
                                         } else if selected {
@@ -7529,6 +8231,8 @@ impl ShellView {
                                                 13.5,
                                                 if tab_needs_input {
                                                     kt.warning
+                                                } else if tab_is_done {
+                                                    done_col
                                                 } else if selected {
                                                     tokens.text
                                                 } else {
@@ -7537,7 +8241,7 @@ impl ShellView {
                                                 &tokens,
                                             )
                                         })
-                                        .when(tab_needs_input, |d| {
+                                        .when(tab_needs_input || tab_is_done, |d| {
                                             d.child(
                                                 div()
                                                     .absolute()
@@ -7546,7 +8250,11 @@ impl ShellView {
                                                     .w(px(7.0))
                                                     .h(px(7.0))
                                                     .rounded_full()
-                                                    .bg(kt.warning),
+                                                    .bg(if tab_needs_input {
+                                                        kt.warning
+                                                    } else {
+                                                        done_col
+                                                    }),
                                             )
                                         }),
                                 )
@@ -7573,9 +8281,11 @@ impl ShellView {
                                                 .truncate()
                                                 .child(tab.display_title()),
                                         )
-                                        .child(if tab_is_working || tab_needs_input {
+                                        .child(if tab_is_working || tab_needs_input || tab_is_done {
                                             let (status_txt, status_col) = if tab_needs_input {
                                                 ("Needs input".to_string(), kt.warning)
+                                            } else if tab_is_done {
+                                                ("Done".to_string(), done_col)
                                             } else if tab_working_count > 1 {
                                                 (format!("Working ({tab_working_count})"), accent)
                                             } else {
@@ -7786,10 +8496,37 @@ impl ShellView {
                     .into_any_element()
         };
 
+        let tab_matches_attention = |tab: &TerminalTab, cx: &mut Context<Self>| -> bool {
+            if !self.rail_attention_only {
+                return true;
+            }
+            if tab.id == active_tab_id {
+                return true;
+            }
+            let pids = tab.root.pane_ids();
+            let (unread, _) = self.notifications.unread_for_tab(tab.id, &pids);
+            if unread > 0 {
+                return true;
+            }
+            let (act, _) = self.tab_activity(&pids, cx);
+            act != AgentPaneActivity::Idle
+        };
+        let active_attention_count = self
+            .workspace
+            .tabs
+            .iter()
+            .filter(|tab| {
+                let pids = tab.root.pane_ids();
+                let (unread, _) = self.notifications.unread_for_tab(tab.id, &pids);
+                let (act, _) = self.tab_activity(&pids, cx);
+                unread > 0 || act != AgentPaneActivity::Idle
+            })
+            .count();
+
         let mut tab_rows: Vec<AnyElement> = Vec::new();
         // 1. Ungrouped tabs appear cleanly at top
         for (tab_idx, tab) in self.workspace.tabs.iter().enumerate() {
-            if tab.group.is_none() {
+            if tab.group.is_none() && tab_matches_attention(tab, cx) {
                 tab_rows.push(build_rail_tab_row(tab_idx, tab, cx));
             }
         }
@@ -7802,12 +8539,18 @@ impl ShellView {
                 .tabs
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| t.group.as_deref() == Some(group_name.as_str()))
+                .filter(|(_, t)| {
+                    t.group.as_deref() == Some(group_name.as_str()) && tab_matches_attention(t, cx)
+                })
                 .collect();
+            if self.rail_attention_only && group_tabs.is_empty() {
+                continue;
+            }
             let mut group_unread = 0usize;
             let mut group_kind: Option<NotificationKind> = None;
             let mut group_working_tabs = 0usize;
             let mut group_needs_input = false;
+            let mut group_has_done = false;
             for (_, t) in &group_tabs {
                 let pids = t.root.pane_ids();
                 let (u, k) = self.notifications.unread_for_tab(t.id, &pids);
@@ -7821,6 +8564,9 @@ impl ShellView {
                 }
                 if act == AgentPaneActivity::NeedsInput {
                     group_needs_input = true;
+                }
+                if act == AgentPaneActivity::Done {
+                    group_has_done = true;
                 }
             }
             let gn_toggle = group_name.clone();
@@ -7909,7 +8655,19 @@ impl ShellView {
                                             .bg(kt.warning),
                                     )
                                 })
-                                .when(collapsed && group_unread > 0 && !group_needs_input, |d| {
+                                .when(collapsed && group_has_done && !group_needs_input, |d| {
+                                    d.child(
+                                        div()
+                                            .w(px(6.5))
+                                            .h(px(6.5))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(rgb_hex(0x22c55e)),
+                                    )
+                                })
+                                .when(
+                                    collapsed && group_unread > 0 && !group_needs_input && !group_has_done,
+                                    |d| {
                                     let c = kind_color(
                                         group_kind.unwrap_or(NotificationKind::Info),
                                         &kt,
@@ -8078,6 +8836,7 @@ impl ShellView {
                     AgentPaneActivity::NeedsInput => {
                         format!("{} · Needs input", tab.display_title()).into()
                     }
+                    AgentPaneActivity::Done => format!("{} · Done", tab.display_title()).into(),
                     AgentPaneActivity::Idle => tab.display_title().into(),
                 };
                 div()
@@ -8223,10 +8982,17 @@ impl ShellView {
                         .gap(px(2.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(rail_header_btn(
+                            "rail-top-git-btn",
+                            IconName::GitBranch,
+                            "Git & Changes (⌃⌘G)",
+                            self.companion_open && self.companion_tab != CompanionPanelTab::Files,
+                            Box::new(|this, _, cx| this.toggle_git_panel(cx)),
+                        ))
+                        .child(rail_header_btn(
                             "rail-top-files-btn",
                             IconName::PanelLeft,
                             "Files (⌃⌘E)",
-                            self.files_open,
+                            self.companion_open && self.companion_tab == CompanionPanelTab::Files,
                             Box::new(|this, _, cx| this.toggle_files_panel(cx)),
                         ))
                         .child(self.notif_trigger_btn(
@@ -8311,6 +9077,7 @@ impl ShellView {
             } else {
                 let has_groups = self.workspace.tabs.iter().any(|t| t.group.is_some());
                 let has_ungrouped = self.workspace.tabs.iter().any(|t| t.group.is_none());
+                let show_attention_filter = self.workspace.tabs.len() >= 4;
                 div()
                     .id("rail-tabs-scroll")
                     .flex_1()
@@ -8322,6 +9089,83 @@ impl ShellView {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
+                    .when(show_attention_filter, |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .mb(px(4.0))
+                                .p(px(2.0))
+                                .rounded(px(7.0))
+                                .bg(tokens.pane_bg.opacity(0.55))
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .id("rail-filter-all")
+                                        .flex_1()
+                                        .h(px(20.0))
+                                        .rounded(px(5.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .when(!self.rail_attention_only, |b| b.bg(active_bg))
+                                        .when(self.rail_attention_only, |b| {
+                                            b.hover(move |s| s.bg(hover_bg))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.5))
+                                        .font_weight(if !self.rail_attention_only {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if !self.rail_attention_only {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_muted
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.rail_attention_only = false;
+                                            cx.notify();
+                                        }))
+                                        .child(format!("All ({})", self.workspace.tabs.len())),
+                                )
+                                .child(
+                                    div()
+                                        .id("rail-filter-active")
+                                        .flex_1()
+                                        .h(px(20.0))
+                                        .rounded(px(5.0))
+                                        .cursor(CursorStyle::PointingHand)
+                                        .when(self.rail_attention_only, |b| b.bg(active_bg))
+                                        .when(!self.rail_attention_only, |b| {
+                                            b.hover(move |s| s.bg(hover_bg))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(10.5))
+                                        .font_weight(if self.rail_attention_only {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(if self.rail_attention_only {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_muted
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.rail_attention_only = true;
+                                            cx.notify();
+                                        }))
+                                        .child(format!("Active ({active_attention_count})")),
+                                ),
+                        )
+                    })
                     .on_drop::<DraggedTab>(cx.listener(|this, dragged: &DraggedTab, _, cx| {
                         this.set_tab_group_name(dragged.tab_id, None, cx);
                     }))
@@ -8392,6 +9236,7 @@ impl ShellView {
         let right_header_traffic_lights = is_right && !self.files_open && has_headers;
         let needs_top_drag = is_right && !self.files_open && !has_headers;
         let files_sidebar = self.render_files_sidebar(38.0, rounded_panes, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(0.0, rounded_panes, window, cx);
         let stage =
             self.render_terminal_stage(true, right_header_traffic_lights, window, cx);
 
@@ -8422,6 +9267,7 @@ impl ShellView {
                         )
                     }),
             )
+            .when_some(companion_sidebar, |d, el| d.child(el))
             // Soft edge seam shadow onto the stage (never bleeds behind translucent Rail).
             .when(!rounded_panes && !is_right, |d| {
                 d.child(
@@ -8550,6 +9396,16 @@ impl ShellView {
                                 .bg(kt.warning),
                         )
                     })
+                    .when(tab_activity == AgentPaneActivity::Done, |d| {
+                        d.child(
+                            div()
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(rgb_hex(0x22c55e)),
+                        )
+                    })
                     .when(tab_activity != AgentPaneActivity::Working, |d| {
                         d.when_some(Self::tab_agent_kind(tab), |d2, agent| {
                             d2.child(render_provider_svg(
@@ -8658,10 +9514,18 @@ impl ShellView {
                         cx.listener(|this, _, window, cx| this.open_agent_history(window, cx)),
                     ))
                     .child(self.icon_pill_btn(
+                        "studio-git-btn",
+                        IconName::GitBranch,
+                        "Toggle Git & Changes (⌃⌘G)",
+                        self.companion_open && self.companion_tab != CompanionPanelTab::Files,
+                        &tokens,
+                        cx.listener(|this, _, _, cx| this.toggle_git_panel(cx)),
+                    ))
+                    .child(self.icon_pill_btn(
                         "studio-files-btn",
                         IconName::PanelLeft,
                         "Toggle Files & viewer (⌃⌘E)",
-                        self.files_open,
+                        self.companion_open && self.companion_tab == CompanionPanelTab::Files,
                         &tokens,
                         cx.listener(|this, _, _, cx| this.toggle_files_panel(cx)),
                     ))
@@ -8678,6 +9542,7 @@ impl ShellView {
 
         let rounded_panes = cx.global::<AppThemeState>().settings.rounded_panes;
         let files_sidebar = self.render_files_sidebar(0.0, rounded_panes, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(0.0, rounded_panes, window, cx);
         let stage = self.render_terminal_stage(true, false, window, cx);
 
         div()
@@ -8694,7 +9559,8 @@ impl ShellView {
                     .flex()
                     .flex_row()
                     .when_some(files_sidebar, |d, el| d.child(el))
-                    .child(div().flex_1().min_w_0().h_full().child(stage)),
+                    .child(div().flex_1().min_w_0().h_full().child(stage))
+                    .when_some(companion_sidebar, |d, el| d.child(el)),
             )
             .into_any_element()
     }
@@ -8830,6 +9696,8 @@ impl ShellView {
                         13.5,
                         if tab_activity == AgentPaneActivity::NeedsInput {
                             kt.warning
+                        } else if tab_activity == AgentPaneActivity::Done {
+                            rgb_hex(0x22c55e)
                         } else {
                             dock_fallback_color
                         },
@@ -9152,6 +10020,7 @@ impl ShellView {
             32.0
         };
         let files_sidebar = self.render_files_sidebar(38.0, false, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(0.0, false, window, cx);
         let stage = self.render_terminal_stage(false, dock_header_traffic_lights, window, cx);
 
         div()
@@ -9181,6 +10050,7 @@ impl ShellView {
                                     .child(stage),
                             ),
                     )
+                    .when_some(companion_sidebar, |d, el| d.child(el))
                     // Keep macOS traffic-light corner draggable without blocking header buttons.
                     .child(
                         self.window_drag_zone("dock-top-drag")
@@ -9255,6 +10125,8 @@ impl ShellView {
                             12.5,
                             if tab_activity == AgentPaneActivity::NeedsInput {
                                 kt.warning
+                            } else if tab_activity == AgentPaneActivity::Done {
+                                rgb_hex(0x22c55e)
                             } else {
                                 tab.color_tag.map(tab_color_hsla).unwrap_or(if selected {
                                     tokens.text
@@ -9352,10 +10224,18 @@ impl ShellView {
             .child(div().w(px(1.0)).h(px(16.0)).mx(px(3.0)).bg(tokens.border_subtle))
             .child(plus_button)
             .child(self.icon_pill_btn(
+                "float-git-btn",
+                IconName::GitBranch,
+                "Toggle Git & Changes (⌃⌘G)",
+                self.companion_open && self.companion_tab != CompanionPanelTab::Files,
+                &tokens,
+                cx.listener(|this, _, _, cx| this.toggle_git_panel(cx)),
+            ))
+            .child(self.icon_pill_btn(
                 "float-files-btn",
                 IconName::PanelLeft,
                 "Toggle Files & viewer (⌃⌘E)",
-                self.files_open,
+                self.companion_open && self.companion_tab == CompanionPanelTab::Files,
                 &tokens,
                 cx.listener(|this, _, _, cx| this.toggle_files_panel(cx)),
             ))
@@ -9375,6 +10255,7 @@ impl ShellView {
         let stage_top_pad = if has_headers { 54.0 } else { 0.0 };
         let explorer_top = if has_headers { 54.0 } else { 38.0 };
         let files_sidebar = self.render_files_sidebar(explorer_top, false, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(explorer_top, false, window, cx);
         let stage = self.render_terminal_stage(false, false, window, cx);
 
         div()
@@ -9392,6 +10273,7 @@ impl ShellView {
                     .bg(tokens.pane_bg)
                     .child(div().size_full().pt(px(stage_top_pad)).child(stage)),
             )
+            .when_some(companion_sidebar, |d, el| d.child(el))
             .child(
                 self.window_drag_zone("float-top-drag")
                     .absolute()
@@ -9712,6 +10594,7 @@ impl ShellView {
             32.0
         };
         let files_sidebar = self.render_files_sidebar(38.0, false, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(0.0, false, window, cx);
         let stage = self.render_terminal_stage(false, header_traffic_lights, window, cx);
 
         div()
@@ -9737,6 +10620,7 @@ impl ShellView {
                             .bg(tokens.pane_bg)
                             .child(div().size_full().pt(px(stage_top_pad)).child(stage)),
                     )
+                    .when_some(companion_sidebar, |d, el| d.child(el))
                     .when(!has_headers, |d| {
                         d.child(
                             self.window_drag_zone("focus-top-drag")
@@ -9965,6 +10849,9 @@ impl Render for ShellView {
                 cx.listener(|this, _: &ToggleFilesPanel, _, cx| this.toggle_files_panel(cx)),
             )
             .on_action(
+                cx.listener(|this, _: &ToggleGitPanel, _, cx| this.toggle_git_panel(cx)),
+            )
+            .on_action(
                 cx.listener(|this, _: &ToggleCommandPalette, w, cx| this.toggle_palette(w, cx)),
             )
             .on_action(cx.listener(|this, _: &OpenAgent, w, cx| this.open_omp_agent(w, cx)))
@@ -10033,6 +10920,8 @@ impl Render for ShellView {
                         pane.update(cx, |p, cx| p.toggle_find(cx));
                     } else if let Some(ed) = this.preview_panes.get(&pid).cloned() {
                         ed.update(cx, |e, cx| e.open_search(w, cx));
+                    } else if let Some(ap) = this.agent_panes.get(&pid).cloned() {
+                        ap.update(cx, |a, cx| a.open_transcript_search(w, cx));
                     }
                 }
             }))
@@ -10201,16 +11090,20 @@ fn aggregate_tab_activity(
     states: impl IntoIterator<Item = AgentPaneActivity>,
 ) -> (AgentPaneActivity, usize) {
     let mut needs_input = false;
+    let mut has_done = false;
     let mut working_count = 0usize;
     for st in states {
         match st {
             AgentPaneActivity::NeedsInput => needs_input = true,
+            AgentPaneActivity::Done => has_done = true,
             AgentPaneActivity::Working => working_count += 1,
             AgentPaneActivity::Idle => {}
         }
     }
     let state = if needs_input {
         AgentPaneActivity::NeedsInput
+    } else if has_done {
+        AgentPaneActivity::Done
     } else if working_count > 0 {
         AgentPaneActivity::Working
     } else {
@@ -10244,6 +11137,15 @@ mod tests {
         assert_eq!(
             aggregate_tab_activity([
                 AgentPaneActivity::Working,
+                AgentPaneActivity::Done,
+                AgentPaneActivity::Idle
+            ]),
+            (AgentPaneActivity::Done, 1)
+        );
+        assert_eq!(
+            aggregate_tab_activity([
+                AgentPaneActivity::Working,
+                AgentPaneActivity::Done,
                 AgentPaneActivity::NeedsInput,
                 AgentPaneActivity::Working
             ]),

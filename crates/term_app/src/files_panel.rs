@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 /// Which side panel edge is actively being mouse-drag resized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidePanelResizeTarget {
-    Explorer,
+    Companion,
 }
 
 /// Flat visible tree row ready for fast rendering.

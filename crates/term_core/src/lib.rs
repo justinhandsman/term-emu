@@ -2,7 +2,9 @@ pub mod agent;
 pub mod agent_backends;
 pub mod automations;
 pub mod browser_ipc;
+pub mod checkpoints;
 pub mod files;
+pub mod git;
 pub mod input;
 pub mod layerfs;
 pub mod mcp_marketplace;
@@ -27,8 +29,10 @@ pub mod workspace;
 pub mod workspace_ipc;
 
 pub use agent::{
-    AgentCompactionStatus, AgentConfigChoice, AgentConfigOption, AgentElicitationField,
-    AgentElicitationPrompt, AgentImageAttachment, AgentInlineDiff, AgentIrcDirection, AgentKind,
+    AgentCheckpointHandle, AgentCompactionStatus, AgentConfigChoice, AgentConfigOption,
+    AgentElicitationField,
+    AgentElicitationFieldKind, AgentElicitationOption, AgentElicitationPrompt,
+    AgentImageAttachment, AgentInlineDiff, AgentIrcDirection, AgentKind,
     AgentPendingAlert, AgentPermissionOption, AgentPermissionPrompt, AgentPlanDraft,
     AgentPlanEntry, AgentPlanReviewMeta, AgentQueuedMessage, AgentRetryStatus, AgentRunStatus,
     AgentSession, AgentShellLaunch, AgentSlashCommand, AgentSubagentWorker, AgentToolCall,
@@ -219,6 +223,22 @@ pub use updater::{
 pub use workspace::{
     PaneInfo, PaneKind, SpaceGitContext, TabId, TerminalTab, WorkspaceState, default_session_path,
     detect_git_context, load_session, save_session,
+};
+pub use checkpoints::{
+    CheckpointFileSnapshot, FileEditReview, MAX_CHECKPOINT_CHARS, MAX_CHECKPOINTS,
+    MAX_DISCARD_BACKUPS, ReviewHunk, SessionCheckpointStore, TurnCheckpoint,
+    build_unified_patch_for_texts, compute_review_hunks, keep_review_hunk, reject_review_hunk,
+    split_review_lines,
+};
+pub use git::{
+    GitBranchInfo, GitChangeEntry, GitChangeGroup, GitCommitSummary, GitDiffScope,
+    GitRepoSnapshot, GitStashEntry, GitWorktreeInfo, UnifiedPatchHunk, build_ai_commit_prompt,
+    build_single_hunk_patch, extract_patch_hunks, git_add_worktree, git_checkout_branch,
+    git_commit, git_create_branch, git_delete_branch, git_discard_hunk, git_discard_path,
+    git_fetch, git_list_branches, git_list_commits, git_list_stashes, git_list_worktrees,
+    git_prune_worktrees, git_pull, git_push, git_remove_worktree, git_repo_root, git_stage_all,
+    git_stage_hunk, git_stage_paths, git_stash_pop, git_stash_push, git_status_snapshot,
+    git_unified_patch, git_unstage_all, git_unstage_hunk, git_unstage_paths,
 };
 pub use workspace_ipc::{
     CreateTabSpec, WORKSPACE_MCP_SERVER_NAME, WorkspaceCommand, WorkspaceIpcGuard,
