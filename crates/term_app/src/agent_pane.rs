@@ -3334,7 +3334,7 @@ impl AgentPaneView {
                     push_centered_block(&mut blocks, el);
                 }
                 AgentTranscriptItem::Notice { id, text, is_error } => {
-                    let el = self.render_notice_pill(id, text, *is_error, tokens);
+                    let el = self.render_notice_pill(id, text, *is_error, tokens, cx);
                     push_centered_block(
                         &mut blocks,
                         wrap_for_chat_style(
@@ -7035,36 +7035,116 @@ impl AgentPaneView {
             .into_any_element()
     }
 
+    fn last_user_prompt_text(&self) -> Option<String> {
+        self.snapshot.items.iter().rev().find_map(|item| {
+            if let AgentTranscriptItem::User { text, .. } = item {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(text.clone());
+                }
+            }
+            None
+        })
+    }
+
     fn render_notice_pill(
         &self,
         id: &str,
         text: &str,
         is_error: bool,
         tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
+        if !is_error {
+            return div()
+                .id(SharedString::from(format!("notice-{id}")))
+                .px(px(11.0))
+                .py(px(6.5))
+                .rounded(px(8.0))
+                .bg(Hsla::white().opacity(0.05))
+                .border_1()
+                .border_color(Hsla::white().opacity(0.09))
+                .text_size(px(11.5))
+                .text_color(tokens.text_muted)
+                .child(text.to_string())
+                .into_any_element();
+        }
+
+        let suggested_cmd = extract_suggested_terminal_command(text);
+        let retry_prompt = self.last_user_prompt_text();
+        let copy_text = text.to_string();
+        let has_session = self.session.is_some();
+        let id_owned = id.to_string();
+
         div()
-            .id(SharedString::from(format!("notice-{id}")))
+            .id(SharedString::from(format!("notice-{id_owned}")))
             .px(px(11.0))
-            .py(px(6.5))
+            .py(px(8.0))
             .rounded(px(8.0))
-            .bg(if is_error {
-                rgb_hex(0xEF4444).opacity(0.14)
-            } else {
-                Hsla::white().opacity(0.05)
-            })
+            .bg(rgb_hex(0xEF4444).opacity(0.14))
             .border_1()
-            .border_color(if is_error {
-                rgb_hex(0xEF4444).opacity(0.35)
-            } else {
-                Hsla::white().opacity(0.09)
-            })
-            .text_size(px(11.5))
-            .text_color(if is_error {
-                rgb_hex(0xFCA5A5)
-            } else {
-                tokens.text_muted
-            })
-            .child(text.to_string())
+            .border_color(rgb_hex(0xEF4444).opacity(0.35))
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb_hex(0xFCA5A5))
+                    .child(text.to_string()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when_some(suggested_cmd, |el, cmd| {
+                        let btn_id = SharedString::from(format!("notice-run-{id_owned}"));
+                        let label = format!("Run `{cmd}`");
+                        let cmd_emit = cmd.clone();
+                        el.child(
+                            Button::new(btn_id)
+                                .label(label)
+                                .icon(IconName::Terminal)
+                                .xsmall()
+                                .outline()
+                                .on_click(cx.listener(move |_this, _, _, cx| {
+                                    cx.emit(AgentPaneEvent::RunInTerminal {
+                                        command: cmd_emit.clone(),
+                                    });
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(SharedString::from(format!("notice-retry-{id_owned}")))
+                            .label("Retry")
+                            .icon(IconName::RotateCw)
+                            .xsmall()
+                            .outline()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if has_session
+                                    && let Some(prompt) = retry_prompt.as_deref()
+                                {
+                                    this.send_prompt_text(prompt, cx);
+                                } else {
+                                    this.restart_session(cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("notice-copy-{id_owned}")))
+                            .label("Copy")
+                            .icon(IconName::Copy)
+                            .xsmall()
+                            .ghost()
+                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    copy_text.clone(),
+                                ));
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -7539,7 +7619,7 @@ impl AgentPaneView {
                                 )
                             })
                             .when_some(worker.error.clone(), |el, err| {
-                                el.child(self.render_notice_pill("worker-err", &err, true, tokens))
+                                el.child(self.render_notice_pill("worker-err", &err, true, tokens, cx))
                             }),
                     ),
             )
@@ -7807,7 +7887,13 @@ impl AgentPaneView {
         let model_label = model_opt
             .map(|o| shorten_model_label(o.current_label()))
             .unwrap_or_else(|| fallback_model_label.to_string());
-        let (_, _, _, prov_col) = infer_provider_meta(&model_raw_id);
+        let (prov_key, prov_name, _, prov_col) = infer_provider_meta(&model_raw_id);
+        let model_has_provider_prefix = model_raw_id.contains('/');
+        let model_tooltip = if model_has_provider_prefix {
+            format!("{prov_name} · {model_raw_id}")
+        } else {
+            format!("{prov_name} · {model_label}")
+        };
         let thinking_val = self
             .local_thinking_override
             .clone()
@@ -8833,6 +8919,7 @@ impl AgentPaneView {
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(tokens.text)
+                    .tooltip(move |w, cx| Tooltip::new(model_tooltip.clone()).build(w, cx))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, window, cx| {
                         if this.overlay == ActiveOverlay::ModelAndProvider {
@@ -8858,7 +8945,7 @@ impl AgentPaneView {
                                 .items_center()
                                 .justify_center()
                                 .child(render_provider_svg(
-                                    &model_raw_id,
+                                    &prov_key,
                                     if is_bubble_layout { 10.0 } else { 11.5 },
                                     prov_col,
                                 )),
@@ -8871,6 +8958,16 @@ impl AgentPaneView {
                                 .h(px(6.0))
                                 .rounded_full()
                                 .bg(thinking_effort_colors(&thinking_val, tokens).0),
+                        )
+                    })
+                    .when(model_has_provider_prefix, |el| {
+                        el.child(
+                            div()
+                                .max_w(px(90.0))
+                                .truncate()
+                                .text_size(px(10.0))
+                                .text_color(tokens.text_faint)
+                                .child(prov_name.clone()),
                         )
                     })
                     .child(div().max_w(px(150.0)).truncate().child(model_label))
@@ -11353,7 +11450,7 @@ impl AgentPaneView {
             value: String,
             name: String,
             prov_key: String,
-            prov_name: &'static str,
+            prov_name: String,
             prov_col: Hsla,
             ctx_label: Option<String>,
             active: bool,
@@ -11361,7 +11458,7 @@ impl AgentPaneView {
 
         let mut all_rows: Vec<ModelRowInfo> = Vec::new();
         // (prov_key -> (display_name, accent_color, total_count, owns_active_model))
-        let mut provider_counts: BTreeMap<String, (&'static str, Hsla, usize, bool)> =
+        let mut provider_counts: BTreeMap<String, (String, Hsla, usize, bool)> =
             BTreeMap::new();
 
         if let Some(mo) = model_opt {
@@ -11375,7 +11472,7 @@ impl AgentPaneView {
                 let is_active_model = choice.value == cur_model_val;
                 let entry = provider_counts
                     .entry(pkey.clone())
-                    .or_insert((pname, pcol, 0, false));
+                    .or_insert_with(|| (pname.clone(), pcol, 0, false));
                 entry.2 += 1;
                 if is_active_model {
                     entry.3 = true;
@@ -11417,7 +11514,7 @@ impl AgentPaneView {
 
         let mut grouped: BTreeMap<String, Vec<ModelRowInfo>> = BTreeMap::new();
         for m in filtered {
-            grouped.entry(m.prov_name.to_string()).or_default().push(m);
+            grouped.entry(m.prov_name.clone()).or_default().push(m);
         }
         let show_group_headers = grouped.len() > 1;
         let show_row_icons = active_provider_filter.is_none();
@@ -11467,7 +11564,7 @@ impl AgentPaneView {
                                         .items_center()
                                         .justify_center()
                                         .child(if show_row_icons {
-                                            render_provider_svg(&m.value, 12.5, accent_dot)
+                                            render_provider_svg(&m.prov_key, 12.5, accent_dot)
                                         } else {
                                             div()
                                                 .w(px(5.5))
@@ -11557,7 +11654,7 @@ impl AgentPaneView {
             provider_counts
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(pf))
-                .map(|(k, &(name, col, count, _))| (k.clone(), name, col, count))
+                .map(|(k, (name, col, count, _))| (k.clone(), name.clone(), *col, *count))
         });
 
         // Bounds tracker & drag/click closures for the colored animated thinking slider
@@ -15163,39 +15260,189 @@ fn pretty_json_clip(raw: &str, max_chars: usize) -> String {
     }
 }
 
-pub fn infer_provider_meta(model_id: &str) -> (String, &'static str, &'static str, Hsla) {
-    let lower = model_id.to_ascii_lowercase();
-    let prefix = lower.split('/').next().unwrap_or("");
-    if prefix.contains("google") || prefix.contains("gemini") || lower.contains("gemini") {
-        ("google".to_string(), "Google", "G", rgb_hex(0x38BDF8))
-    } else if prefix.contains("anthropic") || lower.contains("claude") {
-        ("anthropic".to_string(), "Anthropic", "A", rgb_hex(0xE89B6C))
-    } else if prefix.contains("openai")
-        || prefix.contains("codex")
-        || lower.contains("gpt-")
-        || lower.contains("/o1")
-        || lower.contains("/o3")
-        || lower.contains("/o4")
-    {
-        ("openai".to_string(), "OpenAI", "O", rgb_hex(0x34D399))
-    } else if prefix.contains("deepseek") || lower.contains("deepseek") {
-        ("deepseek".to_string(), "DeepSeek", "D", rgb_hex(0x818CF8))
-    } else if prefix.contains("xai") || lower.contains("grok") {
-        ("xai".to_string(), "xAI", "X", rgb_hex(0xCBD5E1))
-    } else if prefix.contains("fireworks") {
-        ("fireworks".to_string(), "Fireworks", "F", rgb_hex(0xFB923C))
-    } else if prefix.contains("ollama") || prefix.contains("local") || prefix.contains("mlx") {
-        ("local".to_string(), "Local", "L", rgb_hex(0xA78BFA))
-    } else if prefix.contains("openrouter") {
-        ("openrouter".to_string(), "OpenRouter", "R", rgb_hex(0xF472B6))
-    } else if prefix.contains("meta") || lower.contains("llama") || lower.contains("muse") {
-        ("meta".to_string(), "Meta", "M", rgb_hex(0x60A5FA))
-    } else if prefix.contains("kimi") || prefix.contains("moonshot") {
-        ("kimi".to_string(), "Kimi", "K", rgb_hex(0x22D3EE))
-    } else if !prefix.is_empty() && lower.contains('/') {
-        (prefix.to_string(), "Provider", "P", rgb_hex(0x8AC5BD))
+fn humanize_provider_name(prefix: &str) -> String {
+    prefix
+        .split(['-', '_'])
+        .filter(|part| !part.is_empty())
+        .map(|part| match part {
+            "ai" => "AI".to_string(),
+            "aws" => "AWS".to_string(),
+            "cli" => "CLI".to_string(),
+            "gcp" => "GCP".to_string(),
+            "xai" => "xAI".to_string(),
+            other => {
+                let mut chars = other.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn custom_provider_color(prefix: &str) -> Hsla {
+    const PALETTE: &[u32] = &[
+        0x2DD4BF, 0xA78BFA, 0xF59E0B, 0xFB7185, 0x60A5FA, 0x4ADE80, 0xE879F9, 0x38BDF8,
+    ];
+    let hash = prefix
+        .bytes()
+        .fold(2166136261u32, |acc, b| acc.wrapping_mul(16777619) ^ b as u32);
+    rgb_hex(PALETTE[(hash as usize) % PALETTE.len()])
+}
+
+pub fn infer_provider_meta(model_id: &str) -> (String, String, &'static str, Hsla) {
+    let lower = model_id.trim().to_ascii_lowercase();
+    if let Some((raw_prefix, _)) = lower.split_once('/') {
+        let prefix = raw_prefix.trim();
+        if !prefix.is_empty() {
+            return match prefix {
+                "google-vertex" | "vertex" | "vertex-ai" => (
+                    prefix.to_string(),
+                    if prefix == "vertex" {
+                        "Vertex".to_string()
+                    } else {
+                        "Vertex AI".to_string()
+                    },
+                    "V",
+                    rgb_hex(0x4285F4),
+                ),
+                "google-ai-ultra" => (
+                    prefix.to_string(),
+                    "Google AI Ultra".to_string(),
+                    "G",
+                    rgb_hex(0x38BDF8),
+                ),
+                "google-antigravity" => (
+                    prefix.to_string(),
+                    "Antigravity".to_string(),
+                    "G",
+                    rgb_hex(0x38BDF8),
+                ),
+                "google-gemini-cli" => (
+                    prefix.to_string(),
+                    "Gemini CLI".to_string(),
+                    "G",
+                    rgb_hex(0x38BDF8),
+                ),
+                "google" | "gemini" => {
+                    (prefix.to_string(), "Google".to_string(), "G", rgb_hex(0x38BDF8))
+                }
+                "anthropic" => (
+                    prefix.to_string(),
+                    "Anthropic".to_string(),
+                    "A",
+                    rgb_hex(0xE89B6C),
+                ),
+                "openai-codex" => (
+                    prefix.to_string(),
+                    "OpenAI Codex".to_string(),
+                    "C",
+                    rgb_hex(0x10B981),
+                ),
+                "openai" => (
+                    prefix.to_string(),
+                    "OpenAI".to_string(),
+                    "O",
+                    rgb_hex(0x34D399),
+                ),
+                "deepseek" => (
+                    prefix.to_string(),
+                    "DeepSeek".to_string(),
+                    "D",
+                    rgb_hex(0x818CF8),
+                ),
+                "xai" => (prefix.to_string(), "xAI".to_string(), "X", rgb_hex(0xCBD5E1)),
+                "fireworks" => (
+                    prefix.to_string(),
+                    "Fireworks".to_string(),
+                    "F",
+                    rgb_hex(0xFB923C),
+                ),
+                "openrouter" => (
+                    prefix.to_string(),
+                    "OpenRouter".to_string(),
+                    "R",
+                    rgb_hex(0xF472B6),
+                ),
+                "amazon-bedrock" | "bedrock" => (
+                    prefix.to_string(),
+                    "Bedrock".to_string(),
+                    "B",
+                    rgb_hex(0xF59E0B),
+                ),
+                "github-copilot" | "copilot" => (
+                    prefix.to_string(),
+                    "Copilot".to_string(),
+                    "C",
+                    rgb_hex(0x60A5FA),
+                ),
+                "ollama" | "lmstudio" | "local" | "mlx" => (
+                    prefix.to_string(),
+                    humanize_provider_name(prefix),
+                    "L",
+                    rgb_hex(0xA78BFA),
+                ),
+                "mistral" => (
+                    prefix.to_string(),
+                    "Mistral".to_string(),
+                    "M",
+                    rgb_hex(0xFB7185),
+                ),
+                "meta" => (
+                    prefix.to_string(),
+                    "Meta".to_string(),
+                    "M",
+                    rgb_hex(0x60A5FA),
+                ),
+                "kimi" | "moonshot" => (
+                    prefix.to_string(),
+                    "Kimi".to_string(),
+                    "K",
+                    rgb_hex(0x22D3EE),
+                ),
+                other => (
+                    other.to_string(),
+                    humanize_provider_name(other),
+                    "P",
+                    custom_provider_color(other),
+                ),
+            };
+        }
+    }
+
+    if lower.contains("gemini") || lower.contains("google") {
+        ("google".to_string(), "Google".to_string(), "G", rgb_hex(0x38BDF8))
+    } else if lower.contains("claude") || lower.contains("anthropic") {
+        (
+            "anthropic".to_string(),
+            "Anthropic".to_string(),
+            "A",
+            rgb_hex(0xE89B6C),
+        )
+    } else if lower.contains("codex") {
+        (
+            "openai-codex".to_string(),
+            "OpenAI Codex".to_string(),
+            "C",
+            rgb_hex(0x10B981),
+        )
+    } else if lower.contains("openai") || lower.contains("gpt-") {
+        ("openai".to_string(), "OpenAI".to_string(), "O", rgb_hex(0x34D399))
+    } else if lower.contains("deepseek") {
+        (
+            "deepseek".to_string(),
+            "DeepSeek".to_string(),
+            "D",
+            rgb_hex(0x818CF8),
+        )
+    } else if lower.contains("xai") || lower.contains("grok") {
+        ("xai".to_string(), "xAI".to_string(), "X", rgb_hex(0xCBD5E1))
+    } else if lower.contains("llama") || lower.contains("muse") {
+        ("meta".to_string(), "Meta".to_string(), "M", rgb_hex(0x60A5FA))
     } else {
-        ("omp".to_string(), "OMP", "M", rgb_hex(0x8AC5BD))
+        ("omp".to_string(), "OMP".to_string(), "M", rgb_hex(0x8AC5BD))
     }
 }
 
@@ -15535,6 +15782,33 @@ fn context_ring_color(ratio: f32) -> Hsla {
     } else {
         rgb_hex(0x8AC5BD)
     }
+}
+
+fn extract_suggested_terminal_command(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find("run ") {
+        let pos = offset + rel + 4;
+        let rest = &text[pos..];
+        let mut chars = rest.chars();
+        if let Some(quote @ ('\'' | '"' | '`')) = chars.next() {
+            let after = &rest[quote.len_utf8()..];
+            if let Some(end) = after.find(quote) {
+                let candidate = after[..end].trim();
+                if !candidate.is_empty()
+                    && candidate.len() <= 120
+                    && !candidate.contains(['\n', '\r'])
+                {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+        offset = pos;
+    }
+    if lower.contains("aws sso login") {
+        return Some("aws sso login".to_string());
+    }
+    None
 }
 
 fn shorten_model_label(raw: &str) -> String {
@@ -16025,5 +16299,41 @@ mod tests {
         let long = subagent_latest_message_trimmed(&worker);
         assert!(long.ends_with('…'));
         assert!(long.chars().count() <= 141);
+    }
+
+    #[test]
+    fn infer_provider_meta_preserves_distinct_providers_for_same_model_family() {
+        let (v_key, v_name, _, _) = infer_provider_meta("google-vertex/gemini-4-neon");
+        let (h_key, h_name, _, _) = infer_provider_meta("heliumgo/gemini-4-neon");
+        let (o_key, o_name, _, _) = infer_provider_meta("openrouter/google/gemini-2.5-pro");
+        let (g_key, g_name, _, _) = infer_provider_meta("gemini-2.5-pro");
+
+        assert_eq!(v_key, "google-vertex");
+        assert_eq!(v_name, "Vertex AI");
+        assert_eq!(h_key, "heliumgo");
+        assert_eq!(h_name, "Heliumgo");
+        assert_eq!(o_key, "openrouter");
+        assert_eq!(o_name, "OpenRouter");
+        assert_eq!(g_key, "google");
+        assert_eq!(g_name, "Google");
+        assert_ne!(v_key, h_key);
+    }
+
+    #[test]
+    fn extract_suggested_terminal_command_finds_run_directives() {
+        assert_eq!(
+            extract_suggested_terminal_command(
+                "AWS SSO token for https://d-90663b5b92.awsapps.com/start has expired. Run 'aws sso login' to refresh."
+            ),
+            Some("aws sso login".to_string())
+        );
+        assert_eq!(
+            extract_suggested_terminal_command("Auth failed. Please run `gcloud auth login`."),
+            Some("gcloud auth login".to_string())
+        );
+        assert_eq!(
+            extract_suggested_terminal_command("Network timeout while contacting provider."),
+            None
+        );
     }
 }

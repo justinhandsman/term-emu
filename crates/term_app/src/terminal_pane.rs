@@ -1030,7 +1030,9 @@ impl Render for TerminalPaneView {
             .on_action(cx.listener(|this, _: &PasteClipboard, _, cx| {
                 this.paste_clipboard(cx);
             }))
-            .on_key_down(cx.listener(Self::handle_key_down))
+            // Capture phase so `bezel-ui`'s global `tab` -> `FocusNext` binding
+            // cannot swallow Tab/Shift-Tab before the PTY receives it.
+            .capture_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))

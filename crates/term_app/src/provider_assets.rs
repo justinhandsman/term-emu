@@ -35,43 +35,51 @@ impl AssetSource for TermEmuAssets {
 /// `mistral`, `kimi`/`moonshot`) to its embedded monochrome SVG asset path.
 pub fn provider_icon_path(provider_or_model: &str) -> &'static str {
     let lower = provider_or_model.trim().to_ascii_lowercase();
-    if lower.contains("anthropic") || lower.contains("claude") {
+    // When a model identifier includes an explicit `provider/model` prefix,
+    // match on the provider prefix so routed models (e.g. `heliumgo/gemini-*`
+    // or `openrouter/google/gemini-*`) never impersonate the upstream brand.
+    let target = lower
+        .split_once('/')
+        .map(|(prefix, _)| prefix.trim())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(lower.as_str());
+    if target.contains("anthropic") || target.contains("claude") {
         "icons/provider-anthropic.svg"
-    } else if lower.contains("codex") {
+    } else if target.contains("codex") {
         "icons/provider-codex.svg"
-    } else if lower.contains("openai")
-        || lower.contains("gpt-")
-        || lower.contains("/o1")
-        || lower.contains("/o3")
-        || lower.contains("/o4")
+    } else if target.contains("openai")
+        || target.contains("gpt-")
+        || target.starts_with("o1")
+        || target.starts_with("o3")
+        || target.starts_with("o4")
     {
         "icons/provider-openai.svg"
-    } else if lower.contains("google")
-        || lower.contains("vertex")
-        || lower.contains("gemini")
+    } else if target.contains("google")
+        || target.contains("vertex")
+        || target.contains("gemini")
     {
         "icons/provider-google.svg"
-    } else if lower.contains("deepseek") {
+    } else if target.contains("deepseek") {
         "icons/provider-deepseek.svg"
-    } else if lower.contains("xai") || lower.contains("grok") {
+    } else if target.contains("xai") || target.contains("grok") {
         "icons/provider-xai.svg"
-    } else if lower.contains("copilot") || lower.contains("github") {
+    } else if target.contains("copilot") || target.contains("github") {
         "icons/provider-copilot.svg"
-    } else if lower.contains("bedrock") || lower.contains("amazon") || lower.contains("aws") {
+    } else if target.contains("bedrock") || target.contains("amazon") || target.contains("aws") {
         "icons/provider-bedrock.svg"
-    } else if lower.contains("openrouter") {
+    } else if target.contains("openrouter") {
         "icons/provider-openrouter.svg"
-    } else if lower.contains("ollama")
-        || lower.contains("lmstudio")
-        || lower.contains("local")
-        || lower.contains("mlx")
+    } else if target.contains("ollama")
+        || target.contains("lmstudio")
+        || target.contains("local")
+        || target.contains("mlx")
     {
         "icons/provider-ollama.svg"
-    } else if lower.contains("mistral") {
+    } else if target.contains("mistral") {
         "icons/provider-mistral.svg"
-    } else if lower.contains("kimi") || lower.contains("moonshot") {
+    } else if target.contains("kimi") || target.contains("moonshot") {
         "icons/provider-moonshot.svg"
-    } else if lower == "pi" || lower.starts_with("pi/") {
+    } else if target == "pi" {
         "icons/provider-pi.svg"
     } else {
         "icons/provider-generic.svg"
@@ -200,5 +208,25 @@ mod tests {
                 "invalid svg for {sample} at {path}"
             );
         }
+    }
+
+    #[test]
+    fn provider_prefix_wins_over_model_family_name() {
+        assert_eq!(
+            provider_icon_path("google-vertex/gemini-4-neon"),
+            "icons/provider-google.svg"
+        );
+        assert_eq!(
+            provider_icon_path("heliumgo/gemini-4-neon"),
+            "icons/provider-generic.svg"
+        );
+        assert_eq!(
+            provider_icon_path("openrouter/google/gemini-2.5-pro"),
+            "icons/provider-openrouter.svg"
+        );
+        assert_eq!(
+            provider_icon_path("gemini-2.5-pro"),
+            "icons/provider-google.svg"
+        );
     }
 }

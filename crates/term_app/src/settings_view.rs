@@ -9209,7 +9209,8 @@ fn render_agent_page(
                                             .flex_wrap()
                                             .gap(px(6.0))
                                             .children(omp.model_roles.iter().map(|(role, model)| {
-                                                let (_, _, _, col) = infer_provider_meta(model);
+                                                let (pkey, pname, _, col) = infer_provider_meta(model);
+                                                let has_provider = model.contains('/');
                                                 let short = model.rsplit('/').next().unwrap_or(model);
                                                 div()
                                                     .px(px(8.0))
@@ -9231,7 +9232,7 @@ fn render_agent_page(
                                                             .items_center()
                                                             .justify_center()
                                                             .child(render_provider_svg(
-                                                                model, 11.0, col,
+                                                                &pkey, 11.0, col,
                                                             )),
                                                     )
                                                     .child(
@@ -9241,6 +9242,14 @@ fn render_agent_page(
                                                             .text_color(tokens.text)
                                                             .child(role.clone()),
                                                     )
+                                                    .when(has_provider, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_size(px(10.0))
+                                                                .text_color(tokens.text_faint)
+                                                                .child(pname),
+                                                        )
+                                                    })
                                                     .child(
                                                         div()
                                                             .font_family(tokens.ui_mono.clone())
