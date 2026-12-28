@@ -31,18 +31,40 @@ use shell::ShellView;
 use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use term_core::{
-    AppSettings, BrowserCommand, BrowserPlacement, EventSource, IncomingHookPayload,
-    NotificationKind, OscUrgency, ShellCommand, classify_notification_kind,
-    default_automations_path, default_browser_socket_path, default_notify_socket_path,
-    default_settings_path, load_automations_store, load_settings, normalize_agent_label,
-    parse_agent_hook_payload, post_event_to_local_webhook, run_browser_mcp_stdio,
-    run_memory_mcp_stdio, run_render_prompt_cli, sample_webhook_payload, send_browser_command,
-    send_hook_notification, send_shell_command, truncate_chars,
+    AppSettings, BrowserCommand, BrowserPlacement, CURRENT_VERSION, CreateTabSpec, EventSource,
+    IncomingHookPayload, NotificationKind, OscUrgency, ShellCommand, WorkspaceCommand,
+    classify_notification_kind, default_automations_path, default_browser_socket_path,
+    default_notify_socket_path, default_settings_path, default_workspace_socket_path,
+    load_automations_store, load_settings, normalize_agent_label, parse_agent_hook_payload,
+    post_event_to_local_webhook, run_browser_mcp_stdio, run_memory_mcp_stdio,
+    run_render_prompt_cli, run_workspace_mcp_stdio, sample_webhook_payload, send_browser_command,
+    send_hook_notification, send_shell_command, send_workspace_command, truncate_chars,
 };
 use theme::AppThemeState;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("-h" | "--help" | "help") => {
+            print_cli_help();
+            return;
+        }
+        Some("-V" | "--version") => {
+            println!("TermEmu {CURRENT_VERSION}");
+            return;
+        }
+        Some("ctl") => {
+            run_workspace_ctl_cli(&args[2..]);
+            return;
+        }
+        Some("workspace-mcp") => {
+            let sock = default_workspace_socket_path()
+                .unwrap_or_else(|| PathBuf::from("/tmp/termemu-workspace.sock"));
+            run_workspace_mcp_stdio(sock);
+            return;
+        }
+        _ => {}
+    }
     if args.get(1).map(String::as_str) == Some("notify") {
         run_notify_cli(&args[2..]);
         return;
@@ -122,6 +144,224 @@ fn main() {
         open_main_window(initial_command, cx);
         cx.activate(true);
     });
+}
+
+fn print_cli_help() {
+    println!(
+        "TermEmu {CURRENT_VERSION} — GPU-accelerated terminal & AI agent workspace\n\
+\n\
+Usage:\n\
+  term-emu                              Launch TermEmu GUI\n\
+  term-emu ctl <subcommand> [options]   Live-control tabs, agent threads, and groups in running TermEmu\n\
+  term-emu browser <subcommand>         Control TermEmu built-in browser panes\n\
+  term-emu skills [query]               Open Skills Marketplace\n\
+  term-emu mcp [query]                  Open MCP Marketplace\n\
+  term-emu notify ...                   Send a hook notification to TermEmu\n\
+  term-emu trigger ...                  Send an automation webhook trigger\n\
+  term-emu workspace-mcp                Run built-in stdio MCP server for live workspace control\n\
+  term-emu browser-mcp                  Run built-in stdio MCP server for built-in browser\n\
+  term-emu memory-mcp [--cwd DIR]       Run built-in stdio MCP server for shared memory\n\
+  term-emu --help | --version           Print help or version without opening a window\n\
+\n\
+Workspace control (`term-emu ctl`):\n\
+  term-emu ctl list\n\
+  term-emu ctl new-tab [--kind agent|terminal] [--agent omp|claude|codex|antigravity|pi] [--title NAME] [--group NAME] [--cwd DIR] [--prompt TEXT] [--focus]\n\
+  term-emu ctl new-group <NAME> [--cwd DIR] [--agent NAME] [--tab TITLE]... [--focus-first]\n\
+  term-emu ctl rename-tab <TAB_ID> <TITLE>\n\
+  term-emu ctl set-group <TAB_ID> [GROUP]\n\
+  term-emu ctl rename-group <OLD_NAME> <NEW_NAME>\n\
+  term-emu ctl focus <TAB_ID>\n\
+  term-emu ctl close <TAB_ID>\n\
+  term-emu ctl send-prompt <TAB_ID> <PROMPT> [--focus]"
+    );
+}
+
+fn run_workspace_ctl_cli(args: &[String]) {
+    let sub = args.first().map(String::as_str).unwrap_or("--help");
+    if matches!(sub, "-h" | "--help" | "help") {
+        print_cli_help();
+        return;
+    }
+    let sock = match default_workspace_socket_path() {
+        Some(p) => p,
+        None => {
+            eprintln!("Unable to resolve TermEmu workspace socket path");
+            std::process::exit(1);
+        }
+    };
+    let rest = &args[1..];
+    let cmd = match sub {
+        "list" | "ls" => WorkspaceCommand::List,
+        "new-tab" | "create-tab" | "tab" => {
+            let mut spec = CreateTabSpec::default();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--kind" => {
+                        spec.kind = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    "--agent" => {
+                        spec.agent = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    "--title" | "-t" => {
+                        spec.title = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    "--group" | "-g" => {
+                        spec.group = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    "--cwd" | "-C" => {
+                        spec.cwd = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    "--prompt" | "-p" => {
+                        spec.prompt = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    "--color" => {
+                        spec.color_tag = rest.get(i + 1).and_then(|v| v.parse::<u8>().ok());
+                        i += 1;
+                    }
+                    "--focus" => spec.focus = Some(true),
+                    _ => {}
+                }
+                i += 1;
+            }
+            WorkspaceCommand::CreateTab(spec)
+        }
+        "new-group" | "create-group" | "group" => {
+            let Some(name) = rest.first().cloned() else {
+                eprintln!("Usage: term-emu ctl new-group <NAME> [--cwd DIR] [--agent NAME] [--tab TITLE]...");
+                std::process::exit(2);
+            };
+            let mut cwd = None;
+            let mut agent = None;
+            let mut focus_first = None;
+            let mut tabs = Vec::new();
+            let mut tab_ids = Vec::new();
+            let mut i = 1;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--cwd" | "-C" => {
+                        cwd = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    "--agent" => {
+                        agent = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    "--tab" | "--title" => {
+                        if let Some(t) = rest.get(i + 1) {
+                            tabs.push(CreateTabSpec {
+                                title: Some(t.clone()),
+                                ..Default::default()
+                            });
+                            i += 1;
+                        }
+                    }
+                    "--tab-id" => {
+                        if let Some(tid) = rest.get(i + 1) {
+                            tab_ids.push(tid.clone());
+                            i += 1;
+                        }
+                    }
+                    "--focus-first" => focus_first = Some(true),
+                    _ => {}
+                }
+                i += 1;
+            }
+            WorkspaceCommand::CreateGroup {
+                name,
+                tabs,
+                tab_ids,
+                cwd,
+                agent,
+                focus_first,
+            }
+        }
+        "rename-tab" => {
+            if rest.len() < 2 {
+                eprintln!("Usage: term-emu ctl rename-tab <TAB_ID> <TITLE>");
+                std::process::exit(2);
+            }
+            WorkspaceCommand::RenameTab {
+                tab_id: rest[0].clone(),
+                title: rest[1..].join(" "),
+            }
+        }
+        "set-group" => {
+            let Some(tab_id) = rest.first().cloned() else {
+                eprintln!("Usage: term-emu ctl set-group <TAB_ID> [GROUP]");
+                std::process::exit(2);
+            };
+            let group = rest.get(1).cloned().filter(|s| !s.trim().is_empty());
+            WorkspaceCommand::SetTabGroup { tab_id, group }
+        }
+        "rename-group" => {
+            if rest.len() < 2 {
+                eprintln!("Usage: term-emu ctl rename-group <OLD_NAME> <NEW_NAME>");
+                std::process::exit(2);
+            }
+            WorkspaceCommand::RenameGroup {
+                old_name: rest[0].clone(),
+                new_name: rest[1].clone(),
+            }
+        }
+        "focus" | "focus-tab" => {
+            let Some(tab_id) = rest.first().cloned() else {
+                eprintln!("Usage: term-emu ctl focus <TAB_ID>");
+                std::process::exit(2);
+            };
+            WorkspaceCommand::FocusTab { tab_id }
+        }
+        "close" | "close-tab" => {
+            let Some(tab_id) = rest.first().cloned() else {
+                eprintln!("Usage: term-emu ctl close <TAB_ID>");
+                std::process::exit(2);
+            };
+            WorkspaceCommand::CloseTab { tab_id }
+        }
+        "send-prompt" | "prompt" => {
+            if rest.len() < 2 {
+                eprintln!("Usage: term-emu ctl send-prompt <TAB_ID> <PROMPT> [--focus]");
+                std::process::exit(2);
+            }
+            let focus = rest.iter().any(|a| a == "--focus");
+            let prompt_parts: Vec<&str> = rest[1..]
+                .iter()
+                .filter(|a| a.as_str() != "--focus")
+                .map(String::as_str)
+                .collect();
+            WorkspaceCommand::SendPrompt {
+                tab_id: rest[0].clone(),
+                prompt: prompt_parts.join(" "),
+                focus: if focus { Some(true) } else { None },
+            }
+        }
+        other => {
+            eprintln!("Unknown `term-emu ctl` subcommand: {other}");
+            print_cli_help();
+            std::process::exit(2);
+        }
+    };
+
+    match send_workspace_command(&sock, &cmd) {
+        Ok(resp) => {
+            if let Ok(json) = serde_json::to_string_pretty(&resp) {
+                println!("{json}");
+            }
+            if !resp.ok {
+                std::process::exit(1);
+            }
+        }
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn run_browser_cli(args: &[String]) {

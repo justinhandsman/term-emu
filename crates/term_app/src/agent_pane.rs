@@ -20,6 +20,7 @@ use crate::theme::{
     popover_shadows, px, rgb_hex, top_dock_shadows,
 };
 use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -55,7 +56,7 @@ use term_core::{
     EPHEMERAL_SANDBOX_INSTALL_CMD, GitDiffLine, GitDiffLineKind, GitFileDiff, GitFileStatus,
     InstalledSkill, IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo,
     McpServerEntry, OmpSessionSummary, PaneId, build_builtin_browser_mcp_server,
-    build_builtin_memory_mcp_server,
+    build_builtin_memory_mcp_server, build_builtin_workspace_mcp_server,
     build_isolation_mcp_servers, collect_git_modified_paths, collect_git_working_diffs,
     compute_context_breakdown, compute_word_diff, default_notify_socket_path,
     default_plan_save_path, detect_git_context, detect_isolation_infra,
@@ -1988,6 +1989,10 @@ impl AgentPaneView {
             self.last_queued_msg = None;
             self.send_prompt_with_display_and_images(&display_text, &wire_text, images, cx);
         }
+    }
+
+    pub fn send_prompt_text_pub(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.send_prompt_text(text, cx);
     }
 
     fn send_prompt_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -3960,6 +3965,14 @@ impl AgentPaneView {
                     .overflow_y_scroll()
                     .track_scroll(&self.transcript_scroll)
                     .on_scroll(cx.listener(Self::handle_transcript_scroll))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            // Blur composer on transcript click/drag so `Cmd+C` copies the
+                            // window text selection instead of any stale composer selection.
+                            this.focus_handle.focus(window, cx);
+                        }),
+                    )
                     .pt(px(top_pad_px))
                     .flex()
                     .flex_col()
@@ -4762,7 +4775,15 @@ impl AgentPaneView {
                         .line_height(px(line_h))
                         .text_color(tokens.text)
                         .when_some(images_strip, |d, strip| d.child(strip))
-                        .when(has_text, |d| d.child(text.to_string())),
+                        .when(has_text, |d| {
+                            d.child(
+                                SelectableText::new(
+                                    SharedString::from(format!("u-txt-{id}")),
+                                    text.to_string(),
+                                )
+                                .in_paint_order(),
+                            )
+                        }),
                 )
                 .into_any_element(),
             AgentUserBubbleStyle::EditorialLeft => div()
@@ -4783,7 +4804,15 @@ impl AgentPaneView {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(tokens.text)
                 .when_some(images_strip, |d, strip| d.child(strip))
-                .when(has_text, |d| d.child(text.to_string()))
+                .when(has_text, |d| {
+                    d.child(
+                        SelectableText::new(
+                            SharedString::from(format!("u-txt-{id}")),
+                            text.to_string(),
+                        )
+                        .in_paint_order(),
+                    )
+                })
                 .into_any_element(),
             AgentUserBubbleStyle::MinimalText => div()
                 .id(SharedString::from(format!("u-{id}")))
@@ -4810,7 +4839,15 @@ impl AgentPaneView {
                         .flex_col()
                         .gap(px(7.0))
                         .when_some(images_strip, |d, strip| d.child(strip))
-                        .when(has_text, |d| d.child(text.to_string())),
+                        .when(has_text, |d| {
+                            d.child(
+                                SelectableText::new(
+                                    SharedString::from(format!("u-txt-{id}")),
+                                    text.to_string(),
+                                )
+                                .in_paint_order(),
+                            )
+                        }),
                 )
                 .into_any_element(),
         }
@@ -4923,6 +4960,7 @@ impl AgentPaneView {
                             SharedString::from(format!("think-md-{id}")),
                             preview,
                         )
+                        .selectable(true)
                         .stream_fade(use_stream_fade),
                     ),
             )
@@ -5911,7 +5949,6 @@ impl AgentPaneView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             // Structured Inspector Header
             .child(
                 div()
@@ -5977,6 +6014,7 @@ impl AgentPaneView {
                             } else {
                                 tokens.text_muted
                             })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.copy_text_with_feedback(
                                     copy_key.clone(),
@@ -6024,7 +6062,16 @@ impl AgentPaneView {
                                         .max_h(px(150.0))
                                         .overflow_y_scrollbar()
                                         .text_color(tokens.text_muted)
-                                        .child(pretty_input),
+                                        .child(
+                                            SelectableText::new(
+                                                SharedString::from(format!(
+                                                    "io-in-txt-{}",
+                                                    tc.call_id
+                                                )),
+                                                pretty_input,
+                                            )
+                                            .in_paint_order(),
+                                        ),
                                 ),
                         )
                     })
@@ -6047,7 +6094,16 @@ impl AgentPaneView {
                                         .max_h(px(220.0))
                                         .overflow_y_scrollbar()
                                         .text_color(tokens.text)
-                                        .child(output_clip),
+                                        .child(
+                                            SelectableText::new(
+                                                SharedString::from(format!(
+                                                    "io-out-txt-{}",
+                                                    tc.call_id
+                                                )),
+                                                output_clip,
+                                            )
+                                            .in_paint_order(),
+                                        ),
                                 ),
                         )
                     }),
@@ -6086,10 +6142,17 @@ impl AgentPaneView {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .font_family("Menlo")
                             .text_size(px(12.0))
-                            .truncate()
-                            .child(p.summary.clone()),
+                            .child(
+                                SelectableText::new(
+                                    SharedString::from(format!("perm-sum-{}", p.id)),
+                                    p.summary.clone(),
+                                )
+                                .in_paint_order(),
+                            ),
                     )
                     .when_some(p.resolved.clone(), |el, res| {
                         el.child(
@@ -6997,7 +7060,6 @@ impl AgentPaneView {
             .flex()
             .flex_col()
             .gap(px(9.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             // Header: badge + title + optional path pill / truncation indicator
             .child(
                 div()
@@ -7197,22 +7259,46 @@ impl AgentPaneView {
 
         div()
             .id(SharedString::from(format!("elicit-{}", e.id)))
+            .w_full()
+            .min_w_0()
             .py(px(5.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(px(7.0))
                     .text_size(px(12.5))
+                    .line_height(px(18.0))
                     .text_color(amber)
-                    .child(Icon::new(IconName::Sparkles).size(px(13.0)).text_color(amber))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(e.message.clone()))
+                    .child(
+                        Icon::new(IconName::Sparkles)
+                            .size(px(13.0))
+                            .mt(px(3.0))
+                            .flex_shrink_0()
+                            .text_color(amber),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(
+                                SelectableText::new(
+                                    SharedString::from(format!("elicit-msg-{}", e.id)),
+                                    e.message.clone(),
+                                )
+                                .in_paint_order(),
+                            ),
+                    )
                     .when_some(e.resolved.clone(), |el, r| {
                         el.child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(11.0))
                                 .text_color(rgb_hex(0x5EB878))
                                 .child(format!("· {r}")),
@@ -7579,7 +7665,13 @@ impl AgentPaneView {
                 .border_color(Hsla::white().opacity(0.09))
                 .text_size(px(11.5))
                 .text_color(tokens.text_muted)
-                .child(text.to_string())
+                .child(
+                    SelectableText::new(
+                        SharedString::from(format!("notice-txt-{id}")),
+                        text.to_string(),
+                    )
+                    .in_paint_order(),
+                )
                 .into_any_element();
         }
 
@@ -7604,7 +7696,13 @@ impl AgentPaneView {
                 div()
                     .text_size(px(11.5))
                     .text_color(rgb_hex(0xFCA5A5))
-                    .child(text.to_string()),
+                    .child(
+                        SelectableText::new(
+                            SharedString::from(format!("notice-err-txt-{id_owned}")),
+                            text.to_string(),
+                        )
+                        .in_paint_order(),
+                    ),
             )
             .child(
                 div()
@@ -15555,6 +15653,7 @@ fn collect_effective_mcp_servers(
     for mut entry in [
         build_builtin_browser_mcp_server(),
         build_builtin_memory_mcp_server(cwd.as_path()),
+        build_builtin_workspace_mcp_server(),
     ]
     .into_iter()
     .flatten()

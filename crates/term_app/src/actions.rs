@@ -150,9 +150,9 @@ pub const SHORTCUT_DEFS: &[ShortcutDef] = &[
     shortcut_def!("paste_clipboard", "Paste into terminal", "Terminal", "cmd-v", Some("Terminal"), PasteClipboard),
     shortcut_def!("clear_terminal", "Clear terminal screen", "Terminal", "cmd-shift-k", Some("Terminal"), ClearTerminal),
     shortcut_def!("save_file", "Save active file in editor", "Editor", "cmd-s", None, SaveFile),
-    shortcut_def!("zoom_in", "Zoom in terminal font", "View", "cmd-=", None, ZoomIn),
-    shortcut_def!("zoom_out", "Zoom out terminal font", "View", "cmd--", None, ZoomOut),
-    shortcut_def!("reset_zoom", "Reset terminal font zoom", "View", "cmd-0", None, ResetZoom),
+    shortcut_def!("zoom_in", "Zoom in", "View", "cmd-=", None, ZoomIn),
+    shortcut_def!("zoom_out", "Zoom out", "View", "cmd--", None, ZoomOut),
+    shortcut_def!("reset_zoom", "Reset zoom", "View", "cmd-0", None, ResetZoom),
     shortcut_def!("quit", "Quit TermEmu", "App", "cmd-q", None, Quit),
 ];
 
@@ -307,6 +307,9 @@ pub fn register_keybindings_with_overrides(overrides: &HashMap<String, String>, 
         KeyBinding::new("cmd-8", SelectTab8, None),
         KeyBinding::new("cmd-9", SelectTab9, None),
         KeyBinding::new("cmd-+", ZoomIn, None),
+        KeyBinding::new("cmd-shift-=", ZoomIn, None),
+        KeyBinding::new("cmd-_", ZoomOut, None),
+        KeyBinding::new("cmd-shift--", ZoomOut, None),
         KeyBinding::new("tab", PaletteNextFilter, Some("CommandPalette")),
         KeyBinding::new("shift-tab", PalettePrevFilter, Some("CommandPalette")),
         // Terminal owns Tab/Shift-Tab so `Root`'s global focus traversal never steals

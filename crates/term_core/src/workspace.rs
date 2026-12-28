@@ -284,6 +284,58 @@ impl WorkspaceState {
         (tab_id, pane_id)
     }
 
+    pub fn create_tab_configured(
+        &mut self,
+        cwd: PathBuf,
+        kind: PaneKind,
+        title: Option<String>,
+        group: Option<String>,
+        color_tag: Option<u8>,
+        focus: bool,
+    ) -> (TabId, PaneId) {
+        let mut tab = TerminalTab::new(cwd);
+        let tab_id = tab.id;
+        let pane_id = tab.focused_pane;
+        if let Some(info) = tab.panes.get_mut(&pane_id) {
+            if let PaneKind::Agent { agent, .. } = &kind {
+                info.title = Some(agent.display_name().to_string());
+            }
+            info.kind = kind;
+        }
+        tab.custom_title = title
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        tab.group = group
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        tab.color_tag = color_tag.map(|c| c.min(7));
+        self.tabs.push(tab);
+        if focus {
+            self.active_tab_id = tab_id;
+        }
+        (tab_id, pane_id)
+    }
+
+    pub fn rename_tab_group(&mut self, old_name: &str, new_name: &str) -> usize {
+        let old_trimmed = old_name.trim();
+        let next = {
+            let t = new_name.trim();
+            (!t.is_empty()).then(|| t.to_string())
+        };
+        let mut updated = 0usize;
+        for tab in &mut self.tabs {
+            if tab
+                .group
+                .as_deref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(old_trimmed))
+            {
+                tab.group = next.clone();
+                updated += 1;
+            }
+        }
+        updated
+    }
+
     pub fn select_tab(&mut self, tab_id: TabId) -> bool {
         if self.tabs.iter().any(|t| t.id == tab_id) {
             self.active_tab_id = tab_id;
@@ -1322,5 +1374,58 @@ mod tests {
         assert_eq!(ws.tabs[0].id, t3);
         assert_eq!(ws.tabs[1].id, t1);
         assert_eq!(ws.tabs[2].id, t2);
+    }
+
+    #[test]
+    fn create_tab_configured_and_rename_tab_group_preserve_focus() {
+        let mut ws = WorkspaceState::new(PathBuf::from("/tmp"));
+        let initial_active = ws.active_tab_id;
+
+        let (t1, p1) = ws.create_tab_configured(
+            PathBuf::from("/tmp"),
+            PaneKind::Agent {
+                agent: crate::AgentKind::Omp,
+                session_id: None,
+            },
+            Some("AIR-1590 · Ask Aira".to_string()),
+            Some("Console V2".to_string()),
+            Some(2),
+            false,
+        );
+        let (t2, _) = ws.create_tab_configured(
+            PathBuf::from("/tmp"),
+            PaneKind::Agent {
+                agent: crate::AgentKind::ClaudeCode,
+                session_id: None,
+            },
+            Some("AIR-1927 · Portal Bots".to_string()),
+            Some("Console V2".to_string()),
+            None,
+            false,
+        );
+
+        // Background creation must not yank active_tab_id.
+        assert_eq!(ws.active_tab_id, initial_active);
+        let tab1 = ws.tabs.iter().find(|t| t.id == t1).unwrap();
+        assert_eq!(tab1.display_title(), "AIR-1590 · Ask Aira");
+        assert_eq!(tab1.group.as_deref(), Some("Console V2"));
+        assert_eq!(tab1.color_tag, Some(2));
+        assert!(matches!(
+            tab1.panes.get(&p1).unwrap().kind,
+            PaneKind::Agent {
+                agent: crate::AgentKind::Omp,
+                ..
+            }
+        ));
+
+        assert_eq!(ws.rename_tab_group("console v2", "Console V2 OKR"), 2);
+        assert_eq!(
+            ws.tabs.iter().find(|t| t.id == t1).unwrap().group.as_deref(),
+            Some("Console V2 OKR")
+        );
+        assert_eq!(
+            ws.tabs.iter().find(|t| t.id == t2).unwrap().group.as_deref(),
+            Some("Console V2 OKR")
+        );
     }
 }

@@ -68,17 +68,19 @@ use term_core::{
     IsolationInfraStatus, LayoutMode, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, NotificationCenter,
     NotificationFilter, NotificationId, NotificationKind, NotificationOrigin, NotifySocketGuard,
     OmpLiveConfig, OmpProviderCategory, OmpProviderSnapshot, OmpValueType, OscUrgency,
-    PaneDropZone, PaneId, PaneInfo, PaneKind, RailSide, ReleaseInfo, ShellCommand, SplitAxis,
-    SplitId, SplitNode, TabId, TerminalTab, WorkspaceState, build_agent_cli_command_with_mcp,
+    CreateTabSpec, PaneDropZone, PaneId, PaneInfo, PaneKind, RailSide, ReleaseInfo, ShellCommand,
+    SplitAxis, SplitId, SplitNode, TabId, TerminalTab, WorkspaceCommand, WorkspaceIpcGuard,
+    WorkspaceIpcRequest, WorkspaceResponse, WorkspaceState, build_agent_cli_command_with_mcp,
     check_for_update, classify_notification_kind, default_automations_path,
     default_browser_socket_path, default_notify_socket_path, default_session_path,
-    default_settings_path, deliver_os_notification, detect_agent_name, detect_all_agent_hooks,
-    detect_isolation_infra, detect_provider_snapshot, discover_mcp_servers_with_enabled,
-    download_and_install_update, install_agent_hook, load_omp_live_config, load_session,
-    normalize_browser_url, now_unix_ms, play_notification_sound, probe_omp_enum_options,
-    reset_omp_config_value, resolve_agent_binary, resolve_notify_binary_path, resolve_omp_binary,
-    save_session, save_settings, schedule_relaunch, set_omp_config_value, start_browser_ipc_server,
-    start_ipc_listener, truncate_chars, uninstall_agent_hook,
+    default_settings_path, default_workspace_socket_path, deliver_os_notification,
+    detect_agent_name, detect_all_agent_hooks, detect_isolation_infra, detect_provider_snapshot,
+    discover_mcp_servers_with_enabled, download_and_install_update, install_agent_hook,
+    load_omp_live_config, load_session, normalize_browser_url, now_unix_ms,
+    play_notification_sound, probe_omp_enum_options, reset_omp_config_value, resolve_agent_binary,
+    resolve_notify_binary_path, resolve_omp_binary, save_session, save_settings, schedule_relaunch,
+    set_omp_config_value, start_browser_ipc_server, start_ipc_listener, start_workspace_ipc_server,
+    truncate_chars, uninstall_agent_hook,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -303,6 +305,8 @@ pub struct ShellView {
     resizing_pip: Option<ActivePipResize>,
     _browser_ipc: Option<BrowserIpcGuard>,
     _browser_ipc_task: Option<Task<()>>,
+    _workspace_ipc: Option<WorkspaceIpcGuard>,
+    _workspace_ipc_task: Option<Task<()>>,
     pub automation_runtime: Arc<AutomationRuntime>,
     _automations_bg_task: Task<()>,
     pub files: FilesAndViewerState,
@@ -535,6 +539,32 @@ impl ShellView {
             (None, None)
         };
 
+        let (workspace_ipc_guard, workspace_ipc_task) = if is_driver {
+            (None, None)
+        } else if let Some(sock_path) = default_workspace_socket_path() {
+            let (tx, rx) = smol::channel::unbounded::<WorkspaceIpcRequest>();
+            match start_workspace_ipc_server(sock_path, move |req| {
+                let _ = tx.send_blocking(req);
+            }) {
+                Ok(guard) => {
+                    let task = cx.spawn_in(window, async move |this, cx| {
+                        while let Ok(req) = rx.recv().await {
+                            let res = this.update_in(cx, |view, window, cx| {
+                                view.handle_workspace_ipc_request(req, window, cx);
+                            });
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    (Some(guard), Some(task))
+                }
+                Err(_) => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
         let mut view = Self {
             workspace,
             panes: HashMap::new(),
@@ -557,6 +587,8 @@ impl ShellView {
             resizing_pip: None,
             _browser_ipc: browser_ipc_guard,
             _browser_ipc_task: browser_ipc_task,
+            _workspace_ipc: workspace_ipc_guard,
+            _workspace_ipc_task: workspace_ipc_task,
             automation_runtime,
             _automations_bg_task: automations_bg_task,
             files,
@@ -1679,6 +1711,513 @@ impl ShellView {
             return Some(pid);
         }
         self.browser_panes.keys().next().copied()
+    }
+
+    fn resolve_ipc_cwd(&self, raw: Option<&str>, fallback: PathBuf) -> Result<PathBuf, String> {
+        let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(fallback);
+        };
+        let expanded = if let Some(rest) = text.strip_prefix("~/") {
+            dirs::home_dir()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| PathBuf::from(text))
+        } else if text == "~" {
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from(text))
+        } else {
+            let p = PathBuf::from(text);
+            if p.is_relative() {
+                fallback.join(p)
+            } else {
+                p
+            }
+        };
+        if expanded.is_dir() {
+            Ok(expanded)
+        } else {
+            Err(format!("Directory does not exist: {}", expanded.display()))
+        }
+    }
+
+    fn resolve_ipc_agent_kind(raw: Option<&str>, default_kind: AgentKind) -> AgentKind {
+        match raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("omp") => AgentKind::Omp,
+            Some("claude" | "claude-code" | "claudecode") => AgentKind::ClaudeCode,
+            Some("antigravity" | "agy") => AgentKind::Antigravity,
+            Some("codex") => AgentKind::Codex,
+            Some("pi") => AgentKind::Pi,
+            _ => default_kind,
+        }
+    }
+
+    fn resolve_ipc_tab_id(&self, query: &str) -> Option<TabId> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        if let Ok(uuid) = uuid::Uuid::parse_str(q) {
+            let tid = TabId(uuid);
+            if self.workspace.tabs.iter().any(|t| t.id == tid) {
+                return Some(tid);
+            }
+        }
+        if let Ok(idx) = q.parse::<usize>()
+            && idx >= 1
+            && let Some(tab) = self.workspace.tabs.get(idx - 1)
+        {
+            return Some(tab.id);
+        }
+        self.workspace
+            .tabs
+            .iter()
+            .find(|t| t.display_title().eq_ignore_ascii_case(q))
+            .map(|t| t.id)
+    }
+
+    fn create_tab_from_ipc_spec(
+        &mut self,
+        spec: CreateTabSpec,
+        default_cwd: PathBuf,
+        default_agent: AgentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let cwd = self.resolve_ipc_cwd(spec.cwd.as_deref(), default_cwd)?;
+        let is_terminal = spec
+            .kind
+            .as_deref()
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("terminal"));
+        let agent = Self::resolve_ipc_agent_kind(spec.agent.as_deref(), default_agent);
+        let pane_kind = if is_terminal {
+            PaneKind::Terminal
+        } else {
+            PaneKind::Agent {
+                agent,
+                session_id: None,
+            }
+        };
+        let focus = spec.focus.unwrap_or(false);
+        let group = spec
+            .group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(g) = &group {
+            self.collapsed_tab_groups.remove(g);
+        }
+        let prompt = spec
+            .prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let (tid, pid) = self.workspace.create_tab_configured(
+            cwd.clone(),
+            pane_kind.clone(),
+            spec.title.clone(),
+            group.clone(),
+            spec.color_tag,
+            focus,
+        );
+        // Spawn eagerly only when focusing or dispatching an initial prompt; otherwise keep
+        // background tabs lazy so batch-creating dozens of threads takes 0ms and 0 extra procs.
+        if is_terminal {
+            if focus {
+                self.ensure_pane_spawned(pid, window, cx);
+            }
+        } else if focus || prompt.is_some() {
+            self.ensure_agent_spawned(pid, agent, cwd.clone(), None, false, prompt, window, cx);
+        }
+        if focus {
+            self.notify_active_tab_agents(cx);
+            self.sync_files_root_to_active_pane(cx);
+            self.focus_active_pane(window, cx);
+        }
+        let title = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.display_title())
+            .unwrap_or_default();
+        Ok(serde_json::json!({
+            "tab_id": tid.0.to_string(),
+            "pane_id": pid.0.to_string(),
+            "title": title,
+            "group": group,
+            "cwd": cwd.to_string_lossy(),
+            "kind": if is_terminal { "terminal" } else { "agent" },
+            "agent": if is_terminal { serde_json::Value::Null } else { serde_json::Value::String(agent.display_name().to_string()) },
+            "focused": focus,
+        }))
+    }
+
+    fn handle_workspace_ipc_request(
+        &mut self,
+        req: WorkspaceIpcRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reply_tx = req.reply_tx;
+        let default_agent = cx.global::<AppThemeState>().settings.agent_default_kind;
+        let default_cwd = self.workspace.focused_cwd();
+
+        let response = match req.command {
+            WorkspaceCommand::List => {
+                let active_id = self.workspace.active_tab_id;
+                let tabs_json: Vec<serde_json::Value> = self
+                    .workspace
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, tab)| {
+                        let panes_json: Vec<serde_json::Value> = tab
+                            .panes
+                            .iter()
+                            .map(|(&pid, info)| {
+                                let (kind_str, agent_str, sid) = match &info.kind {
+                                    PaneKind::Terminal => ("terminal", None, None),
+                                    PaneKind::Agent { agent, session_id } => (
+                                        "agent",
+                                        Some(agent.display_name()),
+                                        session_id.clone(),
+                                    ),
+                                    PaneKind::Browser { .. } => ("browser", None, None),
+                                    PaneKind::FilePreview { .. } => ("file_preview", None, None),
+                                    PaneKind::Settings => ("settings", None, None),
+                                    PaneKind::UsageInsights => ("usage_insights", None, None),
+                                    PaneKind::Automations => ("automations", None, None),
+                                    PaneKind::SecretsVault => ("secrets", None, None),
+                                    PaneKind::Memory => ("memory", None, None),
+                                };
+                                serde_json::json!({
+                                    "pane_id": pid.0.to_string(),
+                                    "kind": kind_str,
+                                    "agent": agent_str,
+                                    "session_id": sid,
+                                    "cwd": info.cwd.to_string_lossy(),
+                                    "spawned": self.agent_panes.contains_key(&pid) || self.panes.contains_key(&pid),
+                                })
+                            })
+                            .collect();
+                        serde_json::json!({
+                            "tab_id": tab.id.0.to_string(),
+                            "index": idx + 1,
+                            "title": tab.display_title(),
+                            "custom_title": tab.custom_title,
+                            "group": tab.group,
+                            "color_tag": tab.color_tag,
+                            "active": tab.id == active_id,
+                            "cwd": tab.focused_cwd().to_string_lossy(),
+                            "panes": panes_json,
+                        })
+                    })
+                    .collect();
+                let groups_json: Vec<serde_json::Value> = self
+                    .workspace
+                    .existing_tab_groups()
+                    .into_iter()
+                    .map(|g| {
+                        let ids: Vec<String> = self
+                            .workspace
+                            .tabs
+                            .iter()
+                            .filter(|t| {
+                                t.group
+                                    .as_deref()
+                                    .is_some_and(|tg| tg.eq_ignore_ascii_case(&g))
+                            })
+                            .map(|t| t.id.0.to_string())
+                            .collect();
+                        serde_json::json!({
+                            "name": g,
+                            "collapsed": self.collapsed_tab_groups.contains(&g),
+                            "tab_ids": ids,
+                        })
+                    })
+                    .collect();
+                WorkspaceResponse::ok(serde_json::json!({
+                    "active_tab_id": active_id.0.to_string(),
+                    "tabs": tabs_json,
+                    "groups": groups_json,
+                }))
+            }
+            WorkspaceCommand::CreateTab(spec) => {
+                match self.create_tab_from_ipc_spec(spec, default_cwd, default_agent, window, cx) {
+                    Ok(val) => {
+                        self.schedule_session_save(cx);
+                        cx.notify();
+                        WorkspaceResponse::ok(val)
+                    }
+                    Err(e) => WorkspaceResponse::err(e),
+                }
+            }
+            WorkspaceCommand::CreateGroup {
+                name,
+                tabs,
+                tab_ids,
+                cwd,
+                agent,
+                focus_first,
+            } => {
+                let group_name = name.trim().to_string();
+                if group_name.is_empty() {
+                    WorkspaceResponse::err("Group name must not be empty")
+                } else {
+                    match self.resolve_ipc_cwd(cwd.as_deref(), default_cwd) {
+                        Err(e) => WorkspaceResponse::err(e),
+                        Ok(group_cwd) => {
+                            let group_agent =
+                                Self::resolve_ipc_agent_kind(agent.as_deref(), default_agent);
+                            self.collapsed_tab_groups.remove(&group_name);
+                            let mut moved = Vec::new();
+                            for raw_id in &tab_ids {
+                                if let Some(tid) = self.resolve_ipc_tab_id(raw_id)
+                                    && self
+                                        .workspace
+                                        .set_tab_group(tid, Some(group_name.clone()))
+                                {
+                                    moved.push(tid.0.to_string());
+                                }
+                            }
+                            let mut specs = tabs;
+                            if specs.is_empty() && moved.is_empty() {
+                                specs.push(CreateTabSpec {
+                                    title: Some(group_name.clone()),
+                                    ..Default::default()
+                                });
+                            }
+                            let mut created = Vec::new();
+                            let mut first_err = None;
+                            let focus_first_flag = focus_first.unwrap_or(false);
+                            for (i, mut spec) in specs.into_iter().enumerate() {
+                                spec.group = Some(group_name.clone());
+                                if focus_first_flag && i == 0 && spec.focus.is_none() {
+                                    spec.focus = Some(true);
+                                }
+                                match self.create_tab_from_ipc_spec(
+                                    spec,
+                                    group_cwd.clone(),
+                                    group_agent,
+                                    window,
+                                    cx,
+                                ) {
+                                    Ok(v) => created.push(v),
+                                    Err(e) => {
+                                        first_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            self.schedule_session_save(cx);
+                            cx.notify();
+                            if let Some(e) = first_err {
+                                WorkspaceResponse::err(e)
+                            } else {
+                                WorkspaceResponse::ok(serde_json::json!({
+                                    "group": group_name,
+                                    "created_tabs": created,
+                                    "moved_tab_ids": moved,
+                                }))
+                            }
+                        }
+                    }
+                }
+            }
+            WorkspaceCommand::RenameTab { tab_id, title } => {
+                if let Some(tid) = self.resolve_ipc_tab_id(&tab_id) {
+                    self.workspace.rename_tab(tid, Some(title.clone()));
+                    self.schedule_session_save(cx);
+                    cx.notify();
+                    WorkspaceResponse::ok(serde_json::json!({
+                        "tab_id": tid.0.to_string(),
+                        "title": title,
+                    }))
+                } else {
+                    WorkspaceResponse::err(format!("Tab not found: {tab_id}"))
+                }
+            }
+            WorkspaceCommand::SetTabGroup { tab_id, group } => {
+                if let Some(tid) = self.resolve_ipc_tab_id(&tab_id) {
+                    let norm = group
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    self.set_tab_group_name(tid, norm.clone(), cx);
+                    WorkspaceResponse::ok(serde_json::json!({
+                        "tab_id": tid.0.to_string(),
+                        "group": norm,
+                    }))
+                } else {
+                    WorkspaceResponse::err(format!("Tab not found: {tab_id}"))
+                }
+            }
+            WorkspaceCommand::RenameGroup { old_name, new_name } => {
+                let updated = self.workspace.rename_tab_group(&old_name, &new_name);
+                if updated == 0 {
+                    WorkspaceResponse::err(format!("Group not found: {old_name}"))
+                } else {
+                    if self.collapsed_tab_groups.remove(old_name.trim())
+                        && !new_name.trim().is_empty()
+                    {
+                        self.collapsed_tab_groups.insert(new_name.trim().to_string());
+                    }
+                    self.schedule_session_save(cx);
+                    cx.notify();
+                    WorkspaceResponse::ok(serde_json::json!({
+                        "old_name": old_name,
+                        "new_name": new_name,
+                        "updated_tabs": updated,
+                    }))
+                }
+            }
+            WorkspaceCommand::FocusTab { tab_id } => {
+                if let Some(tid) = self.resolve_ipc_tab_id(&tab_id) {
+                    self.select_tab(tid, window, cx);
+                    let title = self
+                        .workspace
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| t.display_title())
+                        .unwrap_or_default();
+                    WorkspaceResponse::ok(serde_json::json!({
+                        "tab_id": tid.0.to_string(),
+                        "title": title,
+                    }))
+                } else {
+                    WorkspaceResponse::err(format!("Tab not found: {tab_id}"))
+                }
+            }
+            WorkspaceCommand::CloseTab { tab_id } => {
+                if let Some(tid) = self.resolve_ipc_tab_id(&tab_id) {
+                    self.close_tab_by_id(tid, window, cx);
+                    WorkspaceResponse::ok(serde_json::json!({
+                        "closed_tab_id": tid.0.to_string(),
+                    }))
+                } else {
+                    WorkspaceResponse::err(format!("Tab not found: {tab_id}"))
+                }
+            }
+            WorkspaceCommand::SendPrompt {
+                tab_id,
+                prompt,
+                focus,
+            } => {
+                if let Some(tid) = self.resolve_ipc_tab_id(&tab_id) {
+                    let target = self.workspace.tabs.iter().find(|t| t.id == tid).and_then(|t| {
+                        t.panes.iter().find_map(|(&pid, info)| match &info.kind {
+                            PaneKind::Agent { agent, session_id } => {
+                                Some((pid, *agent, info.cwd.clone(), session_id.clone()))
+                            }
+                            _ => None,
+                        })
+                    });
+                    if let Some((pid, agent_kind, cwd, sid)) = target {
+                        if let Some(existing) = self.agent_panes.get(&pid).cloned() {
+                            existing.update(cx, |v, cx| v.send_prompt_text_pub(&prompt, cx));
+                        } else {
+                            self.ensure_agent_spawned(
+                                pid,
+                                agent_kind,
+                                cwd,
+                                sid,
+                                false,
+                                Some(prompt),
+                                window,
+                                cx,
+                            );
+                        }
+                        if focus.unwrap_or(false) {
+                            self.select_tab(tid, window, cx);
+                        }
+                        self.schedule_session_save(cx);
+                        cx.notify();
+                        WorkspaceResponse::ok(serde_json::json!({
+                            "tab_id": tid.0.to_string(),
+                            "pane_id": pid.0.to_string(),
+                            "sent": true,
+                        }))
+                    } else {
+                        WorkspaceResponse::err(format!("Tab {tab_id} has no agent pane"))
+                    }
+                } else {
+                    WorkspaceResponse::err(format!("Tab not found: {tab_id}"))
+                }
+            }
+            WorkspaceCommand::SplitPane {
+                tab_id,
+                axis,
+                kind,
+                agent,
+                cwd,
+            } => {
+                if let Some(raw_tid) = tab_id.as_deref() {
+                    if let Some(tid) = self.resolve_ipc_tab_id(raw_tid) {
+                        self.workspace.select_tab(tid);
+                    } else {
+                        let _ = reply_tx.send(WorkspaceResponse::err(format!(
+                            "Tab not found: {raw_tid}"
+                        )));
+                        return;
+                    }
+                }
+                let split_axis = match axis.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                    Some("vertical" | "down" | "v") => SplitAxis::Vertical,
+                    _ => SplitAxis::Horizontal,
+                };
+                match self.resolve_ipc_cwd(cwd.as_deref(), self.workspace.focused_cwd()) {
+                    Err(e) => WorkspaceResponse::err(e),
+                    Ok(target_cwd) => {
+                        let is_agent = kind
+                            .as_deref()
+                            .is_some_and(|k| k.trim().eq_ignore_ascii_case("agent"));
+                        let res = if is_agent {
+                            let agent_kind =
+                                Self::resolve_ipc_agent_kind(agent.as_deref(), default_agent);
+                            self.workspace
+                                .open_agent_pane(split_axis, agent_kind, None)
+                                .map(|(pid, _)| {
+                                    self.ensure_agent_spawned(
+                                        pid,
+                                        agent_kind,
+                                        target_cwd.clone(),
+                                        None,
+                                        false,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                    pid
+                                })
+                        } else {
+                            self.workspace.split_focused(split_axis).map(|(pid, _)| {
+                                self.ensure_pane_spawned(pid, window, cx);
+                                pid
+                            })
+                        };
+                        if let Some(pid) = res {
+                            self.schedule_session_save(cx);
+                            cx.notify();
+                            WorkspaceResponse::ok(serde_json::json!({
+                                "tab_id": self.workspace.active_tab_id.0.to_string(),
+                                "pane_id": pid.0.to_string(),
+                            }))
+                        } else {
+                            WorkspaceResponse::err("Failed to split active pane")
+                        }
+                    }
+                }
+            }
+        };
+
+        let _ = reply_tx.send(response);
     }
 
     fn handle_browser_ipc_request(
@@ -4295,6 +4834,7 @@ impl ShellView {
             let _ = save_settings(&path, &next);
         }
         cx.notify();
+        cx.refresh_windows();
     }
 
     pub fn set_appearance_mode(&mut self, mode: AppearanceMode, cx: &mut Context<Self>) {
@@ -9015,9 +9555,10 @@ impl Render for ShellView {
                     br.update(cx, |v, cx| v.adjust_zoom(0.1, cx));
                     return;
                 }
-                this.mutate_settings(|s| s.font_size += 1.0, cx);
+                this.mutate_settings(|s| s.app_zoom += 0.08, cx);
                 let next = cx.global::<AppThemeState>().settings.clone();
                 this.settings_controls.sync_from_settings(&next, w, cx);
+                this.show_toast(format!("Zoom {:.0}%", next.app_zoom * 100.0), cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, w, cx| {
                 if let Some(pid) = this.workspace.focused_pane_id()
@@ -9026,9 +9567,10 @@ impl Render for ShellView {
                     br.update(cx, |v, cx| v.adjust_zoom(-0.1, cx));
                     return;
                 }
-                this.mutate_settings(|s| s.font_size -= 1.0, cx);
+                this.mutate_settings(|s| s.app_zoom -= 0.08, cx);
                 let next = cx.global::<AppThemeState>().settings.clone();
                 this.settings_controls.sync_from_settings(&next, w, cx);
+                this.show_toast(format!("Zoom {:.0}%", next.app_zoom * 100.0), cx);
             }))
             .on_action(cx.listener(|this, _: &ResetZoom, w, cx| {
                 if let Some(pid) = this.workspace.focused_pane_id()
@@ -9037,9 +9579,10 @@ impl Render for ShellView {
                     br.update(cx, |v, cx| v.reset_zoom(cx));
                     return;
                 }
-                this.mutate_settings(|s| s.font_size = 13.0, cx);
+                this.mutate_settings(|s| s.app_zoom = term_core::DEFAULT_APP_ZOOM, cx);
                 let next = cx.global::<AppThemeState>().settings.clone();
                 this.settings_controls.sync_from_settings(&next, w, cx);
+                this.show_toast("Zoom 100%".to_string(), cx);
             }))
             .capture_key_down(cx.listener(Self::capture_palette_key_down))
             .on_key_down(cx.listener(Self::handle_shell_key_down))

@@ -11,6 +11,7 @@ use gpui_kit::component::chart::{
 use gpui_kit::component::plot::shape::{BarAlignment, SankeyLink};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon};
@@ -3246,7 +3247,13 @@ pub fn render_code_script_card(
                                 } else {
                                     tokens.text_muted
                                 })
-                                .child(body_text),
+                                .child(
+                                    SelectableText::new(
+                                        SharedString::from(format!("code-out-txt-{block_id}")),
+                                        body_text,
+                                    )
+                                    .in_paint_order(),
+                                ),
                         )
                     })
                     .when_some(auto_chart, |d, chart_spec| {

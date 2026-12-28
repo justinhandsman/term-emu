@@ -24,6 +24,7 @@ pub mod split_tree;
 pub mod terminal;
 pub mod updater;
 pub mod workspace;
+pub mod workspace_ipc;
 
 pub use agent::{
     AgentCompactionStatus, AgentConfigChoice, AgentConfigOption, AgentElicitationField,
@@ -216,4 +217,10 @@ pub use updater::{
 pub use workspace::{
     PaneInfo, PaneKind, SpaceGitContext, TabId, TerminalTab, WorkspaceState, default_session_path,
     detect_git_context, load_session, save_session,
+};
+pub use workspace_ipc::{
+    CreateTabSpec, WORKSPACE_MCP_SERVER_NAME, WorkspaceCommand, WorkspaceIpcGuard,
+    WorkspaceIpcRequest, WorkspaceResponse, build_builtin_workspace_mcp_server,
+    default_workspace_socket_path, parse_workspace_mcp_tool_call, run_workspace_mcp_stdio,
+    send_workspace_command, start_workspace_ipc_server, workspace_mcp_tools_manifest,
 };
