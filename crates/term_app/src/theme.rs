@@ -1290,6 +1290,17 @@ pub fn sync_kit_theme(settings: &AppSettings, cx: &mut App) {
         c.primary_hover = primary.opacity(0.90);
         c.primary_active = primary.opacity(0.82);
         c.primary_foreground = primary_fg;
+        c.link = if is_dark {
+            mix_hsla(primary, rgb_hex(0x60A5FA), 0.35)
+        } else {
+            mix_hsla(primary, rgb_hex(0x1D4ED8), 0.35)
+        };
+        c.link_hover = if is_dark {
+            mix_hsla(c.link, Hsla::white(), 0.22)
+        } else {
+            mix_hsla(c.link, Hsla::black(), 0.18)
+        };
+        c.link_active = c.link_hover;
         c.secondary = hover;
         c.secondary_hover = active;
         c.secondary_active = active;

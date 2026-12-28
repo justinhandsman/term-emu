@@ -5,6 +5,8 @@
 
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::Path;
 
 // ── Markdown Segmentation ─────────────────────────────────────────────────────
 
@@ -301,6 +303,936 @@ fn is_reusable_script(lang: &str, code: &str, line_count: usize, is_runnable: bo
         }
     }
     matches!(lang, "python" | "sql" | "rust" | "go") && line_count >= 4
+}
+
+// ── Smart Autolinking for Agent Output (Linear, GitHub, Files, URLs) ──────────
+
+/// Workspace context discovered once per working directory so short references like
+/// `aira-docs#371`, `#42`, or `AIR-1590` resolve to exact clickable URLs with zero per-frame I/O.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutolinkContext {
+    /// Default GitHub org/owner inferred from `cwd` or child git remotes (e.g. `"get-aira"`).
+    pub default_github_owner: Option<String>,
+    /// Default GitHub repo inferred when `cwd` itself is a GitHub repository.
+    pub default_github_repo: Option<String>,
+    /// Mapping of lowercase repo directory / name → `"owner/repo"` (for multi-repo workspaces).
+    pub subrepo_github_map: Vec<(String, String)>,
+    /// Optional Linear workspace slug (when `None`, uses `https://linear.app/issue/<KEY>`).
+    pub linear_workspace: Option<String>,
+}
+
+fn parse_github_remote_from_git_config(config_path: &Path) -> Option<(String, String)> {
+    let text = fs::read_to_string(config_path).ok()?;
+    let mut in_origin = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            in_origin = line.eq_ignore_ascii_case("[remote \"origin\"]");
+            continue;
+        }
+        if !in_origin {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case("url") {
+            continue;
+        }
+        if let Some(pair) = parse_github_url_owner_repo(v.trim()) {
+            return Some(pair);
+        }
+    }
+    None
+}
+
+fn parse_github_url_owner_repo(url: &str) -> Option<(String, String)> {
+    let rest = url
+        .strip_prefix("git@github.com:")
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))
+        .or_else(|| url.strip_prefix("https://github.com/"))
+        .or_else(|| url.strip_prefix("http://github.com/"))?;
+    let clean = rest.trim().trim_end_matches('/').trim_end_matches(".git");
+    let (owner, repo_rest) = clean.split_once('/')?;
+    let repo = repo_rest.split('/').next().unwrap_or("");
+    if is_valid_github_ident(owner) && is_valid_github_repo(repo) {
+        Some((owner.to_string(), repo.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Discovers GitHub remote metadata for `cwd` (and 1-level child repos in multi-repo workspaces)
+/// using fast direct `.git/config` reads with zero subprocess spawns.
+pub fn discover_autolink_context(cwd: &Path) -> AutolinkContext {
+    let mut ctx = AutolinkContext::default();
+    if let Some((owner, repo)) = parse_github_remote_from_git_config(&cwd.join(".git/config")) {
+        ctx.default_github_owner = Some(owner.clone());
+        ctx.default_github_repo = Some(repo.clone());
+        ctx.subrepo_github_map
+            .push((repo.to_ascii_lowercase(), format!("{owner}/{repo}")));
+    }
+
+    let mut owner_counts: HashMap<String, usize> = HashMap::new();
+    if let Ok(entries) = fs::read_dir(cwd) {
+        for entry in entries.flatten().take(48) {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if let Some((owner, repo)) =
+                parse_github_remote_from_git_config(&path.join(".git/config"))
+            {
+                *owner_counts.entry(owner.clone()).or_insert(0) += 1;
+                let full = format!("{owner}/{repo}");
+                let dir_key = name.to_ascii_lowercase();
+                let repo_key = repo.to_ascii_lowercase();
+                if !ctx.subrepo_github_map.iter().any(|(k, _)| k == &dir_key) {
+                    ctx.subrepo_github_map.push((dir_key, full.clone()));
+                }
+                if !ctx.subrepo_github_map.iter().any(|(k, _)| k == &repo_key) {
+                    ctx.subrepo_github_map.push((repo_key, full));
+                }
+            }
+        }
+    }
+    if ctx.default_github_owner.is_none() {
+        ctx.default_github_owner = owner_counts
+            .into_iter()
+            .max_by_key(|(_, count)| *count)
+            .map(|(owner, _)| owner);
+    }
+    ctx
+}
+
+fn is_valid_github_ident(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 39
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+}
+
+fn is_valid_github_repo(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && !s.starts_with('.')
+        && !s.ends_with('.')
+}
+
+fn is_linear_key_denylisted(prefix: &str) -> bool {
+    matches!(
+        prefix,
+        "UTF"
+            | "SHA"
+            | "AES"
+            | "TLS"
+            | "SSL"
+            | "HTTP"
+            | "HTTPS"
+            | "ISO"
+            | "RFC"
+            | "ICD"
+            | "CPT"
+            | "CMS"
+            | "SOC"
+            | "HIPAA"
+            | "CSS"
+            | "HTML"
+            | "ES"
+            | "GPT"
+            | "ARM"
+            | "AMD"
+            | "BASE"
+            | "JSON"
+            | "YAML"
+            | "SQL"
+            | "PG"
+            | "NODE"
+            | "EXIT"
+            | "ERR"
+            | "PR"
+            | "MR"
+            | "ID"
+            | "UI"
+            | "UX"
+            | "API"
+            | "SDK"
+            | "CLI"
+            | "CPU"
+            | "GPU"
+            | "RAM"
+            | "SSD"
+            | "USB"
+            | "PCI"
+            | "MAC"
+            | "IOS"
+            | "OSX"
+            | "WIN"
+            | "GNU"
+            | "BSD"
+            | "MIT"
+            | "GPL"
+            | "AWS"
+            | "GCP"
+            | "ECS"
+            | "EKS"
+            | "RDS"
+            | "VPC"
+            | "IAM"
+            | "KMS"
+            | "SQS"
+            | "SNS"
+            | "ALB"
+            | "NLB"
+            | "CDN"
+            | "DNS"
+            | "TCP"
+            | "UDP"
+            | "SSH"
+            | "FTP"
+            | "JWT"
+            | "RSA"
+            | "ECC"
+            | "MD"
+            | "CRC"
+            | "UUID"
+            | "ULID"
+            | "RGB"
+            | "HSL"
+            | "HSV"
+            | "HEX"
+            | "CSV"
+            | "TSV"
+            | "PDF"
+            | "PNG"
+            | "JPG"
+            | "SVG"
+            | "GIF"
+            | "MP"
+            | "AV"
+            | "VP"
+            | "FY"
+            | "Q"
+            | "EC"
+            | "S3"
+            | "X86"
+    )
+}
+
+fn parse_linear_issue_key(token: &str) -> Option<&str> {
+    let (prefix, num) = token.split_once('-')?;
+    if prefix.len() < 2
+        || prefix.len() > 6
+        || !prefix.bytes().all(|b| b.is_ascii_uppercase())
+        || is_linear_key_denylisted(prefix)
+    {
+        return None;
+    }
+    if num.is_empty()
+        || num.len() > 6
+        || !num.bytes().all(|b| b.is_ascii_digit())
+        || num.starts_with('0')
+    {
+        return None;
+    }
+    Some(token)
+}
+
+fn is_known_file_extension(ext: &str) -> bool {
+    let lower = ext.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "mts"
+            | "cts"
+            | "py"
+            | "pyi"
+            | "go"
+            | "md"
+            | "mdx"
+            | "json"
+            | "jsonl"
+            | "jsonc"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "sql"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "html"
+            | "htm"
+            | "xml"
+            | "svg"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "fish"
+            | "env"
+            | "plist"
+            | "swift"
+            | "kt"
+            | "kts"
+            | "java"
+            | "rb"
+            | "php"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "cs"
+            | "lua"
+            | "zig"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "hs"
+            | "ml"
+            | "tf"
+            | "tfvars"
+            | "hcl"
+            | "graphql"
+            | "gql"
+            | "proto"
+            | "prisma"
+            | "vue"
+            | "svelte"
+            | "astro"
+            | "txt"
+            | "log"
+            | "csv"
+            | "tsv"
+            | "ini"
+            | "cfg"
+            | "conf"
+            | "lock"
+            | "diff"
+            | "patch"
+            | "dockerfile"
+            | "makefile"
+            | "cmake"
+            | "gradle"
+            | "nix"
+            | "r"
+            | "jl"
+            | "dart"
+            | "m"
+            | "mm"
+            | "pdf"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+    )
+}
+
+fn is_known_exact_filename(name: &str) -> bool {
+    matches!(
+        name,
+        "Dockerfile"
+            | "Makefile"
+            | "Justfile"
+            | "Procfile"
+            | "Gemfile"
+            | "Rakefile"
+            | "Brewfile"
+            | "Cargo.toml"
+            | "Cargo.lock"
+            | "package.json"
+            | "tsconfig.json"
+            | "README"
+            | "LICENSE"
+            | "CHANGELOG"
+            | ".gitignore"
+            | ".env"
+            | ".env.local"
+            | ".env.example"
+            | ".zshrc"
+            | ".bashrc"
+    )
+}
+
+fn strip_optional_line_suffix(s: &str) -> (&str, Option<&str>) {
+    if let Some(idx) = s.rfind(':') {
+        let suffix = &s[idx + 1..];
+        if !suffix.is_empty()
+            && suffix.len() <= 16
+            && suffix.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':'))
+        {
+            let base = &s[..idx];
+            if !base.is_empty() {
+                return (base, Some(suffix));
+            }
+        }
+    }
+    (s, None)
+}
+
+/// Classifies a single whitespace-free token as a file (`termemu-file://...`) or directory
+/// (`termemu-dir://...`) reference. Rejects URLs, emails, slash commands (`/skill`), and
+/// prose slashes (`a/b`).
+fn classify_file_or_dir_token(token: &str) -> Option<(&'static str, String)> {
+    if token.len() < 3
+        || token.len() > 220
+        || token.contains("://")
+        || token.contains('@')
+        || token.starts_with("http:")
+        || token.starts_with("https:")
+        || token.starts_with('#')
+    {
+        return None;
+    }
+
+    // Explicit directory reference ending with `/` (e.g. `aira-worktrees/`, `/Users/justinwork/checkouts/`)
+    if token.ends_with('/') {
+        let stripped = token.trim_end_matches('/');
+        if stripped.is_empty() || stripped == "." || stripped == ".." {
+            return None;
+        }
+        let segments: Vec<&str> = stripped.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            return None;
+        }
+        // Reject lone `/cmd/` or non-path punctuation
+        let valid_chars = stripped.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~')
+        });
+        if !valid_chars {
+            return None;
+        }
+        // Require either multiple segments (`/Users/foo/bar/`), leading `~`/`./`, or a
+        // recognizable directory token containing `-`, `_`, or >= 3 alphabetic chars.
+        let looks_like_dir = segments.len() >= 2
+            || token.starts_with("~/")
+            || token.starts_with("./")
+            || token.starts_with("../")
+            || (segments[0].len() >= 3
+                && segments[0].bytes().any(|b| b.is_ascii_alphabetic())
+                && !token.starts_with('/'));
+        if looks_like_dir {
+            return Some(("termemu-dir://", encode_local_link_target(token)));
+        }
+        return None;
+    }
+
+    let (base, line_suffix) = strip_optional_line_suffix(token);
+    if base.is_empty()
+        || !base.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b'+')
+        })
+    {
+        return None;
+    }
+
+    // Reject single-segment leading-slash slash-commands (`/session`, `/skill`, `/bash`)
+    if base.starts_with('/') && base.matches('/').count() < 2 {
+        return None;
+    }
+
+    let filename = base.rsplit('/').next().unwrap_or(base);
+    if filename.is_empty() || filename == "." || filename == ".." {
+        return None;
+    }
+
+    let is_file = if is_known_exact_filename(filename) {
+        true
+    } else if let Some((stem, ext)) = filename.rsplit_once('.') {
+        !stem.is_empty()
+            && stem.bytes().any(|b| b.is_ascii_alphanumeric())
+            && is_known_file_extension(ext)
+            // Avoid matching version numbers like `v0.1.84` or `1.2.3`
+            && !filename
+                .trim_start_matches('v')
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.')
+    } else {
+        false
+    };
+
+    if !is_file {
+        return None;
+    }
+
+    let mut target = encode_local_link_target(base);
+    if let Some(lines) = line_suffix {
+        target.push_str("#L");
+        target.push_str(lines);
+    }
+    Some(("termemu-file://", target))
+}
+
+fn encode_local_link_target(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b' ' => out.push_str("%20"),
+            b'(' => out.push_str("%28"),
+            b')' => out.push_str("%29"),
+            b'[' => out.push_str("%5B"),
+            b']' => out.push_str("%5D"),
+            b'#' => out.push_str("%23"),
+            b'?' => out.push_str("%3F"),
+            b'%' => out.push_str("%25"),
+            _ => out.push(b as char),
+        }
+    }
+    out
+}
+
+fn format_linear_url(key: &str, workspace: Option<&str>) -> String {
+    if let Some(slug) = workspace.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("https://linear.app/{slug}/issue/{key}")
+    } else {
+        format!("https://linear.app/issue/{key}")
+    }
+}
+
+fn prescan_message_link_hints(
+    md: &str,
+    ctx: &AutolinkContext,
+) -> (HashMap<String, String>, Option<String>) {
+    let mut repo_to_owner: HashMap<String, String> = HashMap::new();
+    for (repo_lc, owner_repo) in &ctx.subrepo_github_map {
+        if let Some((owner, _)) = owner_repo.split_once('/') {
+            repo_to_owner.insert(repo_lc.clone(), owner.to_string());
+        }
+    }
+    let mut linear_ws = ctx.linear_workspace.clone();
+
+    for raw in md.split(|c: char| {
+        c.is_whitespace() || matches!(c, '`' | '(' | ')' | '[' | ']' | ',' | ';' | '"' | '\'')
+    }) {
+        let tok = raw.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
+        if let Some(rest) = tok.strip_prefix("https://linear.app/") {
+            let first = rest.split('/').next().unwrap_or("");
+            if linear_ws.is_none()
+                && !first.is_empty()
+                && first != "issue"
+                && is_valid_github_ident(first)
+            {
+                linear_ws = Some(first.to_string());
+            }
+        } else if let Some((owner, repo)) = parse_github_url_owner_repo(tok) {
+            repo_to_owner.entry(repo.to_ascii_lowercase()).or_insert(owner);
+        } else if let Some((owner_repo, num)) = tok.split_once('#')
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && let Some((owner, repo)) = owner_repo.split_once('/')
+            && is_valid_github_ident(owner)
+            && is_valid_github_repo(repo)
+        {
+            repo_to_owner
+                .entry(repo.to_ascii_lowercase())
+                .or_insert_with(|| owner.to_string());
+        }
+    }
+    (repo_to_owner, linear_ws)
+}
+
+fn resolve_github_ref_token(
+    token: &str,
+    repo_to_owner: &HashMap<String, String>,
+    ctx: &AutolinkContext,
+) -> Option<String> {
+    let (lhs, num) = token.split_once('#')?;
+    if num.is_empty()
+        || num.len() > 6
+        || !num.bytes().all(|b| b.is_ascii_digit())
+        || num.starts_with('0')
+    {
+        return None;
+    }
+    if lhs.is_empty() {
+        // Bare `#123` when cwd is a GitHub repo (require >= 2 digits to avoid `#1` list/step refs).
+        if num.len() >= 2
+            && let (Some(owner), Some(repo)) = (
+                ctx.default_github_owner.as_deref(),
+                ctx.default_github_repo.as_deref(),
+            )
+        {
+            return Some(format!("https://github.com/{owner}/{repo}/issues/{num}"));
+        }
+        return None;
+    }
+    if let Some((owner, repo)) = lhs.split_once('/') {
+        if !repo.contains('/') && is_valid_github_ident(owner) && is_valid_github_repo(repo) {
+            return Some(format!("https://github.com/{owner}/{repo}/issues/{num}"));
+        }
+        return None;
+    }
+    if is_valid_github_repo(lhs) {
+        let lc = lhs.to_ascii_lowercase();
+        if let Some(owner) = repo_to_owner.get(&lc) {
+            return Some(format!("https://github.com/{owner}/{lhs}/issues/{num}"));
+        }
+        if let Some(owner) = ctx.default_github_owner.as_deref()
+            && (lhs.contains('-') || lhs.contains('_'))
+        {
+            return Some(format!("https://github.com/{owner}/{lhs}/issues/{num}"));
+        }
+    }
+    None
+}
+
+fn autolink_single_token(
+    token: &str,
+    repo_to_owner: &HashMap<String, String>,
+    linear_ws: Option<&str>,
+    ctx: &AutolinkContext,
+) -> Option<(String, String)> {
+    if token.starts_with("https://") || token.starts_with("http://") {
+        let display = token
+            .strip_prefix("https://")
+            .or_else(|| token.strip_prefix("http://"))
+            .unwrap_or(token)
+            .trim_end_matches('/');
+        return Some((display.to_string(), token.to_string()));
+    }
+    if let Some(gh_url) = resolve_github_ref_token(token, repo_to_owner, ctx) {
+        return Some((token.to_string(), gh_url));
+    }
+    if let Some(key) = parse_linear_issue_key(token) {
+        return Some((key.to_string(), format_linear_url(key, linear_ws)));
+    }
+    if let Some((scheme, target)) = classify_file_or_dir_token(token) {
+        return Some((token.to_string(), format!("{scheme}{target}")));
+    }
+    None
+}
+
+fn find_closing_markdown_link_end(bytes: &[u8], open_bracket: usize) -> Option<usize> {
+    let mut i = open_bracket + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b']' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b'\n' => return None,
+            _ => i += 1,
+        }
+    }
+    if depth != 0 || i >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b'(' {
+        i += 1;
+        let mut paren_depth = 1usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'(' => {
+                    paren_depth += 1;
+                    i += 1;
+                }
+                b')' => {
+                    paren_depth -= 1;
+                    i += 1;
+                    if paren_depth == 0 {
+                        return Some(i);
+                    }
+                }
+                b'\n' => return None,
+                _ => i += 1,
+            }
+        }
+        None
+    } else if bytes[i] == b'[' {
+        i += 1;
+        while i < bytes.len() {
+            if bytes[i] == b']' {
+                return Some(i + 1);
+            }
+            if bytes[i] == b'\n' {
+                return None;
+            }
+            i += 1;
+        }
+        None
+    } else {
+        None
+    }
+}
+
+fn is_token_delimiter(b: u8) -> bool {
+    b.is_ascii_whitespace()
+        || matches!(
+            b,
+            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b'"' | b'\'' | b',' | b';' | b'|' | b'*'
+        )
+}
+
+fn autolink_prose_slice(
+    slice: &str,
+    repo_to_owner: &HashMap<String, String>,
+    linear_ws: Option<&str>,
+    ctx: &AutolinkContext,
+    out: &mut String,
+) {
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_token_delimiter(bytes[i]) {
+            let ch = slice[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !is_token_delimiter(bytes[i]) {
+            let ch = slice[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+        }
+        let raw_tok = &slice[start..i];
+        // Split off trailing sentence punctuation (`.`, `:`, `!`, `?`), while keeping valid
+        // `:line` suffixes on file paths intact.
+        let mut core_end = raw_tok.len();
+        while core_end > 0 {
+            let last = raw_tok.as_bytes()[core_end - 1];
+            if matches!(last, b'.' | b'!' | b'?' | b':') {
+                core_end -= 1;
+            } else {
+                break;
+            }
+        }
+        let core = &raw_tok[..core_end];
+        let trailing = &raw_tok[core_end..];
+        if !core.is_empty()
+            && let Some((label, url)) = autolink_single_token(core, repo_to_owner, linear_ws, ctx)
+        {
+            out.push('[');
+            out.push_str(&label);
+            out.push_str("](");
+            out.push_str(&url);
+            out.push(')');
+            out.push_str(trailing);
+        } else {
+            out.push_str(raw_tok);
+        }
+    }
+}
+
+/// Automatically turns Linear issue keys (`AIR-1590`), GitHub PR/issue references
+/// (`owner/repo#123`, `repo#123`), workspace file/directory references (`PatientQAPanel.tsx`,
+/// `aira-worktrees/WORKTREES.md`, `src/shell.rs:42`, `aira-worktrees/`), and bare URLs
+/// into clickable Markdown links — both in prose and single-token inline code spans — while
+/// leaving fenced code blocks, existing links, and shell commands untouched.
+pub fn autolink_agent_markdown(md: &str, ctx: &AutolinkContext) -> String {
+    if md.is_empty() {
+        return String::new();
+    }
+    let (repo_to_owner, linear_ws) = prescan_message_link_hints(md, ctx);
+    let mut out = String::with_capacity(md.len() + md.len() / 5);
+    let mut in_fence = false;
+    let mut fence_char = b'`';
+    let mut fence_len = 0usize;
+
+    for raw_line in md.split_inclusive('\n') {
+        let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line_no_nl.trim_start();
+        let leading = line_no_nl.len().saturating_sub(trimmed.len());
+        if !in_fence {
+            if leading <= 3
+                && let Some(&fc) = trimmed.as_bytes().first()
+                && matches!(fc, b'`' | b'~')
+            {
+                let count = trimmed.bytes().take_while(|&b| b == fc).count();
+                if count >= 3 {
+                    in_fence = true;
+                    fence_char = fc;
+                    fence_len = count;
+                    out.push_str(raw_line);
+                    continue;
+                }
+            }
+        } else {
+            if leading <= 3 {
+                let count = trimmed.bytes().take_while(|&b| b == fence_char).count();
+                if count >= fence_len && trimmed[count..].trim().is_empty() {
+                    in_fence = false;
+                }
+            }
+            out.push_str(raw_line);
+            continue;
+        }
+
+        // Process one non-fenced markdown line, respecting existing links, HTML tags, and code spans.
+        let bytes = raw_line.as_bytes();
+        let mut i = 0usize;
+        let mut prose_start = 0usize;
+
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => {
+                    i += 2;
+                }
+                b'`' => {
+                    if prose_start < i {
+                        autolink_prose_slice(
+                            &raw_line[prose_start..i],
+                            &repo_to_owner,
+                            linear_ws.as_deref(),
+                            ctx,
+                            &mut out,
+                        );
+                    }
+                    let tick_start = i;
+                    let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                    i += ticks;
+                    let content_start = i;
+                    let mut closed = None;
+                    while i < bytes.len() {
+                        if bytes[i] == b'`' {
+                            let close_ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+                            if close_ticks == ticks {
+                                closed = Some(i);
+                                i += close_ticks;
+                                break;
+                            }
+                            i += close_ticks;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if let Some(content_end) = closed {
+                        let inner = raw_line[content_start..content_end].trim();
+                        if ticks == 1
+                            && !inner.is_empty()
+                            && !inner.chars().any(char::is_whitespace)
+                            && let Some((label, url)) = autolink_single_token(
+                                inner,
+                                &repo_to_owner,
+                                linear_ws.as_deref(),
+                                ctx,
+                            )
+                        {
+                            out.push('[');
+                            out.push_str(&label);
+                            out.push_str("](");
+                            out.push_str(&url);
+                            out.push(')');
+                        } else {
+                            out.push_str(&raw_line[tick_start..i]);
+                        }
+                    } else {
+                        out.push_str(&raw_line[tick_start..]);
+                        i = bytes.len();
+                    }
+                    prose_start = i;
+                }
+                b'!' if i + 1 < bytes.len() && bytes[i + 1] == b'[' => {
+                    if let Some(end) = find_closing_markdown_link_end(bytes, i + 1) {
+                        if prose_start < i {
+                            autolink_prose_slice(
+                                &raw_line[prose_start..i],
+                                &repo_to_owner,
+                                linear_ws.as_deref(),
+                                ctx,
+                                &mut out,
+                            );
+                        }
+                        out.push_str(&raw_line[i..end]);
+                        i = end;
+                        prose_start = i;
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'[' => {
+                    if let Some(end) = find_closing_markdown_link_end(bytes, i) {
+                        if prose_start < i {
+                            autolink_prose_slice(
+                                &raw_line[prose_start..i],
+                                &repo_to_owner,
+                                linear_ws.as_deref(),
+                                ctx,
+                                &mut out,
+                            );
+                        }
+                        out.push_str(&raw_line[i..end]);
+                        i = end;
+                        prose_start = i;
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'<' => {
+                    if let Some(rel_close) = raw_line[i + 1..].find('>') {
+                        let end = i + 1 + rel_close + 1;
+                        let inside = &raw_line[i + 1..end - 1];
+                        if inside.starts_with("http://")
+                            || inside.starts_with("https://")
+                            || inside.starts_with('/')
+                            || inside
+                                .bytes()
+                                .next()
+                                .is_some_and(|b| b.is_ascii_alphabetic())
+                        {
+                            if prose_start < i {
+                                autolink_prose_slice(
+                                    &raw_line[prose_start..i],
+                                    &repo_to_owner,
+                                    linear_ws.as_deref(),
+                                    ctx,
+                                    &mut out,
+                                );
+                            }
+                            out.push_str(&raw_line[i..end]);
+                            i = end;
+                            prose_start = i;
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                _ => {
+                    let ch = raw_line[i..].chars().next().unwrap();
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        if prose_start < bytes.len() {
+            autolink_prose_slice(
+                &raw_line[prose_start..],
+                &repo_to_owner,
+                linear_ws.as_deref(),
+                ctx,
+                &mut out,
+            );
+        }
+    }
+
+    out
 }
 
 /// Splits assistant markdown into prose (`Markdown`), interactive `Chart`, interactive `Diagram`,
@@ -2828,5 +3760,48 @@ for p in pathlib.Path("crates").rglob("*.rs"):
         assert_eq!(nodes.len(), 4);
         assert_eq!(edges.len(), 3);
         assert_eq!(edges[2].label.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn autolinks_linear_github_files_and_dirs_without_false_positives() {
+        let ctx = AutolinkContext {
+            default_github_owner: Some("get-aira".into()),
+            default_github_repo: None,
+            subrepo_github_map: vec![
+                ("aira-docs".into(), "get-aira/aira-docs".into()),
+                ("aira-ab-testing".into(), "get-aira/aira-ab-testing".into()),
+            ],
+            linear_workspace: None,
+        };
+        let sample = concat!(
+            "Ticket `AIR-1590` is blocked by (AIR-1583).\n",
+            "PRs: `get-aira/aira-backend#2318`, `aira-docs#371`, and `aira-ab-testing#1821`.\n",
+            "Files: `PatientQAPanel.tsx`, `routes/patients.ts`, `aira-worktrees/WORKTREES.md`, `crates/term_app/src/shell.rs:42`.\n",
+            "Dirs: `aira-worktrees/` and `/Users/justinwork/checkouts/`.\n",
+            "Keep `UTF-8`, `SHA-256`, `2026-12-20`, `/session`, `Todo`, and `gh search prs --owner get-aira \"AIR-1590\"` unlinked.\n",
+            "Keep [Existing](https://example.com) untouched.\n",
+            "```\nAIR-9999\nPatientQAPanel.tsx\n```\n",
+        );
+        let out = autolink_agent_markdown(sample, &ctx);
+        assert!(out.contains("[AIR-1590](https://linear.app/issue/AIR-1590)"), "out:\n{out}");
+        assert!(out.contains("([AIR-1583](https://linear.app/issue/AIR-1583))"), "out:\n{out}");
+        assert!(out.contains("[get-aira/aira-backend#2318](https://github.com/get-aira/aira-backend/issues/2318)"), "out:\n{out}");
+        assert!(out.contains("[aira-docs#371](https://github.com/get-aira/aira-docs/issues/371)"), "out:\n{out}");
+        assert!(out.contains("[aira-ab-testing#1821](https://github.com/get-aira/aira-ab-testing/issues/1821)"), "out:\n{out}");
+        assert!(out.contains("[PatientQAPanel.tsx](termemu-file://PatientQAPanel.tsx)"), "out:\n{out}");
+        assert!(out.contains("[routes/patients.ts](termemu-file://routes/patients.ts)"), "out:\n{out}");
+        assert!(out.contains("[aira-worktrees/WORKTREES.md](termemu-file://aira-worktrees/WORKTREES.md)"), "out:\n{out}");
+        assert!(out.contains("[crates/term_app/src/shell.rs:42](termemu-file://crates/term_app/src/shell.rs#L42)"), "out:\n{out}");
+        assert!(out.contains("[aira-worktrees/](termemu-dir://aira-worktrees/)"), "out:\n{out}");
+        assert!(out.contains("[/Users/justinwork/checkouts/](termemu-dir:///Users/justinwork/checkouts/)"), "out:\n{out}");
+        // Negative assertions: zero false positives!
+        assert!(out.contains("`UTF-8`"), "UTF-8 should stay inline code:\n{out}");
+        assert!(out.contains("`SHA-256`"), "SHA-256 should stay inline code:\n{out}");
+        assert!(out.contains("`2026-12-20`"), "date should stay inline code:\n{out}");
+        assert!(out.contains("`/session`"), "slash cmd should stay inline code:\n{out}");
+        assert!(out.contains("`Todo`"), "plain word should stay inline code:\n{out}");
+        assert!(out.contains("`gh search prs --owner get-aira \"AIR-1590\"`"), "command should stay inline code:\n{out}");
+        assert!(out.contains("[Existing](https://example.com)"), "existing link untouched:\n{out}");
+        assert!(out.contains("```\nAIR-9999\nPatientQAPanel.tsx\n```"), "fenced block untouched:\n{out}");
     }
 }

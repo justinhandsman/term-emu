@@ -1250,6 +1250,47 @@ impl WorkspaceState {
         }
     }
 
+    /// Updates an `Agent` pane's displayed topic title from its live session.
+    /// If the tab's `custom_title` is merely a generic agent placeholder (e.g. `"OMP Agent"`),
+    /// clears `custom_title` when a real session topic arrives so the sidebar reflects what
+    /// the session is actually about. User-chosen custom tab names are preserved untouched.
+    pub fn update_agent_session_title(
+        &mut self,
+        pane_id: PaneId,
+        title: Option<String>,
+    ) -> bool {
+        let clean = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !crate::is_generic_agent_title(s))
+            .map(str::to_string);
+        for tab in &mut self.tabs {
+            if let Some(info) = tab.panes.get_mut(&pane_id)
+                && let PaneKind::Agent { agent, .. } = &info.kind
+            {
+                let next_pane_title = clean
+                    .clone()
+                    .or_else(|| Some(agent.pane_title().to_string()));
+                let mut changed = false;
+                if info.title != next_pane_title {
+                    info.title = next_pane_title;
+                    changed = true;
+                }
+                if clean.is_some()
+                    && tab
+                        .custom_title
+                        .as_deref()
+                        .is_some_and(crate::is_generic_agent_title)
+                {
+                    tab.custom_title = None;
+                    changed = true;
+                }
+                return changed;
+            }
+        }
+        false
+    }
+
     /// Validates restored session data so every tab has a valid split tree, existing cwd,
     /// and valid `active_tab_id` / `focused_pane`.
     pub fn sanitize_restored(&mut self, fallback_cwd: &Path) {
@@ -1427,5 +1468,68 @@ mod tests {
             ws.tabs.iter().find(|t| t.id == t2).unwrap().group.as_deref(),
             Some("Console V2 OKR")
         );
+    }
+
+    #[test]
+    fn agent_session_title_replaces_generic_label_but_preserves_custom_name() {
+        let mut ws = WorkspaceState::new(PathBuf::from("/tmp"));
+        // 1. Default agent tab ("OMP Agent") takes on the session topic.
+        let (t1, p1) = ws.create_tab_configured(
+            PathBuf::from("/tmp"),
+            PaneKind::Agent {
+                agent: crate::AgentKind::Omp,
+                session_id: None,
+            },
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(ws.tabs.iter().find(|t| t.id == t1).unwrap().display_title(), "OMP");
+        assert!(ws.update_agent_session_title(p1, Some("Fix zoom shortcuts".into())));
+        assert_eq!(
+            ws.tabs.iter().find(|t| t.id == t1).unwrap().display_title(),
+            "Fix zoom shortcuts"
+        );
+        // Resetting back to None restores the default agent pane title.
+        assert!(ws.update_agent_session_title(p1, None));
+        assert_eq!(
+            ws.tabs.iter().find(|t| t.id == t1).unwrap().display_title(),
+            "OMP Agent"
+        );
+
+        // 2. Generic custom_title ("OMP Agent") is replaced when a real session topic arrives.
+        let (t2, p2) = ws.create_tab_configured(
+            PathBuf::from("/tmp"),
+            PaneKind::Agent {
+                agent: crate::AgentKind::Omp,
+                session_id: None,
+            },
+            Some("OMP Agent".into()),
+            None,
+            None,
+            false,
+        );
+        assert!(ws.update_agent_session_title(p2, Some("Optimize battery drain".into())));
+        let tab2 = ws.tabs.iter().find(|t| t.id == t2).unwrap();
+        assert!(tab2.custom_title.is_none());
+        assert_eq!(tab2.display_title(), "Optimize battery drain");
+
+        // 3. Explicit user custom_title is NEVER clobbered.
+        let (t3, p3) = ws.create_tab_configured(
+            PathBuf::from("/tmp"),
+            PaneKind::Agent {
+                agent: crate::AgentKind::ClaudeCode,
+                session_id: None,
+            },
+            Some("AIR-1590 · Ask Aira".into()),
+            None,
+            None,
+            false,
+        );
+        assert!(ws.update_agent_session_title(p3, Some("Some first prompt".into())));
+        let tab3 = ws.tabs.iter().find(|t| t.id == t3).unwrap();
+        assert_eq!(tab3.custom_title.as_deref(), Some("AIR-1590 · Ask Aira"));
+        assert_eq!(tab3.display_title(), "AIR-1590 · Ask Aira");
     }
 }

@@ -405,6 +405,8 @@ impl AgentInterfaceMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentBackdropStyle {
+    /// Harmonious grainy atmospheric gradient derived directly from the active app color scheme.
+    ThemeMatch,
     /// Grainy Riot mesh gradient (#F6E45E, #FA2C15, #172CED, #1A22AC, #130928).
     #[default]
     #[serde(alias = "teal_sky_glow")]
@@ -417,10 +419,16 @@ pub enum AgentBackdropStyle {
 }
 
 impl AgentBackdropStyle {
-    pub const ALL: &[Self] = &[Self::Riot, Self::UnderGlow, Self::MinimalGlass];
+    pub const ALL: &[Self] = &[
+        Self::ThemeMatch,
+        Self::Riot,
+        Self::UnderGlow,
+        Self::MinimalGlass,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::ThemeMatch => "Match Theme",
             Self::Riot => "Riot",
             Self::UnderGlow => "Under Glow",
             Self::MinimalGlass => "Minimal Glass",

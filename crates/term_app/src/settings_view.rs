@@ -1,7 +1,8 @@
 use crate::actions::{SHORTCUT_DEFS, effective_binding, format_keystroke_display};
 use crate::agent_canvas::{
-    effort_index_for_ratio, effort_slider_ratio_from_x, render_animated_theme_gradient_line,
-    render_sailry_effort_track, render_streaming_shimmer_bar, thinking_effort_colors,
+    effort_index_for_ratio, effort_slider_ratio_from_x, render_ambient_agent_backdrop,
+    render_animated_theme_gradient_line, render_sailry_effort_track, render_streaming_shimmer_bar,
+    thinking_effort_colors,
 };
 use crate::agent_pane::infer_provider_meta;
 use crate::motion::{nav_spring, sample_enter, slider_spring, spring_f32};
@@ -3135,6 +3136,43 @@ fn render_appearance_page(
                         )
                         .child(accent_strip),
                 )
+                .child(setting_row(
+                    "Agent backdrop gradient",
+                    Some("Match the gradient behind the Agent UI to the selected color scheme."),
+                    tokens,
+                    segmented_control(
+                        "appearance-agent-backdrop-style",
+                        [
+                            (
+                                "Match Theme",
+                                settings.agent_backdrop_style == AgentBackdropStyle::ThemeMatch,
+                            ),
+                            (
+                                "Riot",
+                                settings.agent_backdrop_style == AgentBackdropStyle::Riot,
+                            ),
+                            (
+                                "Under Glow",
+                                settings.agent_backdrop_style == AgentBackdropStyle::UnderGlow,
+                            ),
+                            (
+                                "Glass",
+                                settings.agent_backdrop_style == AgentBackdropStyle::MinimalGlass,
+                            ),
+                        ],
+                        |this, idx, cx| {
+                            let st = match idx {
+                                0 => AgentBackdropStyle::ThemeMatch,
+                                1 => AgentBackdropStyle::Riot,
+                                2 => AgentBackdropStyle::UnderGlow,
+                                _ => AgentBackdropStyle::MinimalGlass,
+                            };
+                            this.mutate_settings(|s| s.agent_backdrop_style = st, cx);
+                        },
+                        tokens,
+                        cx,
+                    ),
+                ))
                 .child(filter_bar)
                 .child(
                     div()
@@ -6222,15 +6260,7 @@ fn render_agent_appearance_preview(
     tokens: &crate::theme::ThemeTokens,
 ) -> AnyElement {
     let is_dark = tokens.is_dark;
-    let base_bg = match settings.agent_backdrop_style {
-        AgentBackdropStyle::Riot => {
-            mix_hsla(rgb_hex(0x130928), rgb_hex(0x1A22AC), if is_dark { 0.42 } else { 0.24 })
-        }
-        AgentBackdropStyle::UnderGlow => {
-            mix_hsla(rgb_hex(0x09081A), rgb_hex(0x694781), if is_dark { 0.42 } else { 0.24 })
-        }
-        AgentBackdropStyle::MinimalGlass => tokens.term_bg.opacity(0.85),
-    };
+    let base_bg = tokens.term_bg.opacity(0.92);
     let chat_style = settings.agent_chat_style;
     let is_console = chat_style == AgentChatStyle::Console;
     let font_sz = (settings.agent_font_size - 2.0).clamp(10.0, 13.5);
@@ -6503,6 +6533,7 @@ fn render_agent_appearance_preview(
     };
 
     div()
+        .relative()
         .w_full()
         .rounded(px(12.0))
         .bg(base_bg)
@@ -6511,6 +6542,19 @@ fn render_agent_appearance_preview(
         .overflow_hidden()
         .flex()
         .flex_col()
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .child(render_ambient_agent_backdrop(
+                    0.0,
+                    false,
+                    tokens,
+                    settings.agent_backdrop_style,
+                    true,
+                    true,
+                )),
+        )
         // Mini agent header bar
         .child(
             div()
@@ -8294,11 +8338,15 @@ fn render_agent_page(
                     .gap(px(4.0))
                     .child(setting_row(
                         "Atmospheric backdrop",
-                        Some("Grainy atmospheric mesh gradient painted over macOS Liquid Glass."),
+                        Some("Match the active app color scheme or choose a grainy mesh gradient over macOS Liquid Glass."),
                         tokens,
                         segmented_control(
                             "agent-backdrop-style",
                             [
+                                (
+                                    "Match Theme",
+                                    settings.agent_backdrop_style == AgentBackdropStyle::ThemeMatch,
+                                ),
                                 (
                                     "Riot",
                                     settings.agent_backdrop_style == AgentBackdropStyle::Riot,
@@ -8315,8 +8363,9 @@ fn render_agent_page(
                             ],
                             |this, idx, cx| {
                                 let st = match idx {
-                                    0 => AgentBackdropStyle::Riot,
-                                    1 => AgentBackdropStyle::UnderGlow,
+                                    0 => AgentBackdropStyle::ThemeMatch,
+                                    1 => AgentBackdropStyle::Riot,
+                                    2 => AgentBackdropStyle::UnderGlow,
                                     _ => AgentBackdropStyle::MinimalGlass,
                                 };
                                 this.mutate_settings(|s| s.agent_backdrop_style = st, cx);

@@ -491,7 +491,7 @@ impl TerminalPaneView {
         Some(HoveredLink { row, cols, target })
     }
 
-    fn handle_key_down(
+    pub(crate) fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -673,6 +673,7 @@ impl TerminalPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::browser_pane::ensure_gpui_first_responder(window, true);
         window.focus(&self.focus_handle, cx);
         cx.emit(TerminalPaneEvent::Focused(self.pane_id));
 

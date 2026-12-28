@@ -96,6 +96,16 @@ pub fn render_provider_svg(provider_or_model: &str, size_px: f32, color: Hsla) -
         .into_any_element()
 }
 
+/// Renders a crisp embedded monochrome destination brand SVG (Linear, GitHub, Figma, Notion, Slack, Google).
+pub fn render_brand_svg_path(asset_path: &'static str, size_px: f32, color: Hsla) -> AnyElement {
+    svg()
+        .path(asset_path)
+        .size(px(size_px))
+        .text_color(color)
+        .flex_shrink_0()
+        .into_any_element()
+}
+
 const PROVIDER_SVG_PATHS: &[&str] = &[
     "icons/provider-anthropic.svg",
     "icons/provider-openai.svg",
@@ -111,6 +121,11 @@ const PROVIDER_SVG_PATHS: &[&str] = &[
     "icons/provider-moonshot.svg",
     "icons/provider-pi.svg",
     "icons/provider-generic.svg",
+    "icons/link-linear.svg",
+    "icons/link-github.svg",
+    "icons/link-figma.svg",
+    "icons/link-notion.svg",
+    "icons/link-slack.svg",
 ];
 
 fn load_provider_svg(path: &str) -> Option<&'static str> {
@@ -129,6 +144,11 @@ fn load_provider_svg(path: &str) -> Option<&'static str> {
         "icons/provider-moonshot.svg" => Some(ICON_PROVIDER_MOONSHOT),
         "icons/provider-pi.svg" => Some(ICON_PROVIDER_PI),
         "icons/provider-generic.svg" => Some(ICON_PROVIDER_GENERIC),
+        "icons/link-linear.svg" => Some(ICON_LINK_LINEAR),
+        "icons/link-github.svg" => Some(ICON_LINK_GITHUB),
+        "icons/link-figma.svg" => Some(ICON_LINK_FIGMA),
+        "icons/link-notion.svg" => Some(ICON_LINK_NOTION),
+        "icons/link-slack.svg" => Some(ICON_LINK_SLACK),
         _ => None,
     }
 }
@@ -175,6 +195,21 @@ const ICON_PROVIDER_PI: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width
 // Generic AI provider stacked layers mark (24x24)
 const ICON_PROVIDER_GENERIC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 21 7.8 12 12.6 3 7.8 12 3"/><polyline points="3 12.5 12 17.3 21 12.5"/><polyline points="3 17 12 21.8 21 17"/></svg>"##;
 
+// Linear iconic diagonal-striped circle mark (24x24)
+const ICON_LINK_LINEAR: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M2.65 13.78a9.8 9.8 0 0 0 7.57 7.57L2.65 13.78zm-.36-3.01l10.94 10.94a9.8 9.8 0 0 0 2.02-.57L2.86 8.75a9.8 9.8 0 0 0-.57 2.02zm1.58-3.84l13.2 13.2a9.9 9.9 0 0 0 1.44-1.15L5.02 5.49a9.9 9.9 0 0 0-1.15 1.44zm2.68-2.61l13.13 13.13a9.8 9.8 0 0 0 .93-1.69L8.24 3.39a9.8 9.8 0 0 0-1.69.93zm4.19-1.97l10.91 10.91A9.8 9.8 0 0 0 10.74 2.35z"/></svg>"##;
+
+// GitHub octocat silhouette mark (24x24)
+const ICON_LINK_GITHUB: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000"><path d="M12 2C6.48 2 2 6.58 2 12.23c0 4.52 2.87 8.35 6.84 9.7.5.1.68-.22.68-.49 0-.24-.01-.88-.01-1.72-2.78.62-3.37-1.37-3.37-1.37-.45-1.18-1.11-1.5-1.11-1.5-.91-.64.07-.63.07-.63 1 .07 1.53 1.06 1.53 1.06.89 1.56 2.34 1.11 2.91.85.09-.66.35-1.11.63-1.37-2.22-.26-4.56-1.14-4.56-5.07 0-1.12.39-2.04 1.03-2.76-.1-.26-.45-1.3.1-2.71 0 0 .84-.27 2.75 1.05A9.36 9.36 0 0 1 12 6.84c.85 0 1.71.12 2.51.35 1.91-1.32 2.75-1.05 2.75-1.05.55 1.41.2 2.45.1 2.71.64.72 1.03 1.64 1.03 2.76 0 3.94-2.34 4.81-4.57 5.06.36.32.68.94.68 1.9 0 1.37-.01 2.48-.01 2.82 0 .27.18.59.69.49A10.22 10.22 0 0 0 22 12.23C22 6.58 17.52 2 12 2z"/></svg>"##;
+
+// Figma 5-lobe mark (24x24)
+const ICON_LINK_FIGMA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 3h5a2.5 2.5 0 0 1 0 5h-5V3z"/><path d="M9.5 3h-1a2.5 2.5 0 0 0 0 5h1V3z"/><path d="M9.5 8h-1a2.5 2.5 0 0 0 0 5h1V8z"/><path d="M9.5 13h-1a2.5 2.5 0 1 0 2.5 2.5V13h-1.5z"/><circle cx="14.5" cy="10.5" r="2.5"/></svg>"##;
+
+// Notion geometric N document mark (24x24)
+const ICON_LINK_NOTION: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="3"/><path d="M8.5 16.5V7.5l7 9v-9"/></svg>"##;
+
+// Slack hash-pinwheel mark (24x24)
+const ICON_LINK_SLACK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="9" y1="3.5" x2="9" y2="20.5"/><line x1="15" y1="3.5" x2="15" y2="20.5"/><line x1="3.5" y1="9" x2="20.5" y2="9"/><line x1="3.5" y1="15" x2="20.5" y2="15"/></svg>"##;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +241,23 @@ mod tests {
             assert!(
                 text.starts_with("<svg") && text.ends_with("</svg>"),
                 "invalid svg for {sample} at {path}"
+            );
+        }
+        for path in [
+            "icons/link-linear.svg",
+            "icons/link-github.svg",
+            "icons/link-figma.svg",
+            "icons/link-notion.svg",
+            "icons/link-slack.svg",
+        ] {
+            let bytes = TermEmuAssets
+                .load(path)
+                .expect("asset load")
+                .expect("link brand svg present");
+            let text = std::str::from_utf8(&bytes).expect("utf8 svg");
+            assert!(
+                text.starts_with("<svg") && text.ends_with("</svg>"),
+                "invalid link svg at {path}"
             );
         }
     }

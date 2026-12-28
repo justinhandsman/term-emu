@@ -19,9 +19,9 @@ use gpui_kit::{
 use std::fs;
 use std::path::{Path, PathBuf};
 use term_core::{
-    AgentInterfaceMode, AgentKind, AppearanceMode, Direction, EditorKeymap, LayoutMode,
-    OmpSessionSummary, RailSide, TabId, WindowMaterial, format_relative_time, list_omp_sessions,
-    now_unix_ms, resolve_agent_binary,
+    AgentBackdropStyle, AgentInterfaceMode, AgentKind, AppearanceMode, Direction, EditorKeymap,
+    LayoutMode, OmpSessionSummary, RailSide, TabId, WindowMaterial, format_relative_time,
+    list_omp_sessions, now_unix_ms, resolve_agent_binary,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -111,6 +111,7 @@ pub enum PaletteAction {
     ToggleRailSide,
     ApplyDesignSchema(&'static str),
     ApplyTheme(&'static str),
+    SetAgentBackdrop(AgentBackdropStyle),
     OpenFile(PathBuf),
     SaveFile,
     OpenAgent,
@@ -351,6 +352,7 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
     let active_layout = settings.layout;
     let active_schema = settings.design_schema_id.as_str();
     let active_theme = settings.theme_id.as_str();
+    let active_backdrop = settings.agent_backdrop_style;
     let active_tab_id = shell.workspace.active_tab_id;
     let filter = shell.command_palette.filter;
     let query = shell.command_palette.query.as_str();
@@ -993,6 +995,28 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 is_active: is_cur,
                 action: PaletteAction::ApplyTheme(pack.id),
             });
+        }
+        if filter == PaletteFilter::Themes || has_query {
+            let cur_pack = theme_pack_by_id(active_theme);
+            for &style in AgentBackdropStyle::ALL {
+                let is_cur = style == active_backdrop;
+                push(PaletteItem {
+                    section: PaletteSection::Themes,
+                    label: format!("Agent Backdrop: {}", style.label()),
+                    detail: if is_cur {
+                        "agent gradient · current".into()
+                    } else {
+                        "agent gradient".into()
+                    },
+                    icon: PaletteIcon::Swatches([
+                        rgb_hex(cur_pack.accent_rgb()),
+                        rgb_hex(cur_pack.cursor_rgb),
+                    ]),
+                    shortcut: None,
+                    is_active: is_cur,
+                    action: PaletteAction::SetAgentBackdrop(style),
+                });
+            }
         }
     }
 

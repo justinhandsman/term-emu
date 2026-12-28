@@ -11,7 +11,8 @@ use crate::actions::{
     ToggleSkillsMarketplace, ToggleUsageInsights, ZoomIn, ZoomOut,
     format_keystroke_display, keystroke_to_binding_spec, register_keybindings_with_overrides,
 };
-use crate::agent_pane::{AgentPaneEvent, AgentPaneView};
+use crate::agent_canvas::render_working_ring;
+use crate::agent_pane::{AgentPaneActivity, AgentPaneEvent, AgentPaneView};
 use crate::automations::{AutomationRuntime, AutomationsPaneEvent, AutomationsPaneView};
 use crate::browser_pane::{BrowserPaneEvent, BrowserPaneView};
 use crate::memory_pane::{MemoryPaneEvent, MemoryPaneView};
@@ -76,7 +77,8 @@ use term_core::{
     default_settings_path, default_workspace_socket_path, deliver_os_notification,
     detect_agent_name, detect_all_agent_hooks, detect_isolation_infra, detect_provider_snapshot,
     discover_mcp_servers_with_enabled, download_and_install_update, install_agent_hook,
-    load_omp_live_config, load_session, normalize_browser_url, now_unix_ms,
+    is_generic_agent_title, load_omp_live_config, load_session, lookup_agent_session_title,
+    normalize_browser_url, now_unix_ms,
     play_notification_sound, probe_omp_enum_options, reset_omp_config_value, resolve_agent_binary,
     resolve_notify_binary_path, resolve_omp_binary, save_session, save_settings, schedule_relaunch,
     set_omp_config_value, start_browser_ipc_server, start_ipc_listener, start_workspace_ipc_server,
@@ -378,8 +380,13 @@ pub struct ShellView {
     pub update_state: UpdateState,
     _update_task: Option<Task<()>>,
     focus_handle: FocusHandle,
+    pending_focus_active_pane: bool,
+    _window_activation_sub: Subscription,
     last_window_material: term_core::WindowMaterial,
     _toast_task: Option<Task<()>>,
+    _title_hydrate_task: Option<Task<()>>,
+    sidebar_anim_phase: f32,
+    _sidebar_activity_task: Option<Task<()>>,
 }
 
 impl Focusable for ShellView {
@@ -417,6 +424,26 @@ impl ShellView {
         let mcp_marketplace = McpMarketplaceState::new(window, cx);
         let rename_tab = RenameTabState::new(window, cx);
         let focus_handle = cx.focus_handle();
+        let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                return;
+            }
+            let focused_is_browser = this
+                .workspace
+                .focused_pane_id()
+                .is_some_and(|pid| matches!(this.pane_kind(pid), PaneKind::Browser { .. }));
+            let occluded = this.overlay != ActiveOverlay::None
+                || this.pane_menu.is_some()
+                || this.tab_menu.is_some()
+                || this.rename_tab.tab_id.is_some();
+            crate::browser_pane::ensure_gpui_first_responder(
+                window,
+                !focused_is_browser || occluded,
+            );
+            if !occluded && window.focused(cx).is_none() {
+                this.focus_active_pane(window, cx);
+            }
+        });
         let agent_hook_statuses = detect_all_agent_hooks();
 
         let (ipc_tx, ipc_rx) = smol::channel::unbounded::<IncomingSocketMessage>();
@@ -657,8 +684,13 @@ impl ShellView {
             update_state: UpdateState::Idle,
             _update_task: None,
             focus_handle,
+            pending_focus_active_pane: false,
+            _window_activation_sub: window_activation_sub,
             last_window_material: settings.window_material,
             _toast_task: None,
+            _title_hydrate_task: None,
+            sidebar_anim_phase: 0.0,
+            _sidebar_activity_task: None,
         };
 
         if let Some(active_tab) = view.workspace.active_tab().cloned() {
@@ -705,6 +737,9 @@ impl ShellView {
             }
             view.focus_active_pane(window, cx);
         }
+        if !is_driver {
+            view.hydrate_restored_agent_titles(cx);
+        }
         if settings.auto_check_updates && !is_driver {
             view.schedule_startup_update_check(cx);
         }
@@ -712,6 +747,71 @@ impl ShellView {
             view.handle_incoming_shell_command(cmd, window, cx);
         }
         view
+    }
+
+    /// Hydrates sidebar titles for restored inactive Agent tabs that still carry a generic
+    /// placeholder like `"OMP Agent"` by looking up their persisted session summary on disk
+    /// without spawning their agent subprocesses.
+    fn hydrate_restored_agent_titles(&mut self, cx: &mut Context<Self>) {
+        let candidates: Vec<(PaneId, AgentKind, String)> = self
+            .workspace
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                // Respect any non-generic user-defined custom tab name.
+                if let Some(custom) = tab.custom_title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && !is_generic_agent_title(custom)
+                {
+                    return None;
+                }
+                let info = tab.panes.get(&tab.focused_pane)?;
+                if let PaneKind::Agent {
+                    agent,
+                    session_id: Some(sid),
+                } = &info.kind
+                {
+                    let needs_title = info
+                        .title
+                        .as_deref()
+                        .is_none_or(|t| t.trim().is_empty() || is_generic_agent_title(t));
+                    if needs_title && !sid.trim().is_empty() {
+                        return Some((info.id, *agent, sid.clone()));
+                    }
+                }
+                None
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        self._title_hydrate_task = Some(cx.spawn(async move |this, cx| {
+            let resolved: Vec<(PaneId, String)> = cx
+                .background_executor()
+                .spawn(async move {
+                    candidates
+                        .into_iter()
+                        .filter_map(|(pid, agent, sid)| {
+                            lookup_agent_session_title(agent, &sid).map(|title| (pid, title))
+                        })
+                        .collect()
+                })
+                .await;
+            if resolved.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |shell, cx| {
+                let mut any = false;
+                for (pid, title) in resolved {
+                    if shell.workspace.update_agent_session_title(pid, Some(title)) {
+                        any = true;
+                    }
+                }
+                if any {
+                    shell.schedule_session_save(cx);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub fn schedule_session_save(&mut self, cx: &mut Context<Self>) {
@@ -860,6 +960,60 @@ impl ShellView {
             .find_map(|t| t.panes.get(&pane_id))
             .map(|p| p.kind.clone())
             .unwrap_or(PaneKind::Terminal)
+    }
+
+    fn pane_activity(&self, pane_id: PaneId, cx: &App) -> AgentPaneActivity {
+        self.agent_panes
+            .get(&pane_id)
+            .map(|ap| ap.read(cx).activity_state())
+            .unwrap_or(AgentPaneActivity::Idle)
+    }
+
+    fn tab_activity(&self, pane_ids: &[PaneId], cx: &App) -> (AgentPaneActivity, usize) {
+        aggregate_tab_activity(pane_ids.iter().map(|&pid| self.pane_activity(pid, cx)))
+    }
+
+    fn any_agent_working(&self, cx: &App) -> bool {
+        self.agent_panes
+            .values()
+            .any(|ap| ap.read(cx).activity_state() == AgentPaneActivity::Working)
+    }
+
+    /// Runs a lightweight ~12.5 Hz spinner clock for sidebar / tab / pane-header
+    /// working rings ONLY while at least one agent pane is actively working, and
+    /// stops immediately when all agents settle (0 FPS when idle).
+    fn sync_sidebar_activity_clock(&mut self, cx: &mut Context<Self>) {
+        let reduce_motion = cx.global::<AppThemeState>().settings.reduce_motion;
+        if reduce_motion || !self.any_agent_working(cx) {
+            self._sidebar_activity_task = None;
+            return;
+        }
+        if self._sidebar_activity_task.is_some() {
+            return;
+        }
+        self._sidebar_activity_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        let reduce_motion = cx.global::<AppThemeState>().settings.reduce_motion;
+                        if reduce_motion || !view.any_agent_working(cx) {
+                            view._sidebar_activity_task = None;
+                            return false;
+                        }
+                        view.sidebar_anim_phase =
+                            (view.sidebar_anim_phase + 0.115) % (std::f32::consts::TAU * 16.0);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
     }
 
     fn ensure_preview_spawned(
@@ -1090,6 +1244,19 @@ impl ShellView {
                     this.workspace
                         .update_agent_session_id(*pane_id, session_id.clone());
                     this.schedule_session_save(cx);
+                }
+                AgentPaneEvent::TitleChanged { pane_id, title } => {
+                    if this
+                        .workspace
+                        .update_agent_session_title(*pane_id, title.clone())
+                    {
+                        this.schedule_session_save(cx);
+                        cx.notify();
+                    }
+                }
+                AgentPaneEvent::ActivityChanged => {
+                    this.sync_sidebar_activity_clock(cx);
+                    cx.notify();
                 }
                 AgentPaneEvent::OpenFile { path } => {
                     if path.is_file() || path.is_dir() {
@@ -4596,13 +4763,16 @@ impl ShellView {
             prompt: Some("Choose Base Folder".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(dir) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |view, cx| {
+            let picked = rx.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                crate::browser_pane::ensure_gpui_first_responder(window, true);
+                if let Ok(Ok(Some(paths))) = picked
+                    && let Some(dir) = paths.into_iter().next()
+                {
                     view.set_tab_base_folder(tab_id, dir, cx);
-                });
-            }
+                }
+                view.focus_active_pane(window, cx);
+            });
         })
         .detach();
     }
@@ -4615,28 +4785,30 @@ impl ShellView {
             prompt: Some("Choose Startup Folder".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(dir) = paths.into_iter().next()
-            {
-                let formatted = if let Some(home) = dirs::home_dir()
-                    && let Ok(rel) = dir.strip_prefix(&home)
+            let picked = rx.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                crate::browser_pane::ensure_gpui_first_responder(window, true);
+                if let Ok(Ok(Some(paths))) = picked
+                    && let Some(dir) = paths.into_iter().next()
                 {
-                    let s = rel.display().to_string();
-                    if s.is_empty() {
-                        "~".to_string()
+                    let formatted = if let Some(home) = dirs::home_dir()
+                        && let Ok(rel) = dir.strip_prefix(&home)
+                    {
+                        let s = rel.display().to_string();
+                        if s.is_empty() {
+                            "~".to_string()
+                        } else {
+                            format!("~/{s}")
+                        }
                     } else {
-                        format!("~/{s}")
-                    }
-                } else {
-                    dir.display().to_string()
-                };
-                let _ = this.update_in(cx, |view, window, cx| {
+                        dir.display().to_string()
+                    };
                     view.mutate_settings(|s| s.startup_directory = formatted.clone(), cx);
                     let next = cx.global::<AppThemeState>().settings.clone();
                     view.settings_controls
                         .sync_from_settings(&next, window, cx);
-                });
-            }
+                }
+            });
         })
         .detach();
     }
@@ -4657,34 +4829,50 @@ impl ShellView {
         self.close_tab_by_id(tab_id, window, cx);
     }
 
-    fn focus_active_pane(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_active_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pid) = self.workspace.focused_pane_id() {
+            // Reclaim AppKit firstResponder for GPUIView whenever GPUI explicitly focuses
+            // a pane (including a newly opened Browser pane's address bar; clicking inside
+            // a live WKWebView webpage still natively hands firstResponder to WKWebView).
+            crate::browser_pane::ensure_gpui_first_responder(window, true);
             if let Some(pane) = self.panes.get(&pid) {
                 let handle = pane.read(cx).focus_handle.clone();
                 window.focus(&handle, cx);
+                self.pending_focus_active_pane = false;
             } else if let Some(prev) = self.preview_panes.get(&pid) {
                 let handle = prev.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
+                self.pending_focus_active_pane = false;
             } else if let Some(agent) = self.agent_panes.get(&pid) {
                 let handle = agent.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
+                self.pending_focus_active_pane = false;
             } else if let Some(usage) = self.usage_panes.get(&pid) {
                 let handle = usage.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
+                self.pending_focus_active_pane = false;
             } else if let Some(auto) = self.automations_panes.get(&pid) {
                 let handle = auto.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
+                self.pending_focus_active_pane = false;
             } else if let Some(browser) = self.browser_panes.get(&pid) {
                 let handle = browser.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
+                self.pending_focus_active_pane = false;
             } else if let Some(vault) = self.secrets_panes.get(&pid) {
                 let handle = vault.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
+                self.pending_focus_active_pane = false;
             } else if let Some(mem) = self.memory_panes.get(&pid) {
                 let handle = mem.read(cx).focus_handle(cx);
                 window.focus(&handle, cx);
+                self.pending_focus_active_pane = false;
             } else if matches!(self.pane_kind(pid), PaneKind::Settings) {
                 window.focus(&self.focus_handle, cx);
+                self.pending_focus_active_pane = false;
+            } else {
+                // Lazy tab/pane has not been spawned yet; focus it immediately once render spawns it.
+                self.pending_focus_active_pane = true;
             }
         }
     }
@@ -5792,6 +5980,10 @@ impl ShellView {
             PaletteAction::ToggleRailSide => self.toggle_rail_side(cx),
             PaletteAction::ApplyDesignSchema(id) => self.apply_design_schema(id, window, cx),
             PaletteAction::ApplyTheme(id) => self.apply_theme_pack(id, cx),
+            PaletteAction::SetAgentBackdrop(style) => {
+                self.mutate_settings(|s| s.agent_backdrop_style = style, cx);
+                self.show_toast(format!("Agent backdrop: {}", style.label()), cx);
+            }
             PaletteAction::OpenFile(path) => self.open_file_in_viewer(path, window, cx),
             PaletteAction::SaveFile => {
                 if let Some(pid) = self.workspace.focused_pane_id()
@@ -6070,6 +6262,30 @@ impl ShellView {
             }
             return;
         }
+        // Recover from orphaned focus (e.g. after switching tabs, closing an overlay, or
+        // hiding a native WKWebView) when a Terminal or Agent pane is active so typing works
+        // immediately without an extra click.
+        if self.overlay == ActiveOverlay::None
+            && self.rename_tab.tab_id.is_none()
+            && self.pane_menu.is_none()
+            && self.tab_menu.is_none()
+            && (window.focused(cx).is_none() || self.focus_handle.is_focused(window))
+            && let Some(pid) = self.workspace.focused_pane_id()
+        {
+            if let Some(agent) = self.agent_panes.get(&pid).cloned() {
+                if agent.update(cx, |v, cx| v.try_type_into_composer(event, window, cx)) {
+                    cx.stop_propagation();
+                }
+            } else if let Some(term) = self.panes.get(&pid).cloned() {
+                if !ks.modifiers.platform {
+                    crate::browser_pane::ensure_gpui_first_responder(window, true);
+                    let handle = term.read(cx).focus_handle.clone();
+                    window.focus(&handle, cx);
+                    term.update(cx, |p, cx| p.handle_key_down(event, window, cx));
+                    cx.stop_propagation();
+                }
+            }
+        }
     }
 
     // ── Calm Pane Chrome & Split Tree ────────────────────────────────────
@@ -6148,7 +6364,10 @@ impl ShellView {
                 .and_then(AgentKind::from_detected_name),
             _ => None,
         };
-        let hdr_icon_el: AnyElement = if let Some(agent) = hdr_agent_kind {
+        let hdr_activity = self.pane_activity(pane_id, cx);
+        let hdr_icon_el: AnyElement = if hdr_activity == AgentPaneActivity::Working {
+            render_working_ring(self.sidebar_anim_phase, 12.0, &tokens)
+        } else if let Some(agent) = hdr_agent_kind {
             render_provider_svg(agent.brand_icon_key(), 12.0, rgb_hex(agent.accent_hex()))
                 .into_any_element()
         } else {
@@ -6219,6 +6438,38 @@ impl ShellView {
                             })
                             .child(pane_title_lbl),
                     )
+                    .when(hdr_activity == AgentPaneActivity::Working, |d| {
+                        d.child(
+                            div()
+                                .px(px(5.5))
+                                .h(px(15.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(tokens.accent.opacity(0.16))
+                                .flex()
+                                .items_center()
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.accent)
+                                .child("Working"),
+                        )
+                    })
+                    .when(hdr_activity == AgentPaneActivity::NeedsInput, |d| {
+                        d.child(
+                            div()
+                                .px(px(5.5))
+                                .h(px(15.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(kt.warning.opacity(0.18))
+                                .flex()
+                                .items_center()
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(kt.warning)
+                                .child("Needs input"),
+                        )
+                    })
                     .when(is_dirty, |d| {
                         d.child(
                             div()
@@ -7134,12 +7385,17 @@ impl ShellView {
         let compact_rail = !is_right && rail_w < 130.0;
 
         let kt = cx.theme().clone();
+        let warning_col = kt.warning;
         let accent = tokens.accent;
+        let sidebar_phase = self.sidebar_anim_phase;
         let build_rail_tab_row = |tab_idx: usize, tab: &TerminalTab, cx: &mut Context<Self>| -> AnyElement {
                 let tid = tab.id;
                 let selected = tid == active_tab_id;
                 let pane_ids = tab.root.pane_ids();
                 let (tab_unread, tab_unread_kind) = self.notifications.unread_for_tab(tid, &pane_ids);
+                let (tab_activity, tab_working_count) = self.tab_activity(&pane_ids, cx);
+                let tab_is_working = tab_activity == AgentPaneActivity::Working;
+                let tab_needs_input = tab_activity == AgentPaneActivity::NeedsInput;
                 let multi = pane_ids.len() > 1;
                 let expanded = multi && !self.collapsed_pane_groups.contains(&tid);
                 let drag_label: SharedString = tab.display_title().into();
@@ -7156,10 +7412,30 @@ impl ShellView {
                         .when(selected, |d| {
                             d.bg(card_fill)
                                 .border_1()
-                                .border_color(card_rim)
+                                .border_color(if tab_needs_input {
+                                    kt.warning.opacity(0.45)
+                                } else if tab_is_working {
+                                    accent.opacity(0.40)
+                                } else {
+                                    card_rim
+                                })
                                 .shadow(rail_card_shadows())
                         })
-                        .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                        .when(!selected && tab_is_working, |d| {
+                            d.bg(accent.opacity(0.08))
+                                .border_1()
+                                .border_color(accent.opacity(0.24))
+                                .hover(move |s| s.bg(accent.opacity(0.14)))
+                        })
+                        .when(!selected && tab_needs_input, |d| {
+                            d.bg(warning_col.opacity(0.09))
+                                .border_1()
+                                .border_color(warning_col.opacity(0.32))
+                                .hover(move |s| s.bg(warning_col.opacity(0.15)))
+                        })
+                        .when(!selected && !tab_is_working && !tab_needs_input, |d| {
+                            d.hover(move |s| s.bg(hover_bg))
+                        })
                         .flex()
                         .items_center()
                         .justify_between()
@@ -7220,13 +7496,24 @@ impl ShellView {
                                 .gap(px(9.0))
                                 .child(
                                     div()
+                                        .relative()
                                         .w(px(26.0))
                                         .h(px(26.0))
                                         .flex_none()
                                         .rounded(px(7.0))
-                                        .bg(badge_bg)
+                                        .bg(if tab_needs_input {
+                                            kt.warning.opacity(0.16)
+                                        } else if tab_is_working {
+                                            accent.opacity(0.15)
+                                        } else {
+                                            badge_bg
+                                        })
                                         .border_1()
-                                        .border_color(if selected {
+                                        .border_color(if tab_needs_input {
+                                            kt.warning.opacity(0.55)
+                                        } else if tab_is_working {
+                                            accent.opacity(0.45)
+                                        } else if selected {
                                             card_rim
                                         } else {
                                             gpui_kit::transparent_black()
@@ -7234,16 +7521,34 @@ impl ShellView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(Self::tab_icon_element(
-                                            tab,
-                                            13.5,
-                                            if selected {
-                                                tokens.text
-                                            } else {
-                                                tokens.text_muted
-                                            },
-                                            &tokens,
-                                        )),
+                                        .child(if tab_is_working {
+                                            render_working_ring(sidebar_phase, 14.5, &tokens)
+                                        } else {
+                                            Self::tab_icon_element(
+                                                tab,
+                                                13.5,
+                                                if tab_needs_input {
+                                                    kt.warning
+                                                } else if selected {
+                                                    tokens.text
+                                                } else {
+                                                    tokens.text_muted
+                                                },
+                                                &tokens,
+                                            )
+                                        })
+                                        .when(tab_needs_input, |d| {
+                                            d.child(
+                                                div()
+                                                    .absolute()
+                                                    .top(px(-2.0))
+                                                    .right(px(-2.0))
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(kt.warning),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -7255,12 +7560,12 @@ impl ShellView {
                                         .child(
                                             div()
                                                 .text_size(px(12.5))
-                                                .font_weight(if selected {
+                                                .font_weight(if selected || tab_is_working || tab_needs_input {
                                                     FontWeight::SEMIBOLD
                                                 } else {
                                                     FontWeight::MEDIUM
                                                 })
-                                                .text_color(if selected {
+                                                .text_color(if selected || tab_is_working || tab_needs_input {
                                                     tokens.text
                                                 } else {
                                                     tokens.text_muted
@@ -7268,13 +7573,47 @@ impl ShellView {
                                                 .truncate()
                                                 .child(tab.display_title()),
                                         )
-                                        .child(
+                                        .child(if tab_is_working || tab_needs_input {
+                                            let (status_txt, status_col) = if tab_needs_input {
+                                                ("Needs input".to_string(), kt.warning)
+                                            } else if tab_working_count > 1 {
+                                                (format!("Working ({tab_working_count})"), accent)
+                                            } else {
+                                                ("Working".to_string(), accent)
+                                            };
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(status_col)
+                                                        .child(status_txt),
+                                                )
+                                                .when(!subtitle.is_empty(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(10.5))
+                                                            .text_color(tokens.text_faint)
+                                                            .child(format!("· {subtitle}")),
+                                                    )
+                                                })
+                                                .into_any_element()
+                                        } else {
                                             div()
                                                 .text_size(px(11.0))
                                                 .text_color(tokens.text_faint)
                                                 .truncate()
-                                                .child(subtitle),
-                                        ),
+                                                .child(subtitle)
+                                                .into_any_element()
+                                        }),
                                 ),
                         )
                         .child(
@@ -7367,6 +7706,7 @@ impl ShellView {
                     for pid in pane_ids {
                         let p_focused = selected && tab.focused_pane == pid;
                         let p_title: SharedString = self.pane_title(pid).into();
+                        let p_activity = self.pane_activity(pid, cx);
                         items.push(
                             div()
                                 .id(SharedString::from(format!("rail-pane-{}", pid.0)))
@@ -7386,6 +7726,19 @@ impl ShellView {
                                     this.focus_active_pane(window, cx);
                                     cx.notify();
                                 }))
+                                .when(p_activity == AgentPaneActivity::Working, |d| {
+                                    d.child(render_working_ring(sidebar_phase, 11.0, &tokens))
+                                })
+                                .when(p_activity == AgentPaneActivity::NeedsInput, |d| {
+                                    d.child(
+                                        div()
+                                            .w(px(6.5))
+                                            .h(px(6.5))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(kt.warning),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex_1()
@@ -7393,13 +7746,33 @@ impl ShellView {
                                         .truncate()
                                         .font_family(tokens.ui_mono.clone())
                                         .text_size(px(11.0))
-                                        .text_color(if p_focused {
+                                        .text_color(if p_focused || p_activity != AgentPaneActivity::Idle {
                                             tokens.text
                                         } else {
                                             tokens.text_faint
                                         })
                                         .child(p_title),
                                 )
+                                .when(p_activity == AgentPaneActivity::Working, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(accent)
+                                            .child("Working"),
+                                    )
+                                })
+                                .when(p_activity == AgentPaneActivity::NeedsInput, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(kt.warning)
+                                            .child("Input"),
+                                    )
+                                })
                                 .into_any_element(),
                         );
                     }
@@ -7433,12 +7806,21 @@ impl ShellView {
                 .collect();
             let mut group_unread = 0usize;
             let mut group_kind: Option<NotificationKind> = None;
+            let mut group_working_tabs = 0usize;
+            let mut group_needs_input = false;
             for (_, t) in &group_tabs {
                 let pids = t.root.pane_ids();
                 let (u, k) = self.notifications.unread_for_tab(t.id, &pids);
                 group_unread += u;
                 if group_kind.is_none() && k.is_some() {
                     group_kind = k;
+                }
+                let (act, working_cnt) = self.tab_activity(&pids, cx);
+                if working_cnt > 0 {
+                    group_working_tabs += 1;
+                }
+                if act == AgentPaneActivity::NeedsInput {
+                    group_needs_input = true;
                 }
             }
             let gn_toggle = group_name.clone();
@@ -7504,7 +7886,30 @@ impl ShellView {
                                         .truncate()
                                         .child(group_name.clone()),
                                 )
-                                .when(collapsed && group_unread > 0, |d| {
+                                .when(collapsed && group_working_tabs > 0, |d| {
+                                    d.child(render_working_ring(sidebar_phase, 11.0, &tokens))
+                                        .when(group_working_tabs > 1, |d2| {
+                                            d2.child(
+                                                div()
+                                                    .flex_none()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(accent)
+                                                    .child(format!("{group_working_tabs}")),
+                                            )
+                                        })
+                                })
+                                .when(collapsed && group_needs_input, |d| {
+                                    d.child(
+                                        div()
+                                            .w(px(6.5))
+                                            .h(px(6.5))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(kt.warning),
+                                    )
+                                })
+                                .when(collapsed && group_unread > 0 && !group_needs_input, |d| {
                                     let c = kind_color(
                                         group_kind.unwrap_or(NotificationKind::Info),
                                         &kt,
@@ -7665,7 +8070,16 @@ impl ShellView {
                 let pane_ids = tab.root.pane_ids();
                 let (tab_unread, tab_unread_kind) =
                     self.notifications.unread_for_tab(tid, &pane_ids);
-                let tip: SharedString = tab.display_title().into();
+                let (tab_activity, _) = self.tab_activity(&pane_ids, cx);
+                let tab_is_working = tab_activity == AgentPaneActivity::Working;
+                let tab_needs_input = tab_activity == AgentPaneActivity::NeedsInput;
+                let tip: SharedString = match tab_activity {
+                    AgentPaneActivity::Working => format!("{} · Working", tab.display_title()).into(),
+                    AgentPaneActivity::NeedsInput => {
+                        format!("{} · Needs input", tab.display_title()).into()
+                    }
+                    AgentPaneActivity::Idle => tab.display_title().into(),
+                };
                 div()
                     .id(SharedString::from(format!("rail-ico-tab-{}", tid.0)))
                     .relative()
@@ -7675,10 +8089,30 @@ impl ShellView {
                     .when(selected, |d| {
                         d.bg(card_fill)
                             .border_1()
-                            .border_color(card_rim)
+                            .border_color(if tab_needs_input {
+                                kt.warning.opacity(0.55)
+                            } else if tab_is_working {
+                                accent.opacity(0.45)
+                            } else {
+                                card_rim
+                            })
                             .shadow(rail_card_shadows())
                     })
-                    .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .when(!selected && tab_is_working, |d| {
+                        d.bg(accent.opacity(0.12))
+                            .border_1()
+                            .border_color(accent.opacity(0.35))
+                            .hover(move |s| s.bg(accent.opacity(0.20)))
+                    })
+                    .when(!selected && tab_needs_input, |d| {
+                        d.bg(warning_col.opacity(0.14))
+                            .border_1()
+                            .border_color(warning_col.opacity(0.45))
+                            .hover(move |s| s.bg(warning_col.opacity(0.22)))
+                    })
+                    .when(!selected && !tab_is_working && !tab_needs_input, |d| {
+                        d.hover(move |s| s.bg(hover_bg))
+                    })
                     .flex()
                     .items_center()
                     .justify_center()
@@ -7686,17 +8120,35 @@ impl ShellView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(tid, window, cx);
                     }))
-                    .child(Self::tab_icon_element(
-                        tab,
-                        14.5,
-                        if selected {
-                            tokens.text
-                        } else {
-                            tokens.text_muted
-                        },
-                        &tokens,
-                    ))
-                    .when(tab_unread > 0, |d| {
+                    .child(if tab_is_working {
+                        render_working_ring(sidebar_phase, 15.0, &tokens)
+                    } else {
+                        Self::tab_icon_element(
+                            tab,
+                            14.5,
+                            if tab_needs_input {
+                                kt.warning
+                            } else if selected {
+                                tokens.text
+                            } else {
+                                tokens.text_muted
+                            },
+                            &tokens,
+                        )
+                    })
+                    .when(tab_needs_input, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(4.0))
+                                .right(px(4.0))
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .rounded_full()
+                                .bg(kt.warning),
+                        )
+                    })
+                    .when(tab_unread > 0 && !tab_needs_input, |d| {
                         let c = kind_color(
                             tab_unread_kind.unwrap_or(NotificationKind::Info),
                             &kt,
@@ -8040,6 +8492,7 @@ impl ShellView {
         let active_bg = tokens.active_bg;
 
         let kt = cx.theme().clone();
+        let sidebar_phase = self.sidebar_anim_phase;
         let tabs: Vec<AnyElement> = self
             .workspace
             .tabs
@@ -8050,6 +8503,7 @@ impl ShellView {
                 let pane_ids = tab.root.pane_ids();
                 let (tab_unread, tab_unread_kind) =
                     self.notifications.unread_for_tab(tid, &pane_ids);
+                let (tab_activity, _) = self.tab_activity(&pane_ids, cx);
                 div()
                     .id(SharedString::from(format!("studio-tab-{}", tid.0)))
                     .h(px(26.0))
@@ -8083,12 +8537,27 @@ impl ShellView {
                                 .bg(tab_color_hsla(tag)),
                         )
                     })
-                    .when_some(Self::tab_agent_kind(tab), |d, agent| {
-                        d.child(render_provider_svg(
-                            agent.brand_icon_key(),
-                            12.0,
-                            rgb_hex(agent.accent_hex()),
-                        ))
+                    .when(tab_activity == AgentPaneActivity::Working, |d| {
+                        d.child(render_working_ring(sidebar_phase, 12.0, &tokens))
+                    })
+                    .when(tab_activity == AgentPaneActivity::NeedsInput, |d| {
+                        d.child(
+                            div()
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(kt.warning),
+                        )
+                    })
+                    .when(tab_activity != AgentPaneActivity::Working, |d| {
+                        d.when_some(Self::tab_agent_kind(tab), |d2, agent| {
+                            d2.child(render_provider_svg(
+                                agent.brand_icon_key(),
+                                12.0,
+                                rgb_hex(agent.accent_hex()),
+                            ))
+                        })
                     })
                     .child(
                         div()
@@ -8349,12 +8818,24 @@ impl ShellView {
                 } else {
                     tokens.text_muted
                 });
-                let dock_tab_icon_el =
-                    Self::tab_icon_element(tab, 13.5, dock_fallback_color, &tokens);
-
                 let pane_ids = tab.root.pane_ids();
                 let (tab_unread, tab_unread_kind) =
                     self.notifications.unread_for_tab(tid, &pane_ids);
+                let (tab_activity, _) = self.tab_activity(&pane_ids, cx);
+                let dock_tab_icon_el = if tab_activity == AgentPaneActivity::Working {
+                    render_working_ring(self.sidebar_anim_phase, 13.5, &tokens)
+                } else {
+                    Self::tab_icon_element(
+                        tab,
+                        13.5,
+                        if tab_activity == AgentPaneActivity::NeedsInput {
+                            kt.warning
+                        } else {
+                            dock_fallback_color
+                        },
+                        &tokens,
+                    )
+                };
                 let kt_dock = cx.theme().clone();
                 let close_t = spring_f32(
                     SharedString::from(format!("dock-tab-cls-{}", tid.0)),
@@ -8733,6 +9214,7 @@ impl ShellView {
         let active_bg = tokens.active_bg;
 
         let kt = cx.theme().clone();
+        let sidebar_phase = self.sidebar_anim_phase;
         let tab_chips: Vec<AnyElement> = self
             .workspace
             .tabs
@@ -8743,6 +9225,7 @@ impl ShellView {
                 let pane_ids = tab.root.pane_ids();
                 let (tab_unread, tab_unread_kind) =
                     self.notifications.unread_for_tab(tid, &pane_ids);
+                let (tab_activity, _) = self.tab_activity(&pane_ids, cx);
                 div()
                     .id(SharedString::from(format!("float-tab-{}", tid.0)))
                     .h(px(28.0))
@@ -8764,16 +9247,24 @@ impl ShellView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(tid, window, cx);
                     }))
-                    .child(Self::tab_icon_element(
-                        tab,
-                        12.5,
-                        tab.color_tag.map(tab_color_hsla).unwrap_or(if selected {
-                            tokens.text
-                        } else {
-                            tokens.text_faint
-                        }),
-                        &tokens,
-                    ))
+                    .child(if tab_activity == AgentPaneActivity::Working {
+                        render_working_ring(sidebar_phase, 12.5, &tokens)
+                    } else {
+                        Self::tab_icon_element(
+                            tab,
+                            12.5,
+                            if tab_activity == AgentPaneActivity::NeedsInput {
+                                kt.warning
+                            } else {
+                                tab.color_tag.map(tab_color_hsla).unwrap_or(if selected {
+                                    tokens.text
+                                } else {
+                                    tokens.text_faint
+                                })
+                            },
+                            &tokens,
+                        )
+                    })
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -9271,6 +9762,7 @@ impl Render for ShellView {
             self.last_rendered_tab_id = Some(active_tab_id);
             if switched {
                 self.notify_active_tab_agents(cx);
+                self.pending_focus_active_pane = true;
             }
         }
         let settings = cx.global::<AppThemeState>().settings.clone();
@@ -9291,6 +9783,16 @@ impl Render for ShellView {
         };
         let pip_overlay = self.render_pip_overlay(&settings, &tokens, window, cx);
         self.sync_browser_webview_visibility(cx);
+        let modal_open = self.overlay != ActiveOverlay::None
+            || self.pane_menu.is_some()
+            || self.tab_menu.is_some()
+            || self.rename_tab.tab_id.is_some();
+        if modal_open {
+            crate::browser_pane::ensure_gpui_first_responder(window, true);
+        } else if self.pending_focus_active_pane {
+            self.pending_focus_active_pane = false;
+            self.focus_active_pane(window, cx);
+        }
         let right_rail =
             settings.layout == LayoutMode::Rail && settings.rail_side == RailSide::Right;
 
@@ -9584,6 +10086,12 @@ impl Render for ShellView {
                 this.settings_controls.sync_from_settings(&next, w, cx);
                 this.show_toast("Zoom 100%".to_string(), cx);
             }))
+            .capture_any_mouse_down(|_, window, _| {
+                // Any click routed to GPUI (clicks inside a visible WKWebView bypass GPUI)
+                // should ensure GPUIView owns AppKit firstResponder so keystrokes never
+                // fall through to NSWindow::keyDown: (macOS beep).
+                crate::browser_pane::ensure_gpui_first_responder(window, true);
+            })
             .capture_key_down(cx.listener(Self::capture_palette_key_down))
             .on_key_down(cx.listener(Self::handle_shell_key_down))
             .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
@@ -9686,5 +10194,60 @@ impl Render for ShellView {
             .when_some(pane_menu_overlay, |d, el| d.child(el))
             .when_some(tab_menu_overlay, |d, el| d.child(el))
             .when_some(rename_overlay, |d, el| d.child(el))
+    }
+}
+
+fn aggregate_tab_activity(
+    states: impl IntoIterator<Item = AgentPaneActivity>,
+) -> (AgentPaneActivity, usize) {
+    let mut needs_input = false;
+    let mut working_count = 0usize;
+    for st in states {
+        match st {
+            AgentPaneActivity::NeedsInput => needs_input = true,
+            AgentPaneActivity::Working => working_count += 1,
+            AgentPaneActivity::Idle => {}
+        }
+    }
+    let state = if needs_input {
+        AgentPaneActivity::NeedsInput
+    } else if working_count > 0 {
+        AgentPaneActivity::Working
+    } else {
+        AgentPaneActivity::Idle
+    };
+    (state, working_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_activity_aggregates_priority_and_working_count() {
+        assert_eq!(
+            aggregate_tab_activity([AgentPaneActivity::Idle, AgentPaneActivity::Idle]),
+            (AgentPaneActivity::Idle, 0)
+        );
+        assert_eq!(
+            aggregate_tab_activity([AgentPaneActivity::Idle, AgentPaneActivity::Working]),
+            (AgentPaneActivity::Working, 1)
+        );
+        assert_eq!(
+            aggregate_tab_activity([
+                AgentPaneActivity::Working,
+                AgentPaneActivity::Working,
+                AgentPaneActivity::Idle
+            ]),
+            (AgentPaneActivity::Working, 2)
+        );
+        assert_eq!(
+            aggregate_tab_activity([
+                AgentPaneActivity::Working,
+                AgentPaneActivity::NeedsInput,
+                AgentPaneActivity::Working
+            ]),
+            (AgentPaneActivity::NeedsInput, 2)
+        );
     }
 }

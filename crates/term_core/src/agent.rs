@@ -1958,17 +1958,33 @@ impl AgentTranscriptState {
                 timestamp_ms: now_unix_ms(),
             });
         }
-        if self.session_title.is_none()
-            && let Some(AgentTranscriptItem::User { text, .. }) = self.items.iter().find(|it| {
-                matches!(it, AgentTranscriptItem::User { text, .. } if !text.trim().is_empty())
+        if self
+            .session_title
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty() || is_generic_agent_title(t))
+            && let Some(first_text) = self.items.iter().find_map(|it| match it {
+                AgentTranscriptItem::User { text, .. } if !text.trim().is_empty() => {
+                    Some(text.clone())
+                }
+                _ => None,
             })
         {
-            let derived = clean_session_prompt_preview(text);
-            if !derived.is_empty() {
+            self.ensure_session_title_from_prompt(&first_text);
+        }
+        self.bump();
+    }
+
+    fn ensure_session_title_from_prompt(&mut self, raw: &str) {
+        if self
+            .session_title
+            .as_deref()
+            .is_none_or(|t| t.trim().is_empty() || is_generic_agent_title(t))
+        {
+            let derived = derive_session_title_from_prompt(raw);
+            if !derived.is_empty() && !is_generic_agent_title(&derived) {
                 self.session_title = Some(derived);
             }
         }
-        self.bump();
     }
 
     fn append_user_image_replay(&mut self, img: AgentImageAttachment, message_id: Option<&str>) {
@@ -3010,6 +3026,7 @@ impl AgentSession {
                     images: images.clone(),
                     timestamp_ms: now_unix_ms(),
                 });
+                st.ensure_session_title_from_prompt(display_text);
                 st.status = AgentRunStatus::Streaming;
                 st.usage.turn_started_ms = Some(now_unix_ms());
                 st.compaction = None;
@@ -4446,6 +4463,7 @@ fn spawn_claude_reader(
                             images: q.images.clone(),
                             timestamp_ms: now_unix_ms(),
                         });
+                        st.ensure_session_title_from_prompt(&q.text);
                         st.status = AgentRunStatus::Streaming;
                         st.usage.turn_started_ms = Some(now_unix_ms());
                         st.compaction = None;
@@ -4512,6 +4530,7 @@ fn spawn_codex_reader(
                                 images: q.images.clone(),
                                 timestamp_ms: now_unix_ms(),
                             });
+                            st.ensure_session_title_from_prompt(&q.text);
                             st.status = AgentRunStatus::Streaming;
                             st.usage.turn_started_ms = Some(now_unix_ms());
                             st.compaction = None;
@@ -4591,6 +4610,7 @@ fn spawn_pi_reader(
                             images: q.images.clone(),
                             timestamp_ms: now_unix_ms(),
                         });
+                        st.ensure_session_title_from_prompt(&q.text);
                         st.status = AgentRunStatus::Streaming;
                         st.usage.turn_started_ms = Some(now_unix_ms());
                         st.compaction = None;
@@ -4910,6 +4930,7 @@ fn process_acp_line(
                 images: next.images.clone(),
                 timestamp_ms: now_unix_ms(),
             });
+            st.ensure_session_title_from_prompt(&next.text);
             st.status = AgentRunStatus::Streaming;
             st.usage.turn_started_ms = Some(now_unix_ms());
             st.compaction = None;
@@ -5304,7 +5325,8 @@ pub fn apply_acp_method(
                     if let Some(title) = update
                         .get("title")
                         .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !is_generic_agent_title(s))
                     {
                         st.session_title = Some(title.to_string());
                         st.bump();
@@ -7242,6 +7264,104 @@ fn strip_system_reminder_blocks(input: &str) -> String {
     out
 }
 
+/// Returns `true` if `title` is a generic agent placeholder (e.g. `"OMP Agent"`, `"Claude Agent"`,
+/// `"Claude Code"`, `"Codex"`, `"Pi"`, `"Antigravity"`, `"Agent"`, `"Untitled session"`),
+/// rather than a meaningful session topic or user-chosen tab name.
+pub fn is_generic_agent_title(title: &str) -> bool {
+    let normalized = title.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        return true;
+    }
+    if matches!(
+        normalized.as_str(),
+        "agent"
+            | "untitled"
+            | "untitled session"
+            | "new session"
+            | "omp"
+            | "omp agent"
+            | "claude"
+            | "claude code"
+            | "claude agent"
+            | "claude code agent"
+            | "codex"
+            | "codex agent"
+            | "antigravity"
+            | "antigravity agent"
+            | "agy"
+            | "agy agent"
+            | "pi"
+            | "pi agent"
+    ) {
+        return true;
+    }
+    // Catch any generic "<X> Agent" placeholder (e.g. "Gemini Agent", "AI Agent").
+    let mut parts = normalized.split_whitespace();
+    if let (Some(first), Some(second), None) = (parts.next(), parts.next(), parts.next())
+        && second == "agent"
+        && first.len() <= 20
+        && first.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return true;
+    }
+    false
+}
+
+/// Derives a concise, sidebar-friendly session topic title from a user prompt.
+pub fn derive_session_title_from_prompt(raw: &str) -> String {
+    let preview = clean_session_prompt_preview(raw);
+    let mut s = preview.trim();
+
+    // Unwrap leading slash-skill invocations (`/skill:foo bar` or `/skill foo bar`) so the
+    // sidebar shows what the session is actually about.
+    if let Some(rest) = s
+        .strip_prefix("/skill:")
+        .or_else(|| s.strip_prefix("/SKILL:"))
+    {
+        let mut split = rest.splitn(2, char::is_whitespace);
+        let skill_name = split.next().unwrap_or("").trim();
+        let after = split.next().unwrap_or("").trim();
+        s = if !after.is_empty() { after } else { skill_name };
+    } else if let Some(rest) = s
+        .strip_prefix("/skill ")
+        .or_else(|| s.strip_prefix("/SKILL "))
+    {
+        let mut split = rest.trim_start().splitn(2, char::is_whitespace);
+        let skill_name = split.next().unwrap_or("").trim();
+        let after = split.next().unwrap_or("").trim();
+        s = if !after.is_empty() { after } else { skill_name };
+    }
+
+    // Trim leading markdown heading / quote / bullet decoration.
+    loop {
+        let next = s
+            .trim_start_matches('#')
+            .trim_start_matches('>')
+            .trim_start();
+        if let Some(bullet) = next.strip_prefix("- ").or_else(|| next.strip_prefix("* ")) {
+            s = bullet.trim_start();
+        } else if next.len() != s.len() {
+            s = next;
+        } else {
+            break;
+        }
+    }
+
+    const MAX_LEN: usize = 56;
+    if s.chars().count() <= MAX_LEN {
+        return s.to_string();
+    }
+    // Prefer truncating cleanly on a word boundary so sidebar labels never split mid-word.
+    let mut taken: String = s.chars().take(MAX_LEN - 1).collect();
+    if let Some(space_idx) = taken.rfind(' ')
+        && space_idx >= 24
+    {
+        taken.truncate(space_idx);
+    }
+    let trimmed = taken.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-'));
+    format!("{trimmed}…")
+}
+
 fn clean_session_prompt_preview(raw: &str) -> String {
     let without_reminders = strip_system_reminder_blocks(raw);
     let stripped = strip_leading_pua_prefix(&without_reminders);
@@ -7617,6 +7737,36 @@ pub fn find_omp_session_jsonl(session_id: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Fast disk-only lookup for a persisted agent session's topic title (used to hydrate
+/// sidebar names for inactive restored tabs without spawning their agent subprocesses).
+pub fn lookup_agent_session_title(agent: AgentKind, session_id: &str) -> Option<String> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return None;
+    }
+    match agent {
+        AgentKind::Omp => {
+            let path = find_omp_session_jsonl(sid)?;
+            let summary = summarize_omp_session_jsonl(&path)?;
+            let raw = summary
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !is_generic_agent_title(s))
+                .map(str::to_string)
+                .or_else(|| {
+                    summary
+                        .first_user_prompt
+                        .as_deref()
+                        .map(derive_session_title_from_prompt)
+                        .filter(|s| !s.is_empty() && !is_generic_agent_title(s))
+                })?;
+            Some(raw)
+        }
+        _ => None,
+    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -9902,5 +10052,49 @@ mod tests {
             AgentTranscriptItem::Assistant { text, .. } => assert_eq!(text, "hello world"),
             other => panic!("unexpected item: {other:?}"),
         }
+    }
+
+    #[test]
+    fn generic_agent_titles_and_prompt_title_derivation() {
+        assert!(is_generic_agent_title("OMP Agent"));
+        assert!(is_generic_agent_title("omp agent"));
+        assert!(is_generic_agent_title("Claude Code"));
+        assert!(is_generic_agent_title("Claude Agent"));
+        assert!(is_generic_agent_title("Codex Agent"));
+        assert!(is_generic_agent_title("Pi Agent"));
+        assert!(is_generic_agent_title("Antigravity"));
+        assert!(is_generic_agent_title("Custom Agent"));
+        assert!(is_generic_agent_title("Untitled session"));
+        assert!(!is_generic_agent_title("Fix sidebar transparency"));
+        assert!(!is_generic_agent_title("AIR-1590 · Ask Aira"));
+        assert!(!is_generic_agent_title("Refactor agent routing pipeline"));
+
+        assert_eq!(
+            derive_session_title_from_prompt("  ## Fix the zoom shortcut in terminal  "),
+            "Fix the zoom shortcut in terminal"
+        );
+        assert_eq!(
+            derive_session_title_from_prompt("/skill:ponytail simplify the sidebar layout"),
+            "simplify the sidebar layout"
+        );
+        assert_eq!(derive_session_title_from_prompt("/skill:ponytail"), "ponytail");
+        let long = derive_session_title_from_prompt(
+            "We need to optimize this application because it is draining the battery on very long chat transcripts",
+        );
+        assert!(long.ends_with('…'));
+        assert!(long.chars().count() <= 56);
+
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), Vec::new());
+        st.ensure_session_title_from_prompt("Fix sidebar colors over white windows");
+        assert_eq!(
+            st.session_title.as_deref(),
+            Some("Fix sidebar colors over white windows")
+        );
+        // Subsequent prompts must not overwrite an established session topic.
+        st.ensure_session_title_from_prompt("Follow up question");
+        assert_eq!(
+            st.session_title.as_deref(),
+            Some("Fix sidebar colors over white windows")
+        );
     }
 }

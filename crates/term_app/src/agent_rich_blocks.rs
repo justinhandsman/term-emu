@@ -4,7 +4,8 @@
 
 use crate::agent_canvas::render_working_ring;
 use crate::agent_pane::{AgentPaneEvent, AgentPaneView};
-use crate::theme::{ThemeTokens, mix_hsla, px};
+use crate::provider_assets::render_brand_svg_path;
+use crate::theme::{ThemeTokens, mix_hsla, px, rgb_hex};
 use gpui_kit::component::chart::{
     AreaChart, BarChart, LineChart, PieChart, RadarChart, SankeyChart,
 };
@@ -12,19 +13,22 @@ use gpui_kit::component::plot::shape::{BarAlignment, SankeyLink};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
-use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::component::text::{
+    InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
+    MarkdownPlugin, TextView, TextViewStyle, markdown_ast,
+};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::{
-    AnyElement, BorderStyle, Bounds, Context, Corners, Edges, FontWeight, Hsla,
+    AnyElement, App, BorderStyle, Bounds, Context, Corners, Edges, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathBuilder, Pixels,
-    Point, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Window,
-    canvas, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, quad,
-    size, transparent_black,
+    Point, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, WeakEntity,
+    Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _,
+    quad, size, transparent_black,
 };
 use parking_lot::Mutex;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -37,9 +41,10 @@ static NEXT_INLINE_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 use std::thread;
 use std::time::Instant;
 use term_core::{
-    AgentToolCall, AgentToolStatus, ChartBlock, ChartKind, ChartSpec, CodeBlockSpec, DiagramBlock,
-    DiagramDirection, DiagramEdgeStyle, DiagramKind, DiagramNodeShape, DiagramSpec,
-    FlowchartLayout, RichMarkdownSegment, ScriptRunner, SequenceLayout, display_language_name,
+    AgentToolCall, AgentToolStatus, AutolinkContext, ChartBlock, ChartKind, ChartSpec,
+    CodeBlockSpec, DiagramBlock, DiagramDirection, DiagramEdgeStyle, DiagramKind, DiagramNodeShape,
+    DiagramSpec, FlowchartLayout, RichMarkdownSegment, ScriptRunner, SequenceLayout,
+    autolink_agent_markdown, discover_autolink_context, display_language_name,
     extract_chart_from_output, format_compact_number, layout_flowchart, layout_sequence,
     normalize_code_language, parse_rich_markdown,
 };
@@ -131,15 +136,31 @@ pub struct RichBlockUiState {
     pub diagram_collapsed: HashMap<String, bool>,
     pub saved_script_feedback: HashMap<String, (PathBuf, Instant)>,
     parsed_md_cache: RefCell<HashMap<String, (usize, u64, Arc<Vec<RichMarkdownSegment>>)>>,
+    autolink_ctx_cache: RefCell<Option<(PathBuf, Arc<AutolinkContext>)>>,
     flowchart_layout_cache: RefCell<HashMap<(String, u8), (usize, Arc<FlowchartLayout>)>>,
     sequence_layout_cache: RefCell<HashMap<String, (usize, Arc<SequenceLayout>)>>,
 }
 
 impl RichBlockUiState {
+    pub fn cached_autolink_context(&self, cwd: &Path) -> Arc<AutolinkContext> {
+        {
+            let cache = self.autolink_ctx_cache.borrow();
+            if let Some((cached_cwd, ctx)) = cache.as_ref()
+                && cached_cwd == cwd
+            {
+                return Arc::clone(ctx);
+            }
+        }
+        let ctx = Arc::new(discover_autolink_context(cwd));
+        *self.autolink_ctx_cache.borrow_mut() = Some((cwd.to_path_buf(), Arc::clone(&ctx)));
+        ctx
+    }
+
     pub fn cached_parse_rich_markdown(
         &self,
         msg_id: &str,
         text: &str,
+        cwd: &Path,
     ) -> Arc<Vec<RichMarkdownSegment>> {
         let len = text.len();
         let hash = fast_str_hash(text);
@@ -152,7 +173,17 @@ impl RichBlockUiState {
                 return Arc::clone(segs);
             }
         }
-        let parsed = Arc::new(parse_rich_markdown(text));
+        let ctx = self.cached_autolink_context(cwd);
+        let parsed: Vec<RichMarkdownSegment> = parse_rich_markdown(text)
+            .into_iter()
+            .map(|seg| match seg {
+                RichMarkdownSegment::Markdown(md) => {
+                    RichMarkdownSegment::Markdown(autolink_agent_markdown(&md, &ctx))
+                }
+                other => other,
+            })
+            .collect();
+        let parsed = Arc::new(parsed);
         let mut cache = self.parsed_md_cache.borrow_mut();
         if cache.len() >= 96 {
             cache.clear();
@@ -608,6 +639,339 @@ fn seamless_code_text_view(
         .into_any_element()
 }
 
+// ── Smart Inline Destination Link Chips (Linear, GitHub, Files, URLs) ────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmartLinkKind {
+    Linear,
+    GitHub,
+    Figma,
+    Notion,
+    Slack,
+    Google,
+    Localhost,
+    Directory,
+    File,
+    Web,
+}
+
+impl SmartLinkKind {
+    fn classify(url: &str, label: &str) -> Self {
+        let lower_url = url.trim().to_ascii_lowercase();
+        if lower_url.starts_with("termemu-dir://") {
+            return Self::Directory;
+        }
+        if lower_url.starts_with("termemu-file://") || lower_url.starts_with("file://") {
+            return if label.trim_end().ends_with('/') {
+                Self::Directory
+            } else {
+                Self::File
+            };
+        }
+        if let Some(rest) = lower_url
+            .strip_prefix("https://")
+            .or_else(|| lower_url.strip_prefix("http://"))
+        {
+            let host = rest.split('/').next().unwrap_or("").split(':').next().unwrap_or("");
+            if host == "linear.app" || host.ends_with(".linear.app") {
+                return Self::Linear;
+            }
+            if host == "github.com" || host.ends_with(".github.com") {
+                return Self::GitHub;
+            }
+            if host == "figma.com" || host.ends_with(".figma.com") {
+                return Self::Figma;
+            }
+            if host == "notion.so"
+                || host.ends_with(".notion.so")
+                || host == "notion.site"
+                || host.ends_with(".notion.site")
+            {
+                return Self::Notion;
+            }
+            if host == "slack.com" || host.ends_with(".slack.com") {
+                return Self::Slack;
+            }
+            if host == "google.com" || host.ends_with(".google.com") {
+                return Self::Google;
+            }
+            if host == "localhost" || host == "127.0.0.1" || host == "[::1]" {
+                return Self::Localhost;
+            }
+            return Self::Web;
+        }
+        if label.trim_end().ends_with('/') || lower_url.ends_with('/') {
+            Self::Directory
+        } else {
+            Self::File
+        }
+    }
+
+    fn color(self, is_dark: bool, accent: Hsla) -> Hsla {
+        match (self, is_dark) {
+            (Self::Linear, true) => rgb_hex(0x8B95F9),
+            (Self::Linear, false) => rgb_hex(0x4F46E5),
+            (Self::GitHub, true) => rgb_hex(0x60A5FA),
+            (Self::GitHub, false) => rgb_hex(0x1D4ED8),
+            (Self::Figma, true) => rgb_hex(0xF472B6),
+            (Self::Figma, false) => rgb_hex(0xDB2777),
+            (Self::Notion, true) => rgb_hex(0xE2DDD5),
+            (Self::Notion, false) => rgb_hex(0x57534E),
+            (Self::Slack, true) => rgb_hex(0xE879F9),
+            (Self::Slack, false) => rgb_hex(0xA21CAF),
+            (Self::Google, true) => rgb_hex(0x38BDF8),
+            (Self::Google, false) => rgb_hex(0x0284C7),
+            (Self::Localhost, true) => rgb_hex(0x4ADE80),
+            (Self::Localhost, false) => rgb_hex(0x15803D),
+            (Self::Directory, true) => rgb_hex(0xFBBF24),
+            (Self::Directory, false) => rgb_hex(0xB45309),
+            (Self::File, true) => rgb_hex(0x5EEAD4),
+            (Self::File, false) => rgb_hex(0x0F766E),
+            (Self::Web, true) => mix_hsla(accent, rgb_hex(0x38BDF8), 0.45),
+            (Self::Web, false) => mix_hsla(accent, rgb_hex(0x0369A1), 0.45),
+        }
+    }
+
+    fn uses_mono(self) -> bool {
+        matches!(
+            self,
+            Self::Linear | Self::GitHub | Self::File | Self::Directory | Self::Localhost
+        )
+    }
+
+    fn render_icon(self, label: &str, size_px: f32, color: Hsla) -> AnyElement {
+        match self {
+            Self::Linear => render_brand_svg_path("icons/link-linear.svg", size_px, color),
+            Self::GitHub => render_brand_svg_path("icons/link-github.svg", size_px, color),
+            Self::Figma => render_brand_svg_path("icons/link-figma.svg", size_px, color),
+            Self::Notion => render_brand_svg_path("icons/link-notion.svg", size_px, color),
+            Self::Slack => render_brand_svg_path("icons/link-slack.svg", size_px, color),
+            Self::Google => render_brand_svg_path("icons/provider-google.svg", size_px, color),
+            Self::Localhost => Icon::new(IconName::Globe)
+                .size(gpui_kit::px(size_px))
+                .text_color(color)
+                .flex_shrink_0()
+                .into_any_element(),
+            Self::Directory => Icon::new(IconName::Folder)
+                .size(gpui_kit::px(size_px))
+                .text_color(color)
+                .flex_shrink_0()
+                .into_any_element(),
+            Self::File => {
+                let lower = label.to_ascii_lowercase();
+                let icon = if lower.ends_with(".md")
+                    || lower.ends_with(".mdx")
+                    || lower.ends_with(".txt")
+                    || lower.ends_with(".pdf")
+                {
+                    IconName::FileText
+                } else {
+                    IconName::FileCode
+                };
+                Icon::new(icon)
+                    .size(gpui_kit::px(size_px))
+                    .text_color(color)
+                    .flex_shrink_0()
+                    .into_any_element()
+            }
+            Self::Web => Icon::new(IconName::ExternalLink)
+                .size(gpui_kit::px(size_px))
+                .text_color(color)
+                .flex_shrink_0()
+                .into_any_element(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SmartLinkData {
+    label: String,
+    url: String,
+    kind: SmartLinkKind,
+}
+
+fn extract_mdast_plain_text(nodes: &[markdown_ast::Node], out: &mut String) {
+    for n in nodes {
+        match n {
+            markdown_ast::Node::Text(t) => out.push_str(&t.value),
+            markdown_ast::Node::InlineCode(c) => out.push_str(&c.value),
+            markdown_ast::Node::Emphasis(e) => extract_mdast_plain_text(&e.children, out),
+            markdown_ast::Node::Strong(s) => extract_mdast_plain_text(&s.children, out),
+            markdown_ast::Node::Delete(d) => extract_mdast_plain_text(&d.children, out),
+            _ => {}
+        }
+    }
+}
+
+fn open_smart_link_target(
+    raw_url: &str,
+    cwd: &Path,
+    weak_pane: &WeakEntity<AgentPaneView>,
+    cx: &mut App,
+) {
+    let raw = raw_url.trim();
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        cx.open_url(raw);
+        return;
+    }
+    if let Some(resolved) = resolve_workspace_path_smart(cwd, raw) {
+        let _ = weak_pane.update(cx, |_, cx| {
+            cx.emit(AgentPaneEvent::OpenFile { path: resolved });
+        });
+    }
+}
+
+struct SmartLinkPlugin {
+    weak_pane: WeakEntity<AgentPaneView>,
+    cwd: PathBuf,
+    ui_mono: SharedString,
+    is_dark: bool,
+    accent: Hsla,
+}
+
+impl MarkdownPlugin for SmartLinkPlugin {
+    fn name(&self) -> &str {
+        "termemu-smart-link"
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        _cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Link(link) = node else {
+            return None;
+        };
+        let mut label = String::new();
+        extract_mdast_plain_text(&link.children, &mut label);
+        let trimmed = label.trim();
+        let display = if trimmed.is_empty() {
+            link.url
+                .strip_prefix("https://")
+                .or_else(|| link.url.strip_prefix("http://"))
+                .unwrap_or(&link.url)
+                .trim_end_matches('/')
+                .to_string()
+        } else {
+            trimmed.to_string()
+        };
+        // Long prose links wrap better as native multi-line TextView links.
+        if display.is_empty() || display.chars().count() > 64 {
+            return None;
+        }
+        let kind = SmartLinkKind::classify(&link.url, &display);
+        Some(
+            MarkdownNode::new(
+                "termemu-smart-link",
+                SmartLinkData {
+                    label: display.clone(),
+                    url: link.url.clone(),
+                    kind,
+                },
+            )
+            .text(display),
+        )
+    }
+
+    fn render_inline(
+        &self,
+        node: &MarkdownNode,
+        context: &InlineRenderContext,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<InlineElement> {
+        let data = node.data::<SmartLinkData>()?;
+        let font_sz = f32::from(context.font_size()).clamp(10.5, 22.0);
+        let chip_font_sz = if data.kind.uses_mono() {
+            (font_sz * 0.89).clamp(10.0, 19.5)
+        } else {
+            (font_sz * 0.94).clamp(10.5, 20.5)
+        };
+        let icon_sz = (font_sz * 0.82).clamp(10.5, 15.0);
+        let chip_h = (font_sz * 1.36).clamp(17.5, 29.0);
+        let base_col = data.kind.color(self.is_dark, self.accent);
+        let text_col = if self.is_dark {
+            mix_hsla(base_col, Hsla::white(), 0.14)
+        } else {
+            base_col
+        };
+        let bg_rest = base_col.opacity(if self.is_dark { 0.13 } else { 0.09 });
+        let bg_hover = base_col.opacity(if self.is_dark { 0.24 } else { 0.17 });
+        let border_rest = base_col.opacity(if self.is_dark { 0.28 } else { 0.24 });
+        let border_hover = base_col.opacity(if self.is_dark { 0.56 } else { 0.48 });
+
+        let range = node.source_range();
+        let chip_id = SharedString::from(format!(
+            "smart-link-{:x}-{}-{}",
+            fast_str_hash(&data.url),
+            range.as_ref().map_or(0, |r| r.start),
+            range.as_ref().map_or(0, |r| r.end),
+        ));
+        let url_click = data.url.clone();
+        let cwd_click = self.cwd.clone();
+        let weak_click = self.weak_pane.clone();
+        let mono_font = self.ui_mono.clone();
+
+        let chip = div()
+            .id(chip_id)
+            .h(gpui_kit::px(chip_h))
+            .px(gpui_kit::px(5.0))
+            .rounded(gpui_kit::px(5.0))
+            .bg(bg_rest)
+            .border_1()
+            .border_color(border_rest)
+            .hover(move |s| s.bg(bg_hover).border_color(border_hover))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(gpui_kit::px(4.0))
+            .whitespace_nowrap()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                open_smart_link_target(&url_click, &cwd_click, &weak_click, cx);
+            })
+            .child(data.kind.render_icon(&data.label, icon_sz, base_col))
+            .child(
+                div()
+                    .when(data.kind.uses_mono(), |d| d.font_family(mono_font))
+                    .text_size(gpui_kit::px(chip_font_sz))
+                    .line_height(gpui_kit::px(chip_h - 2.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text_col)
+                    .child(data.label.clone()),
+            );
+
+        Some(InlineElement::new(chip).with_baseline(gpui_kit::px(chip_h * 0.77)))
+    }
+}
+
+/// Renders a Markdown `TextView` enhanced with destination-colored clickable inline link
+/// chips (Linear, GitHub, Figma, Notion, Slack, Google, workspace files & folders, web URLs).
+pub fn render_smart_markdown_view(
+    id: SharedString,
+    markdown: String,
+    use_stream_fade: bool,
+    cwd: PathBuf,
+    tokens: &ThemeTokens,
+    weak_pane: WeakEntity<AgentPaneView>,
+) -> AnyElement {
+    let ext = MarkdownExtensions::default().plugin(SmartLinkPlugin {
+        weak_pane: weak_pane.clone(),
+        cwd: cwd.clone(),
+        ui_mono: tokens.ui_mono.clone(),
+        is_dark: tokens.is_dark,
+        accent: tokens.accent,
+    });
+    TextView::markdown(id, markdown)
+        .selectable(true)
+        .stream_fade(use_stream_fade)
+        .markdown_extensions(ext)
+        .on_link_click(move |url, _ev, _window, cx| {
+            open_smart_link_target(url.as_ref(), &cwd, &weak_pane, cx);
+        })
+        .into_any_element()
+}
+
 // ── Rich Assistant Message Renderer ───────────────────────────────────────────
 
 pub fn render_rich_markdown_body(
@@ -619,7 +983,9 @@ pub fn render_rich_markdown_body(
     tokens: &ThemeTokens,
     cx: &mut Context<AgentPaneView>,
 ) -> AnyElement {
-    let segments = view.rich_ui_ref().cached_parse_rich_markdown(msg_id, visible_text);
+    let segments = view
+        .rich_ui_ref()
+        .cached_parse_rich_markdown(msg_id, visible_text, &view.cwd);
     if segments.is_empty() {
         return div().into_any_element();
     }
@@ -635,37 +1001,20 @@ pub fn render_rich_markdown_body(
         .children(segments.iter().enumerate().map(|(seg_idx, seg)| {
             let block_id = format!("{msg_id}-seg-{seg_idx}");
             match seg {
-                RichMarkdownSegment::Markdown(md) => {
-                    let weak_link = weak_self.clone();
-                    let cwd_link = cwd_for_links.clone();
-                    div()
-                        .w_full()
-                        .text_size(px(font_sz))
-                        .line_height(px(font_sz * 1.56))
-                        .text_color(tokens.text)
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("md-{block_id}")),
-                                md.clone(),
-                            )
-                            .selectable(true)
-                            .stream_fade(use_stream_fade)
-                            .on_link_click(move |url, _ev, _window, cx| {
-                                let raw = url.as_ref().trim();
-                                if raw.starts_with("http://") || raw.starts_with("https://") {
-                                    cx.open_url(raw);
-                                    return;
-                                }
-                                let resolved = resolve_workspace_path(&cwd_link, raw);
-                                if resolved.is_file() || resolved.is_dir() {
-                                    let _ = weak_link.update(cx, |_, cx| {
-                                        cx.emit(AgentPaneEvent::OpenFile { path: resolved });
-                                    });
-                                }
-                            }),
-                        )
-                        .into_any_element()
-                }
+                RichMarkdownSegment::Markdown(md) => div()
+                    .w_full()
+                    .text_size(px(font_sz))
+                    .line_height(px(font_sz * 1.56))
+                    .text_color(tokens.text)
+                    .child(render_smart_markdown_view(
+                        SharedString::from(format!("md-{block_id}")),
+                        md.clone(),
+                        use_stream_fade,
+                        cwd_for_links.clone(),
+                        tokens,
+                        weak_self.clone(),
+                    ))
+                    .into_any_element(),
                 RichMarkdownSegment::Chart(chart_block) => {
                     render_chart_block(view, &block_id, chart_block.clone(), tokens, cx)
                 }
@@ -3288,28 +3637,144 @@ pub fn render_code_script_card(
 
 // ── Path Resolution Helper ────────────────────────────────────────────────────
 
-fn resolve_workspace_path(cwd: &Path, raw: &str) -> PathBuf {
+fn percent_decode_local_target(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn clean_local_link_path(raw: &str) -> String {
     let mut s = raw
         .trim()
         .trim_matches(|c| matches!(c, '`' | '"' | '\'' | '(' | ')'));
-    if let Some(rest) = s.strip_prefix("file://") {
+    if let Some(rest) = s
+        .strip_prefix("termemu-file://")
+        .or_else(|| s.strip_prefix("termemu-dir://"))
+        .or_else(|| s.strip_prefix("file://"))
+    {
         s = rest;
     }
     if let Some((base, _)) = s.split_once("#L") {
         s = base;
     }
-    if let Some(idx) = s.rfind(':') {
-        let suffix = &s[idx + 1..];
+    let decoded = percent_decode_local_target(s);
+    let mut trimmed = decoded.as_str();
+    if let Some(idx) = trimmed.rfind(':') {
+        let suffix = &trimmed[idx + 1..];
         if !suffix.is_empty()
             && suffix
                 .chars()
                 .all(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | ','))
         {
-            s = &s[..idx];
+            trimmed = &trimmed[..idx];
         }
     }
-    let p = PathBuf::from(s);
-    if p.is_absolute() { p } else { cwd.join(p) }
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest).to_string_lossy().into_owned();
+    }
+    trimmed.to_string()
+}
+
+/// Resolves a clicked file or directory link against `cwd`:
+/// 1. Exact absolute or `cwd`-relative path.
+/// 2. 1-level child sub-repo match (`cwd/<subrepo>/<rel>`).
+/// 3. Fast bounded BFS suffix match under `cwd` (depth ≤ 6, skipping build/vendor dirs) so
+///    short mentions like `PatientQAPanel.tsx` or `routes/patients.ts` open the exact file.
+fn resolve_workspace_path_smart(cwd: &Path, raw: &str) -> Option<PathBuf> {
+    let cleaned = clean_local_link_path(raw);
+    if cleaned.is_empty() {
+        return None;
+    }
+    let target = PathBuf::from(&cleaned);
+    if target.is_absolute() {
+        return (target.is_file() || target.is_dir()).then_some(target);
+    }
+    let direct = cwd.join(&target);
+    if direct.is_file() || direct.is_dir() {
+        return Some(direct);
+    }
+
+    // Try 1-level subrepo roots first (e.g. multi-repo workspace `aira-workspace/<repo>/<rel>`).
+    if let Ok(entries) = fs::read_dir(cwd) {
+        for entry in entries.flatten().take(48) {
+            let sub = entry.path();
+            if sub.is_dir() {
+                let cand = sub.join(&target);
+                if cand.is_file() || cand.is_dir() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    // Bounded BFS suffix match under `cwd` (runs only on user click, never during render).
+    let want_dir = raw.trim().starts_with("termemu-dir://") || cleaned.ends_with('/');
+    let rel_clean = Path::new(cleaned.trim_end_matches('/'));
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    queue.push_back((cwd.to_path_buf(), 0));
+    let mut visited = 0usize;
+    const MAX_VISITED: usize = 6_000;
+    const MAX_DEPTH: usize = 6;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth > MAX_DEPTH || visited >= MAX_VISITED {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_VISITED {
+                break;
+            }
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if matches!(
+                name,
+                ".git"
+                    | "node_modules"
+                    | "target"
+                    | ".venv"
+                    | "venv"
+                    | "dist"
+                    | "build"
+                    | ".next"
+                    | "__pycache__"
+                    | ".cache"
+            ) {
+                continue;
+            }
+            let is_dir = p.is_dir();
+            if p.ends_with(rel_clean) && (!want_dir || is_dir) {
+                return Some(p);
+            }
+            if is_dir && depth < MAX_DEPTH {
+                queue.push_back((p, depth + 1));
+            }
+        }
+    }
+    None
 }
 
 fn find_workspace_path_in_label(cwd: &Path, label: &str) -> Option<PathBuf> {
@@ -3388,5 +3853,55 @@ mod tests {
         assert!(ui.is_code_collapsed("b1", false));
         assert!(!ui.is_code_collapsed("b2", false));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_destinations_and_resolves_nested_workspace_files() {
+        assert_eq!(
+            SmartLinkKind::classify("https://linear.app/issue/AIR-1590", "AIR-1590"),
+            SmartLinkKind::Linear
+        );
+        assert_eq!(
+            SmartLinkKind::classify(
+                "https://github.com/get-aira/aira-backend/issues/2318",
+                "get-aira/aira-backend#2318"
+            ),
+            SmartLinkKind::GitHub
+        );
+        assert_eq!(
+            SmartLinkKind::classify("termemu-file://PatientQAPanel.tsx", "PatientQAPanel.tsx"),
+            SmartLinkKind::File
+        );
+        assert_eq!(
+            SmartLinkKind::classify("termemu-dir://aira-worktrees/", "aira-worktrees/"),
+            SmartLinkKind::Directory
+        );
+        assert_eq!(
+            SmartLinkKind::classify("https://www.figma.com/design/abc", "Design"),
+            SmartLinkKind::Figma
+        );
+        assert_eq!(
+            SmartLinkKind::classify("https://www.notion.so/page", "Spec"),
+            SmartLinkKind::Notion
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "termemu-smart-path-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let nested = root.join("subrepo/src/routes/patients.ts");
+        fs::create_dir_all(nested.parent().unwrap()).unwrap();
+        fs::write(&nested, "export const ok = true;").unwrap();
+
+        let found_by_suffix =
+            resolve_workspace_path_smart(&root, "termemu-file://routes/patients.ts#L12");
+        assert_eq!(found_by_suffix.as_deref(), Some(nested.as_path()));
+        let found_by_name = resolve_workspace_path_smart(&root, "termemu-file://patients.ts");
+        assert_eq!(found_by_name.as_deref(), Some(nested.as_path()));
+        let found_dir = resolve_workspace_path_smart(&root, "termemu-dir://subrepo/src/");
+        assert_eq!(found_dir, Some(root.join("subrepo/src")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -8,7 +8,8 @@ use crate::agent_canvas::{
     render_working_ring, thinking_effort_colors,
 };
 use crate::agent_rich_blocks::{
-    RichBlockUiState, render_rich_markdown_body, render_tool_script_card,
+    RichBlockUiState, render_rich_markdown_body, render_smart_markdown_view,
+    render_tool_script_card,
 };
 use crate::motion::{
     nav_spring, popover_transition, progress_spring, sample_enter, sample_presence, slider_spring,
@@ -83,6 +84,16 @@ impl ComposerAttachment {
     }
 }
 
+/// Coarse live activity state of an `AgentPaneView`, surfaced in the sidebar,
+/// tab strip, and split pane headers so background work is visible at a glance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentPaneActivity {
+    #[default]
+    Idle,
+    Working,
+    NeedsInput,
+}
+
 #[derive(Debug, Clone)]
 pub enum AgentPaneEvent {
     Focused(PaneId),
@@ -112,6 +123,11 @@ pub enum AgentPaneEvent {
         pane_id: PaneId,
         session_id: Option<String>,
     },
+    TitleChanged {
+        pane_id: PaneId,
+        title: Option<String>,
+    },
+    ActivityChanged,
     OpenFile {
         path: PathBuf,
     },
@@ -250,6 +266,7 @@ pub struct AgentPaneView {
     active_rail_turn: Option<usize>,
     force_scroll_to_bottom: bool,
     last_emitted_sid: Option<String>,
+    last_emitted_title: Option<String>,
     composer: Entity<TextareaState>,
     composer_focused: bool,
     pending_attachments: Vec<ComposerAttachment>,
@@ -328,6 +345,7 @@ pub struct AgentPaneView {
     stream_reveal_scan_idx: usize,
     has_catching_up_stream: bool,
     is_tab_visible: bool,
+    last_emitted_activity: AgentPaneActivity,
     cached_user_turns: Vec<(usize, String)>,
     cached_user_positions: Vec<f32>,
     image_cache_scanned_len: usize,
@@ -742,6 +760,7 @@ impl AgentPaneView {
             active_rail_turn: None,
             force_scroll_to_bottom: false,
             last_emitted_sid: None,
+            last_emitted_title: None,
             composer,
             composer_focused: true,
             pending_attachments: Vec::new(),
@@ -820,6 +839,7 @@ impl AgentPaneView {
             stream_reveal_scan_idx: initial_stream_scan_idx,
             has_catching_up_stream: false,
             is_tab_visible: true,
+            last_emitted_activity: AgentPaneActivity::Idle,
             cached_user_turns,
             cached_user_positions,
             image_cache_scanned_len: 0,
@@ -877,6 +897,7 @@ impl AgentPaneView {
         }
         self.agent_kind = next;
         self.last_emitted_sid = None;
+        self.last_emitted_title = None;
         self.inspecting_worker_id = None;
         self.inspecting_bg_job_id = None;
         self.local_thinking_override = None;
@@ -991,6 +1012,7 @@ impl AgentPaneView {
         self.inspecting_bg_job_id = None;
         self.stream_reveal_bytes.clear();
         self.last_emitted_sid = None;
+        self.last_emitted_title = None;
         self.auto_follow = true;
         self.force_scroll_to_bottom = true;
         let (binary_override, servers) =
@@ -1262,6 +1284,44 @@ impl AgentPaneView {
         }
     }
 
+    /// Returns the pane's live activity state (`NeedsInput` > `Working` > `Idle`).
+    pub fn activity_state(&self) -> AgentPaneActivity {
+        if matches!(self.snapshot.status, AgentRunStatus::WaitingApproval) {
+            return AgentPaneActivity::NeedsInput;
+        }
+        let has_running_tool = self
+            .snapshot
+            .items
+            .iter()
+            .rev()
+            .take(8)
+            .any(|it| {
+                matches!(
+                    it,
+                    AgentTranscriptItem::Tool(tc) if tc.status == AgentToolStatus::Running
+                )
+            });
+        if matches!(self.snapshot.status, AgentRunStatus::Streaming)
+            || has_running_tool
+            || self.snapshot.active_subagent_count() > 0
+            || self.running_background_jobs_count() > 0
+            || self.rich_ui.has_running_scripts()
+            || self.layerfs_busy
+        {
+            AgentPaneActivity::Working
+        } else {
+            AgentPaneActivity::Idle
+        }
+    }
+
+    fn emit_activity_if_changed(&mut self, cx: &mut Context<Self>) {
+        let cur = self.activity_state();
+        if cur != self.last_emitted_activity {
+            self.last_emitted_activity = cur;
+            cx.emit(AgentPaneEvent::ActivityChanged);
+        }
+    }
+
     pub fn set_tab_visible(&mut self, visible: bool) {
         self.is_tab_visible = visible;
         if !visible {
@@ -1290,6 +1350,7 @@ impl AgentPaneView {
                         let has_workers = view.snapshot.active_subagent_count() > 0
                             || view.running_background_jobs_count() > 0;
                         let has_scripts = view.rich_ui.has_running_scripts();
+                        view.emit_activity_if_changed(cx);
                         let active_now = view.is_tab_visible
                             && (is_streaming
                                 || view.has_catching_up_stream
@@ -1493,6 +1554,20 @@ impl AgentPaneView {
                         session_id: self.last_emitted_sid.clone(),
                     });
                 }
+                let effective_title = self
+                    .snapshot
+                    .session_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty() && !term_core::is_generic_agent_title(t))
+                    .map(str::to_string);
+                if effective_title != self.last_emitted_title {
+                    self.last_emitted_title = effective_title.clone();
+                    cx.emit(AgentPaneEvent::TitleChanged {
+                        pane_id: self.pane_id,
+                        title: effective_title,
+                    });
+                }
                 let new_fp = transcript_content_fingerprint(&self.snapshot);
                 let content_grew = new_fp.0 > self.last_content_fingerprint.0
                     || new_fp.1 > self.last_content_fingerprint.1;
@@ -1524,6 +1599,7 @@ impl AgentPaneView {
             self.respawn_session_with_policy(true, cx);
             changed = true;
         }
+        self.emit_activity_if_changed(cx);
         changed
     }
 
@@ -1629,13 +1705,17 @@ impl AgentPaneView {
             prompt: Some("Attach Images".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await
-                && !paths.is_empty()
-            {
-                let _ = this.update_in(cx, |view, window, cx| {
+            let picked = rx.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                crate::browser_pane::ensure_gpui_first_responder(window, true);
+                if let Ok(Ok(Some(paths))) = picked
+                    && !paths.is_empty()
+                {
                     view.attach_paths(paths, window, cx);
-                });
-            }
+                } else {
+                    view.composer.read(cx).focus_handle(cx).focus(window, cx);
+                }
+            });
         })
         .detach();
     }
@@ -2717,6 +2797,62 @@ impl AgentPaneView {
         (perms, asks)
     }
 
+    fn has_secondary_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.model_search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.history_search_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.mcp_name_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.mcp_target_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.plan_edit_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.plan_revise_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.plan_save_path_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// Focuses the composer and inserts a printable character when keyboard input arrives
+    /// while the pane (or shell) is focused outside the composer textarea (for example after
+    /// clicking the transcript, dismissing an overlay, or switching tabs).
+    /// Returns `true` if the keystroke was consumed.
+    pub(crate) fn try_type_into_composer(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.overlay != ActiveOverlay::None
+            || self.lightbox_image.is_some()
+            || self.inspecting_worker_id.is_some()
+            || self.inspecting_bg_job_id.is_some()
+            || self.has_secondary_input_focused(window, cx)
+        {
+            return false;
+        }
+        let mods = &ev.keystroke.modifiers;
+        if mods.platform || mods.control {
+            return false;
+        }
+        if let Some(ch) = ev.keystroke.key_char.as_deref()
+            && !ch.is_empty()
+            && !ch.chars().all(|c| c.is_control())
+        {
+            crate::browser_pane::ensure_gpui_first_responder(window, true);
+            let fh = self.composer.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            let text = ch.to_string();
+            self.composer.update(cx, |st, cx| {
+                st.insert(text, window, cx);
+            });
+            cx.notify();
+            return true;
+        }
+        if ev.keystroke.key == "backspace" && !mods.alt && !mods.shift {
+            crate::browser_pane::ensure_gpui_first_responder(window, true);
+            let fh = self.composer.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if ev.keystroke.modifiers.control
             && !ev.keystroke.modifiers.platform
@@ -2737,12 +2873,14 @@ impl AgentPaneView {
         if ev.keystroke.key == "escape" {
             if self.lightbox_image.is_some() {
                 self.lightbox_image = None;
+                self.composer.read(cx).focus_handle(cx).focus(window, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
             }
             if self.overlay != ActiveOverlay::None {
                 self.overlay = ActiveOverlay::None;
+                self.composer.read(cx).focus_handle(cx).focus(window, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -2750,6 +2888,7 @@ impl AgentPaneView {
             if self.inspecting_worker_id.is_some() || self.inspecting_bg_job_id.is_some() {
                 self.inspecting_worker_id = None;
                 self.inspecting_bg_job_id = None;
+                self.composer.read(cx).focus_handle(cx).focus(window, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -2823,6 +2962,10 @@ impl AgentPaneView {
                 && let Some(item) = cx.read_from_clipboard()
                 && self.handle_composer_paste(&item, window, cx)
             {
+                cx.stop_propagation();
+                return;
+            }
+            if self.try_type_into_composer(ev, window, cx) {
                 cx.stop_propagation();
             }
             return;
@@ -4004,8 +4147,9 @@ impl AgentPaneView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(tokens.text)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.jump_to_latest(cx);
+                            this.composer.read(cx).focus_handle(cx).focus(window, cx);
                         }))
                         .child(
                             Icon::new(IconName::ArrowDown)
@@ -6577,26 +6721,18 @@ impl AgentPaneView {
                 .text_size(px(font_sz))
                 .line_height(px(font_sz * 1.5))
                 .text_color(tokens.text)
-                .child(
-                    TextView::markdown(
+                .child({
+                    let ctx = self.rich_ui.cached_autolink_context(&cwd_for_links);
+                    let linked = term_core::autolink_agent_markdown(&preview_markdown, &ctx);
+                    render_smart_markdown_view(
                         SharedString::from(format!("plan-md-{}", e.id)),
-                        preview_markdown,
+                        linked,
+                        false,
+                        cwd_for_links,
+                        tokens,
+                        weak_self,
                     )
-                    .selectable(true)
-                    .on_link_click(move |url, _ev, _window, cx| {
-                        let raw = url.as_ref().trim();
-                        if raw.starts_with("http://") || raw.starts_with("https://") {
-                            cx.open_url(raw);
-                            return;
-                        }
-                        let resolved = resolve_agent_path(&cwd_for_links, raw);
-                        if resolved.is_file() || resolved.is_dir() {
-                            let _ = weak_self.update(cx, |_, cx| {
-                                cx.emit(AgentPaneEvent::OpenFile { path: resolved });
-                            });
-                        }
-                    }),
-                )
+                })
                 .into_any_element(),
             PlanCardMode::Edit => div()
                 .flex()
@@ -7621,13 +7757,19 @@ impl AgentPaneView {
                                 .text_size(px(12.2))
                                 .line_height(px(18.0))
                                 .text_color(tokens.text)
-                                .child(
-                                    TextView::markdown(
+                                .child({
+                                    let ctx = self.rich_ui.cached_autolink_context(&self.cwd);
+                                    let linked =
+                                        term_core::autolink_agent_markdown(&preview_body, &ctx);
+                                    render_smart_markdown_view(
                                         SharedString::from(format!("irc-md-{id}")),
-                                        preview_body,
+                                        linked,
+                                        false,
+                                        self.cwd.clone(),
+                                        tokens,
+                                        cx.entity().downgrade(),
                                     )
-                                    .selectable(true),
-                                ),
+                                }),
                         )
                     }),
             )
@@ -8216,16 +8358,25 @@ impl AgentPaneView {
                                                 .text_size(px(13.2))
                                                 .line_height(px(20.5))
                                                 .text_color(tokens.text)
-                                                .child(
-                                                    TextView::markdown(
+                                                .child({
+                                                    let ctx = self
+                                                        .rich_ui
+                                                        .cached_autolink_context(&self.cwd);
+                                                    let linked = term_core::autolink_agent_markdown(
+                                                        &out, &ctx,
+                                                    );
+                                                    render_smart_markdown_view(
                                                         SharedString::from(format!(
                                                             "worker-md-{}",
                                                             worker.id
                                                         )),
-                                                        out,
+                                                        linked,
+                                                        false,
+                                                        self.cwd.clone(),
+                                                        tokens,
+                                                        cx.entity().downgrade(),
                                                     )
-                                                    .selectable(true),
-                                                ),
+                                                }),
                                         ),
                                 )
                             })
@@ -10614,6 +10765,18 @@ impl AgentPaneView {
 
         let composer_box = div()
             .key_context("AgentComposer")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.emit(AgentPaneEvent::Focused(this.pane_id));
+                    crate::browser_pane::ensure_gpui_first_responder(window, true);
+                    if !this.has_secondary_input_focused(window, cx)
+                        && !this.composer.read(cx).focus_handle(cx).is_focused(window)
+                    {
+                        this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &AgentComposerTab, window, cx| {
                 this.handle_composer_slash_tab(false, window, cx);
             }))
@@ -15510,12 +15673,13 @@ impl Render for AgentPaneView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     cx.emit(AgentPaneEvent::Focused(this.pane_id));
-                    if !this.composer.read(cx).focus_handle(cx).is_focused(window) {
-                        this.focus_handle.focus(window, cx);
-                    }
+                    crate::browser_pane::ensure_gpui_first_responder(window, true);
                     if this.overlay != ActiveOverlay::None {
                         this.overlay = ActiveOverlay::None;
+                        this.composer.read(cx).focus_handle(cx).focus(window, cx);
                         cx.notify();
+                    } else if !this.composer.read(cx).focus_handle(cx).is_focused(window) {
+                        this.focus_handle.focus(window, cx);
                     }
                 }),
             )

@@ -195,8 +195,11 @@ fn quantize_rgb_u32(c: Hsla) -> u32 {
 struct ThemeMeshLinear {
     is_dark: bool,
     bg: [f32; 3],
+    rail: [f32; 3],
     text: [f32; 3],
     accent: [f32; 3],
+    cursor: [f32; 3],
+    selection: [f32; 3],
     red: [f32; 3],
     green: [f32; 3],
     yellow: [f32; 3],
@@ -210,8 +213,11 @@ impl ThemeMeshLinear {
         Self {
             is_dark: tokens.is_dark,
             bg: hsla_to_linear(tokens.term_bg),
+            rail: hsla_to_linear(tokens.rail_bg),
             text: hsla_to_linear(tokens.text),
             accent: hsla_to_linear(tokens.accent),
+            cursor: hsla_to_linear(tokens.cursor_color),
+            selection: hsla_to_linear(tokens.selection_bg),
             red: hsla_to_linear(tokens.ansi_palette[1]),
             green: hsla_to_linear(tokens.ansi_palette[2]),
             yellow: hsla_to_linear(tokens.ansi_palette[3]),
@@ -331,6 +337,66 @@ fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
     write_png_chunk(&mut png, b"IDAT", &zlib);
     write_png_chunk(&mut png, b"IEND", &[]);
     png
+}
+
+/// Evaluates the **Match Theme** atmospheric mesh gradient built strictly from the active
+/// color scheme's real surface (`bg`, `rail`), signature `accent`, and curated companion
+/// tones (`cursor`, `selection`), with zero unrelated rainbow ANSI injection.
+fn sample_theme_match_rgb_linear(u: f32, v: f32, p: &ThemeMeshLinear) -> [f32; 3] {
+    let companion = mix3(p.selection, p.cursor, 0.45);
+    let base_surface = mix3(p.bg, p.rail, 0.50);
+
+    let (accent_soft, accent_glow, companion_wash, crest_bloom) = if p.is_dark {
+        (
+            mix3(p.bg, p.accent, 0.28),
+            mix3(p.bg, p.accent, 0.56),
+            mix3(p.bg, companion, 0.34),
+            mix3(mix3(p.accent, p.cursor, 0.42), p.text, 0.14),
+        )
+    } else {
+        (
+            mix3(p.bg, p.accent, 0.14),
+            mix3(p.bg, p.accent, 0.28),
+            mix3(p.bg, companion, 0.18),
+            mix3(p.bg, mix3(p.accent, p.cursor, 0.38), 0.24),
+        )
+    };
+
+    // 1. Calm diagonal foundation anchored to the selected theme's background & rail tone
+    let diag = smoothstep(0.0, 1.0, u * 0.55 + v * 0.45);
+    let mut col = mix3(
+        mix3(base_surface, accent_soft, 0.52),
+        mix3(p.bg, companion_wash, 0.48),
+        diag,
+    );
+
+    // 2. Sweeping upper-left signature accent aurora lobe
+    let top_lobe = (-(u - 0.16).powi(2) / 0.20 - (v - 0.12).powi(2) / 0.14).exp();
+    col = mix3(col, accent_glow, top_lobe * if p.is_dark { 0.72 } else { 0.58 });
+
+    // 3. Soft diagonal companion wave billowing across the lower-middle canvas
+    let wave_curve = 0.56 - 0.14 * smoothstep(0.05, 0.95, u) + 0.045 * (u * 3.1 - 0.6).sin();
+    let wave_mask = smoothstep(-0.24, 0.22, v - wave_curve);
+    col = mix3(
+        col,
+        mix3(companion_wash, accent_soft, smoothstep(0.15, 0.90, u) * 0.45),
+        wave_mask * if p.is_dark { 0.66 } else { 0.54 },
+    );
+
+    // 4. Subtle luminous theme ridge kissing the diagonal wave crest
+    let ridge = (-((v - wave_curve) / 0.13).powi(2)).exp()
+        * (0.35 + 0.65 * smoothstep(0.08, 0.85, u));
+    col = mix3(col, crest_bloom, ridge * if p.is_dark { 0.32 } else { 0.24 });
+
+    // 5. Lower-right accent counter-glow behind the composer dock
+    let bottom_lobe = (-(u - 0.84).powi(2) / 0.24 - (v - 0.88).powi(2) / 0.16).exp();
+    col = mix3(col, accent_soft, bottom_lobe * if p.is_dark { 0.62 } else { 0.48 });
+
+    // 6. Gentle edge anchor back toward the theme's base background so pane seams dissolve
+    let edge_v = ((u - 0.5).abs() * 2.0).powi(2) * 0.10 + ((v - 0.5).abs() * 2.0).powi(2) * 0.12;
+    col = mix3(col, p.bg, edge_v.clamp(0.0, 0.24));
+
+    col
 }
 
 /// Evaluates the **Riot** sculptural grainy mesh gradient colored dynamically from the active
@@ -497,7 +563,7 @@ fn build_gradient_texture(
 struct BackdropTexKey {
     style: AgentBackdropStyle,
     is_dark: bool,
-    palette_sig: [u32; 9],
+    palette_sig: [u32; 12],
 }
 
 impl BackdropTexKey {
@@ -507,8 +573,11 @@ impl BackdropTexKey {
             is_dark: tokens.is_dark,
             palette_sig: [
                 quantize_rgb_u32(tokens.term_bg),
+                quantize_rgb_u32(tokens.rail_bg),
                 quantize_rgb_u32(tokens.text),
                 quantize_rgb_u32(tokens.accent),
+                quantize_rgb_u32(tokens.cursor_color),
+                quantize_rgb_u32(tokens.selection_bg),
                 quantize_rgb_u32(tokens.ansi_palette[1]),
                 quantize_rgb_u32(tokens.ansi_palette[2]),
                 quantize_rgb_u32(tokens.ansi_palette[3]),
@@ -533,6 +602,11 @@ fn theme_gradient_texture(style: AgentBackdropStyle, tokens: &ThemeTokens) -> Ar
 
     let lin = ThemeMeshLinear::from_tokens(tokens);
     let tex = match style {
+        AgentBackdropStyle::ThemeMatch => {
+            build_gradient_texture(640, 400, 0.036, 0x5448_4D45, |u, v| {
+                sample_theme_match_rgb_linear(u, v, &lin)
+            })
+        }
         AgentBackdropStyle::Riot => build_gradient_texture(640, 400, 0.052, 0x5249_4F54, |u, v| {
             sample_riot_rgb_linear(u, v, &lin)
         }),
@@ -583,7 +657,35 @@ pub fn render_ambient_agent_backdrop(
     };
     let bleed = 36.0_f32;
 
+    let theme_accent = tokens.accent;
+    let theme_cursor = tokens.cursor_color;
+    let theme_selection = tokens.selection_bg.opacity(1.0);
+
     let gradient_layer = match style {
+        AgentBackdropStyle::ThemeMatch => {
+            let tex = theme_gradient_texture(style, tokens);
+            let tex_opacity = if is_hero {
+                if is_solid {
+                    if is_dark { 0.92 } else { 0.86 }
+                } else {
+                    (pane_a * if is_dark { 0.80 } else { 0.72 }).clamp(0.32, 0.78)
+                }
+            } else if is_solid {
+                if is_dark { 0.34 } else { 0.24 }
+            } else {
+                (pane_a * if is_dark { 0.36 } else { 0.28 }).clamp(0.14, 0.36)
+            };
+            Some(
+                div()
+                    .absolute()
+                    .top(px(-bleed + drift_y))
+                    .bottom(px(-bleed - drift_y))
+                    .left(px(-bleed + drift_x))
+                    .right(px(-bleed - drift_x))
+                    .opacity(tex_opacity)
+                    .child(img(tex).size_full().object_fit(ObjectFit::Cover)),
+            )
+        }
         AgentBackdropStyle::Riot | AgentBackdropStyle::UnderGlow => {
             let tex = theme_gradient_texture(style, tokens);
             let tex_opacity = if is_hero {
@@ -641,9 +743,20 @@ pub fn render_ambient_agent_backdrop(
                     };
                     window.paint_quad(fill(bounds, pal.veil.opacity(veil_a)));
                 }
-                AgentBackdropStyle::Riot | AgentBackdropStyle::UnderGlow => {
-                    let wash_a_col = mix_hsla(pal.primary, pal.secondary, w1);
-                    let wash_b_col = mix_hsla(pal.tertiary, pal.sparkle_warm, w2);
+                AgentBackdropStyle::ThemeMatch
+                | AgentBackdropStyle::Riot
+                | AgentBackdropStyle::UnderGlow => {
+                    let (wash_a_col, wash_b_col) = if style == AgentBackdropStyle::ThemeMatch {
+                        (
+                            mix_hsla(theme_accent, theme_cursor, w1 * 0.45),
+                            mix_hsla(theme_cursor, theme_selection, w2 * 0.55),
+                        )
+                    } else {
+                        (
+                            mix_hsla(pal.primary, pal.secondary, w1),
+                            mix_hsla(pal.tertiary, pal.sparkle_warm, w2),
+                        )
+                    };
 
                     if is_hero {
                         // Translucent theme-colored readability scrim honoring LiquidGlass opacity
@@ -1629,5 +1742,55 @@ mod tests {
         assert_eq!(effort_index_for_ratio(0.5, 5), 2);
         assert_eq!(effort_index_for_ratio(0.75, 5), 3);
         assert_eq!(effort_index_for_ratio(1.0, 5), 4);
+    }
+
+    #[test]
+    fn theme_match_gradient_stays_monochrome_on_achromatic_theme_and_tracks_accent() {
+        // Mono Ink-like palette: achromatic bg/rail/accent/cursor/selection, bright ANSI colors.
+        let mono = ThemeMeshLinear {
+            is_dark: true,
+            bg: hsla_to_linear(rgb_hex(0x0C0D10)),
+            rail: hsla_to_linear(rgb_hex(0x14151A)),
+            text: hsla_to_linear(rgb_hex(0xECEEF2)),
+            accent: hsla_to_linear(rgb_hex(0xD8DCE4)),
+            cursor: hsla_to_linear(rgb_hex(0xF2F2F2)),
+            selection: hsla_to_linear(rgb_hex(0x6E7684)),
+            red: hsla_to_linear(rgb_hex(0xFF2020)),
+            green: hsla_to_linear(rgb_hex(0x20FF20)),
+            yellow: hsla_to_linear(rgb_hex(0xFFFF20)),
+            blue: hsla_to_linear(rgb_hex(0x2020FF)),
+            magenta: hsla_to_linear(rgb_hex(0xFF20FF)),
+            cyan: hsla_to_linear(rgb_hex(0x20FFFF)),
+        };
+        for &(u, v) in &[(0.15, 0.15), (0.5, 0.5), (0.85, 0.85)] {
+            let c = sample_theme_match_rgb_linear(u, v, &mono);
+            let spread = c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+            assert!(
+                spread < 0.04,
+                "ThemeMatch on monochrome theme must not leak rainbow ANSI colors (got {c:?}, spread={spread})"
+            );
+        }
+
+        // Emerald theme: green channel should lead in the accent lobe (0.16, 0.12).
+        let emerald = ThemeMeshLinear {
+            is_dark: true,
+            bg: hsla_to_linear(rgb_hex(0x121417)),
+            rail: hsla_to_linear(rgb_hex(0x16191E)),
+            text: hsla_to_linear(rgb_hex(0xE4E7EC)),
+            accent: hsla_to_linear(rgb_hex(0x34D399)),
+            cursor: hsla_to_linear(rgb_hex(0x5EEAD4)),
+            selection: hsla_to_linear(rgb_hex(0x34D399)),
+            red: hsla_to_linear(rgb_hex(0xF87171)),
+            green: hsla_to_linear(rgb_hex(0x4ADE80)),
+            yellow: hsla_to_linear(rgb_hex(0xFBBF24)),
+            blue: hsla_to_linear(rgb_hex(0x60A5FA)),
+            magenta: hsla_to_linear(rgb_hex(0xC084FC)),
+            cyan: hsla_to_linear(rgb_hex(0x2DD4BF)),
+        };
+        let lobe = sample_theme_match_rgb_linear(0.16, 0.12, &emerald);
+        assert!(
+            lobe[1] > lobe[0] * 2.0,
+            "Emerald ThemeMatch accent lobe should be distinctly green-led: {lobe:?}"
+        );
     }
 }

@@ -38,8 +38,8 @@ pub enum BrowserPaneEvent {
 mod native_webview {
     use block2::RcBlock;
     use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2::{MainThreadMarker, MainThreadOnly, msg_send};
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{MainThreadMarker, MainThreadOnly, class, msg_send};
     use objc2_app_kit::NSView;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{NSError, NSNumber, NSObjectNSKeyValueCoding, NSString, NSURL, NSURLRequest};
@@ -47,15 +47,90 @@ mod native_webview {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::sync::Mutex;
 
+    /// Ensures the GPUI `NSView` is AppKit's `firstResponder` on macOS.
+    ///
+    /// When a child `WKWebView` is hidden/removed or a native panel/system action
+    /// shifts responder away from `GPUIView`, AppKit leaves `firstResponder` on
+    /// `NSWindow` (which routes every keystroke to `NSWindow::keyDown:` → `NSBeep()`).
+    /// Because `GPUIView` does not override `acceptsFirstResponder`, clicks inside GPUI
+    /// cannot heal `firstResponder` on their own unless we restore it explicitly.
+    ///
+    /// When `force` is `false`, a *visible* subview of `GPUIView` (such as an active
+    /// `WKWebView` the user clicked into) keeps first responder. When `force` is `true`,
+    /// `GPUIView` always reclaims first responder.
+    pub fn ensure_gpui_first_responder(window: &gpui_kit::Window, force: bool) {
+        let Ok(handle) = HasWindowHandle::window_handle(window) else {
+            return;
+        };
+        let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+            return;
+        };
+        let gpui_view = appkit.ns_view.as_ptr() as *mut NSView;
+        if gpui_view.is_null() {
+            return;
+        }
+        unsafe {
+            let ns_window: *mut AnyObject = msg_send![gpui_view, window];
+            if ns_window.is_null() {
+                return;
+            }
+            let current: *mut AnyObject = msg_send![ns_window, firstResponder];
+            if current == gpui_view.cast::<AnyObject>() {
+                return;
+            }
+            if !force && !current.is_null() {
+                let is_view: Bool = msg_send![current, isKindOfClass: class!(NSView)];
+                if is_view.as_bool() {
+                    let is_descendant: Bool = msg_send![current, isDescendantOf: gpui_view];
+                    let hidden: Bool = msg_send![current, isHiddenOrHasHiddenAncestor];
+                    if is_descendant.as_bool() && !hidden.as_bool() {
+                        return;
+                    }
+                }
+            }
+            let _: Bool = msg_send![ns_window, makeFirstResponder: gpui_view];
+        }
+    }
+
     pub struct NativeWebView {
         webview: Retained<WKWebView>,
         parent: Retained<NSView>,
     }
 
+    impl NativeWebView {
+        fn restore_parent_first_responder(&self) {
+            unsafe {
+                let parent_ptr: *const NSView = &*self.parent;
+                let ns_window: *mut AnyObject = msg_send![parent_ptr, window];
+                if ns_window.is_null() {
+                    return;
+                }
+                let current: *mut AnyObject = msg_send![ns_window, firstResponder];
+                let should_restore = if current.is_null() || current == ns_window {
+                    true
+                } else {
+                    let is_view: Bool = msg_send![current, isKindOfClass: class!(NSView)];
+                    if is_view.as_bool() {
+                        let wv_ptr: *const WKWebView = &*self.webview;
+                        let is_in_webview: Bool = msg_send![current, isDescendantOf: wv_ptr];
+                        is_in_webview.as_bool()
+                    } else {
+                        false
+                    }
+                };
+                if should_restore {
+                    let _: Bool = msg_send![ns_window, makeFirstResponder: parent_ptr];
+                }
+            }
+        }
+    }
+
     impl Drop for NativeWebView {
         fn drop(&mut self) {
             self.webview.setHidden(true);
+            self.restore_parent_first_responder();
             self.webview.removeFromSuperview();
+            self.restore_parent_first_responder();
         }
     }
 
@@ -121,6 +196,9 @@ mod native_webview {
 
         pub fn set_visible(&self, visible: bool) {
             self.webview.setHidden(!visible);
+            if !visible {
+                self.restore_parent_first_responder();
+            }
         }
 
         pub fn go_back(&self) {
@@ -217,6 +295,8 @@ mod native_webview {
 
 #[cfg(not(target_os = "macos"))]
 mod native_webview {
+    pub fn ensure_gpui_first_responder(_window: &gpui_kit::Window, _force: bool) {}
+
     pub struct NativeWebView;
     impl NativeWebView {
         pub fn new(_window: &gpui_kit::Window, _initial_url: &str) -> Result<Self, String> {
@@ -255,6 +335,7 @@ mod native_webview {
     }
 }
 
+pub(crate) use native_webview::ensure_gpui_first_responder;
 use native_webview::NativeWebView;
 
 pub struct BrowserPaneView {
@@ -279,8 +360,8 @@ pub struct BrowserPaneView {
 impl EventEmitter<BrowserPaneEvent> for BrowserPaneView {}
 
 impl Focusable for BrowserPaneView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.address_input.read(cx).focus_handle(cx)
     }
 }
 
@@ -311,6 +392,7 @@ impl BrowserPaneView {
                 }
                 InputEvent::Focus => {
                     this.address_focused = true;
+                    ensure_gpui_first_responder(window, true);
                     cx.emit(BrowserPaneEvent::Focused(this.pane_id));
                 }
                 InputEvent::Blur => {
@@ -838,9 +920,22 @@ impl Render for BrowserPaneView {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                if ev.keystroke.modifiers.platform
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                    && ev.keystroke.key.eq_ignore_ascii_case("l")
+                {
+                    ensure_gpui_first_responder(window, true);
+                    let fh = this.address_input.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
+                    ensure_gpui_first_responder(window, true);
                     cx.emit(BrowserPaneEvent::Focused(this.pane_id));
                 }),
             )
