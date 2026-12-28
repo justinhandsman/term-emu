@@ -1977,7 +1977,68 @@ impl AgentTranscriptState {
                 .iter_mut()
                 .find(|w| w.id == incoming.id && w.parent_call_id == incoming.parent_call_id)
             {
-                *existing = incoming;
+                existing.status = incoming.status;
+                existing.is_async = incoming.is_async;
+                if !incoming.agent_role.is_empty()
+                    && (existing.agent_role.is_empty()
+                        || existing.agent_role == "task"
+                        || incoming.agent_role != "task")
+                {
+                    existing.agent_role = incoming.agent_role;
+                }
+                if !incoming.description.is_empty()
+                    && (existing.description.is_empty()
+                        || existing.description == existing.id
+                        || incoming.description != incoming.id)
+                {
+                    existing.description = incoming.description;
+                }
+                if !incoming.task_prompt.is_empty() {
+                    existing.task_prompt = incoming.task_prompt;
+                }
+                if incoming.resolved_model.is_some() {
+                    existing.resolved_model = incoming.resolved_model;
+                }
+                if incoming.resolved_thinking.is_some() {
+                    existing.resolved_thinking = incoming.resolved_thinking;
+                }
+                if incoming.stage.is_some() {
+                    existing.stage = incoming.stage;
+                }
+                if incoming.completion_percent.is_some() {
+                    existing.completion_percent = incoming.completion_percent;
+                }
+                if incoming.last_intent.is_some() {
+                    existing.last_intent = incoming.last_intent;
+                }
+                if incoming.status != AgentToolStatus::Running {
+                    existing.current_tool = None;
+                    existing.current_tool_args = None;
+                } else if incoming.current_tool.is_some() {
+                    existing.current_tool = incoming.current_tool;
+                    existing.current_tool_args = incoming.current_tool_args;
+                }
+                if !incoming.recent_tools.is_empty() {
+                    existing.recent_tools = incoming.recent_tools;
+                }
+                if !incoming.recent_output.is_empty() {
+                    existing.recent_output = incoming.recent_output;
+                }
+                if incoming.final_output.is_some() {
+                    existing.final_output = incoming.final_output;
+                }
+                if incoming.error.is_some() {
+                    existing.error = incoming.error;
+                }
+                existing.tool_count = existing.tool_count.max(incoming.tool_count);
+                existing.requests = existing.requests.max(incoming.requests);
+                existing.tokens = existing.tokens.max(incoming.tokens);
+                existing.context_tokens = existing.context_tokens.max(incoming.context_tokens);
+                existing.context_window = existing.context_window.max(incoming.context_window);
+                if incoming.cost_usd > 0.0 {
+                    existing.cost_usd = incoming.cost_usd;
+                }
+                existing.duration_ms = existing.duration_ms.max(incoming.duration_ms);
             } else {
                 self.subagents.push(incoming);
             }
@@ -5259,10 +5320,37 @@ pub fn extract_subagent_workers(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
 
+            let tool_count = item.get("toolCount").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let last_intent = item
+                .get("lastIntent")
+                .or_else(|| item.get("summary"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string);
+            let recent_output: Vec<String> = item
+                .get("recentOutput")
+                .and_then(Value::as_array)
+                .map(|lines| {
+                    lines
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
             if let Some(existing) = workers.iter_mut().find(|w| w.id == id) {
                 existing.status = status;
                 existing.final_output = output;
                 existing.error = error;
+                if tool_count > 0 {
+                    existing.tool_count = existing.tool_count.max(tool_count);
+                }
+                if last_intent.is_some() {
+                    existing.last_intent = last_intent;
+                }
+                if !recent_output.is_empty() {
+                    existing.recent_output = recent_output;
+                }
                 if let Some(d) = item.get("durationMs").and_then(Value::as_u64) {
                     existing.duration_ms = d;
                 }
@@ -5287,6 +5375,7 @@ pub fn extract_subagent_workers(
                     status,
                     description: item
                         .get("description")
+                        .or_else(|| item.get("name"))
                         .and_then(Value::as_str)
                         .unwrap_or(&id)
                         .to_string(),
@@ -5305,14 +5394,14 @@ pub fn extract_subagent_workers(
                         .map(str::to_string),
                     stage: None,
                     completion_percent: (status == AgentToolStatus::Completed).then_some(100),
-                    last_intent: None,
+                    last_intent,
                     current_tool: None,
                     current_tool_args: None,
                     recent_tools: Vec::new(),
-                    recent_output: Vec::new(),
+                    recent_output,
                     final_output: output,
                     error,
-                    tool_count: 0,
+                    tool_count,
                     requests: 0,
                     tokens: item.get("tokens").and_then(Value::as_u64).unwrap_or(0),
                     context_tokens: 0,
@@ -5329,7 +5418,7 @@ pub fn extract_subagent_workers(
     if workers.is_empty()
         && let Some(tasks) = raw_input.get("tasks").and_then(Value::as_array)
     {
-        let role = raw_input
+        let default_role = raw_input
             .get("agent")
             .and_then(Value::as_str)
             .unwrap_or("task")
@@ -5337,23 +5426,31 @@ pub fn extract_subagent_workers(
         for (idx, t) in tasks.iter().enumerate() {
             let id = t
                 .get("id")
+                .or_else(|| t.get("name"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("task-{}", idx + 1));
             let description = t
                 .get("description")
+                .or_else(|| t.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or(&id)
                 .to_string();
             let assignment = t
                 .get("assignment")
+                .or_else(|| t.get("task"))
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let task_role = t
+                .get("agent")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| default_role.clone());
             workers.push(AgentSubagentWorker {
                 id,
                 parent_call_id: parent_call_id.to_string(),
-                agent_role: role.clone(),
+                agent_role: task_role,
                 status: AgentToolStatus::Running,
                 description,
                 task_prompt: assignment,
@@ -6244,6 +6341,38 @@ mod tests {
         assert_eq!(st.subagents[0].agent_role, "scout");
         assert_eq!(st.subagents[0].completion_percent, Some(65));
         assert_eq!(st.subagents[0].current_tool.as_deref(), Some("grep"));
+
+        // Final results[] update without progress[] must preserve prior tool_count & metadata.
+        let task_done = json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-task-1",
+                "toolName": "task",
+                "kind": "other",
+                "status": "completed",
+                "rawOutput": {
+                    "details": {
+                        "results": [{
+                            "id": "audit-1",
+                            "agent": "scout",
+                            "exitCode": 0,
+                            "output": "Audit complete and structured engineering report sent.",
+                            "durationMs": 8500
+                        }]
+                    }
+                }
+            }
+        });
+        apply_acp_method(&mut st, "session/update", &task_done, None);
+        assert_eq!(st.subagents.len(), 1);
+        assert_eq!(st.subagents[0].status, AgentToolStatus::Completed);
+        assert_eq!(st.subagents[0].tool_count, 4);
+        assert_eq!(st.subagents[0].duration_ms, 8500);
+        assert_eq!(st.subagents[0].current_tool, None);
+        assert_eq!(
+            st.subagents[0].final_output.as_deref(),
+            Some("Audit complete and structured engineering report sent.")
+        );
 
         let usage = json!({
             "update": {
