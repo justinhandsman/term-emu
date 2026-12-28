@@ -7168,7 +7168,7 @@ dependencies = [
 
 [[package]]
 name = "term_app"
-version = "0.1.79"
+version = "0.1.80"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -7192,7 +7192,7 @@ dependencies = [
 
 [[package]]
 name = "term_core"
-version = "0.1.79"
+version = "0.1.80"
 dependencies = [
  "alacritty_terminal",
  "anyhow",

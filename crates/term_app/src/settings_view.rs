@@ -1,7 +1,7 @@
 use crate::actions::{SHORTCUT_DEFS, effective_binding, format_keystroke_display};
 use crate::agent_canvas::{
-    effort_index_for_ratio, effort_slider_ratio_from_x, render_sailry_effort_track,
-    render_streaming_shimmer_bar, thinking_effort_colors,
+    effort_index_for_ratio, effort_slider_ratio_from_x, render_animated_theme_gradient_line,
+    render_sailry_effort_track, render_streaming_shimmer_bar, thinking_effort_colors,
 };
 use crate::agent_pane::infer_provider_meta;
 use crate::motion::{nav_spring, sample_enter, slider_spring, spring_f32};
@@ -861,9 +861,38 @@ impl SettingsControls {
 }
 
 /// Renders Settings as a full-page native workspace view with:
-/// - Left navigation rail with spring-animated active pill (`nav_spring()`) and single-line search
-/// - Integrated sticky top header with a high-visibility red `×` Close button
-/// - Airy centered content canvas organized into elevated macOS-style grouped cards & 2-column grids
+/// Translucent glass card surface matching TermEmu's active theme & LiquidGlass / Clear / Solid
+/// window material so Settings feels native and cohesive with the Agent & Rail surfaces.
+fn settings_glass_card_bg(tokens: &crate::theme::ThemeTokens) -> Hsla {
+    let base = mix_hsla(tokens.pane_bg, tokens.pill_bg, 0.30);
+    let lifted = mix_hsla(
+        base,
+        if tokens.is_dark {
+            Hsla::white()
+        } else {
+            Hsla::black()
+        },
+        if tokens.is_dark { 0.032 } else { 0.018 },
+    );
+    if tokens.pane_bg.a >= 0.99 {
+        lifted.opacity(1.0)
+    } else {
+        lifted.opacity((tokens.pane_bg.a * 0.72).clamp(0.32, 0.76))
+    }
+}
+
+fn settings_recessed_bg(tokens: &crate::theme::ThemeTokens) -> Hsla {
+    if tokens.is_dark {
+        Hsla::white().opacity(0.036)
+    } else {
+        Hsla::black().opacity(0.030)
+    }
+}
+
+/// Cohesive macOS LiquidGlass Settings view matching TermEmu's Rail, Float, and Agent surfaces:
+/// - Translucent glass navigation sidebar (`tokens.rail_bg`) with spring-gliding selection pill
+/// - Quiet editorial header with native ghost Close button and live theme indicator
+/// - Grouped translucent glass sections with clean hierarchy and zero nested card-in-card clutter
 pub fn render_settings_pane(
     shell: &ShellView,
     pane_id: PaneId,
@@ -873,14 +902,14 @@ pub fn render_settings_pane(
 ) -> AnyElement {
     let settings = cx.global::<AppThemeState>().settings.clone();
     let tokens = cx.global::<AppThemeState>().tokens.clone();
-    let kt = cx.theme().clone();
     let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
+    let active_pack = theme_pack_by_id(&settings.theme_id);
 
-    // Sliding sidebar active indicator offset (matches 32px row + 3px gap = 35px pitch).
+    // Sliding sidebar active pill offset (33px row + 3px gap = 36px pitch).
     let active_idx = shell.settings_category.index() as f32;
     let nav_y = spring_f32(
         "settings-nav-pill-y",
-        active_idx * 35.0,
+        active_idx * 36.0,
         nav_spring(),
         window,
         cx,
@@ -895,7 +924,7 @@ pub fn render_settings_pane(
     let active_cat = shell.settings_category;
 
     let hover_bg = tokens.hover_bg;
-    let active_bg = tokens.active_bg;
+    let active_bg = mix_hsla(tokens.active_bg, tokens.accent, if is_dark { 0.12 } else { 0.08 });
     let border_subtle = tokens.border_subtle;
     let accent = tokens.accent;
 
@@ -911,21 +940,11 @@ pub fn render_settings_pane(
                     .top(px(nav_y))
                     .left_0()
                     .right_0()
-                    .h(px(32.0))
-                    .rounded(px(8.0))
+                    .h(px(33.0))
+                    .rounded(px(9.0))
                     .bg(active_bg)
                     .border_1()
-                    .border_color(tokens.border_subtle)
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(2.5))
-                            .h(px(14.0))
-                            .ml(px(2.0))
-                            .rounded_full()
-                            .bg(accent),
-                    ),
+                    .border_color(mix_hsla(border_subtle, accent, 0.25)),
             )
         })
         .children(SettingsCategory::ALL.iter().copied().map(|cat| {
@@ -933,10 +952,9 @@ pub fn render_settings_pane(
             div()
                 .id(SharedString::from(format!("settings-nav-{}", cat.index())))
                 .relative()
-                .h(px(32.0))
-                .pl(px(12.0))
-                .pr(px(10.0))
-                .rounded(px(8.0))
+                .h(px(33.0))
+                .px(px(9.0))
+                .rounded(px(9.0))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -949,11 +967,25 @@ pub fn render_settings_pane(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.5))
+                        .gap(px(9.0))
                         .child(
-                            Icon::new(cat.icon())
-                                .size(px(14.0))
-                                .text_color(if selected { accent } else { tokens.text_muted }),
+                            div()
+                                .w(px(21.0))
+                                .h(px(21.0))
+                                .rounded(px(6.0))
+                                .bg(if selected {
+                                    accent.opacity(if is_dark { 0.18 } else { 0.14 })
+                                } else {
+                                    Hsla::transparent_black()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(cat.icon())
+                                        .size(px(13.0))
+                                        .text_color(if selected { accent } else { tokens.text_muted }),
+                                ),
                         )
                         .child(
                             div()
@@ -973,24 +1005,28 @@ pub fn render_settings_pane(
                 )
                 .child(
                     div()
-                        .font_family(tokens.ui_sans.clone())
-                        .text_size(px(10.5))
-                        .text_color(tokens.text_faint.opacity(if selected { 0.80 } else { 0.48 }))
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(10.0))
+                        .text_color(tokens.text_faint.opacity(if selected { 0.85 } else { 0.45 }))
                         .child(cat.shortcut_hint()),
                 )
         }));
 
-    let nav_rail_bg = if is_dark {
-        Hsla::white().opacity(0.024)
+    let nav_rail_bg = if tokens.pane_bg.a >= 0.99 {
+        mix_hsla(
+            tokens.pane_bg,
+            if is_dark { Hsla::black() } else { Hsla::black() },
+            if is_dark { 0.14 } else { 0.03 },
+        )
     } else {
-        Hsla::black().opacity(0.025)
+        tokens.rail_bg
     };
 
     let in_float = settings.layout == LayoutMode::Float;
     let in_right_rail =
         settings.layout == LayoutMode::Rail && settings.rail_side == RailSide::Right;
     let sidebar = div()
-        .w(px(220.0))
+        .w(px(232.0))
         .h_full()
         .flex_none()
         .bg(nav_rail_bg)
@@ -1002,9 +1038,9 @@ pub fn render_settings_pane(
         } else if in_right_rail {
             38.0
         } else {
-            14.0
+            16.0
         }))
-        .pb(px(14.0))
+        .pb(px(12.0))
         .flex()
         .flex_col()
         .gap(px(12.0))
@@ -1013,34 +1049,17 @@ pub fn render_settings_pane(
                 .flex()
                 .items_center()
                 .justify_between()
-                .px(px(4.0))
+                .px(px(5.0))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .child(
-                            Icon::new(IconName::Settings)
-                                .size(px(13.5))
-                                .text_color(accent),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.text)
-                                .child("Settings"),
-                        ),
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.text)
+                        .child("Settings"),
                 )
                 .child(
                     div()
-                        .px(px(5.5))
-                        .h(px(18.0))
-                        .rounded(px(4.5))
-                        .bg(tokens.hover_bg.opacity(0.75))
-                        .flex()
-                        .items_center()
-                        .font_family(tokens.ui_sans.clone())
+                        .font_family(tokens.ui_mono.clone())
                         .text_size(px(10.0))
                         .text_color(tokens.text_faint)
                         .child("⌘,"),
@@ -1050,23 +1069,90 @@ pub fn render_settings_pane(
             div()
                 .w_full()
                 .flex_none()
+                .rounded(px(8.0))
+                .bg(settings_recessed_bg(&tokens))
+                .border_1()
+                .border_color(border_subtle)
                 .whitespace_nowrap()
                 .child(
                     Input::new(&shell.settings_controls.search_input)
                         .small()
+                        .appearance(false)
                         .cleanable(true)
                         .prefix(
                             Icon::new(IconName::Search)
-                                .size(px(12.5))
+                                .size(px(12.0))
                                 .text_color(tokens.text_faint),
                         ),
                 ),
         )
         .child(nav_group)
         .child(div().flex_1())
+        // Live active theme & material status card
         .child(
             div()
-                .pt(px(10.0))
+                .px(px(9.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .bg(settings_recessed_bg(&tokens))
+                .border_1()
+                .border_color(border_subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text)
+                                .child(active_pack.name),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(10.0))
+                                .text_color(tokens.text_faint)
+                                .child(format!(
+                                    "{} · {}",
+                                    settings.layout.label(),
+                                    settings.window_material.label()
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(tokens.accent))
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(tokens.ansi_palette[4]),
+                        )
+                        .child(
+                            div()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(tokens.ansi_palette[5]),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .pt(px(8.0))
                 .border_t_1()
                 .border_color(border_subtle)
                 .flex()
@@ -1076,8 +1162,8 @@ pub fn render_settings_pane(
                     div()
                         .id("settings-open-json-btn")
                         .w_full()
-                        .h(px(29.0))
-                        .px(px(9.0))
+                        .h(px(28.0))
+                        .px(px(8.0))
                         .rounded(px(7.0))
                         .hover(move |s| s.bg(hover_bg))
                         .flex()
@@ -1093,7 +1179,7 @@ pub fn render_settings_pane(
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(11.8))
                                 .text_color(tokens.text_muted)
                                 .child("Open settings.json"),
                         ),
@@ -1102,8 +1188,8 @@ pub fn render_settings_pane(
                     div()
                         .id("settings-reset-btn")
                         .w_full()
-                        .h(px(29.0))
-                        .px(px(9.0))
+                        .h(px(28.0))
+                        .px(px(8.0))
                         .rounded(px(7.0))
                         .hover(move |s| s.bg(hover_bg))
                         .flex()
@@ -1119,7 +1205,7 @@ pub fn render_settings_pane(
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(11.8))
                                 .text_color(tokens.text_muted)
                                 .child("Reset defaults"),
                         ),
@@ -1127,53 +1213,38 @@ pub fn render_settings_pane(
         );
 
     let header = div()
-        .h(px(if in_float { 100.0 } else { 56.0 }))
-        .pt(px(if in_float { 44.0 } else { 0.0 }))
-        .px(px(28.0))
+        .w_full()
         .flex_none()
-        .border_b_1()
-        .border_color(border_subtle)
         .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
+        .flex_col()
+        // Whisper-thin theme gradient hairline anchoring Settings to TermEmu's active theme
+        .child(render_animated_theme_gradient_line(
+            0.0,
+            &tokens,
+            1.5,
+            0.55,
+            true,
+        ))
         .child(
             div()
+                .h(px(if in_float { 104.0 } else { 64.0 }))
+                .pt(px(if in_float { 46.0 } else { 4.0 }))
+                .px(px(28.0))
+                .border_b_1()
+                .border_color(border_subtle)
                 .flex()
                 .items_center()
-                .gap(px(11.0))
-                .min_w_0()
-                .child(
-                    div()
-                        .w(px(30.0))
-                        .h(px(30.0))
-                        .flex_none()
-                        .rounded(px(8.0))
-                        .bg(accent.opacity(0.14))
-                        .border_1()
-                        .border_color(accent.opacity(0.28))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(if is_searching {
-                                IconName::Search
-                            } else {
-                                active_cat.icon()
-                            })
-                            .size(px(14.5))
-                            .text_color(accent),
-                        ),
-                )
+                .justify_between()
+                .gap(px(12.0))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(1.5))
+                        .gap(px(2.0))
                         .min_w_0()
                         .child(
                             div()
-                                .text_size(px(14.5))
+                                .text_size(px(16.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(tokens.text)
                                 .child(if is_searching {
@@ -1184,7 +1255,7 @@ pub fn render_settings_pane(
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(px(11.5))
                                 .text_color(tokens.text_muted)
                                 .truncate()
                                 .child(if is_searching {
@@ -1193,32 +1264,20 @@ pub fn render_settings_pane(
                                     active_cat.subtitle().to_string()
                                 }),
                         ),
+                )
+                .child(
+                    Button::new("settings-close-btn")
+                        .icon(IconName::X)
+                        .ghost()
+                        .small()
+                        .accessibility_label("Close Settings")
+                        .tooltip("Close Settings (Esc)")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.recording_shortcut_id = None;
+                            this.close_pane_by_id(pane_id, window, cx);
+                        })),
                 ),
-        )
-        .child({
-            let danger_bg = kt.danger.opacity(0.18);
-            let danger_hover = kt.danger.opacity(0.32);
-            let danger_border = kt.danger.opacity(0.48);
-            let danger_fg = kt.danger;
-            div()
-                .id("settings-close-btn")
-                .w(px(28.0))
-                .h(px(28.0))
-                .flex_none()
-                .rounded(px(8.0))
-                .bg(danger_bg)
-                .border_1()
-                .border_color(danger_border)
-                .hover(move |s| s.bg(danger_hover))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.recording_shortcut_id = None;
-                    this.close_pane_by_id(pane_id, window, cx);
-                }))
-                .child(Icon::new(IconName::X).size(px(14.0)).text_color(danger_fg))
-        });
+        );
 
     let compact_split = !full_page;
     let compact_nav_bar = compact_split.then(|| {
@@ -1246,13 +1305,13 @@ pub fn render_settings_pane(
                         let selected = !is_searching && active_cat == cat;
                         div()
                             .id(SharedString::from(format!("settings-top-nav-{}", cat.index())))
-                            .h(px(26.0))
-                            .px(px(8.5))
-                            .rounded(px(6.5))
+                            .h(px(27.0))
+                            .px(px(9.0))
+                            .rounded(px(7.0))
                             .when(selected, |d| {
                                 d.bg(active_bg)
                                     .border_1()
-                                    .border_color(accent.opacity(0.45))
+                                    .border_color(mix_hsla(border_subtle, accent, 0.30))
                             })
                             .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
                             .flex()
@@ -1284,16 +1343,25 @@ pub fn render_settings_pane(
                     })),
             )
             .child(
-                div().w(px(184.0)).flex_none().whitespace_nowrap().child(
-                    Input::new(&shell.settings_controls.search_input)
-                        .small()
-                        .cleanable(true)
-                        .prefix(
-                            Icon::new(IconName::Search)
-                                .size(px(12.0))
-                                .text_color(tokens.text_faint),
-                        ),
-                ),
+                div()
+                    .w(px(184.0))
+                    .flex_none()
+                    .rounded(px(7.0))
+                    .bg(settings_recessed_bg(&tokens))
+                    .border_1()
+                    .border_color(border_subtle)
+                    .whitespace_nowrap()
+                    .child(
+                        Input::new(&shell.settings_controls.search_input)
+                            .small()
+                            .appearance(false)
+                            .cleanable(true)
+                            .prefix(
+                                Icon::new(IconName::Search)
+                                    .size(px(12.0))
+                                    .text_color(tokens.text_faint),
+                            ),
+                    ),
             )
             .into_any_element()
     });
@@ -1327,8 +1395,8 @@ pub fn render_settings_pane(
                 .size_full()
                 .overflow_y_scroll()
                 .track_scroll(&shell.settings_controls.content_scroll)
-                .px(px(if compact_split { 18.0 } else { 28.0 }))
-                .py(px(if compact_split { 16.0 } else { 22.0 }))
+                .px(px(if compact_split { 18.0 } else { 30.0 }))
+                .py(px(if compact_split { 16.0 } else { 24.0 }))
                 .child(
                     div()
                         .w_full()
@@ -1340,8 +1408,8 @@ pub fn render_settings_pane(
                                 .top(px((1.0 - page_fade) * 5.0))
                                 .opacity(page_fade.clamp(0.0, 1.0))
                                 .w_full()
-                                .max_w(px(820.0))
-                                .pb(px(36.0))
+                                .max_w(px(780.0))
+                                .pb(px(40.0))
                                 .child(page_body),
                         ),
                 ),
@@ -1383,13 +1451,13 @@ fn section_block(
         .gap(px(8.0))
         .child(
             div()
-                .px(px(3.0))
+                .px(px(4.0))
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(12.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(tokens.text)
                         .child(title),
@@ -1406,11 +1474,12 @@ fn section_block(
         .child(
             div()
                 .w_full()
-                .rounded(px(11.0))
-                .bg(tokens.hover_bg.opacity(0.24))
+                .rounded(px(12.0))
+                .bg(settings_glass_card_bg(tokens))
                 .border_1()
                 .border_color(tokens.border_subtle)
-                .p(px(16.0))
+                .px(px(16.0))
+                .py(px(14.0))
                 .child(body),
         )
         .into_any_element()
@@ -1425,12 +1494,10 @@ fn slider_tile(
     div()
         .flex_1()
         .min_w_0()
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(px(8.5))
-        .bg(tokens.pane_bg.opacity(0.50))
-        .border_1()
-        .border_color(tokens.border_subtle)
+        .px(px(11.0))
+        .py(px(9.0))
+        .rounded(px(9.0))
+        .bg(settings_recessed_bg(tokens))
         .flex()
         .flex_col()
         .gap(px(7.0))
@@ -1450,12 +1517,6 @@ fn slider_tile(
                 )
                 .child(
                     div()
-                        .px(px(6.0))
-                        .h(px(18.0))
-                        .rounded(px(4.5))
-                        .bg(tokens.hover_bg.opacity(0.75))
-                        .flex()
-                        .items_center()
                         .font_family(tokens.ui_mono.clone())
                         .text_size(px(10.5))
                         .text_color(tokens.text_muted)
@@ -1623,19 +1684,17 @@ fn setting_slider_row(
                 .child(div().flex_1().min_w(px(130.0)).child(Slider::new(slider)))
                 .child(
                     div()
-                        .min_w(px(54.0))
+                        .min_w(px(50.0))
                         .px(px(7.0))
                         .h(px(22.0))
-                        .rounded(px(5.0))
-                        .bg(tokens.hover_bg.opacity(0.75))
-                        .border_1()
-                        .border_color(tokens.border_subtle)
+                        .rounded(px(6.0))
+                        .bg(settings_recessed_bg(tokens))
                         .flex()
                         .items_center()
                         .justify_center()
                         .font_family(tokens.ui_mono.clone())
                         .text_size(px(11.0))
-                        .text_color(tokens.text)
+                        .text_color(tokens.text_muted)
                         .child(value_label),
                 ),
         )
@@ -1672,27 +1731,36 @@ fn segmented_control<const N: usize>(
     tokens: &crate::theme::ThemeTokens,
     cx: &mut Context<ShellView>,
 ) -> AnyElement {
-    let active_bg = tokens.active_bg;
+    let active_bg = mix_hsla(
+        tokens.active_bg,
+        tokens.accent,
+        if tokens.is_dark { 0.14 } else { 0.08 },
+    );
     let hover_bg = tokens.hover_bg;
     let text_color = tokens.text;
     let muted = tokens.text_muted;
+    let border_subtle = tokens.border_subtle;
 
     div()
-        .p(px(2.0))
-        .rounded(px(7.0))
-        .bg(tokens.hover_bg.opacity(0.70))
+        .p(px(2.5))
+        .rounded(px(8.0))
+        .bg(settings_recessed_bg(tokens))
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(border_subtle)
         .flex()
         .items_center()
-        .gap(px(1.0))
+        .gap(px(2.0))
         .children(options.into_iter().enumerate().map(|(idx, (label, active))| {
             div()
                 .id(SharedString::from(format!("{id_prefix}-{idx}")))
                 .h(px(24.0))
                 .px(px(10.0))
-                .rounded(px(5.0))
-                .when(active, |d| d.bg(active_bg))
+                .rounded(px(5.5))
+                .when(active, |d| {
+                    d.bg(active_bg)
+                        .border_1()
+                        .border_color(mix_hsla(border_subtle, tokens.accent, 0.24))
+                })
                 .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
                 .flex()
                 .items_center()
@@ -1723,17 +1791,18 @@ fn render_live_preview_card(
     let kw_mag = tokens.ansi_palette[5];
     let str_gold = tokens.ansi_palette[3];
 
+    let preview_rad = settings.pane_radius.clamp(2.0, 14.0);
     div()
         .w_full()
-        .rounded(px(settings.pane_radius.clamp(2.0, 14.0)))
+        .rounded(px(preview_rad))
         .bg(bg)
         .border_1()
         .border_color(tokens.border_strong)
-        .overflow_hidden()
         .child(
             div()
                 .h(px(26.0))
                 .px(px(12.0))
+                .rounded_t(px((preview_rad - 1.0).max(1.0)))
                 .border_b_1()
                 .border_color(tokens.border_subtle)
                 .bg(tokens.pane_header_bg)
@@ -2469,9 +2538,9 @@ fn render_design_preset_card(
             tokens.border_subtle
         })
         .bg(if active {
-            tokens.active_bg
+            mix_hsla(tokens.active_bg, tokens.accent, if tokens.is_dark { 0.14 } else { 0.08 })
         } else {
-            tokens.hover_bg.opacity(0.28)
+            settings_recessed_bg(tokens)
         })
         .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
         .flex()
@@ -2576,9 +2645,9 @@ fn render_theme_swatch_card(
             tokens.border_subtle
         })
         .bg(if active {
-            tokens.active_bg
+            mix_hsla(tokens.active_bg, tokens.accent, if tokens.is_dark { 0.14 } else { 0.08 })
         } else {
-            tokens.hover_bg.opacity(0.24)
+            settings_recessed_bg(tokens)
         })
         .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
         .flex()
@@ -2594,13 +2663,13 @@ fn render_theme_swatch_card(
                 .bg(bg)
                 .border_1()
                 .border_color(line_col)
-                .overflow_hidden()
                 .flex()
                 .flex_col()
                 .child(
                     div()
                         .h(px(20.0))
                         .px(px(8.0))
+                        .rounded_t(px(6.0))
                         .bg(header_bg)
                         .border_b_1()
                         .border_color(line_col)
@@ -5015,7 +5084,7 @@ fn render_all_omp_tab(
                         })
                         .border_1()
                         .border_color(if only_modified {
-                            rgb_hex(0x8AC5BD).opacity(0.5)
+                            tokens.accent.opacity(0.50)
                         } else {
                             tokens.border_subtle
                         })
@@ -5145,10 +5214,10 @@ fn render_all_omp_tab(
                                         .px(px(6.0))
                                         .py(px(1.0))
                                         .rounded_full()
-                                        .bg(rgb_hex(0x8AC5BD).opacity(0.16))
+                                        .bg(tokens.accent.opacity(0.16))
                                         .text_size(px(9.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb_hex(0x8AC5BD))
+                                        .text_color(tokens.accent)
                                         .child(format!("{ns_mod} modified")),
                                 )
                             }),
@@ -5285,7 +5354,7 @@ fn render_omp_dynamic_entry_row(
             })
             .border_1()
             .border_color(if is_editing {
-                rgb_hex(0x8AC5BD).opacity(0.6)
+                tokens.accent.opacity(0.60)
             } else {
                 tokens.border_subtle
             })
@@ -5385,10 +5454,10 @@ fn render_omp_dynamic_entry_row(
                                             .px(px(5.0))
                                             .py(px(0.5))
                                             .rounded_full()
-                                            .bg(rgb_hex(0x8AC5BD).opacity(0.16))
+                                            .bg(tokens.accent.opacity(0.16))
                                             .text_size(px(9.2))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb_hex(0x8AC5BD))
+                                            .text_color(tokens.accent)
                                             .child("Modified"),
                                     )
                                 }),
@@ -5451,7 +5520,7 @@ fn render_omp_dynamic_entry_row(
                 .pt(px(4.0))
                 .pl(px(8.0))
                 .border_l_2()
-                .border_color(rgb_hex(0x8AC5BD).opacity(0.45))
+                .border_color(tokens.accent.opacity(0.45))
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
@@ -6380,7 +6449,8 @@ fn render_agent_appearance_preview(
         .w_full()
         .bg(mini_composer_bg)
         .when(is_full_extended, |d| {
-            d.border_t_1()
+            d.rounded_b(px(11.0))
+                .border_t_1()
                 .border_color(tokens.accent.opacity(0.35))
                 .shadow(top_dock_shadows(is_dark))
                 .px(px(16.0))
@@ -6459,7 +6529,7 @@ fn render_agent_appearance_preview(
                         .child(
                             Icon::new(IconName::Cpu)
                                 .size(px(11.5))
-                                .text_color(rgb_hex(0x8AC5BD)),
+                                .text_color(tokens.accent),
                         )
                         .child(
                             div()
@@ -6503,12 +6573,12 @@ fn render_agent_appearance_preview(
                 .child(
                     Icon::new(IconName::FileText)
                         .size(px(11.0))
-                        .text_color(rgb_hex(0x8AC5BD)),
+                        .text_color(tokens.accent),
                 )
                 .child(
                     Icon::new(IconName::SquareTerminal)
                         .size(px(11.0))
-                        .text_color(rgb_hex(0x8AC5BD)),
+                        .text_color(tokens.accent),
                 );
             let card_surface = if is_dark {
                 mix_hsla(tokens.term_bg, Hsla::white(), 0.05)
@@ -7079,7 +7149,7 @@ fn render_agent_appearance_preview(
                                             .h_full()
                                             .w(gpui_kit::relative(0.32))
                                             .rounded_full()
-                                            .bg(rgb_hex(0x8AC5BD)),
+                                            .bg(tokens.accent),
                                     ),
                             )
                         })
@@ -7159,6 +7229,7 @@ fn render_composer_shape_mini_preview(
                 .relative()
                 .w_full()
                 .h(px(20.0))
+                .rounded_b(px(6.0))
                 .bg(card_bg)
                 .border_t_1()
                 .border_color(accent.opacity(0.55))
@@ -7451,7 +7522,7 @@ fn render_agent_page(
             div()
                 .p(px(3.0))
                 .rounded(px(9.0))
-                .bg(tokens.hover_bg.opacity(0.45))
+                .bg(settings_recessed_bg(tokens))
                 .border_1()
                 .border_color(tokens.border_subtle)
                 .flex()
@@ -7460,15 +7531,24 @@ fn render_agent_page(
                 .gap(px(2.0))
                 .children(AgentSettingsTab::ALL.iter().copied().map(|tab| {
                     let selected = tab == active_tab;
-                    let active_bg = tokens.active_bg;
+                    let active_bg = mix_hsla(
+                        tokens.active_bg,
+                        tokens.accent,
+                        if tokens.is_dark { 0.14 } else { 0.08 },
+                    );
                     let hover_bg = tokens.hover_bg;
+                    let border_subtle = tokens.border_subtle;
                     div()
                         .id(SharedString::from(format!("agent-subtab-{}", tab.label())))
                         .cursor_pointer()
                         .h(px(27.0))
                         .px(px(10.0))
                         .rounded(px(6.5))
-                        .when(selected, |d| d.bg(active_bg))
+                        .when(selected, |d| {
+                            d.bg(active_bg)
+                                .border_1()
+                                .border_color(mix_hsla(border_subtle, tokens.accent, 0.25))
+                        })
                         .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
                         .flex()
                         .items_center()
@@ -7492,7 +7572,7 @@ fn render_agent_page(
                             Icon::new(tab.icon())
                                 .size(px(12.0))
                                 .text_color(if selected {
-                                    rgb_hex(0x8AC5BD)
+                                    tokens.accent
                                 } else {
                                     tokens.text_muted
                                 }),

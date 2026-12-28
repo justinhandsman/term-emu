@@ -2498,16 +2498,8 @@ impl AgentPaneView {
         let now_ms = now_unix_ms();
         let hover_bg = tokens.hover_bg;
         let is_dark = tokens.is_dark;
-        let card_bg = if is_dark {
-            rgb_hex(0x111217).opacity(0.62)
-        } else {
-            Hsla::white().opacity(0.76)
-        };
-        let border_c = if is_dark {
-            Hsla::white().opacity(0.14)
-        } else {
-            Hsla::black().opacity(0.12)
-        };
+        let card_bg = translucent_theme_surface(tokens, 0.035, 0.60);
+        let border_c = tokens.border_subtle;
         let hdr_text = if is_dark {
             Hsla::white().opacity(0.84)
         } else {
@@ -2868,11 +2860,7 @@ impl AgentPaneView {
         } else {
             Hsla::black().opacity(0.025)
         };
-        let style_card_surface = if style_is_dark {
-            rgb_hex(0x14171B).opacity(0.72)
-        } else {
-            cx.theme().popover.opacity(0.88)
-        };
+        let style_card_surface = translucent_theme_surface(tokens, 0.03, 0.66);
         let style_mono = tokens.ui_mono.clone();
         let style_faint = tokens.text_faint;
         let style_muted = tokens.text_muted;
@@ -2943,7 +2931,7 @@ impl AgentPaneView {
                             .w_full()
                             .flex()
                             .justify_end()
-                            .child(div().max_w(px(580.0)).child(el))
+                            .child(div().w_full().max_w(px(620.0)).child(el))
                             .into_any_element()
                     } else {
                         div()
@@ -2995,13 +2983,13 @@ impl AgentPaneView {
                     } else {
                         style_border
                     })
-                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .child(
                         div()
                             .px(px(12.0))
                             .py(px(5.0))
+                            .rounded_t(px(9.0))
                             .bg(style_surface)
                             .border_b_1()
                             .border_color(style_border.opacity(0.75))
@@ -3115,13 +3103,13 @@ impl AgentPaneView {
                                 })
                                 .border_1()
                                 .border_color(style_border)
-                                .overflow_hidden()
                                 .flex()
                                 .items_stretch()
                                 .child(
                                     div()
                                         .w(px(3.0))
                                         .flex_shrink_0()
+                                        .rounded_l(px(4.0))
                                         .bg(dot_color.opacity(0.85)),
                                 )
                                 .child(
@@ -4192,16 +4180,8 @@ impl AgentPaneView {
         let font_sz = settings.agent_font_size;
         let line_h = font_sz * 1.48;
         let style = settings.agent_user_bubble_style;
-        let bg = if tokens.is_dark {
-            Hsla::white().opacity(0.065)
-        } else {
-            Hsla::black().opacity(0.055)
-        };
-        let border = if tokens.is_dark {
-            Hsla::white().opacity(0.10)
-        } else {
-            Hsla::black().opacity(0.10)
-        };
+        let bg = translucent_theme_surface(tokens, 0.08, 0.62);
+        let border = mix_hsla(tokens.border_subtle, tokens.accent, 0.22);
         let has_text = !text.trim().is_empty();
 
         let images_strip = (!images.is_empty()).then(|| {
@@ -4278,10 +4258,10 @@ impl AgentPaneView {
                 .w_full()
                 .px(px(13.0))
                 .py(px(8.5))
-                .rounded(px(9.0))
+                .rounded(px(10.0))
                 .bg(bg)
-                .border_l_2()
-                .border_color(rgb_hex(0x8AC5BD))
+                .border_1()
+                .border_color(border)
                 .flex()
                 .flex_col()
                 .gap(px(7.0))
@@ -4307,7 +4287,7 @@ impl AgentPaneView {
                     Icon::new(IconName::ChevronRight)
                         .size(px(13.0))
                         .mt(px(4.0))
-                        .text_color(rgb_hex(0x8AC5BD)),
+                        .text_color(tokens.accent),
                 )
                 .child(
                     div()
@@ -9554,18 +9534,10 @@ impl AgentPaneView {
             .when(hero_mode && !full_bleed_dock, |d| {
                 d.px(px(6.0))
                     .py(px(3.0))
-                    .rounded(px(9.0))
-                    .bg(if is_dark {
-                        rgb_hex(0x111217).opacity(0.56)
-                    } else {
-                        Hsla::white().opacity(0.72)
-                    })
+                    .rounded(px(10.0))
+                    .bg(translucent_theme_surface(tokens, 0.03, 0.56))
                     .border_1()
-                    .border_color(if is_dark {
-                        Hsla::white().opacity(0.11)
-                    } else {
-                        Hsla::black().opacity(0.09)
-                    })
+                    .border_color(tokens.border_subtle)
                     .opacity(0.96)
             })
             .when(!(hero_mode && !full_bleed_dock), |d| {
@@ -9704,7 +9676,6 @@ impl AgentPaneView {
 
             div()
                 .w_full()
-                .bg(composer_bg)
                 .px(px(if full_bleed_dock { 22.0 } else { 12.0 }))
                 .py(px(9.0))
                 .child(
@@ -9876,7 +9847,6 @@ impl AgentPaneView {
             div()
                 .relative()
                 .w_full()
-                .bg(composer_bg)
                 .when(full_bleed_dock, |d| {
                     d.px(px(22.0)).pt(px(12.0)).pb(px(10.0))
                 })
@@ -9929,7 +9899,6 @@ impl AgentPaneView {
                 d.rounded(px(chassis_radius))
                     .border_1()
                     .border_color(border_c)
-                    .overflow_hidden()
                     .when(composer_shape == AgentComposerShape::FloatingCard, |el| {
                         el.shadow(floating_shadows())
                     })
@@ -11625,14 +11594,19 @@ impl AgentPaneView {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            // Subtle animated translucent theme gradient rim along the top of the card
-            .child(render_animated_theme_gradient_line(
-                self.anim_phase,
-                tokens,
-                1.5,
-                0.78,
-                cx.reduce_motion(),
-            ))
+            // Subtle animated translucent theme gradient rim inset cleanly inside rounded corners
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .child(render_animated_theme_gradient_line(
+                        self.anim_phase,
+                        tokens,
+                        1.5,
+                        0.78,
+                        cx.reduce_motion(),
+                    )),
+            )
             // 1. Clean top search bar
             .child(
                 div()
