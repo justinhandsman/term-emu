@@ -244,7 +244,8 @@ pub struct AgentPaneView {
     auto_follow: bool,
     last_scroll_top: f32,
     last_scroll_max_y: f32,
-    pinned_start_turn: Option<usize>,
+    pinned_start_item: Option<usize>,
+    last_render_start_idx: usize,
     active_rail_turn: Option<usize>,
     force_scroll_to_bottom: bool,
     last_emitted_sid: Option<String>,
@@ -735,7 +736,8 @@ impl AgentPaneView {
             auto_follow: true,
             last_scroll_top: 0.0,
             last_scroll_max_y: 0.0,
-            pinned_start_turn: None,
+            pinned_start_item: None,
+            last_render_start_idx: 0,
             active_rail_turn: None,
             force_scroll_to_bottom: false,
             last_emitted_sid: None,
@@ -1196,14 +1198,20 @@ impl AgentPaneView {
         let max_scroll_y = f32::from(self.transcript_scroll.max_offset().y).abs();
         let scroll_top = (-f32::from(self.transcript_scroll.offset().y)).max(0.0);
         if delta_y_px > 0.0 {
-            if max_scroll_y > 4.0 && self.auto_follow {
-                self.auto_follow = false;
-                cx.notify();
+            if max_scroll_y > 4.0 {
+                self.force_scroll_to_bottom = false;
+                if self.auto_follow {
+                    self.auto_follow = false;
+                    self.pinned_start_item = Some(self.last_render_start_idx);
+                    cx.notify();
+                }
             }
         } else if !self.auto_follow && scroll_top - delta_y_px >= max_scroll_y - 28.0 {
             self.auto_follow = true;
-            self.pinned_start_turn = None;
+            self.pinned_start_item = None;
+            self.extra_visible_turns = 0;
             self.active_rail_turn = None;
+            self.force_scroll_to_bottom = true;
             self.transcript_scroll.scroll_to_bottom();
             cx.notify();
         }
@@ -1231,6 +1239,9 @@ impl AgentPaneView {
         self.stream_reveal_scan_idx = self.snapshot.items.len();
         self.has_catching_up_stream = false;
         self.image_cache_scanned_len = 0;
+        self.pinned_start_item = None;
+        self.last_render_start_idx = 0;
+        self.extra_visible_turns = 0;
         self.tool_preview_cache.borrow_mut().clear();
         self.rich_ui.clear_render_caches();
         self.rebuild_transcript_caches();
@@ -1302,7 +1313,7 @@ impl AgentPaneView {
     fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
         self.auto_follow = true;
         self.extra_visible_turns = 0;
-        self.pinned_start_turn = None;
+        self.pinned_start_item = None;
         self.active_rail_turn = None;
         self.force_scroll_to_bottom = true;
         self.transcript_scroll.scroll_to_bottom();
@@ -1316,7 +1327,8 @@ impl AgentPaneView {
         self.is_tab_visible = true;
         self.auto_follow = true;
         self.extra_visible_turns = 0;
-        self.pinned_start_turn = None;
+        self.pinned_start_item = None;
+        self.last_render_start_idx = 0;
         self.active_rail_turn = None;
         self.force_scroll_to_bottom = true;
         self.last_scroll_top = 0.0;
@@ -1865,7 +1877,7 @@ impl AgentPaneView {
             self.inspecting_worker_id = None;
             self.inspecting_bg_job_id = None;
             self.auto_follow = true;
-            self.pinned_start_turn = None;
+            self.pinned_start_item = None;
             self.active_rail_turn = None;
             self.force_scroll_to_bottom = true;
             if let Some(sess) = &self.session {
@@ -1994,7 +2006,7 @@ impl AgentPaneView {
             self.inspecting_worker_id = None;
             self.inspecting_bg_job_id = None;
             self.auto_follow = true;
-            self.pinned_start_turn = None;
+            self.pinned_start_item = None;
             self.active_rail_turn = None;
             self.force_scroll_to_bottom = true;
             let effective_wire = if let Some((fork_ctx, _)) = self.pending_forked_context.take() {
@@ -3197,8 +3209,10 @@ impl AgentPaneView {
             && (cur_max - cur_top) <= 10.0
         {
             self.auto_follow = true;
-            self.pinned_start_turn = None;
+            self.pinned_start_item = None;
+            self.extra_visible_turns = 0;
             self.active_rail_turn = None;
+            self.force_scroll_to_bottom = true;
         }
         self.last_scroll_top = cur_top;
         self.last_scroll_max_y = cur_max;
@@ -3208,42 +3222,19 @@ impl AgentPaneView {
         let user_turns = &self.cached_user_turns;
         let user_positions = &self.cached_user_positions;
         let total_turns = user_turns.len();
-        let default_hidden = total_turns.saturating_sub(max_visible_turns);
-        // Original TermEmu `TranscriptWindow` pinning: while scrolled up reading history,
-        // keep the oldest rendered turn pinned so incoming turns never shift the viewport.
-        let hidden_turns = if !self.auto_follow {
-            let pinned = *self.pinned_start_turn.get_or_insert(default_hidden);
-            pinned.min(total_turns.saturating_sub(1))
-        } else {
-            self.pinned_start_turn = None;
-            default_hidden
-        };
-        let mut render_start_idx = if hidden_turns > 0 {
-            user_turns[hidden_turns].0
-        } else {
-            0
-        };
-        // Even within a small turn window, a single coding turn can hold 100+ tool calls.
-        // Cap live-tail DOM items when auto-following with default window so long chats stay cool.
-        const DEFAULT_VISIBLE_ITEM_BUDGET: usize = 60;
-        let mut hidden_extra_items = 0usize;
-        if self.auto_follow
-            && self.extra_visible_turns == 0
-            && items.len().saturating_sub(render_start_idx) > DEFAULT_VISIBLE_ITEM_BUDGET
-        {
-            let budget_start = items.len().saturating_sub(DEFAULT_VISIBLE_ITEM_BUDGET);
-            // Snap forward to the nearest User boundary inside the budget if one exists,
-            // otherwise keep the tail slice starting at `budget_start`.
-            let snapped = user_turns
-                .iter()
-                .map(|(i, _)| *i)
-                .find(|&i| i >= budget_start)
-                .unwrap_or(budget_start);
-            if snapped > render_start_idx {
-                hidden_extra_items = snapped - render_start_idx;
-                render_start_idx = snapped;
-            }
-        }
+        let window_slice = compute_transcript_render_window(
+            items.len(),
+            user_turns,
+            max_visible_turns,
+            self.extra_visible_turns,
+            self.auto_follow,
+            &mut self.pinned_start_item,
+            self.last_render_start_idx,
+        );
+        let render_start_idx = window_slice.render_start_idx;
+        let hidden_turns = window_slice.hidden_turns;
+        let hidden_extra_items = window_slice.hidden_extra_items;
+        self.last_render_start_idx = render_start_idx;
 
         // Build direct-child transcript blocks (each wrapped in centered width column so
         // `ScrollHandle::scroll_to_item(block_idx)` maps 1-to-1 to the exact DOM child!)
@@ -3271,6 +3262,19 @@ impl AgentPaneView {
 
         // Top banner when earlier chats or tool steps are folded out of the DOM for performance
         if hidden_turns > 0 || hidden_extra_items > 0 {
+            let show_more_start = if hidden_turns > 0 {
+                let target_turn = hidden_turns.saturating_sub(10);
+                user_turns.get(target_turn).map(|(i, _)| *i).unwrap_or(0)
+            } else if render_start_idx <= DEFAULT_VISIBLE_ITEM_BUDGET + 20 {
+                0
+            } else {
+                render_start_idx.saturating_sub(DEFAULT_VISIBLE_ITEM_BUDGET)
+            };
+            let show_more_label = if hidden_turns > 0 {
+                "Show 10 more"
+            } else {
+                "Show 60 more"
+            };
             let is_dark = tokens.is_dark;
             let hover_bg = if is_dark {
                 Hsla::white().opacity(0.08)
@@ -3342,12 +3346,15 @@ impl AgentPaneView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(tokens.text)
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.auto_follow = false;
+                                    this.force_scroll_to_bottom = false;
+                                    this.pinned_start_item = Some(show_more_start);
                                     this.extra_visible_turns =
                                         this.extra_visible_turns.saturating_add(10);
                                     cx.notify();
                                 }))
-                                .child("Show 10 more"),
+                                .child(show_more_label),
                         )
                         .child(
                             div()
@@ -3361,8 +3368,10 @@ impl AgentPaneView {
                                 .text_color(rgb_hex(0x8AC5BD))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.extra_visible_turns =
-                                        total_turns.saturating_sub(base_visible_turns);
+                                    this.auto_follow = false;
+                                    this.force_scroll_to_bottom = false;
+                                    this.pinned_start_item = Some(0);
+                                    this.extra_visible_turns = total_turns.max(1);
                                     cx.notify();
                                 }))
                                 .child("Show all"),
@@ -4012,7 +4021,8 @@ impl AgentPaneView {
                             let pos_frac = user_positions.get(ti).copied().unwrap_or(0.05);
                             let is_active = ti == active_turn;
                             let tick_w = if is_active { 14.0 } else { 9.0 };
-                            let is_hidden = ti < hidden_turns;
+                            let turn_item_idx = user_turns.get(ti).map(|(i, _)| *i).unwrap_or(0);
+                            let is_hidden = turn_item_idx < render_start_idx;
                             let maybe_block_idx = user_turn_block_indices.get(&ti).copied();
                             let bar_c = if is_active {
                                 rgb_hex(0xE8B968)
@@ -4059,8 +4069,8 @@ impl AgentPaneView {
                                         let needed_extra =
                                             needed_total.saturating_sub(base_visible_turns);
                                         this.extra_visible_turns =
-                                            this.extra_visible_turns.max(needed_extra);
-                                        this.pinned_start_turn = Some(ti);
+                                            this.extra_visible_turns.max(needed_extra.max(1));
+                                        this.pinned_start_item = Some(turn_item_idx);
                                         this.pending_scroll_to_user_turn = Some(ti);
                                     }
                                     cx.notify();
@@ -15843,6 +15853,76 @@ fn compute_user_turns_index(items: &[AgentTranscriptItem]) -> (Vec<(usize, Strin
     (user_turns, user_positions)
 }
 
+const DEFAULT_VISIBLE_ITEM_BUDGET: usize = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TranscriptRenderWindow {
+    render_start_idx: usize,
+    hidden_turns: usize,
+    hidden_extra_items: usize,
+}
+
+/// Computes which slice of `snapshot.items` to render in the DOM.
+///
+/// While `auto_follow` is true, caps rendered items to the recent turn window and
+/// `DEFAULT_VISIBLE_ITEM_BUDGET` so long chats stay cool. The moment `auto_follow`
+/// turns false (user scrolls up), pins `render_start_idx` to `last_render_start_idx`
+/// so earlier items are NEVER prepended above the viewport while scrolling up.
+fn compute_transcript_render_window(
+    total_items: usize,
+    user_turns: &[(usize, String)],
+    max_visible_turns: usize,
+    extra_visible_turns: usize,
+    auto_follow: bool,
+    pinned_start_item: &mut Option<usize>,
+    last_render_start_idx: usize,
+) -> TranscriptRenderWindow {
+    let total_turns = user_turns.len();
+    let render_start_idx = if !auto_follow {
+        (*pinned_start_item.get_or_insert(last_render_start_idx)).min(total_items)
+    } else {
+        *pinned_start_item = None;
+        let default_hidden = total_turns.saturating_sub(max_visible_turns);
+        let mut start = if default_hidden > 0 {
+            user_turns[default_hidden].0
+        } else {
+            0
+        };
+        if extra_visible_turns == 0
+            && total_items.saturating_sub(start) > DEFAULT_VISIBLE_ITEM_BUDGET
+        {
+            let budget_start = total_items.saturating_sub(DEFAULT_VISIBLE_ITEM_BUDGET);
+            let snapped = user_turns
+                .iter()
+                .map(|(i, _)| *i)
+                .find(|&i| i >= budget_start)
+                .unwrap_or(budget_start);
+            if snapped > start {
+                start = snapped;
+            }
+        }
+        start.min(total_items)
+    };
+
+    let turns_before = user_turns.partition_point(|(i, _)| *i < render_start_idx);
+    let (hidden_turns, hidden_extra_items) = if render_start_idx == 0 {
+        (0, 0)
+    } else if user_turns.get(turns_before).map(|(i, _)| *i) == Some(render_start_idx) {
+        (turns_before, 0)
+    } else if turns_before > 0 {
+        let turn_start = user_turns[turns_before - 1].0;
+        (turns_before - 1, render_start_idx.saturating_sub(turn_start))
+    } else {
+        (0, render_start_idx)
+    };
+
+    TranscriptRenderWindow {
+        render_start_idx,
+        hidden_turns,
+        hidden_extra_items,
+    }
+}
+
 fn sample_prompt_rail_indices(total: usize, active: usize, cap: usize) -> Vec<usize> {
     if total == 0 {
         return Vec::new();
@@ -17351,6 +17431,92 @@ mod tests {
         assert!(res_claude.wire_text.contains("Smallest change possible."));
         assert!(res_claude.wire_text.contains("tidy fn"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn transcript_render_window_pins_exact_start_item_when_scrolling_up() {
+        let turns = vec![
+            (0, "turn 1".to_string()),
+            (50, "turn 2".to_string()),
+            (110, "turn 3".to_string()),
+            (160, "turn 4".to_string()),
+        ];
+        let mut pinned = None;
+
+        // While auto_follow is true on a 200-item 4-turn chat, the 60-item budget trims to turn 4 (160).
+        let w_follow =
+            compute_transcript_render_window(200, &turns, 4, 0, true, &mut pinned, 0);
+        assert_eq!(w_follow.render_start_idx, 160);
+        assert_eq!(w_follow.hidden_turns, 3);
+        assert_eq!(w_follow.hidden_extra_items, 0);
+        assert_eq!(pinned, None);
+
+        // Scrolling up sets auto_follow=false: start index MUST stay pinned at 160 (never prepending 0..160!).
+        let w_scroll_up = compute_transcript_render_window(
+            200,
+            &turns,
+            4,
+            0,
+            false,
+            &mut pinned,
+            w_follow.render_start_idx,
+        );
+        assert_eq!(w_scroll_up.render_start_idx, 160);
+        assert_eq!(w_scroll_up.hidden_turns, 3);
+        assert_eq!(w_scroll_up.hidden_extra_items, 0);
+        assert_eq!(pinned, Some(160));
+
+        // Streaming 40 more items while scrolled up still keeps render_start_idx pinned at 160.
+        let w_stream = compute_transcript_render_window(
+            240,
+            &turns,
+            4,
+            0,
+            false,
+            &mut pinned,
+            w_scroll_up.render_start_idx,
+        );
+        assert_eq!(w_stream.render_start_idx, 160);
+
+        // Clicking "Show all" sets pinned=Some(0) and reveals everything even though total_turns <= 4.
+        pinned = Some(0);
+        let w_all = compute_transcript_render_window(240, &turns, 4, 4, false, &mut pinned, 160);
+        assert_eq!(w_all.render_start_idx, 0);
+        assert_eq!(w_all.hidden_turns, 0);
+        assert_eq!(w_all.hidden_extra_items, 0);
+
+        // Returning to bottom (auto_follow=true) clears pin and re-engages tail budget.
+        let w_back = compute_transcript_render_window(240, &turns, 4, 0, true, &mut pinned, 0);
+        assert_eq!(w_back.render_start_idx, 180);
+        assert_eq!(w_back.hidden_turns, 3);
+        assert_eq!(w_back.hidden_extra_items, 20);
+        assert_eq!(pinned, None);
+    }
+
+    #[test]
+    fn transcript_render_window_single_large_turn_pins_mid_turn_on_scroll_up() {
+        let turns = vec![(0, "giant turn".to_string())];
+        let mut pinned = None;
+
+        let w1 = compute_transcript_render_window(180, &turns, 4, 0, true, &mut pinned, 0);
+        assert_eq!(w1.render_start_idx, 120);
+        assert_eq!(w1.hidden_turns, 0);
+        assert_eq!(w1.hidden_extra_items, 120);
+
+        // Scrolling up must stay at 120 instead of jumping to 0.
+        let w2 = compute_transcript_render_window(
+            180,
+            &turns,
+            4,
+            0,
+            false,
+            &mut pinned,
+            w1.render_start_idx,
+        );
+        assert_eq!(w2.render_start_idx, 120);
+        assert_eq!(w2.hidden_turns, 0);
+        assert_eq!(w2.hidden_extra_items, 120);
+        assert_eq!(pinned, Some(120));
     }
 
     #[test]
