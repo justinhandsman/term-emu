@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
@@ -1618,6 +1618,8 @@ pub struct ParsedIrcBlock {
     pub body: String,
     pub status: Option<String>,
     pub is_task_result: bool,
+    pub model: Option<String>,
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1633,6 +1635,9 @@ pub struct SubagentLiveActivity {
     pub has_error: bool,
     pub last_error: Option<String>,
     pub irc_messages: Vec<ParsedIrcBlock>,
+    pub finished_status: Option<AgentToolStatus>,
+    pub final_output: Option<String>,
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2291,14 +2296,21 @@ impl AgentTranscriptState {
         if workers.is_empty() {
             return;
         }
-        for incoming in workers {
-            if let Some(existing) = self
-                .subagents
-                .iter_mut()
-                .find(|w| w.id == incoming.id && w.parent_call_id == incoming.parent_call_id)
-            {
-                existing.status = incoming.status;
-                existing.is_async = incoming.is_async;
+        for mut incoming in workers {
+            if let Some(existing) = self.subagents.iter_mut().find(|w| {
+                w.id == incoming.id
+                    && (w.parent_call_id == incoming.parent_call_id
+                        || incoming.parent_call_id.is_empty()
+                        || w.parent_call_id.is_empty())
+            }) {
+                let was_terminal = existing.status != AgentToolStatus::Running;
+                if existing.parent_call_id.is_empty() && !incoming.parent_call_id.is_empty() {
+                    existing.parent_call_id = incoming.parent_call_id;
+                }
+                if !was_terminal || incoming.status != AgentToolStatus::Running {
+                    existing.status = incoming.status;
+                }
+                existing.is_async |= incoming.is_async;
                 if !incoming.agent_role.is_empty()
                     && (existing.agent_role.is_empty()
                         || existing.agent_role == "task"
@@ -2324,14 +2336,22 @@ impl AgentTranscriptState {
                 }
                 if incoming.stage.is_some() {
                     existing.stage = incoming.stage;
+                } else if existing.status == AgentToolStatus::Completed
+                    && (!was_terminal || existing.stage.is_none())
+                {
+                    existing.stage = Some("Done".to_string());
                 }
                 if incoming.completion_percent.is_some() {
                     existing.completion_percent = incoming.completion_percent;
+                } else if existing.status == AgentToolStatus::Completed
+                    && existing.completion_percent.is_none()
+                {
+                    existing.completion_percent = Some(100);
                 }
                 if incoming.last_intent.is_some() {
                     existing.last_intent = incoming.last_intent;
                 }
-                if incoming.status != AgentToolStatus::Running {
+                if existing.status != AgentToolStatus::Running {
                     existing.current_tool = None;
                     existing.current_tool_args = None;
                 } else if incoming.current_tool.is_some() {
@@ -2360,6 +2380,14 @@ impl AgentTranscriptState {
                 }
                 existing.duration_ms = existing.duration_ms.max(incoming.duration_ms);
             } else {
+                if incoming.status == AgentToolStatus::Completed {
+                    if incoming.stage.is_none() {
+                        incoming.stage = Some("Done".to_string());
+                    }
+                    if incoming.completion_percent.is_none() {
+                        incoming.completion_percent = Some(100);
+                    }
+                }
                 self.subagents.push(incoming);
             }
         }
@@ -2389,18 +2417,29 @@ impl AgentTranscriptState {
             .iter_mut()
             .find(|it| matches!(it, AgentTranscriptItem::Irc { id: eid, .. } if eid == &id))
         {
-            *existing_dir = direction;
-            if !from.is_empty() {
+            let mut changed = false;
+            if *existing_dir != direction {
+                *existing_dir = direction;
+                changed = true;
+            }
+            if !from.is_empty() && *existing_from != from {
                 *existing_from = from;
+                changed = true;
             }
-            if !to.is_empty() {
+            if !to.is_empty() && *existing_to != to {
                 *existing_to = to;
+                changed = true;
             }
-            if !body.is_empty() {
+            if !body.is_empty() && *existing_body != body {
                 *existing_body = body;
+                changed = true;
             }
-            if status.is_some() {
+            if status.is_some() && *existing_status != status {
                 *existing_status = status;
+                changed = true;
+            }
+            if changed {
+                self.bump();
             }
         } else {
             self.items.push(AgentTranscriptItem::Irc {
@@ -2412,8 +2451,8 @@ impl AgentTranscriptState {
                 status,
                 timestamp_ms,
             });
+            self.bump();
         }
-        self.bump();
     }
 
     pub(crate) fn apply_parsed_irc_blocks(&mut self, blocks: Vec<ParsedIrcBlock>) {
@@ -2421,17 +2460,15 @@ impl AgentTranscriptState {
             return;
         }
         let ts = now_unix_ms();
+        let mut subagent_changed = false;
         for block in blocks {
-            if block.is_task_result
-                && let Some(w) = self.subagents.iter_mut().find(|w| w.id == block.from)
-                && w.status == AgentToolStatus::Running
-            {
+            if block.is_task_result {
                 let st_lower = block
                     .status
                     .as_deref()
                     .unwrap_or("completed")
                     .to_ascii_lowercase();
-                w.status = if matches!(
+                let resolved_status = if matches!(
                     st_lower.as_str(),
                     "failed" | "error" | "aborted" | "cancelled" | "canceled"
                 ) {
@@ -2439,23 +2476,136 @@ impl AgentTranscriptState {
                 } else {
                     AgentToolStatus::Completed
                 };
-                w.current_tool = None;
-                w.current_tool_args = None;
-                if w.status == AgentToolStatus::Completed {
-                    w.completion_percent = Some(100);
-                }
-                if !block.body.is_empty() && w.final_output.is_none() {
-                    if w.status == AgentToolStatus::Failed && w.error.is_none() {
-                        w.error = Some(block.body.clone());
-                    }
-                    w.final_output = Some(block.body.clone());
-                }
-                if let Some(role) = block.agent_role.as_ref()
-                    && !role.is_empty()
-                    && (w.agent_role.is_empty() || w.agent_role == "task")
+                let resolved_stage = match st_lower.as_str() {
+                    "cancelled" | "canceled" | "aborted" => Some("Cancelled".to_string()),
+                    "failed" | "error" => Some("Failed".to_string()),
+                    _ => Some("Done".to_string()),
+                };
+
+                if let Some(w) = self
+                    .subagents
+                    .iter_mut()
+                    .find(|w| w.id == block.from || w.description == block.from)
                 {
-                    w.agent_role = role.clone();
+                    if w.status != resolved_status {
+                        w.status = resolved_status;
+                        subagent_changed = true;
+                    }
+                    if w.current_tool.is_some() || w.current_tool_args.is_some() {
+                        w.current_tool = None;
+                        w.current_tool_args = None;
+                        subagent_changed = true;
+                    }
+                    if w.status == AgentToolStatus::Completed
+                        && w.completion_percent != Some(100)
+                    {
+                        w.completion_percent = Some(100);
+                        subagent_changed = true;
+                    }
+                    if w.stage != resolved_stage {
+                        w.stage = resolved_stage;
+                        subagent_changed = true;
+                    }
+                    if !block.body.is_empty() && w.final_output.is_none() {
+                        if w.status == AgentToolStatus::Failed && w.error.is_none() {
+                            w.error = Some(block.body.clone());
+                        }
+                        w.final_output = Some(block.body.clone());
+                        subagent_changed = true;
+                    }
+                    if w.resolved_model.is_none()
+                        && let Some(model) = block.model.as_ref()
+                        && !model.is_empty()
+                    {
+                        w.resolved_model = Some(model.clone());
+                        subagent_changed = true;
+                    }
+                    if let Some(dur) = block.duration_ms
+                        && dur > w.duration_ms
+                    {
+                        w.duration_ms = dur;
+                        subagent_changed = true;
+                    }
+                    if let Some(role) = block.agent_role.as_ref()
+                        && !role.is_empty()
+                        && (w.agent_role.is_empty() || w.agent_role == "task")
+                        && w.agent_role != *role
+                    {
+                        w.agent_role = role.clone();
+                        subagent_changed = true;
+                    }
+                } else {
+                    self.subagents.push(AgentSubagentWorker {
+                        id: block.from.clone(),
+                        parent_call_id: String::new(),
+                        agent_role: block
+                            .agent_role
+                            .clone()
+                            .filter(|r| !r.is_empty())
+                            .unwrap_or_else(|| "task".to_string()),
+                        status: resolved_status,
+                        description: block.from.clone(),
+                        task_prompt: String::new(),
+                        resolved_model: block.model.clone().filter(|m| !m.is_empty()),
+                        resolved_thinking: None,
+                        stage: resolved_stage,
+                        completion_percent: (resolved_status == AgentToolStatus::Completed)
+                            .then_some(100),
+                        last_intent: None,
+                        current_tool: None,
+                        current_tool_args: None,
+                        recent_tools: Vec::new(),
+                        recent_output: Vec::new(),
+                        final_output: (!block.body.is_empty()).then(|| block.body.clone()),
+                        error: (resolved_status == AgentToolStatus::Failed
+                            && !block.body.is_empty())
+                        .then(|| block.body.clone()),
+                        tool_count: 0,
+                        requests: 0,
+                        tokens: 0,
+                        context_tokens: 0,
+                        context_window: 0,
+                        cost_usd: 0.0,
+                        duration_ms: block.duration_ms.unwrap_or(0),
+                        is_async: true,
+                    });
+                    subagent_changed = true;
                 }
+            }
+
+            let from_is_main = block.from.eq_ignore_ascii_case("main")
+                || block.from.eq_ignore_ascii_case("parent");
+            let direction = if from_is_main {
+                AgentIrcDirection::PushbackToAgent
+            } else {
+                AgentIrcDirection::PushForwardToMain
+            };
+            let normalized_to = if block.to.eq_ignore_ascii_case("parent")
+                || block.to.eq_ignore_ascii_case("main")
+                || block.to.trim().is_empty()
+            {
+                "Main".to_string()
+            } else {
+                block.to.trim().to_string()
+            };
+
+            if !block.is_task_result
+                && direction == AgentIrcDirection::PushbackToAgent
+                && self.items.iter().any(|it| {
+                    matches!(
+                        it,
+                        AgentTranscriptItem::Irc {
+                            direction: existing_dir,
+                            to: existing_to,
+                            body: existing_body,
+                            ..
+                        } if *existing_dir == direction
+                            && existing_to.eq_ignore_ascii_case(&normalized_to)
+                            && existing_body.trim() == block.body.trim()
+                    )
+                })
+            {
+                continue;
             }
 
             let irc_id = if block.is_task_result {
@@ -2467,21 +2617,28 @@ impl AgentTranscriptState {
                     short_irc_hash(&block.body)
                 )
             };
-            let display_from = match block.agent_role.as_deref() {
-                Some(role) if !role.is_empty() && role != block.from => {
-                    format!("{} ({role})", block.from)
+            let display_from = if from_is_main {
+                "Main".to_string()
+            } else {
+                match block.agent_role.as_deref() {
+                    Some(role) if !role.is_empty() && role != block.from => {
+                        format!("{} ({role})", block.from)
+                    }
+                    _ => block.from,
                 }
-                _ => block.from,
             };
             self.upsert_irc_item(
                 irc_id,
-                AgentIrcDirection::PushForwardToMain,
+                direction,
                 display_from,
-                block.to,
+                normalized_to,
                 block.body,
                 block.status,
                 ts,
             );
+        }
+        if subagent_changed {
+            self.bump();
         }
     }
 }
@@ -2925,7 +3082,8 @@ pub struct AgentSession {
     binary_path: PathBuf,
     env_extra: Vec<(String, String)>,
     temp_files: Mutex<Vec<PathBuf>>,
-    subagent_tail_cache: Mutex<HashMap<String, (u64, u64)>>,
+    subagent_tail_cache: Mutex<HashMap<String, (u64, u64, bool, u64)>>,
+    parent_jsonl_cursor: Mutex<u64>,
     local_bash_cancel: Arc<AtomicBool>,
 }
 
@@ -3042,6 +3200,7 @@ impl AgentSession {
             env_extra,
             temp_files: Mutex::new(temp_files),
             subagent_tail_cache: Mutex::new(HashMap::new()),
+            parent_jsonl_cursor: Mutex::new(0),
             local_bash_cancel: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -3050,8 +3209,8 @@ impl AgentSession {
         self.agent_kind
     }
 
-    /// Tails OMP subagent JSONL transcripts on disk to backfill live tool calls,
-    /// intent, duration, and output previews for running or zero-tool subagent workers.
+    /// Tails the OMP parent session JSONL and subagent transcripts/artifacts on disk to backfill
+    /// live tool calls, completion/cancellation status, outputs, and bidirectional IRC messages.
     pub fn refresh_live_subagents(&self) {
         if self.agent_kind != AgentKind::Omp {
             return;
@@ -3073,23 +3232,67 @@ impl AgentSession {
             return;
         }
 
+        let Some(parent_path) = find_omp_session_jsonl(&session_id) else {
+            return;
+        };
+
+        // 1. Tail newly appended complete lines from the parent session JSONL.
+        let parent_chunk = {
+            let mut cursor = self.parent_jsonl_cursor.lock();
+            read_new_complete_lines(&parent_path, &mut cursor)
+        };
+        if let Some(chunk) = parent_chunk {
+            let (parent_workers, parent_irc_blocks) =
+                parse_omp_parent_jsonl_subagent_updates(&chunk);
+            if !parent_workers.is_empty() || !parent_irc_blocks.is_empty() {
+                let mut st = self.state.lock();
+                if !parent_workers.is_empty() {
+                    st.upsert_subagents(parent_workers);
+                }
+                if !parent_irc_blocks.is_empty() {
+                    st.apply_parsed_irc_blocks(parent_irc_blocks);
+                }
+            }
+        }
+
+        // 2. Tail each running or zero-tool subagent's `.jsonl`, `.md`, and `.jsonl.tombstone`.
+        let Some(stem) = parent_path.file_stem().and_then(|s| s.to_str()) else {
+            return;
+        };
+        let Some(parent_dir) = parent_path.parent() else {
+            return;
+        };
+        let subagent_dir = parent_dir.join(stem);
+
         let now = now_unix_ms();
         let mut updates: Vec<(String, SubagentLiveActivity)> = Vec::new();
         {
             let mut cache = self.subagent_tail_cache.lock();
             for worker_id in worker_ids {
-                let (last_len, last_checked_ms) =
-                    cache.get(&worker_id).copied().unwrap_or((0, 0));
+                let (last_jsonl_len, last_md_len, last_has_tombstone, last_checked_ms) =
+                    cache.get(&worker_id).copied().unwrap_or((0, 0, false, 0));
                 if last_checked_ms > 0 && now.saturating_sub(last_checked_ms) < 250 {
                     continue;
                 }
-                if let Some((new_len, activity)) =
-                    read_omp_subagent_live_activity(&session_id, &worker_id, last_len)
+                if let Some((new_jsonl_len, new_md_len, new_has_tombstone, activity)) =
+                    read_omp_subagent_live_activity_in_dir(
+                        &subagent_dir,
+                        &worker_id,
+                        last_jsonl_len,
+                        last_md_len,
+                        last_has_tombstone,
+                    )
                 {
-                    cache.insert(worker_id.clone(), (new_len, now));
+                    cache.insert(
+                        worker_id.clone(),
+                        (new_jsonl_len, new_md_len, new_has_tombstone, now),
+                    );
                     updates.push((worker_id, activity));
                 } else {
-                    cache.insert(worker_id, (last_len, now));
+                    cache.insert(
+                        worker_id,
+                        (last_jsonl_len, last_md_len, last_has_tombstone, now),
+                    );
                 }
             }
         }
@@ -3100,54 +3303,8 @@ impl AgentSession {
         let mut st = self.state.lock();
         let mut changed = false;
         for (worker_id, activity) in updates {
-            let Some(w) = st.subagents.iter_mut().find(|w| w.id == worker_id) else {
-                continue;
-            };
-            if activity.tool_count > w.tool_count {
-                w.tool_count = activity.tool_count;
+            if apply_subagent_live_activity(&mut st, &worker_id, activity) {
                 changed = true;
-            }
-            if !activity.recent_tools.is_empty() && w.recent_tools != activity.recent_tools {
-                w.recent_tools = activity.recent_tools;
-                changed = true;
-            }
-            if w.status == AgentToolStatus::Running
-                && (w.current_tool != activity.current_tool
-                    || w.current_tool_args != activity.current_tool_args)
-            {
-                w.current_tool = activity.current_tool;
-                w.current_tool_args = activity.current_tool_args;
-                changed = true;
-            }
-            if let Some(intent) = activity.last_intent
-                && w.last_intent.as_deref() != Some(intent.as_str())
-            {
-                w.last_intent = Some(intent);
-                changed = true;
-            }
-            if activity.duration_ms > w.duration_ms {
-                w.duration_ms = activity.duration_ms;
-                changed = true;
-            }
-            if w.final_output.is_none()
-                && let Some(text) = activity.latest_text
-                && !text.is_empty()
-            {
-                let preview_lines: Vec<String> = text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .rev()
-                    .take(4)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .map(str::to_string)
-                    .collect();
-                if !preview_lines.is_empty() && w.recent_output != preview_lines {
-                    w.recent_output = preview_lines;
-                    changed = true;
-                }
             }
         }
         if changed {
@@ -3824,6 +3981,8 @@ impl AgentSession {
             st.bump();
             prev
         };
+        self.subagent_tail_cache.lock().clear();
+        *self.parent_jsonl_cursor.lock() = 0;
 
         let mut needs_respawn = should_respawn_for_workspace_change(
             self.agent_kind,
@@ -4065,6 +4224,8 @@ impl AgentSession {
             st.bump();
             (busy, prev_sid)
         };
+        self.subagent_tail_cache.lock().clear();
+        *self.parent_jsonl_cursor.lock() = 0;
 
         let mut guard = self.backend.lock();
         if let Some(SessionBackend::Acp(wire)) = guard.as_mut() {
@@ -5064,6 +5225,12 @@ fn process_acp_line(
             if let Some(s) = sid.clone() {
                 st.session_id = Some(s);
             }
+            if wire.tried_load_session
+                && st.agent_kind == AgentKind::Omp
+                && !st.subagents.is_empty()
+            {
+                reconcile_omp_subagents_on_disk(&mut st);
+            }
             if !parsed_opts.is_empty() {
                 for opt in &parsed_opts {
                     if opt.id == "model" || opt.category == "model" {
@@ -5695,7 +5862,7 @@ pub fn apply_acp_method(
                         raw_output,
                         &st.active_mcp_servers,
                     );
-                    let category = if mcp_server.is_some() {
+                    let mut category = if mcp_server.is_some() {
                         AgentToolCategory::Mcp
                     } else {
                         classify_tool_category(kind_str, &raw_name, &title)
@@ -5848,40 +6015,77 @@ pub fn apply_acp_method(
 
                     let irc_tool_id = format!("irc-tool-{call_id}");
                     let is_write_tool = raw_name.trim().eq_ignore_ascii_case("write");
-                    let is_send_op = raw_output
-                        .and_then(|o| o.pointer("/details/op").and_then(Value::as_str))
-                        .is_some_and(|op| op.eq_ignore_ascii_case("send"));
-                    let irc_target = raw_input
+                    let raw_input_path = raw_input
                         .get("path")
                         .and_then(Value::as_str)
-                        .or_else(|| {
-                            raw_output.and_then(|o| {
-                                o.pointer("/details/path")
-                                    .or_else(|| o.pointer("/details/target"))
-                                    .or_else(|| o.pointer("/details/to"))
-                                    .and_then(Value::as_str)
-                            })
-                        })
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
-                    let irc_to = if let Some(uri) =
-                        irc_target.and_then(|u| u.strip_prefix("agent://"))
-                    {
-                        let t = uri.trim();
-                        (!t.is_empty()).then(|| t.to_string())
-                    } else if is_send_op {
-                        irc_target
-                            .or_else(|| {
-                                raw_output.and_then(|o| {
-                                    o.pointer("/details/id").and_then(Value::as_str)
-                                })
+                    let is_send_op = raw_output
+                        .and_then(|o| {
+                            o.pointer("/details/message/op")
+                                .or_else(|| o.pointer("/details/op"))
+                                .and_then(Value::as_str)
+                        })
+                        .is_some_and(|op| op.eq_ignore_ascii_case("send"));
+                    let has_existing_irc_tool = st.items.iter().any(|it| {
+                        matches!(it, AgentTranscriptItem::Irc { id, .. } if id == &irc_tool_id)
+                    });
+                    let is_agent_uri_write = (is_write_tool
+                        && raw_input_path.is_some_and(|p| p.starts_with("agent://")))
+                        || is_send_op
+                        || (is_write_tool && has_existing_irc_tool);
+                    let is_proc_uri_write = is_write_tool
+                        && (raw_input_path.is_some_and(|p| p.starts_with("proc://"))
+                            || raw_output.and_then(|o| o.pointer("/details/proc")).is_some());
+                    if is_agent_uri_write || is_proc_uri_write {
+                        category = AgentToolCategory::Other;
+                        if let Some(AgentTranscriptItem::Tool(existing)) =
+                            st.items.iter_mut().find(|it| {
+                                matches!(it, AgentTranscriptItem::Tool(tc) if tc.call_id == call_id)
                             })
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    } else {
-                        None
-                    };
+                        {
+                            existing.category = AgentToolCategory::Other;
+                        }
+                    }
+
+                    let irc_to = raw_input_path
+                        .and_then(|p| p.strip_prefix("agent://"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            raw_output.and_then(|o| {
+                                o.pointer("/details/message/to")
+                                    .or_else(|| o.pointer("/details/message/receipts/0/to"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(|s| {
+                                        s.strip_prefix("agent://")
+                                            .unwrap_or(s)
+                                            .trim()
+                                            .to_string()
+                                    })
+                            })
+                        })
+                        .or_else(|| {
+                            is_agent_uri_write.then(|| {
+                                raw_output.and_then(|o| {
+                                    o.pointer("/details/path")
+                                        .and_then(Value::as_str)
+                                        .map(|s| s.trim().strip_prefix("agent://").unwrap_or(s.trim()))
+                                        .or_else(|| {
+                                            o.pointer("/details/target")
+                                                .or_else(|| o.pointer("/details/to"))
+                                                .or_else(|| o.pointer("/details/id"))
+                                                .and_then(Value::as_str)
+                                                .map(str::trim)
+                                        })
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                })
+                            }).flatten()
+                        });
                     let irc_body = raw_input
                         .get("content")
                         .and_then(Value::as_str)
@@ -5897,25 +6101,34 @@ pub fn apply_acp_method(
                         .to_string();
                     let irc_status = raw_output
                         .and_then(|o| {
-                            o.pointer("/details/status")
+                            o.pointer("/details/message/receipts/0/outcome")
+                                .or_else(|| o.pointer("/details/status"))
                                 .or_else(|| o.pointer("/details/outcome"))
                                 .or_else(|| o.pointer("/details/receipt"))
                                 .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
                         })
                         .map(str::to_string)
-                        .or_else(|| (!status_str.is_empty()).then(|| status_str.clone()))
                         .or_else(|| {
                             Some(
                                 match status {
-                                    AgentToolStatus::Completed => "sent",
+                                    AgentToolStatus::Completed => "delivered",
                                     AgentToolStatus::Failed => "failed",
                                     AgentToolStatus::Running => "sending",
                                 }
                                 .to_string(),
                             )
                         });
-                    let emit_irc_pushback =
-                        (is_write_tool || is_send_op) && irc_to.is_some();
+                    let emit_irc_pushback = is_agent_uri_write && irc_to.is_some();
+
+                    let output_has_irc = output_text.contains("<task-result")
+                        || output_text.contains("<irc");
+                    let output_for_irc = if output_has_irc {
+                        Some(output_text.clone())
+                    } else {
+                        None
+                    };
 
                     st.upsert_tool(AgentToolCall {
                         call_id,
@@ -5941,6 +6154,14 @@ pub fn apply_acp_method(
                         expanded: false,
                     });
 
+                    apply_job_snapshots_from_raw_output(st, raw_output);
+                    if let Some(irc_out) = output_for_irc {
+                        let (_, blocks) = extract_irc_and_task_results(&irc_out);
+                        if !blocks.is_empty() {
+                            st.apply_parsed_irc_blocks(blocks);
+                        }
+                    }
+
                     if emit_irc_pushback && let Some(to) = irc_to {
                         st.upsert_irc_item(
                             irc_tool_id,
@@ -5952,14 +6173,26 @@ pub fn apply_acp_method(
                             now_unix_ms(),
                         );
                     } else if let Some(AgentTranscriptItem::Irc {
+                        to: existing_to,
                         status: existing_status,
                         ..
                     }) = st.items.iter_mut().find(|it| {
                         matches!(it, AgentTranscriptItem::Irc { id, .. } if id == &irc_tool_id)
-                    }) && irc_status.is_some()
-                    {
-                        *existing_status = irc_status;
-                        st.bump();
+                    }) {
+                        let mut updated = false;
+                        if let Some(to) = irc_to.filter(|t| !t.is_empty())
+                            && *existing_to != to
+                        {
+                            *existing_to = to;
+                            updated = true;
+                        }
+                        if irc_status.is_some() && *existing_status != irc_status {
+                            *existing_status = irc_status;
+                            updated = true;
+                        }
+                        if updated {
+                            st.bump();
+                        }
                     }
                 }
                 _ => {}
@@ -6661,6 +6894,291 @@ pub fn extract_plan_entries_from_todo_tool(
     entries
 }
 
+fn extract_subagent_workers_from_jobs_array(jobs: &[Value]) -> Vec<AgentSubagentWorker> {
+    let mut workers = Vec::new();
+    for job in jobs {
+        let is_task_job = job
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case("task"));
+        if !is_task_job {
+            continue;
+        }
+        let job_id = job
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let job_label = job
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if job_id.is_empty() && job_label.is_empty() {
+            continue;
+        }
+        let id = if !job_id.is_empty() {
+            job_id.to_string()
+        } else {
+            job_label.to_string()
+        };
+        let description = if !job_label.is_empty() {
+            job_label.to_string()
+        } else {
+            id.clone()
+        };
+        let status_str = job
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let status = match status_str.as_str() {
+            "completed" | "done" | "ok" | "succeeded" => AgentToolStatus::Completed,
+            "failed" | "error" | "aborted" | "cancelled" | "canceled" => AgentToolStatus::Failed,
+            _ => AgentToolStatus::Running,
+        };
+        let stage = match status_str.as_str() {
+            "completed" | "done" | "ok" | "succeeded" => Some("Done".to_string()),
+            "cancelled" | "canceled" | "aborted" => Some("Cancelled".to_string()),
+            "failed" | "error" => Some("Failed".to_string()),
+            _ => None,
+        };
+        workers.push(AgentSubagentWorker {
+            id,
+            parent_call_id: String::new(),
+            agent_role: "task".to_string(),
+            status,
+            description,
+            task_prompt: String::new(),
+            resolved_model: job
+                .get("resolvedModel")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            resolved_thinking: job
+                .get("resolvedThinkingLevel")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            stage,
+            completion_percent: (status == AgentToolStatus::Completed).then_some(100),
+            last_intent: None,
+            current_tool: None,
+            current_tool_args: None,
+            recent_tools: Vec::new(),
+            recent_output: Vec::new(),
+            final_output: None,
+            error: None,
+            tool_count: 0,
+            requests: job.get("requests").and_then(Value::as_u64).unwrap_or(0) as u32,
+            tokens: 0,
+            context_tokens: job
+                .get("contextTokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            context_window: job
+                .get("contextWindow")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            cost_usd: job.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+            duration_ms: job.get("durationMs").and_then(Value::as_u64).unwrap_or(0),
+            is_async: true,
+        });
+    }
+    workers
+}
+
+fn apply_job_snapshots_from_raw_output(
+    st: &mut AgentTranscriptState,
+    raw_output: Option<&Value>,
+) {
+    let Some(out) = raw_output else {
+        return;
+    };
+    let mut changed = false;
+    for ptr in ["/details/meta/jobs", "/details/proc/meta/jobs"] {
+        let Some(jobs) = out.pointer(ptr).and_then(Value::as_array) else {
+            continue;
+        };
+        for job in jobs {
+            let job_id = job
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let job_label = job
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if job_id.is_empty() && job_label.is_empty() {
+                continue;
+            }
+            let is_task_job = job
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t.eq_ignore_ascii_case("task"));
+            let existing_idx = st.subagents.iter().position(|w| {
+                (!job_id.is_empty() && (w.id == job_id || w.description == job_id))
+                    || (!job_label.is_empty() && (w.id == job_label || w.description == job_label))
+            });
+            if !is_task_job && existing_idx.is_none() {
+                continue;
+            }
+
+            let status_str = job
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let mapped_status = match status_str.as_str() {
+                "completed" | "done" | "ok" | "succeeded" => AgentToolStatus::Completed,
+                "failed" | "error" | "aborted" | "cancelled" | "canceled" => {
+                    AgentToolStatus::Failed
+                }
+                _ => AgentToolStatus::Running,
+            };
+            let mapped_stage = match status_str.as_str() {
+                "completed" | "done" | "ok" | "succeeded" => Some("Done".to_string()),
+                "cancelled" | "canceled" | "aborted" => Some("Cancelled".to_string()),
+                "failed" | "error" => Some("Failed".to_string()),
+                _ => None,
+            };
+            let duration_ms = job.get("durationMs").and_then(Value::as_u64);
+            let resolved_model = job
+                .get("resolvedModel")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let resolved_thinking = job
+                .get("resolvedThinkingLevel")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let requests = job
+                .get("requests")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let cost_usd = job.get("cost").and_then(Value::as_f64);
+            let context_tokens = job.get("contextTokens").and_then(Value::as_u64);
+            let context_window = job.get("contextWindow").and_then(Value::as_u64);
+
+            if let Some(idx) = existing_idx {
+                let w = &mut st.subagents[idx];
+                let was_terminal = w.status != AgentToolStatus::Running;
+                if (!was_terminal || mapped_status != AgentToolStatus::Running)
+                    && w.status != mapped_status
+                {
+                    w.status = mapped_status;
+                    changed = true;
+                }
+                if w.status != AgentToolStatus::Running
+                    && (w.current_tool.is_some() || w.current_tool_args.is_some())
+                {
+                    w.current_tool = None;
+                    w.current_tool_args = None;
+                    changed = true;
+                }
+                if w.status == AgentToolStatus::Completed && w.completion_percent != Some(100) {
+                    w.completion_percent = Some(100);
+                    changed = true;
+                }
+                if let Some(stage) = mapped_stage
+                    && w.stage.as_deref() != Some(stage.as_str())
+                {
+                    w.stage = Some(stage);
+                    changed = true;
+                }
+                if let Some(d) = duration_ms
+                    && d > w.duration_ms
+                {
+                    w.duration_ms = d;
+                    changed = true;
+                }
+                if let Some(m) = resolved_model
+                    && w.resolved_model.as_deref() != Some(m.as_str())
+                {
+                    w.resolved_model = Some(m);
+                    changed = true;
+                }
+                if let Some(t) = resolved_thinking
+                    && w.resolved_thinking.as_deref() != Some(t.as_str())
+                {
+                    w.resolved_thinking = Some(t);
+                    changed = true;
+                }
+                if let Some(r) = requests
+                    && r > w.requests
+                {
+                    w.requests = r;
+                    changed = true;
+                }
+                if let Some(c) = cost_usd
+                    && c > w.cost_usd
+                {
+                    w.cost_usd = c;
+                    changed = true;
+                }
+                if let Some(ct) = context_tokens
+                    && ct > w.context_tokens
+                {
+                    w.context_tokens = ct;
+                    changed = true;
+                }
+                if let Some(cw) = context_window
+                    && cw > w.context_window
+                {
+                    w.context_window = cw;
+                    changed = true;
+                }
+            } else {
+                let id = if !job_id.is_empty() {
+                    job_id.to_string()
+                } else {
+                    job_label.to_string()
+                };
+                let description = if !job_label.is_empty() {
+                    job_label.to_string()
+                } else {
+                    id.clone()
+                };
+                st.subagents.push(AgentSubagentWorker {
+                    id,
+                    parent_call_id: String::new(),
+                    agent_role: "task".to_string(),
+                    status: mapped_status,
+                    description,
+                    task_prompt: String::new(),
+                    resolved_model,
+                    resolved_thinking,
+                    stage: mapped_stage,
+                    completion_percent: (mapped_status == AgentToolStatus::Completed)
+                        .then_some(100),
+                    last_intent: None,
+                    current_tool: None,
+                    current_tool_args: None,
+                    recent_tools: Vec::new(),
+                    recent_output: Vec::new(),
+                    final_output: None,
+                    error: None,
+                    tool_count: 0,
+                    requests: requests.unwrap_or(0),
+                    tokens: 0,
+                    context_tokens: context_tokens.unwrap_or(0),
+                    context_window: context_window.unwrap_or(0),
+                    cost_usd: cost_usd.unwrap_or(0.0),
+                    duration_ms: duration_ms.unwrap_or(0),
+                    is_async: true,
+                });
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        st.bump();
+    }
+}
+
 pub fn extract_subagent_workers(
     parent_call_id: &str,
     raw_input: &Value,
@@ -6668,9 +7186,26 @@ pub fn extract_subagent_workers(
 ) -> Vec<AgentSubagentWorker> {
     let mut workers = Vec::new();
     let details = raw_output.and_then(|o| o.get("details"));
-    let is_async = details
+    let explicit_async = details
         .and_then(|d| d.get("async"))
         .is_some_and(|a| !a.is_null());
+    let has_pending_progress = details
+        .and_then(|d| d.get("progress"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|item| {
+                item.get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| {
+                        matches!(s.to_ascii_lowercase().as_str(), "pending" | "queued")
+                    })
+            })
+        });
+    let has_completed_results = details
+        .and_then(|d| d.get("results"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
+    let is_async = explicit_async || (has_pending_progress && !has_completed_results);
 
     // 1. Live `progress[]` array (OMP `AgentProgress[]`).
     if let Some(arr) = details
@@ -6694,8 +7229,10 @@ pub fn extract_subagent_workers(
                 .unwrap_or("running")
                 .to_ascii_lowercase();
             let status = match status_str.as_str() {
-                "completed" | "done" => AgentToolStatus::Completed,
-                "failed" | "error" | "aborted" | "cancelled" => AgentToolStatus::Failed,
+                "completed" | "done" | "ok" | "succeeded" => AgentToolStatus::Completed,
+                "failed" | "error" | "aborted" | "cancelled" | "canceled" => {
+                    AgentToolStatus::Failed
+                }
                 _ => AgentToolStatus::Running,
             };
             let description = item
@@ -6823,7 +7360,14 @@ pub fn extract_subagent_workers(
                 .and_then(Value::as_str)
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_default();
-            let status = if exit_code != 0 || aborted || error.is_some() {
+            let status = if exit_code != 0
+                || aborted
+                || error.is_some()
+                || matches!(
+                    item_status_str.as_str(),
+                    "failed" | "error" | "aborted" | "cancelled" | "canceled"
+                )
+            {
                 AgentToolStatus::Failed
             } else if matches!(
                 item_status_str.as_str(),
@@ -8228,10 +8772,10 @@ fn extract_message_plain_text(msg: &Value) -> String {
     }
 }
 
-/// Parses an OMP subagent `<worker_id>.jsonl` transcript into live tool/thinking/text activity.
-pub fn parse_omp_subagent_jsonl_str(raw: &str) -> SubagentLiveActivity {
+fn parse_omp_subagent_jsonl_with_stop_reason(raw: &str) -> (SubagentLiveActivity, Option<String>) {
     let mut out = SubagentLiveActivity::default();
     let mut last_ts_ms: Option<u64> = None;
+    let mut last_stop_reason: Option<String> = None;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -8246,6 +8790,56 @@ pub fn parse_omp_subagent_jsonl_str(raw: &str) -> SubagentLiveActivity {
             "session" => {
                 if out.started_ms.is_none() {
                     out.started_ms = obj.get("timestamp").and_then(parse_timestamp_ms_precise);
+                }
+            }
+            "custom" => {
+                if obj.get("customType").and_then(Value::as_str) == Some("session_exit") {
+                    if let Some(ts) = obj.get("timestamp").and_then(parse_timestamp_ms_precise) {
+                        last_ts_ms = Some(last_ts_ms.map_or(ts, |prev| prev.max(ts)));
+                    }
+                    let data = obj.get("data");
+                    let reason = data
+                        .and_then(|d| d.get("reason"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let kind = data
+                        .and_then(|d| d.get("kind"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let reason_lower = reason.as_deref().unwrap_or("").to_ascii_lowercase();
+                    let kind_lower = kind.as_deref().unwrap_or("").to_ascii_lowercase();
+                    let stop_is_failed = matches!(
+                        last_stop_reason.as_deref(),
+                        Some("aborted" | "error")
+                    );
+                    let exit_is_failed = reason_lower.contains("abort")
+                        || reason_lower.contains("error")
+                        || reason_lower.contains("cancel")
+                        || kind_lower.contains("abort")
+                        || kind_lower.contains("error")
+                        || kind_lower.contains("cancel");
+                    if stop_is_failed || exit_is_failed {
+                        out.finished_status = Some(AgentToolStatus::Failed);
+                        out.finish_reason = Some(
+                            if reason_lower.contains("cancel")
+                                || reason_lower.contains("abort")
+                                || last_stop_reason.as_deref() == Some("aborted")
+                            {
+                                "Cancelled".to_string()
+                            } else {
+                                reason.or(kind).unwrap_or_else(|| "Failed".to_string())
+                            },
+                        );
+                    } else {
+                        out.finished_status = Some(AgentToolStatus::Completed);
+                        out.finish_reason = reason.or(kind).or_else(|| Some("Done".to_string()));
+                    }
+                    out.current_tool = None;
+                    out.current_tool_args = None;
                 }
             }
             "message" => {
@@ -8265,6 +8859,14 @@ pub fn parse_omp_subagent_jsonl_str(raw: &str) -> SubagentLiveActivity {
                 let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
                 match role {
                     "assistant" => {
+                        if let Some(sr) = msg
+                            .get("stopReason")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            last_stop_reason = Some(sr.to_ascii_lowercase());
+                        }
                         let Some(content) = msg.get("content").and_then(Value::as_array) else {
                             continue;
                         };
@@ -8278,10 +8880,51 @@ pub fn parse_omp_subagent_jsonl_str(raw: &str) -> SubagentLiveActivity {
                                         .unwrap_or("tool")
                                         .trim()
                                         .to_string();
-                                    let short_arg = summarize_subagent_tool_args(
-                                        &name,
-                                        block.get("arguments"),
-                                    );
+                                    let args_val = block.get("arguments");
+                                    if name.eq_ignore_ascii_case("write")
+                                        && let Some(raw_args) = args_val
+                                    {
+                                        let parsed_owned;
+                                        let args_obj = if let Some(s) = raw_args.as_str() {
+                                            if let Ok(v) = serde_json::from_str::<Value>(s.trim()) {
+                                                parsed_owned = v;
+                                                Some(&parsed_owned)
+                                            } else {
+                                                None
+                                            }
+                                        } else if raw_args.is_object() {
+                                            Some(raw_args)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(aobj) = args_obj
+                                            && let Some(raw_path) =
+                                                aobj.get("path").and_then(Value::as_str)
+                                            && let Some(target) =
+                                                raw_path.trim().strip_prefix("agent://")
+                                        {
+                                            let target = target.trim();
+                                            let body = aobj
+                                                .get("content")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("")
+                                                .trim()
+                                                .to_string();
+                                            if !target.is_empty() && !body.is_empty() {
+                                                out.irc_messages.push(ParsedIrcBlock {
+                                                    from: String::new(),
+                                                    to: target.to_string(),
+                                                    agent_role: None,
+                                                    body,
+                                                    status: Some("sent".to_string()),
+                                                    is_task_result: false,
+                                                    model: None,
+                                                    duration_ms: None,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    let short_arg = summarize_subagent_tool_args(&name, args_val);
                                     out.recent_tools.push(WorkerRecentTool {
                                         tool: name.clone(),
                                         args: short_arg.clone().unwrap_or_default(),
@@ -8348,16 +8991,21 @@ pub fn parse_omp_subagent_jsonl_str(raw: &str) -> SubagentLiveActivity {
         out.duration_ms = end - start;
     }
 
-    out
+    (out, last_stop_reason)
 }
 
-/// Reads `<parent_session_stem>/<worker_id>.jsonl` when its byte length differs from
-/// `last_file_len`, returning `None` immediately when unchanged.
-pub fn read_omp_subagent_live_activity(
-    session_id: &str,
+/// Parses an OMP subagent `<worker_id>.jsonl` transcript into live tool/thinking/text activity.
+pub fn parse_omp_subagent_jsonl_str(raw: &str) -> SubagentLiveActivity {
+    parse_omp_subagent_jsonl_with_stop_reason(raw).0
+}
+
+fn read_omp_subagent_live_activity_in_dir(
+    subagent_dir: &Path,
     worker_id: &str,
-    last_file_len: u64,
-) -> Option<(u64, SubagentLiveActivity)> {
+    last_jsonl_len: u64,
+    last_md_len: u64,
+    last_has_tombstone: bool,
+) -> Option<(u64, u64, bool, SubagentLiveActivity)> {
     if worker_id.is_empty()
         || worker_id.contains('/')
         || worker_id.contains('\\')
@@ -8365,15 +9013,443 @@ pub fn read_omp_subagent_live_activity(
     {
         return None;
     }
-    let parent = find_omp_session_jsonl(session_id)?;
-    let stem = parent.file_stem()?.to_str()?;
-    let worker_path = parent.parent()?.join(stem).join(format!("{worker_id}.jsonl"));
-    let len = fs::metadata(&worker_path).ok()?.len();
-    if len == last_file_len {
+    let worker_jsonl = subagent_dir.join(format!("{worker_id}.jsonl"));
+    let worker_md = subagent_dir.join(format!("{worker_id}.md"));
+    let worker_tombstone = subagent_dir.join(format!("{worker_id}.jsonl.tombstone"));
+
+    let jsonl_len = fs::metadata(&worker_jsonl).ok().map(|m| m.len()).unwrap_or(0);
+    let md_len = fs::metadata(&worker_md).ok().map(|m| m.len()).unwrap_or(0);
+    let has_tombstone = worker_tombstone.exists();
+
+    if jsonl_len == 0 && md_len == 0 && !has_tombstone {
         return None;
     }
-    let raw = fs::read_to_string(&worker_path).ok()?;
-    Some((len, parse_omp_subagent_jsonl_str(&raw)))
+    if jsonl_len == last_jsonl_len
+        && md_len == last_md_len
+        && has_tombstone == last_has_tombstone
+    {
+        return None;
+    }
+
+    let (mut activity, last_stop_reason) = if jsonl_len > 0
+        && let Ok(raw) = fs::read_to_string(&worker_jsonl)
+    {
+        parse_omp_subagent_jsonl_with_stop_reason(&raw)
+    } else {
+        (SubagentLiveActivity::default(), None)
+    };
+
+    for msg in &mut activity.irc_messages {
+        if msg.from.is_empty() {
+            msg.from = worker_id.to_string();
+        }
+    }
+
+    if has_tombstone {
+        activity.finished_status = Some(AgentToolStatus::Failed);
+        activity.finish_reason = Some("Cancelled".to_string());
+        activity.current_tool = None;
+        activity.current_tool_args = None;
+    } else {
+        let md_content = if md_len > 0 {
+            fs::read_to_string(&worker_md)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if let Some(md) = md_content
+            && (activity.finished_status.is_some()
+                || (last_stop_reason.as_deref() == Some("stop")
+                    && activity.current_tool.is_none()))
+        {
+            if activity.finished_status != Some(AgentToolStatus::Failed) {
+                activity.finished_status = Some(AgentToolStatus::Completed);
+                if activity.finish_reason.is_none() {
+                    activity.finish_reason = Some("Done".to_string());
+                }
+            }
+            activity.final_output = Some(md);
+            activity.current_tool = None;
+            activity.current_tool_args = None;
+        } else if activity.finished_status == Some(AgentToolStatus::Completed)
+            && activity.final_output.is_none()
+        {
+            activity.final_output = activity.latest_text.clone();
+        }
+    }
+
+    Some((jsonl_len, md_len, has_tombstone, activity))
+}
+
+/// Reads `<parent_session_stem>/<worker_id>.jsonl`, `<worker_id>.md`, and
+/// `<worker_id>.jsonl.tombstone`, returning `None` only when all three match cached values.
+pub fn read_omp_subagent_live_activity(
+    session_id: &str,
+    worker_id: &str,
+    last_jsonl_len: u64,
+    last_md_len: u64,
+    last_has_tombstone: bool,
+) -> Option<(u64, u64, bool, SubagentLiveActivity)> {
+    let parent = find_omp_session_jsonl(session_id)?;
+    let stem = parent.file_stem()?.to_str()?;
+    let subagent_dir = parent.parent()?.join(stem);
+    read_omp_subagent_live_activity_in_dir(
+        &subagent_dir,
+        worker_id,
+        last_jsonl_len,
+        last_md_len,
+        last_has_tombstone,
+    )
+}
+
+fn read_new_complete_lines(path: &Path, cursor: &mut u64) -> Option<String> {
+    let file_len = fs::metadata(path).ok()?.len();
+    if file_len < *cursor {
+        *cursor = 0;
+    }
+    if file_len <= *cursor {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(*cursor)).ok()?;
+    let to_read = usize::try_from(file_len - *cursor).ok()?;
+    let mut buf = vec![0u8; to_read];
+    let n = file.read(&mut buf).ok()?;
+    buf.truncate(n);
+    let last_nl = buf.iter().rposition(|&b| b == b'\n')?;
+    let complete_len = last_nl + 1;
+    *cursor += complete_len as u64;
+    Some(String::from_utf8_lossy(&buf[..complete_len]).into_owned())
+}
+
+/// Parses OMP parent session JSONL lines for background subagent completions and IRC results
+/// (`job_result_data`, `async-result`, and `wait`/`write` toolResult job snapshots).
+pub fn parse_omp_parent_jsonl_subagent_updates(
+    chunk: &str,
+) -> (Vec<AgentSubagentWorker>, Vec<ParsedIrcBlock>) {
+    let mut workers = Vec::new();
+    let mut blocks = Vec::new();
+
+    for line in chunk.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let entry_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        match entry_type {
+            "custom" => {
+                if obj.get("customType").and_then(Value::as_str) == Some("job_result_data")
+                    && let Some(data) = obj.get("data")
+                    && data
+                        .get("toolName")
+                        .and_then(Value::as_str)
+                        .is_some_and(|n| n.eq_ignore_ascii_case("task"))
+                    && let Some(details) = data.get("details")
+                {
+                    let details_wrapper = json!({ "details": details });
+                    workers.extend(extract_subagent_workers(
+                        "",
+                        &Value::Null,
+                        Some(&details_wrapper),
+                    ));
+                }
+            }
+            "custom_message" => {
+                if obj.get("customType").and_then(Value::as_str) == Some("async-result") {
+                    let text = extract_message_plain_text(&obj);
+                    if text.contains("<task-result") || text.contains("<irc") {
+                        let (_, parsed) = extract_irc_and_task_results(&text);
+                        blocks.extend(parsed);
+                    }
+                }
+            }
+            "message" => {
+                let Some(msg) = obj.get("message") else {
+                    continue;
+                };
+                if msg.get("role").and_then(Value::as_str) != Some("toolResult") {
+                    continue;
+                }
+                let tool_name = msg.get("toolName").and_then(Value::as_str).unwrap_or("");
+                if tool_name.eq_ignore_ascii_case("wait") || tool_name.eq_ignore_ascii_case("write")
+                {
+                    for ptr in ["/details/meta/jobs", "/details/proc/meta/jobs"] {
+                        if let Some(jobs) = msg.pointer(ptr).and_then(Value::as_array) {
+                            workers.extend(extract_subagent_workers_from_jobs_array(jobs));
+                        }
+                    }
+                    let text = extract_message_plain_text(msg);
+                    if text.contains("<task-result") || text.contains("<irc") {
+                        let (_, parsed) = extract_irc_and_task_results(&text);
+                        blocks.extend(parsed);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (workers, blocks)
+}
+
+fn apply_subagent_live_activity(
+    st: &mut AgentTranscriptState,
+    worker_id: &str,
+    activity: SubagentLiveActivity,
+) -> bool {
+    let mut changed = false;
+    let mut synthesized_result: Option<ParsedIrcBlock> = None;
+
+    if let Some(w) = st.subagents.iter_mut().find(|w| w.id == worker_id) {
+        if activity.tool_count > w.tool_count {
+            w.tool_count = activity.tool_count;
+            changed = true;
+        }
+        if !activity.recent_tools.is_empty() && w.recent_tools != activity.recent_tools {
+            w.recent_tools = activity.recent_tools;
+            changed = true;
+        }
+        if w.status == AgentToolStatus::Running
+            && activity.finished_status.is_none()
+            && (w.current_tool != activity.current_tool
+                || w.current_tool_args != activity.current_tool_args)
+        {
+            w.current_tool = activity.current_tool;
+            w.current_tool_args = activity.current_tool_args;
+            changed = true;
+        }
+        if let Some(intent) = activity.last_intent
+            && w.last_intent.as_deref() != Some(intent.as_str())
+        {
+            w.last_intent = Some(intent);
+            changed = true;
+        }
+        if activity.duration_ms > w.duration_ms {
+            w.duration_ms = activity.duration_ms;
+            changed = true;
+        }
+        if w.final_output.is_none()
+            && let Some(fin_out) = &activity.final_output
+            && !fin_out.is_empty()
+        {
+            w.final_output = Some(fin_out.clone());
+            changed = true;
+        }
+        if w.final_output.is_none()
+            && let Some(text) = &activity.latest_text
+            && !text.is_empty()
+        {
+            let preview_lines: Vec<String> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(str::to_string)
+                .collect();
+            if !preview_lines.is_empty() && w.recent_output != preview_lines {
+                w.recent_output = preview_lines;
+                changed = true;
+            }
+        }
+
+        if let Some(fin_status) = activity.finished_status
+            && w.status == AgentToolStatus::Running
+        {
+            w.status = fin_status;
+            w.current_tool = None;
+            w.current_tool_args = None;
+            if fin_status == AgentToolStatus::Completed {
+                w.completion_percent = Some(100);
+                w.stage = Some("Done".to_string());
+            } else {
+                let r = activity.finish_reason.as_deref().unwrap_or("");
+                let r_lower = r.to_ascii_lowercase();
+                w.stage = if r_lower.contains("cancel") || r_lower.contains("abort") {
+                    Some("Cancelled".to_string())
+                } else if !r.is_empty() {
+                    Some(r.to_string())
+                } else {
+                    Some("Failed".to_string())
+                };
+            }
+            if w.final_output.is_none() {
+                w.final_output = activity
+                    .final_output
+                    .clone()
+                    .or_else(|| activity.latest_text.clone());
+            }
+            if fin_status == AgentToolStatus::Failed && w.error.is_none() {
+                w.error = activity
+                    .last_error
+                    .clone()
+                    .or_else(|| activity.finish_reason.clone())
+                    .or_else(|| w.final_output.clone());
+            }
+            let status_str = if fin_status == AgentToolStatus::Completed {
+                "completed"
+            } else if w.stage.as_deref() == Some("Cancelled") {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            let body = w
+                .final_output
+                .clone()
+                .or_else(|| w.error.clone())
+                .unwrap_or_default();
+            synthesized_result = Some(ParsedIrcBlock {
+                from: w.id.clone(),
+                to: "Main".to_string(),
+                agent_role: (!w.agent_role.is_empty()).then(|| w.agent_role.clone()),
+                body,
+                status: Some(status_str.to_string()),
+                is_task_result: true,
+                model: w.resolved_model.clone(),
+                duration_ms: (w.duration_ms > 0).then_some(w.duration_ms),
+            });
+            changed = true;
+        }
+    }
+
+    if let Some(res_block) = synthesized_result {
+        let expected_id = format!("irc-result-{worker_id}");
+        let already_exists = st.items.iter().any(|it| {
+            matches!(it, AgentTranscriptItem::Irc { id, .. } if id == &expected_id)
+        });
+        if !already_exists {
+            st.apply_parsed_irc_blocks(vec![res_block]);
+        }
+    }
+
+    let child_irc: Vec<ParsedIrcBlock> = activity
+        .irc_messages
+        .into_iter()
+        .filter(|b| {
+            !b.from.is_empty()
+                && !b.from.eq_ignore_ascii_case("parent")
+                && !b.from.eq_ignore_ascii_case("main")
+        })
+        .collect();
+    if !child_irc.is_empty() {
+        st.apply_parsed_irc_blocks(child_irc);
+    }
+
+    changed
+}
+
+fn reconcile_omp_subagents_on_disk(st: &mut AgentTranscriptState) {
+    let Some(sid) = st.session_id.clone() else {
+        return;
+    };
+    let Some(parent_path) = find_omp_session_jsonl(&sid) else {
+        return;
+    };
+
+    if let Ok(raw) = fs::read_to_string(&parent_path) {
+        let (parent_workers, parent_irc_blocks) = parse_omp_parent_jsonl_subagent_updates(&raw);
+        if !parent_workers.is_empty() {
+            st.upsert_subagents(parent_workers);
+        }
+        if !parent_irc_blocks.is_empty() {
+            st.apply_parsed_irc_blocks(parent_irc_blocks);
+        }
+    }
+
+    let worker_ids: Vec<String> = st
+        .subagents
+        .iter()
+        .filter(|w| w.status == AgentToolStatus::Running || w.tool_count == 0)
+        .map(|w| w.id.clone())
+        .collect();
+    if worker_ids.is_empty() {
+        return;
+    }
+
+    let Some(stem) = parent_path.file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let Some(parent_dir) = parent_path.parent() else {
+        return;
+    };
+    let subagent_dir = parent_dir.join(stem);
+
+    let mut changed = false;
+    for worker_id in worker_ids {
+        if let Some((_, _, _, activity)) =
+            read_omp_subagent_live_activity_in_dir(&subagent_dir, &worker_id, 0, 0, false)
+            && apply_subagent_live_activity(st, &worker_id, activity)
+        {
+            changed = true;
+        }
+    }
+    if changed {
+        st.bump();
+    }
+}
+
+fn parse_compact_duration_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut total_ms = 0.0f64;
+    let mut parsed_any = false;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let num_start = i;
+        let mut saw_dot = false;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_digit() || (!saw_dot && bytes[i] == b'.'))
+        {
+            if bytes[i] == b'.' {
+                saw_dot = true;
+            }
+            i += 1;
+        }
+        if i == num_start {
+            return None;
+        }
+        let val: f64 = s[num_start..i].parse().ok()?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i == unit_start {
+            return None;
+        }
+        let mult = match &s[unit_start..i].to_ascii_lowercase()[..] {
+            "ms" => 1.0,
+            "s" => 1_000.0,
+            "m" => 60_000.0,
+            "h" => 3_600_000.0,
+            "d" => 86_400_000.0,
+            _ => return None,
+        };
+        total_ms += val * mult;
+        parsed_any = true;
+    }
+
+    if !parsed_any || !total_ms.is_finite() || total_ms < 0.0 {
+        return None;
+    }
+    Some(total_ms.round() as u64)
 }
 
 fn parse_xml_attr(attrs: &str, name: &str) -> Option<String> {
@@ -8477,6 +9553,9 @@ pub fn extract_irc_and_task_results(text: &str) -> (String, Vec<ParsedIrcBlock>)
             let agent_role = parse_xml_attr(attrs, "agent");
             let to = parse_xml_attr(attrs, "to").unwrap_or_else(|| "Main".to_string());
             let status = parse_xml_attr(attrs, "status");
+            let model = parse_xml_attr(attrs, "model");
+            let duration_ms = parse_xml_attr(attrs, "duration")
+                .and_then(|d| parse_compact_duration_ms(&d));
             let body = extract_inner_xml_tag(inner, "output")
                 .or_else(|| extract_inner_xml_tag(inner, "error"))
                 .unwrap_or_else(|| inner.trim().to_string());
@@ -8487,6 +9566,8 @@ pub fn extract_irc_and_task_results(text: &str) -> (String, Vec<ParsedIrcBlock>)
                 body,
                 status,
                 is_task_result: true,
+                model,
+                duration_ms,
             });
         } else {
             let from = parse_xml_attr(attrs, "from")
@@ -8495,6 +9576,9 @@ pub fn extract_irc_and_task_results(text: &str) -> (String, Vec<ParsedIrcBlock>)
                 .unwrap_or_else(|| "subagent".to_string());
             let to = parse_xml_attr(attrs, "to").unwrap_or_else(|| "Main".to_string());
             let status = parse_xml_attr(attrs, "status");
+            let model = parse_xml_attr(attrs, "model");
+            let duration_ms = parse_xml_attr(attrs, "duration")
+                .and_then(|d| parse_compact_duration_ms(&d));
             blocks.push(ParsedIrcBlock {
                 from,
                 to,
@@ -8502,6 +9586,8 @@ pub fn extract_irc_and_task_results(text: &str) -> (String, Vec<ParsedIrcBlock>)
                 body: inner.trim().to_string(),
                 status,
                 is_task_result: false,
+                model,
+                duration_ms,
             });
         }
 
@@ -10525,5 +11611,403 @@ mod tests {
         assert_eq!(notes.kind, AgentElicitationFieldKind::Text);
         assert!(!notes.required);
         assert!(notes.options.is_empty());
+    }
+
+    #[test]
+    fn wait_tool_call_update_completes_worker_with_meta_jobs_and_task_result_idempotently() {
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), vec![]);
+        // OMP 19.8.15 `task` spawn: omits `details.async`, returns empty `results` + `pending` progress.
+        apply_acp_method(
+            &mut st,
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-task-1",
+                    "toolName": "task",
+                    "status": "completed",
+                    "rawOutput": {
+                        "details": {
+                            "projectAgentsDir": null,
+                            "results": [],
+                            "totalDurationMs": 1,
+                            "progress": [{
+                                "index": 0,
+                                "id": "AgentPaneScrollFix",
+                                "agent": "task",
+                                "status": "pending",
+                                "task": "Fix scroll in agent pane"
+                            }]
+                        }
+                    }
+                }
+            }),
+            None,
+        );
+        assert_eq!(st.subagents.len(), 1);
+        assert_eq!(st.subagents[0].status, AgentToolStatus::Running);
+        assert!(st.subagents[0].is_async);
+
+        let wait_update = json!({
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-wait-1",
+                "toolName": "wait",
+                "status": "completed",
+                "content": [{
+                    "type": "text",
+                    "text": "```\n<task-result id=\"AgentPaneScrollFix\" agent=\"task\" status=\"completed\" model=\"google-ai-ultra/gemini-4-neon:high\" duration=\"4m40s\"><output>Scroll fix landed cleanly.</output></task-result>\n```"
+                }],
+                "rawOutput": {
+                    "details": {
+                        "op": "wait",
+                        "meta": {
+                            "source": {"type": "report", "value": "background jobs snapshot"},
+                            "jobs": [{
+                                "id": "AgentPaneScrollFix",
+                                "type": "task",
+                                "status": "completed",
+                                "label": "AgentPaneScrollFix",
+                                "durationMs": 280145,
+                                "settledAtMs": 1798487918460u64,
+                                "resolvedModel": "google-ai-ultra/gemini-4-neon:high",
+                                "resolvedThinkingLevel": "high",
+                                "requests": 4,
+                                "cost": 0.13629,
+                                "contextTokens": 35229,
+                                "contextWindow": 1048576
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        apply_acp_method(&mut st, "session/update", &wait_update, None);
+        // Re-applying must stay completely idempotent.
+        apply_acp_method(&mut st, "session/update", &wait_update, None);
+
+        assert_eq!(st.subagents.len(), 1);
+        let w = &st.subagents[0];
+        assert_eq!(w.status, AgentToolStatus::Completed);
+        assert_eq!(w.stage.as_deref(), Some("Done"));
+        assert_eq!(w.completion_percent, Some(100));
+        assert_eq!(w.duration_ms, 280145);
+        assert_eq!(
+            w.resolved_model.as_deref(),
+            Some("google-ai-ultra/gemini-4-neon:high")
+        );
+        assert_eq!(w.resolved_thinking.as_deref(), Some("high"));
+        assert_eq!(w.requests, 4);
+        assert!((w.cost_usd - 0.13629).abs() < 1e-6);
+        assert_eq!(w.context_tokens, 35229);
+        assert_eq!(w.context_window, 1048576);
+        assert_eq!(w.final_output.as_deref(), Some("Scroll fix landed cleanly."));
+
+        let irc_results: Vec<_> = st
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                AgentTranscriptItem::Irc {
+                    id,
+                    direction,
+                    from,
+                    to,
+                    body,
+                    status,
+                    ..
+                } => Some((id, direction, from, to, body, status)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(irc_results.len(), 1);
+        assert_eq!(irc_results[0].0, "irc-result-AgentPaneScrollFix");
+        assert_eq!(*irc_results[0].1, AgentIrcDirection::PushForwardToMain);
+        assert_eq!(irc_results[0].2, "AgentPaneScrollFix (task)");
+        assert_eq!(irc_results[0].3, "Main");
+        assert_eq!(irc_results[0].4, "Scroll fix landed cleanly.");
+        assert_eq!(irc_results[0].5.as_deref(), Some("completed"));
+    }
+
+    #[test]
+    fn write_proc_kill_cancels_running_worker_via_proc_meta_jobs() {
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), vec![]);
+        let workers = extract_subagent_workers(
+            "call-task-2",
+            &json!({}),
+            Some(&json!({
+                "details": {
+                    "results": [],
+                    "progress": [{
+                        "id": "IconSearch",
+                        "agent": "task",
+                        "status": "pending",
+                        "task": "Search icon assets"
+                    }]
+                }
+            })),
+        );
+        st.upsert_subagents(workers);
+        assert_eq!(st.subagents[0].status, AgentToolStatus::Running);
+
+        apply_acp_method(
+            &mut st,
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-kill-1",
+                    "toolName": "write",
+                    "kind": "edit",
+                    "status": "completed",
+                    "rawInput": {
+                        "path": "proc://IconSearch/kill",
+                        "content": ""
+                    },
+                    "rawOutput": {
+                        "details": {
+                            "proc": {
+                                "op": "cancel",
+                                "meta": {
+                                    "jobs": [{
+                                        "id": "IconSearch",
+                                        "type": "task",
+                                        "status": "cancelled",
+                                        "label": "IconSearch",
+                                        "durationMs": 39337,
+                                        "resolvedModel": "google-ai-ultra/gemini-4-neon:medium",
+                                        "resolvedThinkingLevel": "medium"
+                                    }]
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+            None,
+        );
+
+        let w = &st.subagents[0];
+        assert_eq!(w.status, AgentToolStatus::Failed);
+        assert_eq!(w.stage.as_deref(), Some("Cancelled"));
+        assert_eq!(w.duration_ms, 39337);
+        assert_eq!(
+            w.resolved_model.as_deref(),
+            Some("google-ai-ultra/gemini-4-neon:medium")
+        );
+        assert_eq!(w.resolved_thinking.as_deref(), Some("medium"));
+        assert!(w.current_tool.is_none());
+    }
+
+    #[test]
+    fn write_agent_uri_omp_19_8_15_updates_receipt_outcome_and_avoids_edit_category() {
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), vec![]);
+        apply_acp_method(
+            &mut st,
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call-irc-19",
+                    "toolName": "write",
+                    "kind": "edit",
+                    "status": "in_progress",
+                    "rawInput": {
+                        "path": "agent://RichBlocksScrollFix",
+                        "content": "Keep the virtualizer anchor stable."
+                    }
+                }
+            }),
+            None,
+        );
+        // tool_call_update omits rawInput and uses OMP 19.8.15 `details.message` shape.
+        apply_acp_method(
+            &mut st,
+            "session/update",
+            &json!({
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "call-irc-19",
+                    "toolName": "write",
+                    "kind": "edit",
+                    "status": "completed",
+                    "rawOutput": {
+                        "details": {
+                            "message": {
+                                "op": "send",
+                                "from": "acp:parent-123",
+                                "to": "RichBlocksScrollFix",
+                                "receipts": [{
+                                    "to": "RichBlocksScrollFix",
+                                    "outcome": "injected"
+                                }]
+                            },
+                            "touchesNoFiles": true
+                        }
+                    }
+                }
+            }),
+            None,
+        );
+
+        let tool = st
+            .items
+            .iter()
+            .find_map(|it| match it {
+                AgentTranscriptItem::Tool(tc) if tc.call_id == "call-irc-19" => Some(tc),
+                _ => None,
+            })
+            .expect("tool call recorded");
+        assert_eq!(tool.category, AgentToolCategory::Other);
+
+        let irc_items: Vec<_> = st
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                AgentTranscriptItem::Irc {
+                    id,
+                    direction,
+                    from,
+                    to,
+                    body,
+                    status,
+                    ..
+                } => Some((id, direction, from, to, body, status)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(irc_items.len(), 1);
+        assert_eq!(irc_items[0].0, "irc-tool-call-irc-19");
+        assert_eq!(*irc_items[0].1, AgentIrcDirection::PushbackToAgent);
+        assert_eq!(irc_items[0].2, "Main");
+        assert_eq!(irc_items[0].3, "RichBlocksScrollFix");
+        assert_eq!(irc_items[0].4, "Keep the virtualizer anchor stable.");
+        assert_eq!(irc_items[0].5.as_deref(), Some("injected"));
+    }
+
+    #[test]
+    fn parse_omp_parent_jsonl_subagent_updates_handles_job_result_data_and_async_result() {
+        let jsonl = format!(
+            "{}\n{}\n",
+            json!({
+                "type": "custom",
+                "customType": "job_result_data",
+                "data": {
+                    "toolCallId": "call-task-99",
+                    "toolName": "task",
+                    "details": {
+                        "progress": [{
+                            "id": "GitCoreEngine",
+                            "agent": "task",
+                            "status": "completed",
+                            "durationMs": 112000
+                        }],
+                        "results": [{
+                            "id": "GitCoreEngine",
+                            "agent": "task",
+                            "exitCode": 0,
+                            "output": "Git core refactored.",
+                            "durationMs": 112000
+                        }],
+                        "totalDurationMs": 112000
+                    }
+                }
+            }),
+            json!({
+                "type": "custom_message",
+                "customType": "async-result",
+                "content": "<system-notice>\nBackground job GitCoreEngine has completed.\nResume your work using the result below.\n<task-result id=\"GitCoreEngine\" agent=\"task\" status=\"completed\" model=\"google-ai-ultra/gemini-4-neon:high\" duration=\"1m52s\"><output>Git core refactored.</output></task-result>"
+            })
+        );
+
+        let (workers, blocks) = parse_omp_parent_jsonl_subagent_updates(&jsonl);
+        assert_eq!(workers.len(), 1);
+        assert_eq!(workers[0].id, "GitCoreEngine");
+        assert_eq!(workers[0].status, AgentToolStatus::Completed);
+        assert_eq!(workers[0].final_output.as_deref(), Some("Git core refactored."));
+
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].is_task_result);
+        assert_eq!(blocks[0].from, "GitCoreEngine");
+        assert_eq!(blocks[0].to, "Main");
+        assert_eq!(blocks[0].status.as_deref(), Some("completed"));
+        assert_eq!(
+            blocks[0].model.as_deref(),
+            Some("google-ai-ultra/gemini-4-neon:high")
+        );
+        assert_eq!(blocks[0].duration_ms, Some(112_000));
+        assert_eq!(blocks[0].body, "Git core refactored.");
+
+        assert_eq!(parse_compact_duration_ms("4m40s"), Some(280_000));
+        assert_eq!(parse_compact_duration_ms("1h2m3s"), Some(3_723_000));
+        assert_eq!(parse_compact_duration_ms("34.6s"), Some(34_600));
+        assert_eq!(parse_compact_duration_ms("520ms"), Some(520));
+    }
+
+    #[test]
+    fn parse_omp_subagent_jsonl_str_handles_session_exit_and_outgoing_irc_writes() {
+        let normal_jsonl = format!(
+            "{}\n{}\n{}\n",
+            json!({
+                "type": "session",
+                "timestamp": "2026-12-28T10:00:00.000Z"
+            }),
+            json!({
+                "type": "message",
+                "timestamp": "2026-12-28T10:00:02.000Z",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "toolUse",
+                    "content": [{
+                        "type": "toolCall",
+                        "name": "write",
+                        "arguments": {
+                            "path": "agent://ChatIrcAndDoneUi",
+                            "content": "Keeping ParsedIrcBlock fields additive."
+                        }
+                    }]
+                }
+            }),
+            json!({
+                "type": "custom",
+                "customType": "session_exit",
+                "timestamp": "2026-12-28T10:00:05.000Z",
+                "data": { "reason": "dispose", "kind": "normal" }
+            })
+        );
+        let normal = parse_omp_subagent_jsonl_str(&normal_jsonl);
+        assert_eq!(normal.finished_status, Some(AgentToolStatus::Completed));
+        assert_eq!(normal.finish_reason.as_deref(), Some("dispose"));
+        assert!(normal.current_tool.is_none());
+        assert_eq!(normal.irc_messages.len(), 1);
+        assert_eq!(normal.irc_messages[0].from, "");
+        assert_eq!(normal.irc_messages[0].to, "ChatIrcAndDoneUi");
+        assert_eq!(
+            normal.irc_messages[0].body,
+            "Keeping ParsedIrcBlock fields additive."
+        );
+        assert_eq!(normal.irc_messages[0].status.as_deref(), Some("sent"));
+        assert!(!normal.irc_messages[0].is_task_result);
+
+        let aborted_jsonl = format!(
+            "{}\n{}\n",
+            json!({
+                "type": "message",
+                "timestamp": "2026-12-28T10:00:02.000Z",
+                "message": {
+                    "role": "assistant",
+                    "stopReason": "aborted",
+                    "content": []
+                }
+            }),
+            json!({
+                "type": "custom",
+                "customType": "session_exit",
+                "timestamp": "2026-12-28T10:00:03.000Z",
+                "data": { "reason": "dispose", "kind": "normal" }
+            })
+        );
+        let aborted = parse_omp_subagent_jsonl_str(&aborted_jsonl);
+        assert_eq!(aborted.finished_status, Some(AgentToolStatus::Failed));
+        assert_eq!(aborted.finish_reason.as_deref(), Some("Cancelled"));
     }
 }

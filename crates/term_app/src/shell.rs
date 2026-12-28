@@ -6940,6 +6940,14 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = cx.global::<AppThemeState>().tokens.clone();
+        let done_col = if matches!(
+            cx.global::<AppThemeState>().settings.appearance_mode,
+            term_core::AppearanceMode::Dark
+        ) {
+            rgb_hex(0x22C55E)
+        } else {
+            rgb_hex(0x16A34A)
+        };
         let kt = cx.theme().clone();
         let hover_bg = tokens.hover_bg;
         let pane_title: SharedString = self.pane_title(pane_id).into();
@@ -7109,6 +7117,31 @@ impl ShellView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(kt.warning)
                                 .child("Needs input"),
+                        )
+                    })
+                    .when(hdr_activity == AgentPaneActivity::Done, |d| {
+                        d.child(
+                            div()
+                                .px(px(5.5))
+                                .h(px(15.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(done_col.opacity(0.16))
+                                .border_1()
+                                .border_color(done_col.opacity(0.36))
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(done_col)
+                                .child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(9.0))
+                                        .flex_none()
+                                        .text_color(done_col),
+                                )
+                                .child("Done"),
                         )
                     })
                     .when(is_dirty, |d| {
@@ -8245,7 +8278,11 @@ impl ShellView {
 
         let kt = cx.theme().clone();
         let accent = tokens.accent;
-        let done_col = rgb_hex(0x22c55e);
+        let done_col = if is_dark {
+            rgb_hex(0x22C55E)
+        } else {
+            rgb_hex(0x16A34A)
+        };
         let sidebar_phase = self.sidebar_anim_phase;
 
 
@@ -8409,16 +8446,28 @@ impl ShellView {
                                     .min_w_0()
                                     .truncate()
                                     .text_size(px(12.5))
-                                    .font_weight(if selected || tab_is_working || tab_needs_input {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(if selected || tab_is_working || tab_needs_input {
-                                        tokens.text
-                                    } else {
-                                        tokens.text_muted
-                                    })
+                                    .font_weight(
+                                        if selected
+                                            || tab_is_working
+                                            || tab_needs_input
+                                            || tab_is_done
+                                        {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        },
+                                    )
+                                    .text_color(
+                                        if selected
+                                            || tab_is_working
+                                            || tab_needs_input
+                                            || tab_is_done
+                                        {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_muted
+                                        },
+                                    )
                                     .child(title),
                             ),
                     )
@@ -8428,6 +8477,31 @@ impl ShellView {
                             .items_center()
                             .gap(px(4.0))
                             .flex_none()
+                            .when(tab_is_done && !tab_is_working && !tab_needs_input, |d| {
+                                d.child(
+                                    div()
+                                        .px(px(5.0))
+                                        .h(px(15.0))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(done_col.opacity(0.16))
+                                        .border_1()
+                                        .border_color(done_col.opacity(0.36))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.5))
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(done_col)
+                                        .child(
+                                            Icon::new(IconName::Check)
+                                                .size(px(8.5))
+                                                .flex_none()
+                                                .text_color(done_col),
+                                        )
+                                        .child("Done"),
+                                )
+                            })
                             .when(tab_unread > 0, |d| {
                                 let c = kind_color(
                                     tab_unread_kind.unwrap_or(NotificationKind::Info),
@@ -8606,6 +8680,14 @@ impl ShellView {
                                         .bg(kt.warning),
                                 )
                             })
+                            .when(p_activity == AgentPaneActivity::Done, |d| {
+                                d.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(10.5))
+                                        .flex_none()
+                                        .text_color(done_col),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -8640,6 +8722,16 @@ impl ShellView {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(kt.warning)
                                         .child("Input"),
+                                )
+                            })
+                            .when(p_activity == AgentPaneActivity::Done, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(done_col)
+                                        .child("Done"),
                                 )
                             })
                             .into_any_element(),
@@ -9391,6 +9483,14 @@ impl ShellView {
 
     fn render_studio_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let tokens = cx.global::<AppThemeState>().tokens.clone();
+        let done_col = if matches!(
+            cx.global::<AppThemeState>().settings.appearance_mode,
+            term_core::AppearanceMode::Dark
+        ) {
+            rgb_hex(0x22C55E)
+        } else {
+            rgb_hex(0x16A34A)
+        };
         let active_tab_id = self.workspace.active_tab_id;
         let hover_bg = tokens.hover_bg;
         let active_bg = tokens.active_bg;
@@ -9458,11 +9558,22 @@ impl ShellView {
                     .when(tab_activity == AgentPaneActivity::Done, |d| {
                         d.child(
                             div()
-                                .w(px(6.5))
-                                .h(px(6.5))
+                                .w(px(13.0))
+                                .h(px(13.0))
                                 .flex_none()
                                 .rounded_full()
-                                .bg(rgb_hex(0x22c55e)),
+                                .bg(done_col.opacity(0.18))
+                                .border_1()
+                                .border_color(done_col.opacity(0.45))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(8.5))
+                                        .flex_none()
+                                        .text_color(done_col),
+                                ),
                         )
                     })
                     .when(tab_activity != AgentPaneActivity::Working, |d| {
@@ -9477,12 +9588,12 @@ impl ShellView {
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .font_weight(if selected {
+                            .font_weight(if selected || tab_activity == AgentPaneActivity::Done {
                                 FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .text_color(if selected {
+                            .text_color(if selected || tab_activity == AgentPaneActivity::Done {
                                 tokens.text
                             } else {
                                 tokens.text_muted
@@ -9747,6 +9858,11 @@ impl ShellView {
     fn render_dock_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let settings = cx.global::<AppThemeState>().settings.clone();
         let tokens = cx.global::<AppThemeState>().tokens.clone();
+        let done_col = if matches!(settings.appearance_mode, term_core::AppearanceMode::Dark) {
+            rgb_hex(0x22C55E)
+        } else {
+            rgb_hex(0x16A34A)
+        };
         let kt = cx.theme().clone();
         let active_tab_id = self.workspace.active_tab_id;
         let hover_bg = tokens.hover_bg;
@@ -9780,7 +9896,7 @@ impl ShellView {
                         if tab_activity == AgentPaneActivity::NeedsInput {
                             kt.warning
                         } else if tab_activity == AgentPaneActivity::Done {
-                            rgb_hex(0x22c55e)
+                            done_col
                         } else {
                             dock_fallback_color
                         },
@@ -9847,18 +9963,49 @@ impl ShellView {
                             .max_w(px(160.0))
                             .truncate()
                             .text_size(px(12.0))
-                            .font_weight(if selected {
+                            .font_weight(if selected || tab_activity == AgentPaneActivity::Done {
                                 FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .text_color(if selected {
+                            .text_color(if selected || tab_activity == AgentPaneActivity::Done {
                                 tokens.text
                             } else {
                                 tokens.text_muted
                             })
                             .child(tab.display_title()),
                     )
+                    .when(tab_activity == AgentPaneActivity::NeedsInput, |d| {
+                        d.child(
+                            div()
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(kt_dock.warning),
+                        )
+                    })
+                    .when(tab_activity == AgentPaneActivity::Done, |d| {
+                        d.child(
+                            div()
+                                .w(px(13.0))
+                                .h(px(13.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(done_col.opacity(0.18))
+                                .border_1()
+                                .border_color(done_col.opacity(0.45))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(8.5))
+                                        .flex_none()
+                                        .text_color(done_col),
+                                ),
+                        )
+                    })
                     .when(tab_unread > 0, |d| {
                         let c = kind_color(
                             tab_unread_kind.unwrap_or(NotificationKind::Info),
@@ -10182,6 +10329,14 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = cx.global::<AppThemeState>().tokens.clone();
+        let done_col = if matches!(
+            cx.global::<AppThemeState>().settings.appearance_mode,
+            term_core::AppearanceMode::Dark
+        ) {
+            rgb_hex(0x22C55E)
+        } else {
+            rgb_hex(0x16A34A)
+        };
         let active_tab_id = self.workspace.active_tab_id;
         let hover_bg = tokens.hover_bg;
         let active_bg = tokens.active_bg;
@@ -10230,7 +10385,7 @@ impl ShellView {
                             if tab_activity == AgentPaneActivity::NeedsInput {
                                 kt.warning
                             } else if tab_activity == AgentPaneActivity::Done {
-                                rgb_hex(0x22c55e)
+                                done_col
                             } else {
                                 tab.color_tag.map(tab_color_hsla).unwrap_or(if selected {
                                     tokens.text
@@ -10244,18 +10399,49 @@ impl ShellView {
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .font_weight(if selected {
+                            .font_weight(if selected || tab_activity == AgentPaneActivity::Done {
                                 FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .text_color(if selected {
+                            .text_color(if selected || tab_activity == AgentPaneActivity::Done {
                                 tokens.text
                             } else {
                                 tokens.text_muted
                             })
                             .child(tab.display_title()),
                     )
+                    .when(tab_activity == AgentPaneActivity::NeedsInput, |d| {
+                        d.child(
+                            div()
+                                .w(px(6.5))
+                                .h(px(6.5))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(kt.warning),
+                        )
+                    })
+                    .when(tab_activity == AgentPaneActivity::Done, |d| {
+                        d.child(
+                            div()
+                                .w(px(13.0))
+                                .h(px(13.0))
+                                .flex_none()
+                                .rounded_full()
+                                .bg(done_col.opacity(0.18))
+                                .border_1()
+                                .border_color(done_col.opacity(0.45))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(8.5))
+                                        .flex_none()
+                                        .text_color(done_col),
+                                ),
+                        )
+                    })
                     .when(tab_unread > 0, |d| {
                         let c = kind_color(
                             tab_unread_kind.unwrap_or(NotificationKind::Info),

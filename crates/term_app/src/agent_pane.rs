@@ -1561,7 +1561,9 @@ impl AgentPaneView {
     fn emit_activity_if_changed(&mut self, cx: &mut Context<Self>) {
         let working_now = self.is_actively_working();
         let needs_input = matches!(self.snapshot.status, AgentRunStatus::WaitingApproval);
-        if self.was_working_last_check && !working_now && !needs_input && !self.is_tab_visible {
+        if working_now {
+            self.has_unread_completion = false;
+        } else if self.was_working_last_check && !needs_input {
             self.has_unread_completion = true;
         }
         self.was_working_last_check = working_now;
@@ -1630,10 +1632,13 @@ impl AgentPaneView {
     }
 
     /// Called by `ShellView` whenever a tab containing this agent pane becomes active.
-    /// Clears any unread `Done` badge while preserving the user's scroll position if scrolled up.
+    /// Clears any unread `Done` badge when switching into this tab while preserving the user's
+    /// scroll position if scrolled up.
     pub fn on_tab_activated(&mut self, cx: &mut Context<Self>) {
+        if !self.is_tab_visible {
+            self.has_unread_completion = false;
+        }
         self.is_tab_visible = true;
-        self.has_unread_completion = false;
         self.active_rail_turn = None;
         let _ = self.sync_session_snapshot(cx);
         self.emit_activity_if_changed(cx);
@@ -2325,6 +2330,7 @@ impl AgentPaneView {
                 att.data
             })
             .collect();
+        self.has_unread_completion = false;
         let has_running_subagent = self.snapshot.active_subagent_count() > 0;
         if is_busy {
             if let Some(sess) = &self.session {
@@ -2473,6 +2479,7 @@ impl AgentPaneView {
         cx: &mut Context<Self>,
     ) {
         if let Some(sess) = &self.session {
+            self.has_unread_completion = false;
             self.overlay = ActiveOverlay::None;
             self.inspecting_worker_id = None;
             self.inspecting_bg_job_id = None;
@@ -3698,6 +3705,17 @@ impl AgentPaneView {
                     tc.sources.len().hash(h);
                     tc.exit_code.hash(h);
                     self.rich_ui.item_ui_hash(&tc.call_id).hash(h);
+                    if tc.category == AgentToolCategory::Subagent {
+                        let mut matching_workers = 0usize;
+                        for w in &self.snapshot.subagents {
+                            if w.parent_call_id == tc.call_id {
+                                matching_workers += 1;
+                                w.id.hash(h);
+                                std::mem::discriminant(&w.status).hash(h);
+                            }
+                        }
+                        matching_workers.hash(h);
+                    }
                 }
                 AgentTranscriptItem::Permission(p) => {
                     p.id.hash(h);
@@ -3734,10 +3752,22 @@ impl AgentPaneView {
                     tokens_after.hash(h);
                     error.as_ref().map(String::len).hash(h);
                 }
-                AgentTranscriptItem::Irc { id, body, status, .. } => {
+                AgentTranscriptItem::Irc {
+                    id,
+                    direction,
+                    from,
+                    to,
+                    body,
+                    status,
+                    ..
+                } => {
                     id.hash(h);
+                    std::mem::discriminant(direction).hash(h);
+                    from.hash(h);
+                    to.hash(h);
                     body.len().hash(h);
-                    status.as_ref().map(String::len).hash(h);
+                    status.hash(h);
+                    self.rich_ui.item_ui_hash(id).hash(h);
                 }
             }
         };
@@ -6182,6 +6212,22 @@ impl AgentPaneView {
             .iter()
             .filter(|w| w.status == AgentToolStatus::Running)
             .count();
+        let completed = workers
+            .iter()
+            .filter(|w| w.status == AgentToolStatus::Completed)
+            .count();
+        let failed = workers
+            .iter()
+            .filter(|w| w.status == AgentToolStatus::Failed)
+            .count();
+        let emerald = if tokens.is_dark {
+            rgb_hex(0x22C55E)
+        } else {
+            rgb_hex(0x16A34A)
+        };
+        let fail_red = rgb_hex(0xF27983);
+        let all_done = running == 0 && !workers.is_empty() && failed == 0;
+        let has_failed = running == 0 && failed > 0;
 
         div()
             .id(SharedString::from(format!("sub-inline-{}", tc.call_id)))
@@ -6191,7 +6237,11 @@ impl AgentPaneView {
             .items_center()
             .gap(px(8.0))
             .text_size(px(12.0))
-            .text_color(tokens.text_muted)
+            .text_color(if has_failed {
+                fail_red
+            } else {
+                tokens.text_muted
+            })
             .hover(|s| s.text_color(tokens.text))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(wid) = &first_wid {
@@ -6199,26 +6249,71 @@ impl AgentPaneView {
                     cx.notify();
                 }
             }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .children(workers.iter().take(3).map(|w| {
-                        let (dot, _) = subagent_role_colors(&w.agent_role, w.status);
-                        div()
-                            .w(px(9.0))
-                            .h(px(9.0))
-                            .rounded_full()
-                            .bg(dot)
-                            .ml(px(-2.0))
-                    })),
-            )
+            .when(running > 0, |el| {
+                el.child(render_working_ring(self.anim_phase, 11.5, tokens))
+            })
+            .when(all_done, |el| {
+                el.child(
+                    Icon::new(IconName::Check)
+                        .size(px(11.5))
+                        .text_color(emerald),
+                )
+            })
+            .when(has_failed, |el| {
+                el.child(
+                    Icon::new(IconName::CircleX)
+                        .size(px(11.5))
+                        .text_color(fail_red),
+                )
+            })
+            .when(!workers.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .children(workers.iter().take(3).map(|w| {
+                            let (dot, _) = subagent_role_colors(&w.agent_role, w.status);
+                            div()
+                                .w(px(9.0))
+                                .h(px(9.0))
+                                .rounded_full()
+                                .bg(dot)
+                                .ml(px(-2.0))
+                        })),
+                )
+            })
             .child(if workers.is_empty() {
                 tc.title.clone()
             } else if running > 0 {
-                format!("{running}/{} Agents", workers.len())
+                format!("{running}/{} Agents running", workers.len())
+            } else if failed == 0 {
+                format!(
+                    "{} Agent{} completed",
+                    workers.len(),
+                    if workers.len() == 1 { "" } else { "s" }
+                )
             } else {
-                format!("{} Agent(s) completed", workers.len())
+                format!("{completed} done · {failed} failed")
+            })
+            .when(all_done, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(emerald.opacity(0.18))
+                        .border_1()
+                        .border_color(emerald.opacity(0.42))
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(emerald)
+                        .child("Done"),
+                )
             })
             .child(Icon::new(IconName::ChevronRight).size(px(11.0)))
             .into_any_element()
@@ -9019,40 +9114,210 @@ impl AgentPaneView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
+        let emerald = if is_dark {
+            rgb_hex(0x22C55E)
+        } else {
+            rgb_hex(0x16A34A)
+        };
+        let fail_red = rgb_hex(0xF27983);
+        let amber = rgb_hex(0xE8B968);
+
+        let status_lower = status
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_failed = matches!(
+            status_lower.as_str(),
+            "failed" | "error" | "aborted" | "cancelled" | "canceled"
+        );
+        let is_cancelled = matches!(status_lower.as_str(), "aborted" | "cancelled" | "canceled");
+        let is_done = matches!(
+            status_lower.as_str(),
+            "completed" | "done" | "ok" | "succeeded"
+        );
+        let is_delivered = matches!(
+            status_lower.as_str(),
+            "delivered" | "injected" | "sent" | "queued"
+        );
+        let is_sending = matches!(
+            status_lower.as_str(),
+            "sending" | "running" | "in_progress" | "pending"
+        );
+        let is_result_done = is_done
+            || (direction == AgentIrcDirection::PushForwardToMain
+                && id.starts_with("irc-result-")
+                && !is_failed);
+
         let (accent, kind_label, icon) = match direction {
-            AgentIrcDirection::PushbackToAgent => (
-                rgb_hex(0xE8B968),
-                "IRC Pushback → Subagent",
-                IconName::ArrowRight,
-            ),
-            AgentIrcDirection::PushForwardToMain => (
-                rgb_hex(0x5EB878),
-                "IRC Push-forward → Main",
-                IconName::ArrowLeft,
-            ),
+            AgentIrcDirection::PushbackToAgent => {
+                if to.contains("/effort") || to.contains("/model") {
+                    (tokens.accent, "Subagent Config", IconName::ArrowRight)
+                } else {
+                    (amber, "IRC → Subagent", IconName::ArrowRight)
+                }
+            }
+            AgentIrcDirection::PushForwardToMain => {
+                if is_failed {
+                    (fail_red, "Subagent Failed", IconName::CircleX)
+                } else if is_done || id.starts_with("irc-result-") {
+                    (emerald, "Subagent Done → Main", IconName::Check)
+                } else if !to.eq_ignore_ascii_case("main") {
+                    (rgb_hex(0x5EB878), "IRC · Peer", IconName::ArrowRight)
+                } else {
+                    (rgb_hex(0x5EB878), "IRC → Main", IconName::ArrowLeft)
+                }
+            }
         };
-        let agent_name = match direction {
-            AgentIrcDirection::PushbackToAgent => to.to_string(),
-            AgentIrcDirection::PushForwardToMain => from.to_string(),
+
+        let raw_agent_name = match direction {
+            AgentIrcDirection::PushbackToAgent => to,
+            AgentIrcDirection::PushForwardToMain => from,
         };
-        let has_worker = self
-            .snapshot
-            .subagents
-            .iter()
-            .any(|w| w.id == agent_name);
+        let worker_id = resolve_irc_worker_id(raw_agent_name);
+        let has_worker = !worker_id.is_empty()
+            && self
+                .snapshot
+                .subagents
+                .iter()
+                .any(|w| w.id == worker_id);
+        let worker_id_owned = worker_id.to_string();
+
         let bg = accent.opacity(if is_dark { 0.085 } else { 0.075 });
         let border_c = accent.opacity(if is_dark { 0.34 } else { 0.38 });
         let status_label = status
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+
+        let status_pill: Option<AnyElement> = if is_result_done {
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.5))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(emerald.opacity(0.18))
+                    .border_1()
+                    .border_color(emerald.opacity(0.42))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.5))
+                    .font_family(tokens.ui_mono.clone())
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(emerald)
+                    .child(Icon::new(IconName::Check).size(px(10.0)).text_color(emerald))
+                    .child("Done")
+                    .into_any_element(),
+            )
+        } else if is_failed {
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.5))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(fail_red.opacity(0.16))
+                    .border_1()
+                    .border_color(fail_red.opacity(0.42))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.5))
+                    .font_family(tokens.ui_mono.clone())
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fail_red)
+                    .child(
+                        Icon::new(IconName::CircleX)
+                            .size(px(10.0))
+                            .text_color(fail_red),
+                    )
+                    .child(if is_cancelled { "Cancelled" } else { "Failed" })
+                    .into_any_element(),
+            )
+        } else if is_delivered {
+            let delivered_text = match status_lower.as_str() {
+                "injected" => "Injected",
+                "sent" => "Sent",
+                "queued" => "Queued",
+                _ => "Delivered",
+            };
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(emerald.opacity(0.14))
+                    .border_1()
+                    .border_color(emerald.opacity(0.34))
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .font_family(tokens.ui_mono.clone())
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(emerald)
+                    .child(Icon::new(IconName::Check).size(px(9.5)).text_color(emerald))
+                    .child(delivered_text)
+                    .into_any_element(),
+            )
+        } else if is_sending {
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(amber.opacity(0.16))
+                    .border_1()
+                    .border_color(amber.opacity(0.38))
+                    .font_family(tokens.ui_mono.clone())
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(amber)
+                    .child("Sending…")
+                    .into_any_element(),
+            )
+        } else {
+            status_label.map(|st| {
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(if is_dark {
+                        Hsla::white().opacity(0.08)
+                    } else {
+                        Hsla::black().opacity(0.06)
+                    })
+                    .font_family(tokens.ui_mono.clone())
+                    .text_size(px(9.5))
+                    .text_color(tokens.text_muted)
+                    .child(st)
+                    .into_any_element()
+            })
+        };
+
         let body_trimmed = body.trim();
-        let preview_body = if body_trimmed.chars().count() > 1200 {
-            let clipped: String = body_trimmed.chars().take(1200).collect();
-            format!("{clipped}…")
+        let body_key = format!("irc-body-{id}");
+        let is_long_body = body_trimmed.chars().count() > 420 || body_trimmed.lines().count() > 8;
+        let is_collapsed = self.rich_ui.is_output_collapsed(&body_key, is_long_body);
+        let display_body = if is_long_body && is_collapsed {
+            let line_clipped: String = body_trimmed
+                .lines()
+                .take(7)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let char_clipped: String = if line_clipped.chars().count() > 380 {
+                line_clipped.chars().take(380).collect()
+            } else {
+                line_clipped
+            };
+            format!("{}…", char_clipped.trim_end())
         } else {
             body_trimmed.to_string()
         };
+        let body_key_click = body_key;
 
         div()
             .id(SharedString::from(format!("irc-block-{id}")))
@@ -9110,7 +9375,7 @@ impl AgentPaneView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(tokens.text)
                                             .when(has_worker, |d| {
-                                                let wid = agent_name.clone();
+                                                let wid = worker_id_owned.clone();
                                                 d.cursor_pointer()
                                                     .hover(move |s| s.bg(accent.opacity(0.28)))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -9124,42 +9389,68 @@ impl AgentPaneView {
                                             .child(format!("{from} → {to}")),
                                     ),
                             )
-                            .when_some(status_label, |el, st| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(6.0))
-                                        .py(px(1.5))
-                                        .rounded_full()
-                                        .bg(if is_dark {
-                                            Hsla::white().opacity(0.08)
-                                        } else {
-                                            Hsla::black().opacity(0.06)
-                                        })
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(9.5))
-                                        .text_color(tokens.text_muted)
-                                        .child(st),
-                                )
-                            }),
+                            .when_some(status_pill, |el, pill| el.child(pill)),
                     )
-                    .when(!preview_body.is_empty(), |el| {
+                    .when(!display_body.is_empty(), |el| {
                         el.child(
                             div()
-                                .text_size(px(12.2))
-                                .line_height(px(18.0))
-                                .text_color(tokens.text)
-                                .child({
-                                    let ctx = self.rich_ui.cached_autolink_context(&self.cwd);
-                                    let linked =
-                                        term_core::autolink_agent_markdown(&preview_body, &ctx);
-                                    render_smart_markdown_view(
-                                        self,
-                                        SharedString::from(format!("irc-md-{id}")),
-                                        linked,
-                                        false,
-                                        tokens,
-                                        cx,
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.2))
+                                        .line_height(px(18.0))
+                                        .text_color(tokens.text)
+                                        .child({
+                                            let ctx =
+                                                self.rich_ui.cached_autolink_context(&self.cwd);
+                                            let linked = term_core::autolink_agent_markdown(
+                                                &display_body,
+                                                &ctx,
+                                            );
+                                            render_smart_markdown_view(
+                                                self,
+                                                SharedString::from(format!("irc-md-{id}")),
+                                                linked,
+                                                false,
+                                                tokens,
+                                                cx,
+                                            )
+                                        }),
+                                )
+                                .when(is_long_body, |body_el| {
+                                    body_el.child(
+                                        div().flex().items_center().child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "irc-body-tog-{id}"
+                                                )))
+                                                .cursor_pointer()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.5))
+                                                .hover(move |s| s.bg(accent.opacity(0.16)))
+                                                .font_family(tokens.ui_mono.clone())
+                                                .text_size(px(10.2))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(accent)
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.rich_ui_mut().toggle_output_collapsed(
+                                                        body_key_click.clone(),
+                                                        true,
+                                                    );
+                                                    cx.notify();
+                                                }))
+                                                .child(if is_collapsed {
+                                                    "Show full output"
+                                                } else {
+                                                    "Collapse"
+                                                }),
+                                        ),
                                     )
                                 }),
                         )
@@ -9372,6 +9663,33 @@ impl AgentPaneView {
         let output_text = worker.final_output.clone().or_else(|| {
             (!worker.recent_output.is_empty()).then(|| worker.recent_output.join("\n"))
         });
+        let worker_irc_messages: Vec<(&str, AgentIrcDirection, &str, &str, Option<&str>)> = self
+            .snapshot
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                AgentTranscriptItem::Irc {
+                    id,
+                    direction,
+                    from,
+                    to,
+                    body,
+                    status,
+                    ..
+                } if resolve_irc_worker_id(from) == worker.id
+                    || resolve_irc_worker_id(to) == worker.id =>
+                {
+                    Some((
+                        id.as_str(),
+                        *direction,
+                        to.as_str(),
+                        body.as_str(),
+                        status.as_deref(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
         let _ = card_bg;
         let copy_key = format!("worker-out-{}", worker.id);
         let is_copied = self.is_copied(&copy_key);
@@ -9700,6 +10018,198 @@ impl AgentPaneView {
                                     )
                                 },
                             )
+                            // Worker IRC feed
+                            .when(!worker_irc_messages.is_empty(), |el| {
+                                let emerald = if is_dark {
+                                    rgb_hex(0x22C55E)
+                                } else {
+                                    rgb_hex(0x16A34A)
+                                };
+                                let fail_red = rgb_hex(0xF27983);
+                                let amber = rgb_hex(0xE8B968);
+                                let peer_green = rgb_hex(0x5EB878);
+                                let item_bg = if is_dark {
+                                    Hsla::white().opacity(0.03)
+                                } else {
+                                    Hsla::black().opacity(0.03)
+                                };
+                                el.child(
+                                    div()
+                                        .pt(px(12.0))
+                                        .border_t_1()
+                                        .border_color(border_c)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(tokens.text_faint)
+                                                .child("IRC Messages"),
+                                        )
+                                        .children(worker_irc_messages.into_iter().map(
+                                            |(msg_id, dir, to, body, status)| {
+                                                let st_lower = status
+                                                    .map(|s| s.trim().to_ascii_lowercase())
+                                                    .unwrap_or_default();
+                                                let is_msg_failed = matches!(
+                                                    st_lower.as_str(),
+                                                    "failed"
+                                                        | "error"
+                                                        | "aborted"
+                                                        | "cancelled"
+                                                        | "canceled"
+                                                );
+                                                let is_msg_done = matches!(
+                                                    st_lower.as_str(),
+                                                    "completed" | "done" | "ok" | "succeeded"
+                                                ) || (dir == AgentIrcDirection::PushForwardToMain
+                                                    && msg_id.starts_with("irc-result-")
+                                                    && !is_msg_failed);
+                                                let is_msg_delivered = matches!(
+                                                    st_lower.as_str(),
+                                                    "delivered" | "injected" | "sent" | "queued"
+                                                );
+                                                let is_msg_sending = matches!(
+                                                    st_lower.as_str(),
+                                                    "sending"
+                                                        | "running"
+                                                        | "in_progress"
+                                                        | "pending"
+                                                );
+
+                                                let (dir_label, dir_col) = match dir {
+                                                    AgentIrcDirection::PushbackToAgent => {
+                                                        ("Main → Worker", amber)
+                                                    }
+                                                    AgentIrcDirection::PushForwardToMain => {
+                                                        if to.eq_ignore_ascii_case("main") {
+                                                            (
+                                                                "Worker → Main",
+                                                                if is_msg_failed {
+                                                                    fail_red
+                                                                } else {
+                                                                    emerald
+                                                                },
+                                                            )
+                                                        } else {
+                                                            ("Worker → Peer", peer_green)
+                                                        }
+                                                    }
+                                                };
+
+                                                let st_pill: Option<(String, Hsla)> = if is_msg_done
+                                                {
+                                                    Some(("Done".to_string(), emerald))
+                                                } else if is_msg_failed {
+                                                    let lbl = if matches!(
+                                                        st_lower.as_str(),
+                                                        "aborted" | "cancelled" | "canceled"
+                                                    ) {
+                                                        "Cancelled"
+                                                    } else {
+                                                        "Failed"
+                                                    };
+                                                    Some((lbl.to_string(), fail_red))
+                                                } else if is_msg_delivered {
+                                                    let lbl = match st_lower.as_str() {
+                                                        "injected" => "Injected",
+                                                        "sent" => "Sent",
+                                                        "queued" => "Queued",
+                                                        _ => "Delivered",
+                                                    };
+                                                    Some((lbl.to_string(), emerald))
+                                                } else if is_msg_sending {
+                                                    Some(("Sending…".to_string(), amber))
+                                                } else {
+                                                    status
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                        .map(|s| (s.to_string(), tokens.text_muted))
+                                                };
+
+                                                let trimmed = body.trim();
+                                                let preview = if trimmed.chars().count() > 280 {
+                                                    let clipped: String =
+                                                        trimmed.chars().take(280).collect();
+                                                    format!("{}…", clipped.trim_end())
+                                                } else {
+                                                    trimmed.to_string()
+                                                };
+
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "worker-irc-{msg_id}"
+                                                    )))
+                                                    .px(px(10.0))
+                                                    .py(px(7.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(item_bg)
+                                                    .border_1()
+                                                    .border_color(dir_col.opacity(0.26))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(8.0))
+                                                            .child(
+                                                                div()
+                                                                    .px(px(6.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(4.0))
+                                                                    .bg(dir_col.opacity(0.16))
+                                                                    .font_family(
+                                                                        tokens.ui_mono.clone(),
+                                                                    )
+                                                                    .text_size(px(9.8))
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(dir_col)
+                                                                    .child(dir_label),
+                                                            )
+                                                            .when_some(st_pill, |r, (lbl, col)| {
+                                                                r.child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .px(px(6.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded_full()
+                                                                        .bg(col.opacity(0.16))
+                                                                        .border_1()
+                                                                        .border_color(
+                                                                            col.opacity(0.36),
+                                                                        )
+                                                                        .font_family(
+                                                                            tokens.ui_mono.clone(),
+                                                                        )
+                                                                        .text_size(px(9.2))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(col)
+                                                                        .child(lbl),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .when(!preview.is_empty(), |card| {
+                                                        card.child(
+                                                            div()
+                                                                .text_size(px(11.8))
+                                                                .line_height(px(17.0))
+                                                                .text_color(tokens.text_muted)
+                                                                .child(preview),
+                                                        )
+                                                    })
+                                            },
+                                        )),
+                                )
+                            })
                             // Borderless editorial Output section
                             .when_some(output_text, |el, out| {
                                 let out_copy = out.clone();
@@ -12699,7 +13209,11 @@ impl AgentPaneView {
         let chip_hover_bg = translucent_theme_surface(tokens, 0.10, 0.68);
         let pulse_alpha = 0.50 + 0.45 * (self.anim_phase * 1.6).sin().abs();
         let theme_run_col = tokens.accent;
-        let theme_ok_col = mix_hsla(tokens.ansi_palette[2], tokens.accent, 0.20);
+        let theme_ok_col = if is_dark {
+            rgb_hex(0x22C55E)
+        } else {
+            rgb_hex(0x16A34A)
+        };
         let theme_err_col = tokens.ansi_palette[1];
 
         enum EntryItem<'a> {
@@ -12813,6 +13327,9 @@ impl AgentPaneView {
                                 .px(px(9.0))
                                 .rounded_full()
                                 .bg(chip_bg)
+                                .when(!is_running && !is_failed, |d| {
+                                    d.border_1().border_color(theme_ok_col.opacity(0.32))
+                                })
                                 .when(!inspected, |d| d.hover(move |s| s.bg(chip_hover_bg)))
                                 .opacity(if reduce_motion {
                                     1.0
@@ -12845,6 +13362,17 @@ impl AgentPaneView {
                                     .size(px(10.5))
                                     .text_color(dot_col)
                                     .into_any_element()
+                                })
+                                .when(!is_running && !is_failed, |el| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme_ok_col)
+                                            .child("Done"),
+                                    )
                                 })
                                 .child(
                                     div()
@@ -12934,8 +13462,11 @@ impl AgentPaneView {
             }
         }
 
+        let all_done_clean = running_count == 0 && done_count > 0 && failed_count == 0;
         let summary_label = if running_count > 0 {
             format!("{running_count} active · {total}")
+        } else if all_done_clean {
+            format!("{done_count} Done")
         } else {
             format!("{done_count}/{total} done")
         };
@@ -12963,7 +13494,12 @@ impl AgentPaneView {
                 this.workers_dock_expanded = !this.workers_dock_expanded;
                 cx.notify();
             }))
-            .child(
+            .child(if all_done_clean {
+                Icon::new(IconName::Check)
+                    .size(px(10.5))
+                    .text_color(theme_ok_col)
+                    .into_any_element()
+            } else {
                 div()
                     .w(px(5.5))
                     .h(px(5.5))
@@ -12972,13 +13508,19 @@ impl AgentPaneView {
                         status_tint.opacity(pulse_alpha)
                     } else {
                         status_tint
-                    }),
-            )
+                    })
+                    .into_any_element()
+            })
             .child(
                 div()
                     .font_family(tokens.ui_mono.clone())
                     .text_size(px(10.2))
-                    .text_color(tokens.text_faint)
+                    .when(all_done_clean, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .text_color(if all_done_clean {
+                        theme_ok_col
+                    } else {
+                        tokens.text_faint
+                    })
                     .child(summary_label),
             )
             .child(
@@ -17460,12 +18002,7 @@ fn build_transcript_row_specs(
                 cur_user_turn_idx += 1;
             }
             AgentTranscriptItem::Tool(tc) => {
-                let is_irc_write_tool = tc.name == "write"
-                    && tc
-                        .file_path
-                        .as_deref()
-                        .is_some_and(|p| p.starts_with("agent://"));
-                if !is_irc_write_tool {
+                if !is_irc_write_tool(tc) {
                     rows.push(TranscriptRowSpec::Item {
                         item_idx: idx,
                         turn_idx: cur_user_turn_idx,
@@ -17919,11 +18456,33 @@ fn is_background_job_tool(tc: &AgentToolCall) -> bool {
             || matches!(tc.name.as_str(), "eval" | "wait"))
 }
 
+fn is_irc_write_tool(tc: &AgentToolCall) -> bool {
+    tc.name.eq_ignore_ascii_case("write")
+        && tc
+            .file_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with("agent://"))
+}
+
+fn resolve_irc_worker_id(label: &str) -> &str {
+    let trimmed = label.trim();
+    let without_role = trimmed
+        .split_once(" (")
+        .map(|(head, _)| head)
+        .unwrap_or(trimmed);
+    let without_subpath = without_role
+        .split_once('/')
+        .map(|(head, _)| head)
+        .unwrap_or(without_role);
+    without_subpath.trim()
+}
+
 fn is_foldable_work_item(item: &AgentTranscriptItem) -> bool {
-    matches!(
-        item,
-        AgentTranscriptItem::Thinking { .. } | AgentTranscriptItem::Tool(_)
-    )
+    match item {
+        AgentTranscriptItem::Thinking { .. } => true,
+        AgentTranscriptItem::Tool(tc) => !is_irc_write_tool(tc),
+        _ => false,
+    }
 }
 
 fn pretty_json_clip(raw: &str, max_chars: usize) -> String {
@@ -19700,5 +20259,64 @@ mod tests {
             extract_suggested_terminal_command("Network timeout while contacting provider."),
             None
         );
+    }
+
+    #[test]
+    fn resolve_irc_worker_id_strips_role_and_subpath() {
+        assert_eq!(
+            resolve_irc_worker_id("RichBlocksScrollFix (task)"),
+            "RichBlocksScrollFix"
+        );
+        assert_eq!(
+            resolve_irc_worker_id("RichBlocksScrollFix/effort"),
+            "RichBlocksScrollFix"
+        );
+        assert_eq!(
+            resolve_irc_worker_id("RichBlocksScrollFix/model"),
+            "RichBlocksScrollFix"
+        );
+        assert_eq!(resolve_irc_worker_id("WorkerA"), "WorkerA");
+    }
+
+    #[test]
+    fn irc_write_tool_is_excluded_from_foldable_work_group() {
+        let make_tool = |name: &str, file_path: Option<&str>| {
+            AgentTranscriptItem::Tool(AgentToolCall {
+                call_id: "tc-1".to_string(),
+                name: name.to_string(),
+                mcp_server: None,
+                mcp_tool: None,
+                category: AgentToolCategory::Edit,
+                title: "Write".to_string(),
+                intent: None,
+                status: AgentToolStatus::Completed,
+                input_json: String::new(),
+                output_text: String::new(),
+                terminal_output: String::new(),
+                exit_code: None,
+                language: None,
+                file_path: file_path.map(str::to_string),
+                diff: None,
+                extra_diffs: Vec::new(),
+                sources: Vec::new(),
+                match_count: None,
+                started_ms: 0,
+                duration_ms: None,
+                expanded: false,
+            })
+        };
+
+        assert!(!is_foldable_work_item(&make_tool(
+            "write",
+            Some("agent://WorkerA")
+        )));
+        assert!(!is_foldable_work_item(&make_tool(
+            "Write",
+            Some("agent://WorkerA/effort")
+        )));
+        assert!(is_foldable_work_item(&make_tool(
+            "write",
+            Some("src/main.rs")
+        )));
     }
 }
