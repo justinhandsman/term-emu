@@ -14,25 +14,26 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::text::{
     InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
-    MarkdownPlugin, TextView, TextViewStyle, markdown_ast,
+    MarkdownPlugin, TextView, TextViewState, TextViewStyle, markdown_ast,
 };
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::{
-    AnyElement, App, BorderStyle, Bounds, Context, Corners, Edges, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathBuilder, Pixels,
-    Point, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, WeakEntity,
-    Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _,
-    quad, size, transparent_black,
+    AnyElement, App, AppContext as _, BorderStyle, Bounds, Context, Corners, Edges, Entity,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    PathBuilder, Pixels, Point, SharedString, StatefulInteractiveElement as _, StyleRefinement,
+    Styled as _, Subscription, WeakEntity, Window, canvas, div, linear_color_stop,
+    linear_gradient, point, prelude::FluentBuilder as _, quad, size, transparent_black,
 };
 use parking_lot::Mutex;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -120,6 +121,35 @@ fn fast_str_hash(s: &str) -> u64 {
     h.finish()
 }
 
+fn deterministic_hash<T: Hash>(value: &T) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
+fn key_belongs_to_item(key: &str, item_id: &str) -> bool {
+    if item_id.is_empty() {
+        return false;
+    }
+    let check = |k: &str| {
+        k == item_id
+            || k.strip_prefix(item_id)
+                .is_some_and(|rest| rest.starts_with('-') || rest.starts_with(':'))
+            || k.strip_suffix(item_id)
+                .is_some_and(|rest| rest.ends_with('-') || rest.ends_with(':'))
+    };
+    check(key) || key.strip_prefix("code:").is_some_and(check)
+}
+
+struct CachedTextView {
+    state: Entity<TextViewState>,
+    last_len: usize,
+    last_hash: u64,
+    was_parsing: Rc<Cell<bool>>,
+    last_rendered_len: Rc<Cell<usize>>,
+    _sub: Subscription,
+}
+
 #[derive(Default)]
 pub struct RichBlockUiState {
     pub code_collapsed: HashMap<String, bool>,
@@ -139,6 +169,11 @@ pub struct RichBlockUiState {
     autolink_ctx_cache: RefCell<Option<(PathBuf, Arc<AutolinkContext>)>>,
     flowchart_layout_cache: RefCell<HashMap<(String, u8), (usize, Arc<FlowchartLayout>)>>,
     sequence_layout_cache: RefCell<HashMap<String, (usize, Arc<SequenceLayout>)>>,
+    text_view_cache: RefCell<HashMap<String, CachedTextView>>,
+    row_text_views: Rc<RefCell<HashMap<usize, Vec<Entity<TextViewState>>>>>,
+    active_render_row: Cell<Option<usize>>,
+    text_view_row_index: RefCell<HashMap<String, usize>>,
+    pending_remeasure_keys: Rc<RefCell<HashSet<String>>>,
 }
 
 impl RichBlockUiState {
@@ -249,10 +284,269 @@ impl RichBlockUiState {
         computed
     }
 
+    pub fn row_text_views_handle(
+        &self,
+    ) -> Rc<RefCell<HashMap<usize, Vec<Entity<TextViewState>>>>> {
+        Rc::clone(&self.row_text_views)
+    }
+
+    pub fn begin_row_render(&self, row_idx: usize) {
+        self.active_render_row.set(Some(row_idx));
+        if let Some(views) = self.row_text_views.borrow_mut().get_mut(&row_idx) {
+            views.clear();
+        }
+    }
+
+    pub fn end_row_render(&self) {
+        self.active_render_row.set(None);
+    }
+
+    pub fn cached_text_view(
+        &self,
+        key: &str,
+        markdown: &str,
+        cx: &mut Context<AgentPaneView>,
+    ) -> Entity<TextViewState> {
+        const MAX_TEXT_VIEW_CACHE: usize = 768;
+
+        let len = markdown.len();
+        let hash = fast_str_hash(markdown);
+
+        // Clone handles out of a short-lived borrow so `text_view_cache` is NEVER
+        // borrowed across `state.update`, `cx.new`, or `cx.observe`.
+        let existing = {
+            let cache = self.text_view_cache.borrow();
+            cache.get(key).map(|entry| {
+                (
+                    entry.state.clone(),
+                    entry.last_len == len && entry.last_hash == hash,
+                    Rc::clone(&entry.was_parsing),
+                    Rc::clone(&entry.last_rendered_len),
+                )
+            })
+        };
+
+        let state = if let Some((state, unchanged, was_parsing, last_rendered_len)) = existing {
+            if !unchanged {
+                state.update(cx, |tv, cx| {
+                    tv.set_text(markdown, cx);
+                });
+                let (now_parsing, rendered_len) = {
+                    let st = state.read(cx);
+                    (st.is_parsing(), st.rendered_text().as_str().len())
+                };
+                was_parsing.set(now_parsing);
+                last_rendered_len.set(rendered_len);
+                if let Some(entry) = self.text_view_cache.borrow_mut().get_mut(key) {
+                    entry.last_len = len;
+                    entry.last_hash = hash;
+                }
+            }
+            state
+        } else {
+            let state = cx.new(|cx| TextViewState::markdown(markdown, cx));
+            let (init_parsing, init_rendered_len) = {
+                let st = state.read(cx);
+                (st.is_parsing(), st.rendered_text().as_str().len())
+            };
+            let was_parsing = Rc::new(Cell::new(init_parsing));
+            let last_rendered_len = Rc::new(Cell::new(init_rendered_len));
+
+            let obs_was_parsing = Rc::clone(&was_parsing);
+            let obs_last_rendered_len = Rc::clone(&last_rendered_len);
+            let obs_pending = Rc::clone(&self.pending_remeasure_keys);
+            let obs_key = key.to_string();
+            let obs_weak_pane = cx.weak_entity();
+
+            let sub = cx.observe(&state, move |_this, tv, cx| {
+                let (now_parsing, rendered_len) = {
+                    let st = tv.read(cx);
+                    (st.is_parsing(), st.rendered_text().as_str().len())
+                };
+                let prev_parsing = obs_was_parsing.replace(now_parsing);
+                let prev_rendered_len = obs_last_rendered_len.replace(rendered_len);
+                if (prev_parsing && !now_parsing)
+                    || (!now_parsing && rendered_len != prev_rendered_len)
+                {
+                    obs_pending.borrow_mut().insert(obs_key.clone());
+                    let weak_pane = obs_weak_pane.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak_pane.update(cx, |this, cx| {
+                            this.flush_pending_text_view_remeasures(cx);
+                        });
+                    });
+                }
+            });
+
+            {
+                let mut cache = self.text_view_cache.borrow_mut();
+                if cache.len() >= MAX_TEXT_VIEW_CACHE {
+                    if let Some(cur_row) = self.active_render_row.get() {
+                        let row_index = self.text_view_row_index.borrow();
+                        cache.retain(|k, _| {
+                            row_index
+                                .get(k)
+                                .is_some_and(|&r| r.abs_diff(cur_row) <= 96)
+                        });
+                    }
+                    if cache.len() >= MAX_TEXT_VIEW_CACHE {
+                        cache.clear();
+                    }
+                }
+                cache.insert(
+                    key.to_string(),
+                    CachedTextView {
+                        state: state.clone(),
+                        last_len: len,
+                        last_hash: hash,
+                        was_parsing,
+                        last_rendered_len,
+                        _sub: sub,
+                    },
+                );
+            }
+            state
+        };
+
+        if let Some(row_idx) = self.active_render_row.get() {
+            self.row_text_views
+                .borrow_mut()
+                .entry(row_idx)
+                .or_default()
+                .push(state.clone());
+            self.text_view_row_index
+                .borrow_mut()
+                .insert(key.to_string(), row_idx);
+        }
+
+        state
+    }
+
+    pub fn take_pending_remeasure_rows(&self) -> Vec<usize> {
+        let keys: Vec<String> = {
+            let mut pending = self.pending_remeasure_keys.borrow_mut();
+            if pending.is_empty() {
+                return Vec::new();
+            }
+            pending.drain().collect()
+        };
+        let row_index = self.text_view_row_index.borrow();
+        let mut rows: Vec<usize> = keys
+            .into_iter()
+            .filter_map(|k| row_index.get(&k).copied())
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
+    }
+
+    pub fn item_ui_hash(&self, item_id: &str) -> u64 {
+        let mut count = 0u64;
+        let mut acc_xor = 0u64;
+        let mut acc_sum = 0u64;
+        let mut mix = |entry_hash: u64| {
+            count += 1;
+            acc_xor ^= entry_hash;
+            acc_sum = acc_sum.wrapping_add(entry_hash);
+        };
+
+        for (k, v) in &self.code_collapsed {
+            if key_belongs_to_item(k, item_id) {
+                mix(deterministic_hash(&(1u8, k.as_str(), *v)));
+            }
+        }
+        for (k, v) in &self.output_collapsed {
+            if key_belongs_to_item(k, item_id) {
+                mix(deterministic_hash(&(2u8, k.as_str(), *v)));
+            }
+        }
+        for k in &self.output_full {
+            if key_belongs_to_item(k, item_id) {
+                mix(deterministic_hash(&(3u8, k.as_str())));
+            }
+        }
+        for (k, run) in &self.code_runs {
+            if key_belongs_to_item(k, item_id) {
+                let status_tag = run.current_status() as u8;
+                let output_len = run.output.lock().len();
+                mix(deterministic_hash(&(4u8, k.as_str(), status_tag, output_len)));
+            }
+        }
+        for (k, v) in &self.chart_view_override {
+            if key_belongs_to_item(k, item_id) {
+                let mode_tag = match v {
+                    ChartViewMode::Kind(kind) => (0u8, *kind as u8),
+                    ChartViewMode::Table => (1u8, 0u8),
+                    ChartViewMode::Json => (2u8, 0u8),
+                };
+                mix(deterministic_hash(&(5u8, k.as_str(), mode_tag)));
+            }
+        }
+        for (k, hidden) in &self.chart_hidden_series {
+            if key_belongs_to_item(k, item_id) {
+                let mut s_xor = 0u64;
+                let mut s_sum = 0u64;
+                for &idx in hidden {
+                    let ih = deterministic_hash(&idx);
+                    s_xor ^= ih;
+                    s_sum = s_sum.wrapping_add(ih);
+                }
+                mix(deterministic_hash(&(
+                    6u8,
+                    k.as_str(),
+                    hidden.len(),
+                    s_xor,
+                    s_sum,
+                )));
+            }
+        }
+        for (k, v) in &self.chart_collapsed {
+            if key_belongs_to_item(k, item_id) {
+                mix(deterministic_hash(&(7u8, k.as_str(), *v)));
+            }
+        }
+        for (k, v) in &self.diagram_direction_override {
+            if key_belongs_to_item(k, item_id) {
+                mix(deterministic_hash(&(8u8, k.as_str(), *v as u8)));
+            }
+        }
+        for (k, v) in &self.diagram_zoom {
+            if key_belongs_to_item(k, item_id) {
+                mix(deterministic_hash(&(9u8, k.as_str(), v.to_bits())));
+            }
+        }
+        for (k, v) in &self.diagram_selected_node {
+            if key_belongs_to_item(k, item_id) {
+                mix(deterministic_hash(&(10u8, k.as_str(), v.as_str())));
+            }
+        }
+        for (k, v) in &self.diagram_show_source {
+            if key_belongs_to_item(k, item_id) {
+                mix(deterministic_hash(&(11u8, k.as_str(), *v)));
+            }
+        }
+        for (k, v) in &self.diagram_collapsed {
+            if key_belongs_to_item(k, item_id) {
+                mix(deterministic_hash(&(12u8, k.as_str(), *v)));
+            }
+        }
+
+        if count == 0 {
+            0
+        } else {
+            deterministic_hash(&(count, acc_xor, acc_sum))
+        }
+    }
+
     pub fn clear_render_caches(&self) {
         self.parsed_md_cache.borrow_mut().clear();
         self.flowchart_layout_cache.borrow_mut().clear();
         self.sequence_layout_cache.borrow_mut().clear();
+        self.text_view_cache.borrow_mut().clear();
+        self.row_text_views.borrow_mut().clear();
+        self.text_view_row_index.borrow_mut().clear();
+        self.pending_remeasure_keys.borrow_mut().clear();
+        self.active_render_row.set(None);
     }
     pub fn has_running_scripts(&self) -> bool {
         self.code_runs
@@ -612,15 +906,18 @@ fn strip_ansi(input: &str) -> String {
 }
 
 fn seamless_code_text_view(
+    view: &AgentPaneView,
     id: impl Into<SharedString>,
     lang: &str,
     code: &str,
     tokens: &ThemeTokens,
-    cx: &gpui_kit::App,
+    cx: &mut Context<AgentPaneView>,
 ) -> AnyElement {
     // Use 4 backticks if the code itself contains triple backticks so syntect parses cleanly
     let fence = if code.contains("```") { "````" } else { "```" };
     let md = format!("{fence}{lang}\n{code}\n{fence}");
+    let id_str: SharedString = id.into();
+    let tv_state = view.rich_ui_ref().cached_text_view(id_str.as_ref(), &md, cx);
     let mut cb_style = StyleRefinement::default();
     cb_style.background = Some(transparent_black().into());
     cb_style.padding.top = Some(px(0.0).into());
@@ -644,9 +941,10 @@ fn seamless_code_text_view(
         .line_height(px(17.5))
         .text_color(tokens.text)
         .child(
-            TextView::markdown(id.into(), md)
+            TextView::new(&tv_state)
                 .style(tv_style)
-                .selectable(true),
+                .selectable(true)
+                .code_block_actions(|_, _, _| div()),
         )
         .into_any_element()
 }
@@ -960,13 +1258,18 @@ impl MarkdownPlugin for SmartLinkPlugin {
 /// Renders a Markdown `TextView` enhanced with destination-colored clickable inline link
 /// chips (Linear, GitHub, Figma, Notion, Slack, Google, workspace files & folders, web URLs).
 pub fn render_smart_markdown_view(
+    view: &AgentPaneView,
     id: SharedString,
     markdown: String,
     use_stream_fade: bool,
-    cwd: PathBuf,
     tokens: &ThemeTokens,
-    weak_pane: WeakEntity<AgentPaneView>,
+    cx: &mut Context<AgentPaneView>,
 ) -> AnyElement {
+    let cwd = view.cwd.clone();
+    let weak_pane = cx.entity().downgrade();
+    let state = view
+        .rich_ui_ref()
+        .cached_text_view(id.as_ref(), &markdown, cx);
     let ext = MarkdownExtensions::default().plugin(SmartLinkPlugin {
         weak_pane: weak_pane.clone(),
         cwd: cwd.clone(),
@@ -974,7 +1277,7 @@ pub fn render_smart_markdown_view(
         is_dark: tokens.is_dark,
         accent: tokens.accent,
     });
-    TextView::markdown(id, markdown)
+    TextView::new(&state)
         .selectable(true)
         .stream_fade(use_stream_fade)
         .markdown_extensions(ext)
@@ -1002,9 +1305,6 @@ pub fn render_rich_markdown_body(
         return div().into_any_element();
     }
 
-    let weak_self = cx.entity().downgrade();
-    let cwd_for_links = view.cwd.clone();
-
     div()
         .w_full()
         .flex()
@@ -1019,12 +1319,12 @@ pub fn render_rich_markdown_body(
                     .line_height(px(font_sz * 1.56))
                     .text_color(tokens.text)
                     .child(render_smart_markdown_view(
+                        view,
                         SharedString::from(format!("md-{block_id}")),
                         md.clone(),
                         use_stream_fade,
-                        cwd_for_links.clone(),
                         tokens,
-                        weak_self.clone(),
+                        cx,
                     ))
                     .into_any_element(),
                 RichMarkdownSegment::Chart(chart_block) => {
@@ -1406,6 +1706,7 @@ pub fn render_ready_chart_card(
                             .w_full()
                             .overflow_hidden()
                             .child(seamless_code_text_view(
+                                view,
                                 format!("chart-json-tv-{block_id}"),
                                 "json",
                                 raw_json,
@@ -2187,6 +2488,7 @@ fn render_ready_diagram_card(
                         .overflow_hidden()
                         .p(px(12.0))
                         .child(seamless_code_text_view(
+                            view,
                             format!("diag-src-tv-{block_id}"),
                             "mermaid",
                             raw_source,
@@ -3404,6 +3706,7 @@ pub fn render_code_script_card(
                             .pb(px(5.0))
                             .opacity(0.84)
                             .child(seamless_code_text_view(
+                                view,
                                 format!("code-prev-tv-{block_id}"),
                                 &spec.language,
                                 &preview_code,
@@ -3479,6 +3782,7 @@ pub fn render_code_script_card(
                             .px(px(13.0))
                             .py(px(10.0))
                             .child(seamless_code_text_view(
+                                view,
                                 format!("code-tv-{block_id}"),
                                 &spec.language,
                                 &display_code,
@@ -4207,5 +4511,76 @@ mod tests {
         let clipped = slice_preview_lines(&wide, 2, false);
         assert_eq!(clipped.chars().count(), 140);
         assert!(clipped.ends_with('…'));
+    }
+
+    #[test]
+    fn key_belongs_to_item_matches_delimiters_without_prefix_leak() {
+        assert!(key_belongs_to_item("msg-1", "msg-1"));
+        assert!(key_belongs_to_item("msg-1-seg-0", "msg-1"));
+        assert!(key_belongs_to_item("msg-1:extra", "msg-1"));
+        assert!(key_belongs_to_item("code:msg-1-seg-0", "msg-1"));
+        assert!(!key_belongs_to_item("msg-10-seg-0", "msg-1"));
+        assert!(!key_belongs_to_item("code:msg-10-seg-0", "msg-1"));
+        assert!(!key_belongs_to_item("msg-2-seg-0", "msg-1"));
+
+        assert!(key_belongs_to_item("tool-call_1", "call_1"));
+        assert!(key_belongs_to_item("tool-script-call_1", "call_1"));
+        assert!(key_belongs_to_item("io-in-call_1", "call_1"));
+        assert!(key_belongs_to_item("io-out-call_1", "call_1"));
+        assert!(key_belongs_to_item("code:tool-script-call_1", "call_1"));
+        assert!(!key_belongs_to_item("tool-call_10", "call_1"));
+        assert!(!key_belongs_to_item("msg-1-seg-0", ""));
+    }
+
+    #[test]
+    fn item_ui_hash_is_deterministic_order_independent_and_isolated() {
+        let mut ui_a = RichBlockUiState::default();
+        let mut ui_b = RichBlockUiState::default();
+
+        assert_eq!(ui_a.item_ui_hash("msg-1"), 0);
+        assert_eq!(ui_a.item_ui_hash("msg-10"), 0);
+
+        // Insert identical state in opposite orders to verify order-independence.
+        ui_a.code_collapsed.insert("msg-1-seg-0".to_string(), true);
+        ui_a.code_collapsed.insert("msg-1-seg-1".to_string(), false);
+        ui_a.chart_hidden_series
+            .insert("msg-1-seg-2".to_string(), [0usize, 2, 5].into_iter().collect());
+        ui_a.diagram_zoom.insert("msg-1-seg-3".to_string(), 1.25);
+        ui_a.diagram_direction_override
+            .insert("msg-1-seg-3".to_string(), DiagramDirection::TopDown);
+        ui_a.chart_view_override
+            .insert("msg-1-seg-2".to_string(), ChartViewMode::Table);
+
+        ui_b.chart_view_override
+            .insert("msg-1-seg-2".to_string(), ChartViewMode::Table);
+        ui_b.diagram_direction_override
+            .insert("msg-1-seg-3".to_string(), DiagramDirection::TopDown);
+        ui_b.diagram_zoom.insert("msg-1-seg-3".to_string(), 1.25);
+        ui_b.chart_hidden_series
+            .insert("msg-1-seg-2".to_string(), [5usize, 0, 2].into_iter().collect());
+        ui_b.code_collapsed.insert("msg-1-seg-1".to_string(), false);
+        ui_b.code_collapsed.insert("msg-1-seg-0".to_string(), true);
+
+        let h_msg1_before = ui_a.item_ui_hash("msg-1");
+        assert_ne!(h_msg1_before, 0);
+        assert_eq!(h_msg1_before, ui_b.item_ui_hash("msg-1"));
+        assert_eq!(ui_a.item_ui_hash("msg-10"), 0);
+        assert_eq!(ui_a.item_ui_hash("call_1"), 0);
+
+        // Toggling a sibling item must not affect msg-1's hash.
+        ui_a.toggle_code_collapsed("msg-10-seg-0".to_string(), false);
+        ui_a.toggle_output_collapsed("io-in-call_1".to_string(), true);
+        assert_eq!(ui_a.item_ui_hash("msg-1"), h_msg1_before);
+        let h_msg10 = ui_a.item_ui_hash("msg-10");
+        let h_call1 = ui_a.item_ui_hash("call_1");
+        assert_ne!(h_msg10, 0);
+        assert_ne!(h_call1, 0);
+        assert_eq!(ui_a.item_ui_hash("call_10"), 0);
+
+        // Toggling a card inside msg-1 changes ONLY msg-1's hash.
+        ui_a.toggle_code_collapsed("msg-1-seg-0".to_string(), true);
+        assert_ne!(ui_a.item_ui_hash("msg-1"), h_msg1_before);
+        assert_eq!(ui_a.item_ui_hash("msg-10"), h_msg10);
+        assert_eq!(ui_a.item_ui_hash("call_1"), h_call1);
     }
 }

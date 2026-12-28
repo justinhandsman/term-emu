@@ -513,8 +513,19 @@ impl AgentPaneView {
         let transcript_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Find in conversation…")
         });
+        let rich_ui = RichBlockUiState::default();
         let transcript_list_state = ListState::new(0, ListAlignment::Top, px(600.)).measure_all();
         transcript_list_state.set_follow_mode(FollowMode::Tail);
+        {
+            let row_tvs = rich_ui.row_text_views_handle();
+            transcript_list_state.set_item_measurement_readiness(move |row_idx, app| {
+                let map = row_tvs.borrow();
+                let Some(states) = map.get(&row_idx) else {
+                    return true;
+                };
+                states.iter().all(|tv| !tv.read(app).is_parsing())
+            });
+        }
         {
             let weak_self = cx.weak_entity();
             let last_scrolled_up = Rc::new(Cell::new(false));
@@ -989,7 +1000,7 @@ impl AgentPaneView {
             cached_user_positions,
             image_cache_scanned_len: 0,
             tool_preview_cache: std::cell::RefCell::new(HashMap::new()),
-            rich_ui: RichBlockUiState::default(),
+            rich_ui,
             session_wakeup_tx,
             _anim_clock_task: None,
             _poll_task: poll_task,
@@ -1004,6 +1015,31 @@ impl AgentPaneView {
     pub(crate) fn rich_ui_mut(&mut self) -> &mut RichBlockUiState {
         self.rich_ui_gen = self.rich_ui_gen.wrapping_add(1);
         &mut self.rich_ui
+    }
+
+    pub(crate) fn flush_pending_text_view_remeasures(&mut self, cx: &mut Context<Self>) {
+        let item_count = self.transcript_list_state.item_count();
+        let rows: Vec<usize> = self
+            .rich_ui
+            .take_pending_remeasure_rows()
+            .into_iter()
+            .filter(|&row| row < item_count)
+            .collect();
+        if rows.is_empty() {
+            return;
+        }
+        let mut i = 0;
+        while i < rows.len() {
+            let start = rows[i];
+            let mut end = start + 1;
+            while i + 1 < rows.len() && rows[i + 1] == end {
+                i += 1;
+                end += 1;
+            }
+            self.transcript_list_state.remeasure_items(start..end);
+            i += 1;
+        }
+        cx.notify();
     }
 
     pub(crate) fn anim_phase_val(&self) -> f32 {
@@ -3641,7 +3677,7 @@ impl AgentPaneView {
                     id.hash(h);
                     text.len().hash(h);
                     self.visible_stream_text(id, text).0.len().hash(h);
-                    self.rich_ui_gen.hash(h);
+                    self.rich_ui.item_ui_hash(id).hash(h);
                 }
                 AgentTranscriptItem::Thinking { id, text, collapsed } => {
                     id.hash(h);
@@ -3654,13 +3690,14 @@ impl AgentPaneView {
                     std::mem::discriminant(&tc.status).hash(h);
                     tc.expanded.hash(h);
                     tc.title.len().hash(h);
+                    tc.input_json.len().hash(h);
                     tc.output_text.len().hash(h);
                     tc.terminal_output.len().hash(h);
                     tc.diff.is_some().hash(h);
                     tc.extra_diffs.len().hash(h);
                     tc.sources.len().hash(h);
                     tc.exit_code.hash(h);
-                    self.rich_ui_gen.hash(h);
+                    self.rich_ui.item_ui_hash(&tc.call_id).hash(h);
                 }
                 AgentTranscriptItem::Permission(p) => {
                     p.id.hash(h);
@@ -3669,6 +3706,17 @@ impl AgentPaneView {
                 AgentTranscriptItem::Elicitation(e) => {
                     e.id.hash(h);
                     e.resolved.is_some().hash(h);
+                    self.elicitation_answers
+                        .get(&e.id)
+                        .map(HashMap::len)
+                        .hash(h);
+                    self.elicitation_validation_error
+                        .get(&e.id)
+                        .map(String::len)
+                        .hash(h);
+                    if e.plan_review.is_some() {
+                        (self.plan_card_mode as u8).hash(h);
+                    }
                 }
                 AgentTranscriptItem::Notice { id, text, is_error } => {
                     id.hash(h);
@@ -3784,7 +3832,8 @@ impl AgentPaneView {
             style_sig.2,
             style_sig.3,
         );
-        let session_changed = self.last_rows_session_id != self.snapshot.session_id
+        let session_changed = self.last_rows_session_id.is_some()
+            && self.last_rows_session_id != self.snapshot.session_id
             && !self.render_rows.is_empty();
         if !session_changed
             && self.cached_rows_revision == self.snapshot.revision
@@ -3792,6 +3841,7 @@ impl AgentPaneView {
             && self.cached_rows_toggle_gen == self.work_group_toggle_gen
             && self.cached_rows_stream_gen == self.stream_reveal_gen
             && self.cached_rows_rich_gen == self.rich_ui_gen
+            && !self.rich_ui.has_running_scripts()
             && !self.render_rows.is_empty()
         {
             return;
@@ -3830,14 +3880,16 @@ impl AgentPaneView {
             self.cached_rows_toggle_gen = self.work_group_toggle_gen;
             self.cached_rows_stream_gen = self.stream_reveal_gen;
             self.cached_rows_rich_gen = self.rich_ui_gen;
+            if session_changed || new_len == 0 {
+                self.rich_ui.clear_render_caches();
+            }
             self.transcript_list_state.reset(new_len);
             self.transcript_list_state.set_follow_mode(FollowMode::Tail);
             self.transcript_list_state.scroll_to_end();
         } else {
-            let (prefix, suffix) = compute_minimal_row_diff(&self.render_rows, &new_rows);
-            let old_end = old_len - suffix;
-            let new_end = new_len - suffix;
-            let structure_changed = prefix < old_end || prefix < new_end;
+            let plan = plan_transcript_row_diff(&self.render_rows, &new_rows);
+            let old_end = old_len - plan.suffix;
+            let new_end = new_len - plan.suffix;
 
             let old_fps = std::mem::replace(&mut self.render_row_fingerprints, new_fps);
             self.render_rows = new_rows;
@@ -3849,12 +3901,11 @@ impl AgentPaneView {
             self.cached_rows_stream_gen = self.stream_reveal_gen;
             self.cached_rows_rich_gen = self.rich_ui_gen;
 
-            if structure_changed {
-                self.transcript_list_state
-                    .splice(prefix..old_end, new_end - prefix);
-                if new_end > prefix {
-                    self.transcript_list_state.remeasure_items(prefix..new_end);
-                }
+            if let Some((old_range, new_count)) = plan.splice {
+                self.transcript_list_state.splice(old_range, new_count);
+            }
+            for range in plan.remeasure_ranges {
+                self.transcript_list_state.remeasure_items(range);
             }
 
             if style_changed {
@@ -3875,12 +3926,12 @@ impl AgentPaneView {
                     }
                 };
                 let mut changed_indices = Vec::new();
-                for i in 0..prefix {
+                for i in 0..plan.prefix {
                     if old_fps.get(i) != self.render_row_fingerprints.get(i) {
                         changed_indices.push(i);
                     }
                 }
-                for k in 0..suffix {
+                for k in 0..plan.suffix {
                     let old_i = old_end + k;
                     let new_i = new_end + k;
                     if old_fps.get(old_i) != self.render_row_fingerprints.get(new_i) {
@@ -3902,7 +3953,7 @@ impl AgentPaneView {
         &mut self,
         row_idx: usize,
         tokens: &ThemeTokens,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(spec) = self.render_rows.get(row_idx).cloned() else {
@@ -3920,7 +3971,10 @@ impl AgentPaneView {
             return div().w_full().h(px(16.0)).into_any_element();
         }
 
+        self.rich_ui.begin_row_render(row_idx);
+
         let chat_style = settings.agent_chat_style;
+        let user_bubble_style = settings.agent_user_bubble_style;
         let fold_finished = settings.agent_fold_finished_work;
         let group_reads = settings.agent_group_file_reads;
         let style_is_dark = tokens.is_dark;
@@ -4190,11 +4244,14 @@ impl AgentPaneView {
                 AgentChatStyle::Zen => div()
                     .w_full()
                     .py(px(if is_user { 6.0 } else { 4.0 }))
-                    .when(is_user, |d| {
-                        d.pl(px(12.0))
-                            .border_l_2()
-                            .border_color(style_accent.opacity(0.45))
-                    })
+                    .when(
+                        is_user && user_bubble_style != AgentUserBubbleStyle::RightPill,
+                        |d| {
+                            d.pl(px(12.0))
+                                .border_l_2()
+                                .border_color(style_accent.opacity(0.45))
+                        },
+                    )
                     .child(el)
                     .into_any_element(),
             }
@@ -4225,7 +4282,6 @@ impl AgentPaneView {
                         fold_finished,
                         group_reads,
                         tokens,
-                        window,
                         cx,
                     );
                     let dot = if has_running {
@@ -4251,7 +4307,7 @@ impl AgentPaneView {
                             _ => None,
                         })
                         .collect();
-                    let el = self.render_grouped_reads(&run, tokens, window, cx);
+                    let el = self.render_grouped_reads(&run, tokens, cx);
                     wrap_for_chat_style(el, rgb_hex(0x8AC5BD), false, "READ", turn_idx)
                 } else {
                     div().into_any_element()
@@ -4259,8 +4315,10 @@ impl AgentPaneView {
             }
             TranscriptRowSpec::Item { item_idx, turn_idx } => {
                 let Some(item) = self.snapshot.items.get(item_idx) else {
+                    self.rich_ui.end_row_render();
                     return div().into_any_element();
                 };
+                let is_tail_item = item_idx + 1 == self.snapshot.items.len();
                 match item {
                     AgentTranscriptItem::User {
                         id, text, images, ..
@@ -4273,15 +4331,28 @@ impl AgentPaneView {
                         text,
                         collapsed,
                     } => {
-                        let el = self.render_thinking_narrative(id, text, *collapsed, tokens, cx);
+                        let el = self.render_thinking_narrative(
+                            id,
+                            text,
+                            *collapsed,
+                            is_tail_item,
+                            tokens,
+                            cx,
+                        );
                         wrap_for_chat_style(el, rgb_hex(0xD4A263), false, "THINK", turn_idx)
                     }
                     AgentTranscriptItem::Assistant { id, text } => {
-                        let el = self.render_assistant_editorial(id, text, tokens, cx);
+                        let el = self.render_assistant_editorial(
+                            id,
+                            text,
+                            is_tail_item,
+                            tokens,
+                            cx,
+                        );
                         wrap_for_chat_style(el, rgb_hex(0x5EB878), false, "AGENT", turn_idx)
                     }
                     AgentTranscriptItem::Tool(tc) => {
-                        let el = self.render_tool_item(tc, tokens, window, cx);
+                        let el = self.render_tool_item(tc, tokens, cx);
                         wrap_for_chat_style(
                             el,
                             tool_category_visual(tc.category).1,
@@ -4353,6 +4424,8 @@ impl AgentPaneView {
             }
             TranscriptRowSpec::BottomPad => unreachable!(),
         };
+
+        self.rich_ui.end_row_render();
 
         div()
             .w_full()
@@ -4642,7 +4715,6 @@ impl AgentPaneView {
         fold_finished: bool,
         group_reads: bool,
         tokens: &ThemeTokens,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group_key = match run.first() {
@@ -4699,67 +4771,68 @@ impl AgentPaneView {
         };
 
         let key_click = group_key.clone();
-        let revealed_body = smooth_reveal(
-            SharedString::from(format!("work-grp-reveal-{group_key}")),
-            is_open,
-            window,
-            cx,
-            |window, cx| {
-                let mut inner_steps: Vec<AnyElement> = Vec::new();
-                let mut i = 0;
-                while i < run.len() {
-                    if group_reads
-                        && let AgentTranscriptItem::Tool(tc) = &run[i]
-                        && tc.category == AgentToolCategory::Read
-                        && tc.status == AgentToolStatus::Completed
-                    {
-                        let s = i;
-                        while i < run.len() {
-                            if let AgentTranscriptItem::Tool(t) = &run[i]
-                                && t.category == AgentToolCategory::Read
-                                && t.status == AgentToolStatus::Completed
-                            {
-                                i += 1;
-                            } else {
-                                break;
-                            }
+        let total_items = self.snapshot.items.len();
+        let revealed_body = is_open.then(|| {
+            let mut inner_steps: Vec<AnyElement> = Vec::new();
+            let mut i = 0;
+            while i < run.len() {
+                if group_reads
+                    && let AgentTranscriptItem::Tool(tc) = &run[i]
+                    && tc.category == AgentToolCategory::Read
+                    && tc.status == AgentToolStatus::Completed
+                {
+                    let s = i;
+                    while i < run.len() {
+                        if let AgentTranscriptItem::Tool(t) = &run[i]
+                            && t.category == AgentToolCategory::Read
+                            && t.status == AgentToolStatus::Completed
+                        {
+                            i += 1;
+                        } else {
+                            break;
                         }
-                        let reads: Vec<&AgentToolCall> = run[s..i]
-                            .iter()
-                            .filter_map(|it| match it {
-                                AgentTranscriptItem::Tool(t) => Some(t),
-                                _ => None,
-                            })
-                            .collect();
-                        if reads.len() >= 2 {
-                            inner_steps.push(self.render_grouped_reads(&reads, tokens, window, cx));
-                        } else if let Some(single) = reads.first() {
-                            inner_steps.push(self.render_tool_item(single, tokens, window, cx));
-                        }
-                        continue;
                     }
-                    match &run[i] {
-                        AgentTranscriptItem::Thinking { id, text, collapsed } => {
-                            inner_steps.push(self.render_thinking_narrative(
-                                id, text, *collapsed, tokens, cx,
-                            ));
-                        }
-                        AgentTranscriptItem::Tool(tc) => {
-                            inner_steps.push(self.render_tool_item(tc, tokens, window, cx));
-                        }
-                        _ => {}
+                    let reads: Vec<&AgentToolCall> = run[s..i]
+                        .iter()
+                        .filter_map(|it| match it {
+                            AgentTranscriptItem::Tool(t) => Some(t),
+                            _ => None,
+                        })
+                        .collect();
+                    if reads.len() >= 2 {
+                        inner_steps.push(self.render_grouped_reads(&reads, tokens, cx));
+                    } else if let Some(single) = reads.first() {
+                        inner_steps.push(self.render_tool_item(single, tokens, cx));
                     }
-                    i += 1;
+                    continue;
                 }
-                div()
-                    .pl(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .children(inner_steps)
-                    .into_any_element()
-            },
-        );
+                match &run[i] {
+                    AgentTranscriptItem::Thinking { id, text, collapsed } => {
+                        let is_tail_item = start_idx + i + 1 == total_items;
+                        inner_steps.push(self.render_thinking_narrative(
+                            id,
+                            text,
+                            *collapsed,
+                            is_tail_item,
+                            tokens,
+                            cx,
+                        ));
+                    }
+                    AgentTranscriptItem::Tool(tc) => {
+                        inner_steps.push(self.render_tool_item(tc, tokens, cx));
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            div()
+                .pl(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .children(inner_steps)
+                .into_any_element()
+        });
 
         div()
             .id(SharedString::from(format!("work-grp-{group_key}")))
@@ -5446,6 +5519,7 @@ impl AgentPaneView {
         id: &str,
         text: &str,
         collapsed: bool,
+        is_tail_item: bool,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -5483,7 +5557,8 @@ impl AgentPaneView {
         } else {
             clean_text
         };
-        let use_stream_fade = !truncated && (self.snapshot.status.is_busy() || is_catching_up);
+        let use_stream_fade =
+            !truncated && (is_catching_up || (self.snapshot.status.is_busy() && is_tail_item));
         let header_label = match (heading, truncated, effectively_folded) {
             (Some(h), true, _) => format!("Thought · {h} ({line_count} lines)"),
             (Some(h), false, true) => format!("Thought · {h}"),
@@ -5549,9 +5624,10 @@ impl AgentPaneView {
                     .italic()
                     .text_color(ink)
                     .child(
-                        TextView::markdown(
-                            SharedString::from(format!("think-md-{id}")),
-                            preview,
+                        TextView::new(
+                            &self
+                                .rich_ui
+                                .cached_text_view(&format!("think-md-{id}"), &preview, cx),
                         )
                         .selectable(true)
                         .stream_fade(use_stream_fade),
@@ -5564,6 +5640,7 @@ impl AgentPaneView {
         &self,
         id: &str,
         text: &str,
+        is_tail_item: bool,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -5572,7 +5649,8 @@ impl AgentPaneView {
         let copied = self.is_copied(&copy_key);
         let text_for_copy = text.to_string();
         let (visible_text, is_catching_up) = self.visible_stream_text(id, text);
-        let use_stream_fade = self.snapshot.status.is_busy() || is_catching_up;
+        let use_stream_fade =
+            is_catching_up || (self.snapshot.status.is_busy() && is_tail_item);
 
         div()
             .id(SharedString::from(format!("asst-{id}")))
@@ -5680,7 +5758,6 @@ impl AgentPaneView {
         &self,
         calls: &[&AgentToolCall],
         tokens: &ThemeTokens,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group_key = calls
@@ -5719,59 +5796,53 @@ impl AgentPaneView {
             Hsla::black().opacity(0.05)
         };
 
-        let revealed_paths = smooth_reveal(
-            SharedString::from(format!("read-grp-reveal-{group_key}")),
-            expanded,
-            window,
-            cx,
-            |_window, cx| {
-                div()
-                    .pl(px(16.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .children(paths.into_iter().enumerate().map(|(i, (rel, target))| {
-                        let is_dir = target.as_ref().is_some_and(|(_, d)| *d);
-                        let path_for_click = target.map(|(p, _)| p);
-                        div()
-                            .id(SharedString::from(format!("read-grp-row-{group_key}-{i}")))
-                            .when(path_for_click.is_some(), |r| {
-                                r.cursor_pointer()
-                                    .rounded(px(5.0))
-                                    .px(px(5.0))
-                                    .py(px(1.5))
-                                    .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
+        let revealed_paths = expanded.then(|| {
+            div()
+                .pl(px(16.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(paths.into_iter().enumerate().map(|(i, (rel, target))| {
+                    let is_dir = target.as_ref().is_some_and(|(_, d)| *d);
+                    let path_for_click = target.map(|(p, _)| p);
+                    div()
+                        .id(SharedString::from(format!("read-grp-row-{group_key}-{i}")))
+                        .when(path_for_click.is_some(), |r| {
+                            r.cursor_pointer()
+                                .rounded(px(5.0))
+                                .px(px(5.0))
+                                .py(px(1.5))
+                                .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(6.5))
+                        .text_size(px(11.5))
+                        .text_color(tokens.text_muted)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if let Some(p) = &path_for_click {
+                                cx.emit(AgentPaneEvent::OpenFile { path: p.clone() });
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(
+                            Icon::new(if is_dir {
+                                IconName::Folder
+                            } else {
+                                IconName::FileText
                             })
-                            .flex()
-                            .items_center()
-                            .gap(px(6.5))
-                            .text_size(px(11.5))
-                            .text_color(tokens.text_muted)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                if let Some(p) = &path_for_click {
-                                    cx.emit(AgentPaneEvent::OpenFile { path: p.clone() });
-                                    cx.stop_propagation();
-                                }
-                            }))
-                            .child(
-                                Icon::new(if is_dir {
-                                    IconName::Folder
-                                } else {
-                                    IconName::FileText
-                                })
-                                .size(px(11.5))
-                                .text_color(if is_dir {
-                                    rgb_hex(0xE8B968)
-                                } else {
-                                    rgb_hex(0x8AC5BD).opacity(0.85)
-                                }),
-                            )
-                            .child(div().font_family(tokens.ui_mono.clone()).child(rel))
-                    }))
-                    .into_any_element()
-            },
-        );
+                            .size(px(11.5))
+                            .text_color(if is_dir {
+                                rgb_hex(0xE8B968)
+                            } else {
+                                rgb_hex(0x8AC5BD).opacity(0.85)
+                            }),
+                        )
+                        .child(div().font_family(tokens.ui_mono.clone()).child(rel))
+                }))
+                .into_any_element()
+        });
 
         div()
             .id(SharedString::from(format!("read-grp-{group_key}")))
@@ -5815,18 +5886,17 @@ impl AgentPaneView {
         &self,
         tc: &AgentToolCall,
         tokens: &ThemeTokens,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match tc.category {
             AgentToolCategory::Shell => self.render_shell_block(tc, tokens, cx),
             AgentToolCategory::Edit if tc.diff.is_some() => {
-                self.render_diff_card(tc, tokens, window, cx)
+                self.render_diff_card(tc, tokens, cx)
             }
             AgentToolCategory::Subagent => self.render_subagent_inline_row(tc, tokens, cx),
-            AgentToolCategory::Mcp => self.render_mcp_tool_row(tc, tokens, window, cx),
-            AgentToolCategory::Web => self.render_web_tool_row(tc, tokens, window, cx),
-            _ => self.render_borderless_tool_row(tc, tokens, window, cx),
+            AgentToolCategory::Mcp => self.render_mcp_tool_row(tc, tokens, cx),
+            AgentToolCategory::Web => self.render_web_tool_row(tc, tokens, cx),
+            _ => self.render_borderless_tool_row(tc, tokens, cx),
         }
     }
 
@@ -5925,11 +5995,10 @@ impl AgentPaneView {
         &self,
         tc: &AgentToolCall,
         tokens: &ThemeTokens,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(diff) = tc.diff.as_ref() else {
-            return self.render_borderless_tool_row(tc, tokens, window, cx);
+            return self.render_borderless_tool_row(tc, tokens, cx);
         };
         let style = self.effective_diff_style(cx);
         let (added, removed) = diff.line_stats();
@@ -6088,13 +6157,8 @@ impl AgentPaneView {
                     ),
             )
             .when_some(
-                smooth_reveal(
-                    SharedString::from(format!("diff-reveal-{}", tc.call_id)),
-                    style != AgentDiffViewStyle::Compact || tc.expanded,
-                    window,
-                    cx,
-                    |_window, _cx| render_inline_diff_body(diff, style, tc.expanded, tokens),
-                ),
+                (style != AgentDiffViewStyle::Compact || tc.expanded)
+                    .then(|| render_inline_diff_body(diff, style, tc.expanded, tokens)),
                 |el, body| el.child(body),
             )
             .into_any_element()
@@ -6164,7 +6228,6 @@ impl AgentPaneView {
         &self,
         tc: &AgentToolCall,
         tokens: &ThemeTokens,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let server = tc.mcp_server.as_deref().unwrap_or("mcp");
@@ -6295,13 +6358,8 @@ impl AgentPaneView {
                     ),
             )
             .when_some(
-                smooth_reveal(
-                    SharedString::from(format!("mcp-io-reveal-{}", tc.call_id)),
-                    tc.expanded,
-                    window,
-                    cx,
-                    |_window, cx| self.render_tool_io_drawer(tc, tokens, cx),
-                ),
+                tc.expanded
+                    .then(|| self.render_tool_io_drawer(tc, tokens, cx)),
                 |el, body| el.child(body),
             )
             .into_any_element()
@@ -6311,10 +6369,9 @@ impl AgentPaneView {
         &self,
         tc: &AgentToolCall,
         tokens: &ThemeTokens,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let base = self.render_borderless_tool_row(tc, tokens, window, cx);
+        let base = self.render_borderless_tool_row(tc, tokens, cx);
         if tc.sources.is_empty() {
             return base;
         }
@@ -6358,7 +6415,6 @@ impl AgentPaneView {
         &self,
         tc: &AgentToolCall,
         tokens: &ThemeTokens,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (mut icon, mut accent) = tool_category_visual(tc.category);
@@ -6520,13 +6576,8 @@ impl AgentPaneView {
                     ),
             )
             .when_some(
-                smooth_reveal(
-                    SharedString::from(format!("tool-io-reveal-{}", tc.call_id)),
-                    tc.expanded,
-                    window,
-                    cx,
-                    |_window, cx| self.render_tool_io_drawer(tc, tokens, cx),
-                ),
+                tc.expanded
+                    .then(|| self.render_tool_io_drawer(tc, tokens, cx)),
                 |el, body| el.child(body),
             )
             .into_any_element()
@@ -7251,8 +7302,6 @@ impl AgentPaneView {
         let meta_for_revise = meta.clone();
         let meta_for_save = meta.clone();
         let meta_for_discard = meta.clone();
-        let weak_self = cx.entity().downgrade();
-        let cwd_for_links = self.cwd.clone();
         let open_disk_path = resolved_disk.clone();
         let font_sz = (cx.global::<AppThemeState>().settings.agent_font_size - 0.5).max(11.5);
 
@@ -7276,15 +7325,15 @@ impl AgentPaneView {
                 .line_height(px(font_sz * 1.5))
                 .text_color(tokens.text)
                 .child({
-                    let ctx = self.rich_ui.cached_autolink_context(&cwd_for_links);
+                    let ctx = self.rich_ui.cached_autolink_context(&self.cwd);
                     let linked = term_core::autolink_agent_markdown(&preview_markdown, &ctx);
                     render_smart_markdown_view(
+                        self,
                         SharedString::from(format!("plan-md-{}", e.id)),
                         linked,
                         false,
-                        cwd_for_links,
                         tokens,
-                        weak_self,
+                        cx,
                     )
                 })
                 .into_any_element(),
@@ -7345,10 +7394,11 @@ impl AgentPaneView {
                         .line_height(px(font_sz * 1.48))
                         .text_color(tokens.text_muted)
                         .child(
-                            TextView::markdown(
-                                SharedString::from(format!("plan-rev-md-{}", e.id)),
-                                preview_markdown,
-                            )
+                            TextView::new(&self.rich_ui.cached_text_view(
+                                &format!("plan-rev-md-{}", e.id),
+                                &preview_markdown,
+                                cx,
+                            ))
                             .selectable(true),
                         ),
                 )
@@ -7392,10 +7442,11 @@ impl AgentPaneView {
                         .line_height(px(font_sz * 1.48))
                         .text_color(tokens.text_muted)
                         .child(
-                            TextView::markdown(
-                                SharedString::from(format!("plan-save-md-{}", e.id)),
-                                preview_markdown,
-                            )
+                            TextView::new(&self.rich_ui.cached_text_view(
+                                &format!("plan-save-md-{}", e.id),
+                                &preview_markdown,
+                                cx,
+                            ))
                             .selectable(true),
                         ),
                 )
@@ -8697,12 +8748,12 @@ impl AgentPaneView {
                                 .border_1()
                                 .border_color(tokens.border_subtle.opacity(0.75))
                                 .child(render_smart_markdown_view(
+                                    self,
                                     SharedString::from(format!("elicit-md-{}", e.id)),
                                     e.message.clone(),
                                     false,
-                                    self.cwd.clone(),
                                     tokens,
-                                    cx.entity().downgrade(),
+                                    cx,
                                 )),
                         )
                     })
@@ -9103,12 +9154,12 @@ impl AgentPaneView {
                                     let linked =
                                         term_core::autolink_agent_markdown(&preview_body, &ctx);
                                     render_smart_markdown_view(
+                                        self,
                                         SharedString::from(format!("irc-md-{id}")),
                                         linked,
                                         false,
-                                        self.cwd.clone(),
                                         tokens,
-                                        cx.entity().downgrade(),
+                                        cx,
                                     )
                                 }),
                         )
@@ -9711,15 +9762,15 @@ impl AgentPaneView {
                                                         &out, &ctx,
                                                     );
                                                     render_smart_markdown_view(
+                                                        self,
                                                         SharedString::from(format!(
                                                             "worker-md-{}",
                                                             worker.id
                                                         )),
                                                         linked,
                                                         false,
-                                                        self.cwd.clone(),
                                                         tokens,
-                                                        cx.entity().downgrade(),
+                                                        cx,
                                                     )
                                                 }),
                                         ),
@@ -17233,6 +17284,83 @@ fn compute_minimal_row_diff<T: PartialEq>(old: &[T], new: &[T]) -> (usize, usize
     (prefix, suffix)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TranscriptRowDiffPlan {
+    prefix: usize,
+    suffix: usize,
+    splice: Option<(std::ops::Range<usize>, usize)>,
+    remeasure_ranges: Vec<std::ops::Range<usize>>,
+}
+
+fn same_surviving_group_row(a: &TranscriptRowSpec, b: &TranscriptRowSpec) -> bool {
+    match (a, b) {
+        (
+            TranscriptRowSpec::FoldedWorkGroup { start_idx: sa, .. },
+            TranscriptRowSpec::FoldedWorkGroup { start_idx: sb, .. },
+        ) => sa == sb,
+        (
+            TranscriptRowSpec::GroupedReads { start_idx: sa, .. },
+            TranscriptRowSpec::GroupedReads { start_idx: sb, .. },
+        ) => sa == sb,
+        _ => false,
+    }
+}
+
+/// Plans minimal `ListState` mutations (`splice` + `remeasure_items`) for a transcript row
+/// update without needlessly wiping `offset_in_item` on in-place group growth or fold-in.
+fn plan_transcript_row_diff(
+    old: &[TranscriptRowSpec],
+    new: &[TranscriptRowSpec],
+) -> TranscriptRowDiffPlan {
+    let (prefix, suffix) = compute_minimal_row_diff(old, new);
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+
+    if prefix == old_end && prefix == new_end {
+        return TranscriptRowDiffPlan {
+            prefix,
+            suffix,
+            splice: None,
+            remeasure_ranges: Vec::new(),
+        };
+    }
+
+    // Same row count in the changed window: update in-place via `remeasure_items` only so GPUI
+    // preserves `anchor.position.offset_in_item` for every surviving row.
+    if old_end - prefix == new_end - prefix {
+        return TranscriptRowDiffPlan {
+            prefix,
+            suffix,
+            splice: None,
+            remeasure_ranges: vec![prefix..new_end],
+        };
+    }
+
+    // Row count changed, but any leading `FoldedWorkGroup` / `GroupedReads` with the same
+    // `start_idx` survives in-place (e.g. a trailing live tool folding into the work group).
+    let mut splice_start = prefix;
+    while splice_start < old_end
+        && splice_start < new_end
+        && same_surviving_group_row(&old[splice_start], &new[splice_start])
+    {
+        splice_start += 1;
+    }
+
+    let splice = Some((splice_start..old_end, new_end - splice_start));
+    let remeasure_ranges = if new_end > prefix {
+        vec![prefix..new_end]
+    } else {
+        Vec::new()
+    };
+
+    TranscriptRowDiffPlan {
+        prefix,
+        suffix,
+        splice,
+        remeasure_ranges,
+    }
+}
+
 /// Builds the virtualized `MessageScroller` row specification from `snapshot.items`,
 /// folding consecutive completed tool calls into semantic work groups while keeping
 /// the active/streaming tail unfolded.
@@ -19332,6 +19460,140 @@ mod tests {
         let (p2, s2) = compute_minimal_row_diff(&old, &old);
         assert_eq!(p2, old.len());
         assert_eq!(s2, 0);
+    }
+
+    #[test]
+    fn plan_transcript_row_diff_avoids_splice_on_in_place_group_growth_and_fold_in() {
+        let user = TranscriptRowSpec::Item {
+            item_idx: 0,
+            turn_idx: 0,
+        };
+        let pad = TranscriptRowSpec::BottomPad;
+
+        // 1. In-place FoldedWorkGroup growth (same row count): NO splice, remeasure in place.
+        let old_grow = vec![
+            user.clone(),
+            TranscriptRowSpec::FoldedWorkGroup {
+                start_idx: 1,
+                end_idx: 4,
+                is_finished: false,
+                turn_idx: 0,
+            },
+            pad.clone(),
+        ];
+        let new_grow = vec![
+            user.clone(),
+            TranscriptRowSpec::FoldedWorkGroup {
+                start_idx: 1,
+                end_idx: 5,
+                is_finished: true,
+                turn_idx: 0,
+            },
+            pad.clone(),
+        ];
+        let plan_grow = plan_transcript_row_diff(&old_grow, &new_grow);
+        assert_eq!(plan_grow.prefix, 1);
+        assert_eq!(plan_grow.suffix, 1);
+        assert_eq!(plan_grow.splice, None);
+        assert_eq!(plan_grow.remeasure_ranges, vec![1..2]);
+
+        // 2. Trailing live tool folds into existing FoldedWorkGroup:
+        //    [User, FWG(1..5), Item(5), BottomPad] -> [User, FWG(1..6), BottomPad]
+        //    Preserves row 1 in-place via remeasure and splices only the removed row 2.
+        let old_fold = vec![
+            user.clone(),
+            TranscriptRowSpec::FoldedWorkGroup {
+                start_idx: 1,
+                end_idx: 5,
+                is_finished: false,
+                turn_idx: 0,
+            },
+            TranscriptRowSpec::Item {
+                item_idx: 5,
+                turn_idx: 0,
+            },
+            pad.clone(),
+        ];
+        let new_fold = vec![
+            user.clone(),
+            TranscriptRowSpec::FoldedWorkGroup {
+                start_idx: 1,
+                end_idx: 6,
+                is_finished: true,
+                turn_idx: 0,
+            },
+            pad.clone(),
+        ];
+        let plan_fold = plan_transcript_row_diff(&old_fold, &new_fold);
+        assert_eq!(plan_fold.prefix, 1);
+        assert_eq!(plan_fold.suffix, 1);
+        assert_eq!(plan_fold.splice, Some((2..3, 0)));
+        assert_eq!(plan_fold.remeasure_ranges, vec![1..2]);
+
+        // 3. Fold-in plus newly appended trailing item:
+        //    [User, FWG(1..5), Item(5), BottomPad] -> [User, FWG(1..6), Item(6), Item(7), BottomPad]
+        let new_fold_append = vec![
+            user.clone(),
+            TranscriptRowSpec::FoldedWorkGroup {
+                start_idx: 1,
+                end_idx: 6,
+                is_finished: false,
+                turn_idx: 0,
+            },
+            TranscriptRowSpec::Item {
+                item_idx: 6,
+                turn_idx: 0,
+            },
+            TranscriptRowSpec::Item {
+                item_idx: 7,
+                turn_idx: 0,
+            },
+            pad.clone(),
+        ];
+        let plan_fold_append = plan_transcript_row_diff(&old_fold, &new_fold_append);
+        assert_eq!(plan_fold_append.splice, Some((2..3, 2)));
+        assert_eq!(plan_fold_append.remeasure_ranges, vec![1..4]);
+
+        // 4. Surviving GroupedReads absorbs trailing read item without splicing row 1.
+        let old_reads = vec![
+            user.clone(),
+            TranscriptRowSpec::GroupedReads {
+                start_idx: 2,
+                end_idx: 4,
+                turn_idx: 0,
+            },
+            TranscriptRowSpec::Item {
+                item_idx: 4,
+                turn_idx: 0,
+            },
+            pad.clone(),
+        ];
+        let new_reads = vec![
+            user.clone(),
+            TranscriptRowSpec::GroupedReads {
+                start_idx: 2,
+                end_idx: 5,
+                turn_idx: 0,
+            },
+            pad.clone(),
+        ];
+        let plan_reads = plan_transcript_row_diff(&old_reads, &new_reads);
+        assert_eq!(plan_reads.splice, Some((2..3, 0)));
+        assert_eq!(plan_reads.remeasure_ranges, vec![1..2]);
+
+        // 5. Pure append without surviving group splices at end and remeasures only new row.
+        let old_append = vec![user.clone(), pad.clone()];
+        let new_append = vec![
+            user,
+            TranscriptRowSpec::Item {
+                item_idx: 1,
+                turn_idx: 0,
+            },
+            pad,
+        ];
+        let plan_append = plan_transcript_row_diff(&old_append, &new_append);
+        assert_eq!(plan_append.splice, Some((1..1, 1)));
+        assert_eq!(plan_append.remeasure_ranges, vec![1..2]);
     }
 
     #[test]
