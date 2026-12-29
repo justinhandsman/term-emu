@@ -49,32 +49,33 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use term_core::{
-    AgentBackdropStyle, AgentChatStyle, AgentCheckpointHandle, AgentComposerLayout,
-    AgentComposerShape, AgentConfigOption, AgentContextBarStyle, AgentDensity, AgentDiffViewStyle,
-    AgentElicitationField, AgentElicitationFieldKind, AgentElicitationPrompt, AgentFontStyle,
-    AgentHeroStyle, AgentImageAttachment, AgentInlineDiff, AgentInterfaceMode, AgentIrcDirection,
-    AgentIsolationMode, AgentKind, AgentPendingAlert, AgentPermissionMode, AgentPermissionPrompt,
-    AgentPlanReviewMeta, AgentRunStatus, AgentSandboxMode, AgentSandboxPolicy, AgentSession,
-    AgentSlashCommand, AgentStatusBarStyle, AgentSubagentDockStyle, AgentSubagentWorker,
-    AgentThinkingStyle, AgentToolCall, AgentToolCategory, AgentToolStatus,
-    AgentToolVisualStyle, AgentTranscriptItem, AgentTranscriptState, AgentTranscriptWidth,
-    AgentUserBubbleStyle, AppSettings, ContextSliceRole, CustomMcpServer,
-    EPHEMERAL_SANDBOX_INSTALL_CMD, GitDiffScope, InstalledSkill,
-    IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo, MAX_AGENT_FONT_SIZE,
-    MIN_AGENT_FONT_SIZE, McpServerEntry,
-    OmpSessionSummary, PaneId, SessionCheckpointStore, build_builtin_browser_mcp_server,
+    AgentApiKeyStatus, AgentBackdropStyle, AgentChatStyle, AgentCheckpointHandle,
+    AgentComposerLayout, AgentComposerShape, AgentConfigOption, AgentContextBarStyle,
+    AgentDensity, AgentDiffViewStyle, AgentElicitationField, AgentElicitationFieldKind,
+    AgentElicitationPrompt, AgentFontStyle, AgentHeroStyle, AgentImageAttachment, AgentInlineDiff,
+    AgentInterfaceMode, AgentIrcDirection, AgentIsolationMode, AgentKind, AgentPendingAlert,
+    AgentPermissionMode, AgentPermissionPrompt, AgentPlanReviewMeta, AgentRunStatus,
+    AgentSandboxMode, AgentSandboxPolicy, AgentSession, AgentSlashCommand, AgentStatusBarStyle,
+    AgentSubagentDockStyle, AgentSubagentWorker, AgentThinkingStyle, AgentToolCall,
+    AgentToolCategory, AgentToolStatus, AgentToolVisualStyle, AgentTranscriptItem,
+    AgentTranscriptState, AgentTranscriptWidth, AgentUserBubbleStyle, AppSettings,
+    ContextSliceRole, CustomMcpServer, EPHEMERAL_SANDBOX_INSTALL_CMD, GitDiffScope,
+    InstalledSkill, IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo,
+    MAX_AGENT_FONT_SIZE, MIN_AGENT_FONT_SIZE, McpServerEntry, OmpSessionSummary, PaneId,
+    SessionCheckpointStore, agent_api_key_status, build_builtin_browser_mcp_server,
     build_builtin_memory_mcp_server, build_builtin_workspace_mcp_server,
-    build_isolation_mcp_servers, collect_git_modified_paths, compute_context_breakdown,
-    compute_word_diff, default_notify_socket_path, default_plan_save_path, detect_git_context,
-    detect_isolation_infra, discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
+    build_isolation_mcp_servers, clear_agent_api_key, collect_git_modified_paths,
+    compute_context_breakdown, compute_word_diff, default_notify_socket_path,
+    default_plan_save_path, detect_git_context, detect_isolation_infra,
+    discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
     ensure_layerfs_home_ready, format_relative_time, git_list_commits, git_repo_root,
     git_unified_patch, image_attachment_from_bytes, invalidate_isolation_infra_cache,
-    is_os_sandbox_supported, isolation_env_vars,
-    layerfs_mount_isolated_workspace, layerfs_publish_and_export, layerfs_workspace_cleanup,
-    layerfs_workspace_commit, layerfs_workspace_status, list_omp_sessions,
-    load_image_attachment_from_path, load_omp_live_config, now_unix_ms,
-    parse_skill_invocation_message, resolve_agent_binary, resolve_plan_disk_path,
-    sanitize_user_message_for_display, save_plan_markdown, scan_installed_omp_skills,
+    is_os_sandbox_supported, isolation_env_vars, layerfs_mount_isolated_workspace,
+    layerfs_publish_and_export, layerfs_workspace_cleanup, layerfs_workspace_commit,
+    layerfs_workspace_status, list_omp_sessions, load_image_attachment_from_path,
+    load_omp_live_config, now_unix_ms, parse_skill_invocation_message, resolve_agent_binary,
+    resolve_plan_disk_path, sanitize_user_message_for_display, save_agent_api_key,
+    save_plan_markdown, scan_installed_omp_skills,
 };
 
 #[derive(Clone)]
@@ -204,6 +205,7 @@ struct ThinkingSliderDrag;
 enum ActiveOverlay {
     None,
     AgentSwitcher,
+    AuthPopover,
     ModelAndProvider,
     ContextBreakdown,
     TodoPane,
@@ -436,6 +438,9 @@ pub struct AgentPaneView {
     mcp_name_input: Entity<InputState>,
     mcp_target_input: Entity<InputState>,
     mcp_new_transport: NewMcpTransportKind,
+    auth_api_key_input: Entity<InputState>,
+    auth_env_var: String,
+    auth_feedback: Option<(String, bool)>,
     workers_dock_expanded: bool,
     workers_seen_count: usize,
     worker_prompt_expanded: bool,
@@ -558,6 +563,12 @@ impl AgentPaneView {
         let transcript_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Find in conversation…")
         });
+        let auth_env_var = agent_kind.primary_api_key_env().to_string();
+        let auth_api_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(AgentKind::api_key_placeholder(&auth_env_var))
+                .masked(true)
+        });
         let rich_ui = RichBlockUiState::default();
         let transcript_list_state = ListState::new(0, ListAlignment::Top, px(240.)).measure_all();
         transcript_list_state.set_follow_mode(FollowMode::Tail);
@@ -678,6 +689,15 @@ impl AgentPaneView {
             |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
                     this.submit_active_plan_save(window, cx);
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &auth_api_key_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.save_auth_api_key_and_restart(window, cx);
                 }
             },
         ));
@@ -1050,6 +1070,9 @@ impl AgentPaneView {
             mcp_name_input,
             mcp_target_input,
             mcp_new_transport: NewMcpTransportKind::Stdio,
+            auth_api_key_input,
+            auth_env_var,
+            auth_feedback: None,
             workers_dock_expanded: false,
             workers_seen_count: 0,
             worker_prompt_expanded: false,
@@ -1445,6 +1468,8 @@ impl AgentPaneView {
             return;
         }
         self.agent_kind = next;
+        self.auth_env_var = next.primary_api_key_env().to_string();
+        self.auth_feedback = None;
         self.last_emitted_sid = None;
         self.last_emitted_title = None;
         self.inspecting_worker_id = None;
@@ -3068,6 +3093,26 @@ impl AgentPaneView {
                     ActiveOverlay::AgentSwitcher
                 };
             }
+            LocalSlashAction::OpenAuth => {
+                if self.overlay == ActiveOverlay::AuthPopover {
+                    self.overlay = ActiveOverlay::None;
+                } else {
+                    self.open_auth_popover(true, window, cx);
+                    return;
+                }
+            }
+            LocalSlashAction::SetApiKey { env_var, key } => {
+                let target_env = env_var
+                    .unwrap_or_else(|| self.agent_kind.primary_api_key_env().to_string());
+                if let Err(err) = self.save_auth_api_key_value(&target_env, &key, cx)
+                    && let Some(sess) = &self.session
+                {
+                    sess.push_notice(err, true);
+                    self.poll_session(cx);
+                    self.jump_to_latest(cx);
+                }
+                return;
+            }
             LocalSlashAction::SwitchAgent(kind) => {
                 self.switch_agent_kind(kind, cx);
                 return;
@@ -3422,6 +3467,153 @@ impl AgentPaneView {
         cx.notify();
     }
 
+    fn open_auth_popover(&mut self, focus_input: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let supported = self.agent_kind.supported_api_key_envs();
+        if !supported.iter().any(|(env, _)| *env == self.auth_env_var) {
+            self.auth_env_var = self.agent_kind.primary_api_key_env().to_string();
+        }
+        let placeholder = AgentKind::api_key_placeholder(&self.auth_env_var);
+        self.auth_api_key_input.update(cx, |inp, cx| {
+            inp.set_placeholder(placeholder, window, cx);
+        });
+        self.auth_feedback = None;
+        self.overlay = ActiveOverlay::AuthPopover;
+        if focus_input {
+            window.focus(&self.auth_api_key_input.read(cx).focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn select_auth_env_var(&mut self, env_var: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.auth_env_var = env_var.to_string();
+        self.auth_feedback = None;
+        let placeholder = AgentKind::api_key_placeholder(env_var);
+        self.auth_api_key_input.update(cx, |inp, cx| {
+            inp.set_value("", window, cx);
+            inp.set_placeholder(placeholder, window, cx);
+        });
+        window.focus(&self.auth_api_key_input.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn launch_agent_login(&mut self, cx: &mut Context<Self>) {
+        self.overlay = ActiveOverlay::None;
+        let cmd = self.agent_kind.login_command().to_string();
+        cx.emit(AgentPaneEvent::RunInTerminal {
+            command: cmd.clone(),
+        });
+        if let Some(sess) = &self.session {
+            sess.push_notice(
+                format!(
+                    "Opened terminal for `{cmd}`. When sign-in completes, click Retry or run `/login` → Restart to reconnect."
+                ),
+                false,
+            );
+            self.poll_session(cx);
+            self.jump_to_latest(cx);
+        }
+        cx.notify();
+    }
+
+    fn restart_session_after_auth(&mut self, cx: &mut Context<Self>) {
+        self.overlay = ActiveOverlay::None;
+        self.auth_feedback = None;
+        self.respawn_session_with_policy(true, cx);
+        if let Some(sess) = &self.session {
+            sess.push_notice(
+                format!(
+                    "Restarted {} with updated credentials.",
+                    self.agent_kind.display_name()
+                ),
+                false,
+            );
+            self.poll_session(cx);
+            self.jump_to_latest(cx);
+        }
+        cx.notify();
+    }
+
+    fn save_auth_api_key_value(
+        &mut self,
+        env_var: &str,
+        raw_key: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let key = raw_key.trim();
+        if key.is_empty() {
+            return Err("Paste an API key first.".to_string());
+        }
+        let title = format!("{} ({env_var})", self.agent_kind.display_name());
+        save_agent_api_key(env_var, &title, key)
+            .map_err(|err| format!("Failed to save {env_var}: {err}"))?;
+        self.overlay = ActiveOverlay::None;
+        self.auth_feedback = None;
+        self.respawn_session_with_policy(true, cx);
+        if let Some(sess) = &self.session {
+            sess.push_notice(
+                format!(
+                    "Saved `{env_var}` to TermEmu Vault and restarted {}.",
+                    self.agent_kind.display_name()
+                ),
+                false,
+            );
+            self.poll_session(cx);
+            self.jump_to_latest(cx);
+        }
+        cx.notify();
+        Ok(())
+    }
+
+    fn save_auth_api_key_and_restart(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.auth_api_key_input.read(cx).value().to_string();
+        let env_var = self.auth_env_var.clone();
+        match self.save_auth_api_key_value(&env_var, &raw, cx) {
+            Ok(()) => {
+                self.auth_api_key_input.update(cx, |inp, cx| {
+                    inp.set_value("", window, cx);
+                });
+                self.composer.read(cx).focus_handle(cx).focus(window, cx);
+            }
+            Err(msg) => {
+                self.auth_feedback = Some((msg, true));
+                cx.notify();
+            }
+        }
+    }
+
+    fn clear_auth_api_key_and_restart(&mut self, cx: &mut Context<Self>) {
+        let env_var = self.auth_env_var.clone();
+        match clear_agent_api_key(&env_var) {
+            Ok(true) => {
+                self.auth_feedback = Some((
+                    format!("Removed `{env_var}` from Vault and restarted session."),
+                    false,
+                ));
+                self.respawn_session_with_policy(true, cx);
+                if let Some(sess) = &self.session {
+                    sess.push_notice(
+                        format!(
+                            "Removed `{env_var}` from TermEmu Vault and restarted {}.",
+                            self.agent_kind.display_name()
+                        ),
+                        false,
+                    );
+                    self.poll_session(cx);
+                }
+            }
+            Ok(false) => {
+                self.auth_feedback = Some((
+                    format!("`{env_var}` is not stored in Vault."),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.auth_feedback = Some((format!("Failed to remove `{env_var}`: {err}"), true));
+            }
+        }
+        cx.notify();
+    }
+
     fn submit_new_mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.mcp_name_input.read(cx).value().trim().to_string();
         let target = self.mcp_target_input.read(cx).value().trim().to_string();
@@ -3670,6 +3862,7 @@ impl AgentPaneView {
             || self.history_search_input.read(cx).focus_handle(cx).is_focused(window)
             || self.mcp_name_input.read(cx).focus_handle(cx).is_focused(window)
             || self.mcp_target_input.read(cx).focus_handle(cx).is_focused(window)
+            || self.auth_api_key_input.read(cx).focus_handle(cx).is_focused(window)
             || self.plan_edit_input.read(cx).focus_handle(cx).is_focused(window)
             || self.plan_revise_input.read(cx).focus_handle(cx).is_focused(window)
             || self.plan_save_path_input.read(cx).focus_handle(cx).is_focused(window)
@@ -11104,6 +11297,7 @@ impl AgentPaneView {
         }
 
         let suggested_cmd = extract_suggested_terminal_command(text);
+        let is_auth_err = is_auth_error_text(text);
         let retry_prompt = self.last_user_prompt_text();
         let copy_text = text.to_string();
         let has_session = self.session.is_some();
@@ -11138,6 +11332,30 @@ impl AgentPaneView {
                     .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
+                    .when(is_auth_err, |el| {
+                        let login_btn_id = SharedString::from(format!("notice-login-{id_owned}"));
+                        let key_btn_id = SharedString::from(format!("notice-apikey-{id_owned}"));
+                        el.child(
+                            Button::new(login_btn_id)
+                                .label("Sign in")
+                                .icon(IconName::Terminal)
+                                .xsmall()
+                                .primary()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.launch_agent_login(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(key_btn_id)
+                                .label("API Key")
+                                .icon(IconName::KeyRound)
+                                .xsmall()
+                                .outline()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_auth_popover(true, window, cx);
+                                })),
+                        )
+                    })
                     .when_some(suggested_cmd, |el, cmd| {
                         let btn_id = SharedString::from(format!("notice-run-{id_owned}"));
                         let label = format!("Run `{cmd}`");
@@ -14057,6 +14275,7 @@ impl AgentPaneView {
         let sandbox_and_repo_controls = div()
             .min_w_0()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(6.0))
             // Active coding agent switcher trigger
@@ -14178,6 +14397,7 @@ impl AgentPaneView {
                     .id("composer-checkout-inline")
                     .relative()
                     .min_w_0()
+                    .overflow_hidden()
                     .child(bounds_probe(Rc::clone(&self.popover_anchors.workspace_trigger)))
                     .h(px(24.0))
                     .px(px(7.0))
@@ -18908,24 +19128,338 @@ impl AgentPaneView {
                 div()
                     .mt(px(4.0))
                     .pt(px(6.0))
-                    .px(px(12.0))
+                    .px(px(10.0))
                     .border_t_1()
                     .border_color(tokens.border_subtle)
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(10.2))
+                            .id("agent-switcher-open-auth")
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(row_hover))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(tokens.text_muted)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_auth_popover(true, window, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::KeyRound)
+                                    .size(px(11.5))
+                                    .text_color(tokens.accent),
+                            )
+                            .child("Sign in / API Key"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .font_family(tokens.ui_mono.clone())
                             .text_color(tokens.text_faint)
-                            .child("Or type `claude`, `agy`, `codex`, `pi`, `omp`"),
+                            .child("/login"),
                     ),
             );
 
         self.render_anchored_popover(
             &self.popover_anchors.agent_trigger,
             276.0,
-            310.0,
+            326.0,
+            hero_mode,
+            open_t,
+            card,
+            cx,
+        )
+    }
+
+    // ── Floating Sign In & API Key Popover ───────────────────────────────────
+
+    fn render_auth_popover(
+        &self,
+        hero_mode: bool,
+        tokens: &ThemeTokens,
+        open_t: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let agent = self.agent_kind;
+        let accent = rgb_hex(agent.accent_hex());
+        let supported_envs = agent.supported_api_key_envs();
+        let active_env = if supported_envs
+            .iter()
+            .any(|(env, _)| *env == self.auth_env_var)
+        {
+            self.auth_env_var.as_str()
+        } else {
+            agent.primary_api_key_env()
+        };
+        let key_status = agent_api_key_status(active_env);
+        let (status_label, status_color) = match key_status {
+            AgentApiKeyStatus::SavedInVault => ("Vault key active", rgb_hex(0x5EB878)),
+            AgentApiKeyStatus::FromEnvironment => ("Env key active", rgb_hex(0xE8B968)),
+            AgentApiKeyStatus::Unset => ("CLI OAuth", tokens.text_faint),
+        };
+        let login_cmd = agent.login_command();
+        let hover_bg = tokens.hover_bg;
+        let active_bg = tokens.active_bg;
+        let feedback = self.auth_feedback.clone();
+
+        let env_tabs = (supported_envs.len() > 1).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.0))
+                .children(supported_envs.iter().map(|&(env_name, label)| {
+                    let selected = env_name == active_env;
+                    let st = agent_api_key_status(env_name);
+                    let dot_color = match st {
+                        AgentApiKeyStatus::SavedInVault => Some(rgb_hex(0x5EB878)),
+                        AgentApiKeyStatus::FromEnvironment => Some(rgb_hex(0xE8B968)),
+                        AgentApiKeyStatus::Unset => None,
+                    };
+                    div()
+                        .id(SharedString::from(format!("auth-env-tab-{env_name}")))
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if selected {
+                            tokens.border_strong
+                        } else {
+                            tokens.border_subtle
+                        })
+                        .when(selected, |d| d.bg(active_bg))
+                        .hover(move |s| s.bg(if selected { active_bg } else { hover_bg }))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(10.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if selected {
+                            tokens.text
+                        } else {
+                            tokens.text_muted
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_auth_env_var(env_name, window, cx);
+                        }))
+                        .when_some(dot_color, |el, col| {
+                            el.child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(col))
+                        })
+                        .child(label)
+                }))
+        });
+
+        let card = div()
+            .id("agent-auth-popover-card")
+            .occlude()
+            .w(px(364.0))
+            .rounded(px(12.0))
+            .bg(tokens.surface_dialog)
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .shadow_md()
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // Header
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(render_provider_svg(agent.brand_icon_key(), 14.0, accent))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text)
+                                    .child(format!("{} Sign In & API Key", agent.display_name())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(99.0))
+                            .bg(status_color.opacity(0.14))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.5))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(status_color)
+                            .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(status_color))
+                            .child(status_label),
+                    ),
+            )
+            // Section 1: CLI / OAuth Sign In
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(10.8))
+                            .text_color(tokens.text_muted)
+                            .child(format!(
+                                "Sign in with `{login_cmd}` in a split terminal, then restart."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                Button::new("auth-popover-launch-login")
+                                    .label(format!("Sign in (`{login_cmd}`)"))
+                                    .icon(IconName::Terminal)
+                                    .xsmall()
+                                    .outline()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.launch_agent_login(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("auth-popover-restart-session")
+                                    .label("Restart")
+                                    .icon(IconName::RotateCw)
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.restart_session_after_auth(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Divider
+            .child(div().h(px(1.0)).w_full().bg(tokens.border_subtle))
+            // Section 2: Encrypted API Key (TermEmu Vault)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.5))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text_muted)
+                                    .child("API KEY (ENCRYPTED VAULT)"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.0))
+                                    .text_color(tokens.text_faint)
+                                    .child(active_env.to_string()),
+                            ),
+                    )
+                    .when_some(env_tabs, |el, tabs| el.child(tabs))
+                    .child(
+                        div()
+                            .w_full()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(Input::new(&self.auth_api_key_input).small().mask_toggle()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        Button::new("auth-popover-save-key")
+                                            .label("Save & Restart")
+                                            .icon(IconName::KeyRound)
+                                            .xsmall()
+                                            .primary()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_auth_api_key_and_restart(window, cx);
+                                            })),
+                                    )
+                                    .when(key_status == AgentApiKeyStatus::SavedInVault, |el| {
+                                        el.child(
+                                            Button::new("auth-popover-clear-key")
+                                                .label("Clear")
+                                                .xsmall()
+                                                .ghost()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.clear_auth_api_key_and_restart(cx);
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Button::new("auth-popover-open-vault")
+                                    .label("Vault…")
+                                    .icon(IconName::Lock)
+                                    .xsmall()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.overlay = ActiveOverlay::None;
+                                        cx.emit(AgentPaneEvent::OpenSecretsVault);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(feedback, |el, (msg, is_err)| {
+                el.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(6.0))
+                        .bg(if is_err {
+                            tokens.danger.opacity(0.12)
+                        } else {
+                            tokens.hover_bg
+                        })
+                        .text_size(px(10.5))
+                        .text_color(if is_err {
+                            tokens.danger
+                        } else {
+                            tokens.text_muted
+                        })
+                        .child(msg),
+                )
+            });
+
+        self.render_anchored_popover(
+            &self.popover_anchors.agent_trigger,
+            364.0,
+            320.0,
             hero_mode,
             open_t,
             card,
@@ -20400,6 +20934,13 @@ impl Render for AgentPaneView {
             window,
             cx,
         );
+        let auth_pres = sample_presence(
+            ("agent-ov-auth", pane_key),
+            self.overlay == ActiveOverlay::AuthPopover,
+            popover_transition(),
+            window,
+            cx,
+        );
         let sandbox_pres = sample_presence(
             ("agent-ov-sandbox", pane_key),
             self.overlay == ActiveOverlay::SandboxPopover,
@@ -20789,6 +21330,9 @@ impl Render for AgentPaneView {
                 cx,
             )
         });
+        let auth_overlay = auth_pres.should_render().then(|| {
+            self.render_auth_popover(is_hero, &tokens, auth_pres.progress.clamp(0.0, 1.0), cx)
+        });
         let sandbox_overlay = sandbox_pres.should_render().then(|| {
             self.render_sandbox_popover(is_hero, &tokens, sandbox_pres.progress.clamp(0.0, 1.0), cx)
         });
@@ -20963,6 +21507,7 @@ impl Render for AgentPaneView {
             .when_some(mcp_overlay, |el, ov| el.child(ov))
             .when_some(ws_overlay, |el, ov| el.child(ov))
             .when_some(agent_switch_overlay, |el, ov| el.child(ov))
+            .when_some(auth_overlay, |el, ov| el.child(ov))
             .when_some(sandbox_overlay, |el, ov| el.child(ov))
             .when_some(handoff_overlay, |el, ov| el.child(ov))
             .when_some(history_overlay, |el, ov| el.child(ov))
@@ -22730,6 +23275,8 @@ enum LocalSlashAction {
     SwitchToCli,
     SetAcpDefault,
     OpenAgentSwitcher,
+    OpenAuth,
+    SetApiKey { env_var: Option<String>, key: String },
     SwitchAgent(AgentKind),
     OpenMcp,
     OpenLayerFs,
@@ -22755,6 +23302,8 @@ enum LocalSlashAction {
 }
 
 const LOCAL_SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("login", "Sign in to the active agent CLI or configure an encrypted API key"),
+    ("apikey", "Save an API key to TermEmu Vault (`/apikey <key>` or `/apikey ENV_VAR <key>`)"),
     ("fold", "Toggle Fold Work (collapse completed tool calls into compact groups)"),
     ("reader", "Switch to Reader View preset (editorial prose, rich inline cards)"),
     ("console", "Switch to Console View preset (monospace stream, Tape dock & footer bar)"),
@@ -22835,6 +23384,31 @@ fn parse_local_slash_command(input: &str) -> Option<LocalSlashAction> {
         "fold" => Some(LocalSlashAction::ToggleFoldWork),
         "customize" | "style" => Some(LocalSlashAction::ToggleCustomizePanel),
         "agent" | "agents" => Some(LocalSlashAction::OpenAgentSwitcher),
+        "login" | "auth" | "signin" => Some(LocalSlashAction::OpenAuth),
+        "apikey" | "api-key" => {
+            let Some(t) = tail else {
+                return Some(LocalSlashAction::OpenAuth);
+            };
+            let mut toks = t.splitn(2, char::is_whitespace);
+            let first = toks.next().unwrap_or("").trim();
+            let rest = toks.next().map(str::trim).filter(|s| !s.is_empty());
+            if let Some(key_val) = rest
+                && first.len() >= 3
+                && first
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                Some(LocalSlashAction::SetApiKey {
+                    env_var: Some(first.to_string()),
+                    key: key_val.to_string(),
+                })
+            } else {
+                Some(LocalSlashAction::SetApiKey {
+                    env_var: None,
+                    key: t.to_string(),
+                })
+            }
+        }
         "omp" => Some(LocalSlashAction::SwitchAgent(AgentKind::Omp)),
         "claude" => Some(LocalSlashAction::SwitchAgent(AgentKind::ClaudeCode)),
         "agy" | "antigravity" => Some(LocalSlashAction::SwitchAgent(AgentKind::Antigravity)),
@@ -23109,6 +23683,30 @@ fn context_ring_color(ratio: f32) -> Hsla {
     }
 }
 
+fn is_auth_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "login expired",
+        "run /login",
+        "/login isn't available",
+        "sign in again",
+        "re-authenticate",
+        "not authenticated",
+        "authentication failed",
+        "authentication_error",
+        "invalid_api_key",
+        "invalid api key",
+        "api key not valid",
+        "missing api key",
+        "unauthorized",
+        "oauth token exchange failed",
+        "invalid_rapt",
+        "please log in",
+        "please login",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
 fn extract_suggested_terminal_command(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
     let mut offset = 0usize;
@@ -23121,6 +23719,7 @@ fn extract_suggested_terminal_command(text: &str) -> Option<String> {
             if let Some(end) = after.find(quote) {
                 let candidate = after[..end].trim();
                 if !candidate.is_empty()
+                    && !candidate.starts_with('/')
                     && candidate.len() <= 120
                     && !candidate.contains(['\n', '\r'])
                 {
@@ -24349,6 +24948,48 @@ mod tests {
             ),
             Some("gh auth login".to_string())
         );
+        assert_eq!(
+            extract_suggested_terminal_command(
+                "Login expired · Run '/login' to sign in again, or re-authenticate your Anthropic profile"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn auth_slash_commands_and_error_detection_work() {
+        assert_eq!(
+            parse_local_slash_command("/login"),
+            Some(LocalSlashAction::OpenAuth)
+        );
+        assert_eq!(
+            parse_local_slash_command("/auth"),
+            Some(LocalSlashAction::OpenAuth)
+        );
+        assert_eq!(
+            parse_local_slash_command("/apikey"),
+            Some(LocalSlashAction::OpenAuth)
+        );
+        assert_eq!(
+            parse_local_slash_command("/apikey sk-ant-test-123"),
+            Some(LocalSlashAction::SetApiKey {
+                env_var: None,
+                key: "sk-ant-test-123".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_local_slash_command("/apikey OPENAI_API_KEY sk-proj-999"),
+            Some(LocalSlashAction::SetApiKey {
+                env_var: Some("OPENAI_API_KEY".to_string()),
+                key: "sk-proj-999".to_string(),
+            })
+        );
+        assert!(is_auth_error_text(
+            "Login expired · Run /login to sign in again, or re-authenticate your Anthropic profile"
+        ));
+        assert!(is_auth_error_text("/login isn't available in this environment."));
+        assert!(is_auth_error_text("401 Unauthorized: invalid_api_key"));
+        assert!(!is_auth_error_text("Network timeout while contacting provider."));
     }
 
     #[test]

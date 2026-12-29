@@ -653,6 +653,9 @@ pub(crate) fn spawn_claude_process(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in crate::secrets::collect_agent_env_vars() {
+        cmd.env(k, v);
+    }
     for (k, v) in env_extra {
         cmd.env(k, v);
     }
@@ -2107,6 +2110,9 @@ pub(crate) fn spawn_codex_process(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in crate::secrets::collect_agent_env_vars() {
+        cmd.env(k, v);
+    }
     for (k, v) in env_extra {
         cmd.env(k, v);
     }
@@ -3486,6 +3492,9 @@ pub(crate) fn spawn_pi_process(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in crate::secrets::collect_agent_env_vars() {
+        cmd.env(k, v);
+    }
     for (k, v) in env_extra {
         cmd.env(k, v);
     }

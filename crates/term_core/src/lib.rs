@@ -170,9 +170,12 @@ pub use sandbox::{
     resolve_git_worktree_dirs,
 };
 pub use secrets::{
-    SecretCategory, SecretEntry, SecretsVault, VaultKeySource, decrypt_vault_json,
-    default_vault_path, encrypt_vault_json, generate_strong_password, load_secrets_vault,
-    resolve_master_key, save_secrets_vault,
+    AGENT_API_KEY_ENV_VARS, AgentApiKeyStatus, SecretCategory, SecretEntry, SecretsVault,
+    VaultKeySource, agent_api_key_status, clear_agent_api_key, collect_agent_env_vars,
+    collect_agent_env_vars_from_vault, decrypt_vault_json, default_vault_path, encrypt_vault_json,
+    generate_strong_password, invalidate_agent_env_cache, load_secrets_vault,
+    remove_agent_api_key_in_vault, resolve_master_key, save_agent_api_key, save_secrets_vault,
+    upsert_agent_api_key_in_vault,
 };
 pub use selection::{auto_scroll_delta, pixel_to_grid_point};
 pub use skills_marketplace::{

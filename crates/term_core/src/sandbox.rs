@@ -484,6 +484,9 @@ pub fn build_omp_launch_command(
     if !policy.allowed_hosts.is_empty() {
         cmd.env("TERMEMU_SANDBOX_ALLOWED_HOSTS", policy.allowed_hosts.join(","));
     }
+    for (k, v) in crate::secrets::collect_agent_env_vars() {
+        cmd.env(k, v);
+    }
     cmd
 }
 

@@ -141,6 +141,56 @@ impl AgentKind {
         }
     }
 
+    /// Interactive terminal command that performs browser/OAuth sign-in for this agent.
+    pub fn login_command(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude auth login",
+            Self::Codex => "codex login",
+            Self::Omp => "omp login",
+            Self::Antigravity => "agy login",
+            Self::Pi => "pi auth login anthropic",
+        }
+    }
+
+    /// Primary API key environment variable for this agent.
+    pub fn primary_api_key_env(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "ANTHROPIC_API_KEY",
+            Self::Codex => "OPENAI_API_KEY",
+            Self::Omp => "ANTHROPIC_API_KEY",
+            Self::Antigravity => "GEMINI_API_KEY",
+            Self::Pi => "ANTHROPIC_API_KEY",
+        }
+    }
+
+    /// Selectable `(ENV_VAR, display_label)` options shown in the agent's Auth & API Key popover.
+    pub fn supported_api_key_envs(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::ClaudeCode => &[("ANTHROPIC_API_KEY", "Anthropic")],
+            Self::Codex => &[("OPENAI_API_KEY", "OpenAI")],
+            Self::Antigravity => &[("GEMINI_API_KEY", "Gemini")],
+            Self::Omp | Self::Pi => &[
+                ("ANTHROPIC_API_KEY", "Anthropic"),
+                ("OPENAI_API_KEY", "OpenAI"),
+                ("GEMINI_API_KEY", "Gemini"),
+                ("OPENROUTER_API_KEY", "OpenRouter"),
+            ],
+        }
+    }
+
+    /// Placeholder text for an API key environment variable input.
+    pub fn api_key_placeholder(env_var: &str) -> &'static str {
+        match env_var {
+            "ANTHROPIC_API_KEY" | "ANTHROPIC_AUTH_TOKEN" | "ANTHROPIC_OAUTH_TOKEN" => {
+                "sk-ant-api03-…"
+            }
+            "OPENAI_API_KEY" => "sk-proj-…",
+            "GEMINI_API_KEY" | "GOOGLE_API_KEY" => "AIza…",
+            "OPENROUTER_API_KEY" => "sk-or-v1-…",
+            _ => "Paste API key…",
+        }
+    }
+
     /// Maps an OSC/process-detected agent label (from `osc::detect_agent_name`) to `AgentKind`.
     pub fn from_detected_name(label: &str) -> Option<Self> {
         match label.trim().to_ascii_lowercase().as_str() {
@@ -5443,6 +5493,9 @@ fn spawn_antigravity_acp_session(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in crate::secrets::collect_agent_env_vars() {
+        cmd.env(k, v);
+    }
     for (k, v) in env_extra {
         cmd.env(k, v);
     }
