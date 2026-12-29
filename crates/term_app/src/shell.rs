@@ -13,6 +13,7 @@ use crate::actions::{
     ToggleSkillsMarketplace, ToggleUsageInsights, ZoomIn, ZoomOut,
     format_keystroke_display, keystroke_to_binding_spec, register_keybindings_with_overrides,
 };
+use crate::agent_canvas::render_vanta_shimmer_text;
 use crate::agent_pane::{AgentPaneActivity, AgentPaneEvent, AgentPaneView};
 use crate::automations::{AutomationRuntime, AutomationsPaneEvent, AutomationsPaneView};
 use crate::browser_pane::{BrowserPaneEvent, BrowserPaneView};
@@ -853,7 +854,7 @@ impl ShellView {
             _toast_task: None,
             _title_hydrate_task: None,
             _settings_save_task: None,
-            sidebar_anim_phase: 0.4,
+            sidebar_anim_phase: 0.0,
             _sidebar_activity_task: None,
         };
 
@@ -1163,9 +1164,9 @@ impl ShellView {
             .any(|ap| ap.read(cx).activity_state() == AgentPaneActivity::Working)
     }
 
-    /// Drives a lightweight ~18 Hz text-phase clock ONLY while the window is active and at
-    /// least one agent pane is actively working (and `reduce_motion` is off). Automatically
-    /// stops at 0 FPS as soon as all agents settle or the window loses focus.
+    /// Drives a lightweight 20 Hz VantaUI-style 2.4s linear shimmer clock ONLY while the window
+    /// is active and at least one agent pane is actively working (and `reduce_motion` is off).
+    /// Automatically stops at 0 FPS as soon as all agents settle or the window loses focus.
     fn sync_sidebar_activity_clock(&mut self, cx: &mut Context<Self>) {
         if !self.window_active || cx.reduce_motion() || !self.has_any_working_pane(cx) {
             self._sidebar_activity_task = None;
@@ -1177,7 +1178,7 @@ impl ShellView {
         self._sidebar_activity_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(55))
+                    .timer(Duration::from_millis(50))
                     .await;
                 let keep_going = this
                     .update(cx, |shell, cx| {
@@ -1188,8 +1189,9 @@ impl ShellView {
                             shell._sidebar_activity_task = None;
                             return false;
                         }
+                        // Exact 2.4s linear infinite sweep matching VantaUI `agent-web-search-shimmer`.
                         shell.sidebar_anim_phase =
-                            (shell.sidebar_anim_phase + 0.175) % std::f32::consts::TAU;
+                            (shell.sidebar_anim_phase + (0.05 / 2.4)) % 1.0;
                         cx.notify();
                         true
                     })
@@ -7190,17 +7192,23 @@ impl ShellView {
                                 FontWeight::NORMAL
                             })
                             .text_color(if hdr_activity == AgentPaneActivity::Working {
-                                working_phase_text_color(
-                                    self.sidebar_anim_phase,
-                                    &tokens,
-                                    reduce_motion,
-                                )
+                                tokens.text_muted
                             } else if is_focused {
                                 tokens.text
                             } else {
                                 tokens.text_muted
                             })
-                            .child(pane_title_lbl),
+                            .child(if hdr_activity == AgentPaneActivity::Working {
+                                render_vanta_shimmer_text(
+                                    pane_title_lbl,
+                                    self.sidebar_anim_phase,
+                                    tokens.text_muted,
+                                    tokens.text,
+                                    reduce_motion,
+                                )
+                            } else {
+                                pane_title_lbl.into_any_element()
+                            }),
                     )
                     .when(hdr_activity == AgentPaneActivity::NeedsInput, |d| {
                         d.child(
@@ -8554,17 +8562,23 @@ impl ShellView {
                                         },
                                     )
                                     .text_color(if tab_is_working {
-                                        working_phase_text_color(
-                                            sidebar_phase,
-                                            &tokens,
-                                            reduce_motion,
-                                        )
+                                        tokens.text_muted
                                     } else if selected || tab_needs_input || tab_is_done {
                                         tokens.text
                                     } else {
                                         tokens.text_muted
                                     })
-                                    .child(title),
+                                    .child(if tab_is_working {
+                                        render_vanta_shimmer_text(
+                                            title,
+                                            sidebar_phase,
+                                            tokens.text_muted,
+                                            tokens.text,
+                                            reduce_motion,
+                                        )
+                                    } else {
+                                        title.into_any_element()
+                                    }),
                             ),
                     )
                     .child(
@@ -8789,17 +8803,23 @@ impl ShellView {
                                     .font_family(tokens.ui_mono.clone())
                                     .text_size(px(11.0))
                                     .text_color(if p_activity == AgentPaneActivity::Working {
-                                        working_phase_text_color(
-                                            sidebar_phase,
-                                            &tokens,
-                                            reduce_motion,
-                                        )
+                                        tokens.text_muted
                                     } else if p_focused || p_activity != AgentPaneActivity::Idle {
                                         tokens.text
                                     } else {
                                         tokens.text_faint
                                     })
-                                    .child(p_title),
+                                    .child(if p_activity == AgentPaneActivity::Working {
+                                        render_vanta_shimmer_text(
+                                            p_title,
+                                            sidebar_phase,
+                                            tokens.text_muted,
+                                            tokens.text,
+                                            reduce_motion,
+                                        )
+                                    } else {
+                                        p_title.into_any_element()
+                                    }),
                             )
                             .when(p_activity == AgentPaneActivity::NeedsInput, |d| {
                                 d.child(
@@ -8929,17 +8949,19 @@ impl ShellView {
                                     div()
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if collapsed && group_working_tabs > 0 {
-                                            working_phase_text_color(
+                                        .text_color(tokens.text_muted.opacity(0.85))
+                                        .truncate()
+                                        .child(if collapsed && group_working_tabs > 0 {
+                                            render_vanta_shimmer_text(
+                                                group_name.clone(),
                                                 sidebar_phase,
-                                                &tokens,
+                                                tokens.text_muted.opacity(0.85),
+                                                tokens.text,
                                                 reduce_motion,
                                             )
                                         } else {
-                                            tokens.text_muted.opacity(0.85)
-                                        })
-                                        .truncate()
-                                        .child(group_name.clone()),
+                                            group_name.clone().into_any_element()
+                                        }),
                                 )
                                 .when(collapsed && group_working_tabs > 1, |d| {
                                     d.child(
@@ -8947,12 +8969,14 @@ impl ShellView {
                                             .flex_none()
                                             .text_size(px(10.0))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(working_phase_text_color(
+                                            .text_color(tokens.text_muted)
+                                            .child(render_vanta_shimmer_text(
+                                                format!("{group_working_tabs}"),
                                                 sidebar_phase,
-                                                &tokens,
+                                                tokens.text_muted,
+                                                tokens.text,
                                                 reduce_motion,
-                                            ))
-                                            .child(format!("{group_working_tabs}")),
+                                            )),
                                     )
                                 })
                                 .when(collapsed && group_needs_input, |d| {
@@ -9152,7 +9176,11 @@ impl ShellView {
                         tab,
                         14.5,
                         if tab_is_working {
-                            working_phase_text_color(sidebar_phase, &tokens, reduce_motion)
+                            working_phase_text_color(
+                                sidebar_phase * std::f32::consts::TAU,
+                                &tokens,
+                                reduce_motion,
+                            )
                         } else if selected {
                             tokens.text
                         } else {
@@ -9694,17 +9722,23 @@ impl ShellView {
                                 },
                             )
                             .text_color(if tab_activity == AgentPaneActivity::Working {
-                                working_phase_text_color(
-                                    sidebar_phase,
-                                    &tokens,
-                                    reduce_motion,
-                                )
+                                tokens.text_muted
                             } else if selected || tab_activity == AgentPaneActivity::Done {
                                 tokens.text
                             } else {
                                 tokens.text_muted
                             })
-                            .child(tab.display_title()),
+                            .child(if tab_activity == AgentPaneActivity::Working {
+                                render_vanta_shimmer_text(
+                                    tab.display_title(),
+                                    sidebar_phase,
+                                    tokens.text_muted,
+                                    tokens.text,
+                                    reduce_motion,
+                                )
+                            } else {
+                                tab.display_title().into_any_element()
+                            }),
                     )
                     .when(tab_unread > 0, |d| {
                         let c = kind_color(
@@ -10077,17 +10111,23 @@ impl ShellView {
                                 },
                             )
                             .text_color(if tab_activity == AgentPaneActivity::Working {
-                                working_phase_text_color(
-                                    self.sidebar_anim_phase,
-                                    &tokens,
-                                    reduce_motion,
-                                )
+                                tokens.text_muted
                             } else if selected || tab_activity == AgentPaneActivity::Done {
                                 tokens.text
                             } else {
                                 tokens.text_muted
                             })
-                            .child(tab.display_title()),
+                            .child(if tab_activity == AgentPaneActivity::Working {
+                                render_vanta_shimmer_text(
+                                    tab.display_title(),
+                                    self.sidebar_anim_phase,
+                                    tokens.text_muted,
+                                    tokens.text,
+                                    reduce_motion,
+                                )
+                            } else {
+                                tab.display_title().into_any_element()
+                            }),
                     )
                     .when(tab_activity == AgentPaneActivity::NeedsInput, |d| {
                         d.child(
@@ -10521,17 +10561,23 @@ impl ShellView {
                                 },
                             )
                             .text_color(if tab_activity == AgentPaneActivity::Working {
-                                working_phase_text_color(
-                                    sidebar_phase,
-                                    &tokens,
-                                    reduce_motion,
-                                )
+                                tokens.text_muted
                             } else if selected || tab_activity == AgentPaneActivity::Done {
                                 tokens.text
                             } else {
                                 tokens.text_muted
                             })
-                            .child(tab.display_title()),
+                            .child(if tab_activity == AgentPaneActivity::Working {
+                                render_vanta_shimmer_text(
+                                    tab.display_title(),
+                                    sidebar_phase,
+                                    tokens.text_muted,
+                                    tokens.text,
+                                    reduce_motion,
+                                )
+                            } else {
+                                tab.display_title().into_any_element()
+                            }),
                     )
                     .when(tab_activity == AgentPaneActivity::NeedsInput, |d| {
                         d.child(

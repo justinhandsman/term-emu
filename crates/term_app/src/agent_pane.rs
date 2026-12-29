@@ -4,8 +4,8 @@ use crate::actions::{
 use crate::agent_canvas::{
     effort_index_for_ratio, effort_slider_ratio_from_x, render_ambient_agent_backdrop,
     render_animated_theme_gradient_line, render_dot_matrix_wordmark, render_progress_ring,
-    render_sailry_effort_track, render_task_card_progress_bar, render_working_ring,
-    thinking_effort_colors,
+    render_sailry_effort_track, render_task_card_progress_bar, render_vanta_shimmer_text,
+    render_working_ring, thinking_effort_colors,
 };
 use crate::agent_rich_blocks::{
     RichBlockUiState, extract_shell_error_snippet, render_rich_grep_card,
@@ -6525,9 +6525,9 @@ impl AgentPaneView {
         // Clicking a thinking row ALWAYS toggles collapse cleanly (no fold_thinking lock bug).
         let effectively_folded = collapsed;
         let id_owned = id.to_string();
-        // Smooth 1-pass pulse color driven by existing `anim_phase` (replaces 120Hz `ShimmerText`).
-        let live_pulse = 0.5 + 0.5 * (self.anim_phase * 2.2).sin();
-        let live_text_col = mix_hsla(tokens.text_muted, tokens.accent, 0.35 + 0.45 * live_pulse);
+        let reduce_motion = cx.reduce_motion();
+        // Exact 2.4s linear shimmer cycle matching VantaUI `agent-web-search-shimmer`.
+        let shimmer_cycle = (self.anim_phase / (1.4 * 2.4)).rem_euclid(1.0);
 
         match thinking_style {
             AgentThinkingStyle::Hidden => div().into_any_element(),
@@ -6553,11 +6553,7 @@ impl AgentPaneView {
                     .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
                     .text_size(px(font_sz))
                     .italic()
-                    .text_color(if is_live_tail && !effectively_folded {
-                        live_text_col
-                    } else {
-                        tokens.text_muted
-                    })
+                    .text_color(tokens.text_muted)
                     .hover(|s| s.text_color(tokens.text))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -6578,7 +6574,17 @@ impl AgentPaneView {
                             })
                             .child("*"),
                     )
-                    .child(div().child(header_label))
+                    .child(div().child(if is_live_tail {
+                        render_vanta_shimmer_text(
+                            header_label,
+                            shimmer_cycle,
+                            tokens.text_muted,
+                            tokens.text,
+                            reduce_motion,
+                        )
+                    } else {
+                        header_label.into_any_element()
+                    }))
                     .child(
                         Icon::new(if effectively_folded {
                             IconName::ChevronRight
@@ -6771,11 +6777,7 @@ impl AgentPaneView {
                             .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
                             .text_size(px(font_sz))
                             .italic()
-                            .text_color(if is_live_tail {
-                                live_text_col
-                            } else {
-                                tokens.text_muted
-                            })
+                            .text_color(tokens.text_muted)
                             .hover(|s| s.text_color(tokens.text))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -6786,7 +6788,17 @@ impl AgentPaneView {
                                 }
                             }))
                             .child(Icon::new(IconName::Brain).size(px(12.0)).text_color(warm_amber))
-                            .child(div().truncate().child(header_label))
+                            .child(div().truncate().child(if is_live_tail {
+                                render_vanta_shimmer_text(
+                                    header_label,
+                                    shimmer_cycle,
+                                    tokens.text_muted,
+                                    tokens.text,
+                                    reduce_motion,
+                                )
+                            } else {
+                                header_label.into_any_element()
+                            }))
                             .child(
                                 Icon::new(if effectively_folded {
                                     IconName::ChevronRight
@@ -6869,11 +6881,7 @@ impl AgentPaneView {
                             .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
                             .text_size(px(font_sz))
                             .italic()
-                            .text_color(if use_stream_fade && !effectively_folded {
-                                live_text_col
-                            } else {
-                                tokens.text_muted
-                            })
+                            .text_color(tokens.text_muted)
                             .hover(|s| s.text_color(tokens.text))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -6888,7 +6896,17 @@ impl AgentPaneView {
                                     .size(px(12.5))
                                     .text_color(warm_amber),
                             )
-                            .child(div().child(header_label))
+                            .child(div().child(if use_stream_fade {
+                                render_vanta_shimmer_text(
+                                    header_label,
+                                    shimmer_cycle,
+                                    tokens.text_muted,
+                                    tokens.text,
+                                    reduce_motion,
+                                )
+                            } else {
+                                header_label.into_any_element()
+                            }))
                             .child(
                                 Icon::new(if effectively_folded {
                                     IconName::ChevronRight
@@ -12842,7 +12860,13 @@ impl AgentPaneView {
                                 .truncate()
                                 .text_size(px(11.0))
                                 .text_color(tokens.text_muted)
-                                .child(summary),
+                                .child(render_vanta_shimmer_text(
+                                    summary,
+                                    (self.anim_phase / (1.4 * 2.4)).rem_euclid(1.0),
+                                    tokens.text_muted,
+                                    tokens.text,
+                                    cx.reduce_motion(),
+                                )),
                         )
                         .into_any_element()
                 } else {

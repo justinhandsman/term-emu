@@ -1,12 +1,13 @@
 use crate::theme::{ThemeTokens, mix_hsla, px as zpx, rgb_hex};
 use gpui_kit::{
-    AnyElement, BorderStyle, Bounds, ContentMask, Corners, Edges, Hsla, Image as GpuiImage,
-    ImageFormat, IntoElement, ObjectFit, ParentElement, PathBuilder, Pixels, Rgba, Styled,
-    StyledImage as _, canvas, div, fill, img, linear_color_stop, linear_gradient, point, px, quad,
-    size,
+    AnyElement, BorderStyle, Bounds, ContentMask, Corners, Edges, HighlightStyle, Hsla,
+    Image as GpuiImage, ImageFormat, IntoElement, ObjectFit, ParentElement, PathBuilder, Pixels,
+    Rgba, SharedString, Styled, StyledImage as _, StyledText, canvas, div, fill, img,
+    linear_color_stop, linear_gradient, point, px, quad, size,
 };
 use std::collections::HashMap;
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use std::ops::Range;
 use std::sync::{Arc, LazyLock, Mutex};
 use term_core::{AgentBackdropStyle, AgentToolStatus};
 
@@ -1703,6 +1704,68 @@ pub fn render_task_card_progress_bar(
     .into_any_element()
 }
 
+/// Computes per-character `HighlightStyle` runs for a VantaUI-style left-to-right text shimmer:
+/// keeps the string at steady `base_color` (`muted-foreground`) while sweeping a tight ~34%
+/// bright highlight band (`35% -> 50% -> 65%`) linearly across the label over a 2.4s cycle.
+///
+/// Only characters inside the moving lit band receive highlight entries, keeping rendering to a
+/// single `StyledText` element with zero extra DOM nodes and full `.truncate()` support.
+pub(crate) fn vanta_shimmer_highlights(
+    text: &str,
+    cycle_01: f32,
+    base_color: Hsla,
+    peak_color: Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let char_count = text.chars().count();
+    if char_count == 0 {
+        return Vec::new();
+    }
+    let u = cycle_01.rem_euclid(1.0);
+    // Sweep cleanly from just off the left edge (-0.22) across the full string to just off the right (+1.22).
+    let center = -0.22 + u * 1.44;
+    // Matches VantaUI's tight 35%..50%..65% band (~34% width), with a gentle floor on short labels.
+    let half_w = 0.17_f32.max(1.8 / (char_count as f32));
+    let mut runs = Vec::new();
+    for (idx, (byte_idx, ch)) in text.char_indices().enumerate() {
+        let x = (idx as f32 + 0.5) / (char_count as f32);
+        let dist = ((x - center) / half_w).abs();
+        if dist < 1.0 {
+            let t = 0.5 * (1.0 + (dist * PI).cos());
+            if t > 0.02 {
+                let col = mix_hsla(base_color, peak_color, t);
+                runs.push((
+                    byte_idx..byte_idx + ch.len_utf8(),
+                    HighlightStyle {
+                        color: Some(col),
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+    }
+    runs
+}
+
+/// Renders a single-element text label with a VantaUI-style left-to-right highlight shimmer
+/// (`muted -> bright -> muted`, 2.4s linear sweep). Falls back cleanly to plain `base_color`
+/// text when `reduce_motion` is enabled.
+pub fn render_vanta_shimmer_text(
+    text: impl Into<SharedString>,
+    cycle_01: f32,
+    base_color: Hsla,
+    peak_color: Hsla,
+    reduce_motion: bool,
+) -> AnyElement {
+    let s: SharedString = text.into();
+    if reduce_motion || s.is_empty() {
+        return s.into_any_element();
+    }
+    let highlights = vanta_shimmer_highlights(s.as_ref(), cycle_01, base_color, peak_color);
+    StyledText::new(s)
+        .with_highlights(highlights)
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1771,5 +1834,35 @@ mod tests {
             lobe[1] > lobe[0] * 2.0,
             "Emerald ThemeMatch accent lobe should be distinctly green-led: {lobe:?}"
         );
+    }
+
+    #[test]
+    fn vanta_shimmer_highlights_sweeps_left_to_right_over_utf8_boundaries() {
+        let label = "Searching GitHub… 🚀";
+        let base = rgb_hex(0x6B7280);
+        let peak = rgb_hex(0xF9FAFB);
+
+        let early = vanta_shimmer_highlights(label, 0.22, base, peak);
+        let late = vanta_shimmer_highlights(label, 0.78, base, peak);
+        assert!(!early.is_empty(), "early sweep should light left characters");
+        assert!(!late.is_empty(), "late sweep should light right characters");
+
+        // All byte ranges must sit on valid UTF-8 char boundaries in ascending order.
+        for runs in [&early, &late] {
+            let mut prev_end = 0;
+            for (r, _) in runs {
+                assert!(label.is_char_boundary(r.start));
+                assert!(label.is_char_boundary(r.end));
+                assert!(r.start >= prev_end && r.end > r.start);
+                prev_end = r.end;
+            }
+        }
+        // Glint moves rightward as cycle progresses.
+        assert!(
+            early.first().unwrap().0.start < late.first().unwrap().0.start,
+            "shimmer band should sweep left-to-right"
+        );
+        // Tight band: should NOT light every single character at once.
+        assert!(early.len() < label.chars().count());
     }
 }
