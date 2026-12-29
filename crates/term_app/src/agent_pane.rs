@@ -2326,21 +2326,23 @@ impl AgentPaneView {
                         title: effective_title,
                     });
                 }
-                // Auto-expand the fused Tasks shelf smoothly when a new subagent or background
-                // job spawns, without fighting manual collapse for already-seen threads.
-                let total_tasks =
-                    self.snapshot.subagents.len() + self.running_background_jobs_count();
+                // Auto-expand the Tasks tray only when a real new subagent worker spawns —
+                // never flash open for transient background shell jobs (which stay calmly in
+                // the inline `Tape` chip until clicked). Reset when all tasks clear.
+                let subagent_count = self.snapshot.subagents.len();
+                let total_tasks = subagent_count + self.running_background_jobs_count();
                 if total_tasks == 0 {
                     self.workers_seen_count = 0;
-                } else if total_tasks > self.workers_seen_count {
-                    let had_running = self.snapshot.active_subagent_count() > 0
-                        || self.running_background_jobs_count() > 0;
-                    self.workers_seen_count = total_tasks;
-                    if had_running {
+                    self.workers_dock_expanded = false;
+                } else if subagent_count > self.workers_seen_count {
+                    self.workers_seen_count = subagent_count;
+                    if self.snapshot.active_subagent_count() > 0 {
                         self.workers_dock_expanded = true;
                         // Active subagents are ordered first on the LEFT.
                         self.workers_hscroll.scroll_to_item(0);
                     }
+                } else if subagent_count < self.workers_seen_count {
+                    self.workers_seen_count = subagent_count;
                 }
                 changed = true;
             }
@@ -15891,6 +15893,8 @@ impl AgentPaneView {
                                     .cursor_pointer()
                                     .when(use_equal_cols, |d| d.flex_1().min_w_0())
                                     .when(!use_equal_cols, |d| d.w(px(220.0)).flex_shrink_0())
+                                    .max_h(px(72.0))
+                                    .overflow_hidden()
                                     .px(px(10.0))
                                     .py(px(7.5))
                                     .bg(card_bg)
@@ -15954,7 +15958,10 @@ impl AgentPaneView {
                                                             .text_size(px(11.2))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(tokens.text)
-                                                            .child(w.description.clone()),
+                                                            .child(single_line_tape_text(
+                                                                &w.description,
+                                                                72,
+                                                            )),
                                                     ),
                                             )
                                             .child(
@@ -15973,7 +15980,7 @@ impl AgentPaneView {
                                             .truncate()
                                             .text_size(px(10.6))
                                             .text_color(state_col)
-                                            .child(state_text),
+                                            .child(single_line_tape_text(&state_text, 96)),
                                     )
                                     // Bottom row: muted mono `<short_model> · <effort>`
                                     .child(
@@ -15983,7 +15990,7 @@ impl AgentPaneView {
                                             .font_family(tokens.ui_mono.clone())
                                             .text_size(px(9.5))
                                             .text_color(tokens.text_faint)
-                                            .child(model_meta),
+                                            .child(single_line_tape_text(&model_meta, 64)),
                                     )
                                     .into_any_element(),
                             );
@@ -15998,6 +16005,7 @@ impl AgentPaneView {
                                     0
                                 }
                             });
+                            let bg_title = single_line_tape_text(&tc.title, 72);
                             let target = DockTaskRef::BgJob(tc.call_id.clone());
                             tape_cards.push(
                                 div()
@@ -16005,6 +16013,8 @@ impl AgentPaneView {
                                     .cursor_pointer()
                                     .when(use_equal_cols, |d| d.flex_1().min_w_0())
                                     .when(!use_equal_cols, |d| d.w(px(220.0)).flex_shrink_0())
+                                    .max_h(px(72.0))
+                                    .overflow_hidden()
                                     .px(px(10.0))
                                     .py(px(7.5))
                                     .when(inspected, |d| {
@@ -16049,7 +16059,7 @@ impl AgentPaneView {
                                                             .text_size(px(11.2))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(tokens.text)
-                                                            .child(tc.title.clone()),
+                                                            .child(bg_title),
                                                     ),
                                             )
                                             .child(
@@ -16117,6 +16127,7 @@ impl AgentPaneView {
 
             let tape_container = div()
                 .w_full()
+                .max_h(px(74.0))
                 .mb(px(6.0))
                 .rounded(px(10.0))
                 .bg(tape_bg)
@@ -16283,7 +16294,7 @@ impl AgentPaneView {
                                         } else {
                                             tokens.text_muted
                                         })
-                                        .child(w.description.clone()),
+                                        .child(single_line_tape_text(&w.description, 48)),
                                 )
                                 .when_some(activity_hint, |el, hint| {
                                     el.child(
@@ -16293,7 +16304,7 @@ impl AgentPaneView {
                                             .font_family(tokens.ui_mono.clone())
                                             .text_size(px(9.8))
                                             .text_color(tokens.text_faint)
-                                            .child(hint),
+                                            .child(single_line_tape_text(&hint, 24)),
                                     )
                                 })
                                 .into_any_element(),
@@ -16348,7 +16359,7 @@ impl AgentPaneView {
                                         .text_size(px(11.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(tokens.text)
-                                        .child(tc.title.clone()),
+                                        .child(single_line_tape_text(&tc.title, 48)),
                                 )
                                 .into_any_element(),
                         );
@@ -22127,11 +22138,83 @@ fn format_compaction_divider_label(
     }
 }
 
+/// Collapses multi-line text (e.g. heredoc scripts or multi-line prompts) into a single
+/// bounded line so Tape cards and compact pills can never expand vertically.
+fn single_line_tape_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars + 4));
+    let mut last_was_space = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !last_was_space {
+                if count >= max_chars {
+                    out.push('…');
+                    return out;
+                }
+                out.push(' ');
+                count += 1;
+                last_was_space = true;
+            }
+        } else {
+            if count >= max_chars {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            count += 1;
+            last_was_space = false;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Guardrail for what qualifies as a non-blocking background job in the Tape dock.
+///
+/// Foreground blocking tool calls (`bash`, `eval`, `wait`) block the main agent turn and
+/// already appear inline in the transcript + 22px status ticker; they must NEVER pop open
+/// the background Tasks tray. Only explicitly non-blocking / concurrent background tasks
+/// qualify:
+/// - TermEmu's concurrent user `!cmd` (`local-bash-*`)
+/// - Explicit background job tool names (`bg_job`, `background_*`, `*_background`)
+/// - Tool calls whose JSON input explicitly requests background/async/daemon execution
+///   (`run_in_background`, `background`, `is_background`, `isBackground`, `async`,
+///   `is_daemon`, `IsDaemon`, `detach`, `detached`).
 fn is_background_job_tool(tc: &AgentToolCall) -> bool {
-    tc.status == AgentToolStatus::Running
-        && tc.category != AgentToolCategory::Subagent
-        && (tc.category == AgentToolCategory::Shell
-            || matches!(tc.name.as_str(), "eval" | "wait"))
+    if tc.status != AgentToolStatus::Running || tc.category == AgentToolCategory::Subagent {
+        return false;
+    }
+    if tc.call_id.starts_with("local-bash-") {
+        return true;
+    }
+    let lower_name = tc.name.to_ascii_lowercase();
+    if matches!(
+        lower_name.as_str(),
+        "bg_job" | "background_bash" | "background_task" | "spawn_background" | "start_background"
+    ) {
+        return true;
+    }
+    let trimmed = tc.input_json.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
+        for key in [
+            "run_in_background",
+            "background",
+            "is_background",
+            "isBackground",
+            "async",
+            "is_daemon",
+            "IsDaemon",
+            "detach",
+            "detached",
+        ] {
+            if map.get(key).and_then(Value::as_bool) == Some(true) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_irc_write_tool(tc: &AgentToolCall) -> bool {
@@ -24410,5 +24493,94 @@ mod tests {
                 .map(|c| c.name.as_str()),
             Some("customize")
         );
+    }
+
+    #[test]
+    fn background_job_guardrail_rejects_blocking_foreground_calls_and_bounds_tape_text() {
+        let make_tool = |call_id: &str, name: &str, category: AgentToolCategory, status: AgentToolStatus, input_json: &str| {
+            AgentToolCall {
+                call_id: call_id.to_string(),
+                name: name.to_string(),
+                mcp_server: None,
+                mcp_tool: None,
+                category,
+                title: name.to_string(),
+                intent: None,
+                status,
+                input_json: input_json.to_string(),
+                output_text: String::new(),
+                terminal_output: String::new(),
+                exit_code: None,
+                language: None,
+                file_path: None,
+                diff: None,
+                extra_diffs: Vec::new(),
+                sources: Vec::new(),
+                match_count: None,
+                started_ms: 0,
+                duration_ms: None,
+                expanded: false,
+            }
+        };
+
+        // Blocking foreground bash/eval/wait must NOT count as background jobs.
+        assert!(!is_background_job_tool(&make_tool(
+            "tc-1",
+            "bash",
+            AgentToolCategory::Shell,
+            AgentToolStatus::Running,
+            r#"{"command":"docker stop air1812-pg; sleep 1"}"#,
+        )));
+        assert!(!is_background_job_tool(&make_tool(
+            "tc-2",
+            "eval",
+            AgentToolCategory::Other,
+            AgentToolStatus::Running,
+            r#"{"code":"print(1)"}"#,
+        )));
+        assert!(!is_background_job_tool(&make_tool(
+            "tc-3",
+            "wait",
+            AgentToolCategory::Other,
+            AgentToolStatus::Running,
+            r#"{}"#,
+        )));
+
+        // Explicit non-blocking background jobs and concurrent local-bash DO qualify while running.
+        assert!(is_background_job_tool(&make_tool(
+            "tc-4",
+            "bash",
+            AgentToolCategory::Shell,
+            AgentToolStatus::Running,
+            r#"{"command":"npm run dev","run_in_background":true}"#,
+        )));
+        assert!(is_background_job_tool(&make_tool(
+            "tc-5",
+            "bash",
+            AgentToolCategory::Shell,
+            AgentToolStatus::Running,
+            r#"{"command":"tail -f app.log","background":true}"#,
+        )));
+        assert!(is_background_job_tool(&make_tool(
+            "local-bash-1",
+            "bash",
+            AgentToolCategory::Shell,
+            AgentToolStatus::Running,
+            r#"{"command":"cargo test"}"#,
+        )));
+        // Completed background jobs are never active bg tasks.
+        assert!(!is_background_job_tool(&make_tool(
+            "tc-6",
+            "bash",
+            AgentToolCategory::Shell,
+            AgentToolStatus::Completed,
+            r#"{"command":"npm run dev","run_in_background":true}"#,
+        )));
+
+        // Multi-line scripts collapse cleanly to a single bounded line.
+        let collapsed = single_line_tape_text("python3 - <<'EOF'\nimport sys\nprint('hello')\nEOF", 28);
+        assert!(!collapsed.contains('\n'));
+        assert!(!collapsed.contains('\r'));
+        assert!(collapsed.ends_with('…'));
     }
 }
