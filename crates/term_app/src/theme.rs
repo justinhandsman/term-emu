@@ -10,6 +10,7 @@ use term_core::{
     DEFAULT_CHROME_CONTRAST, LayoutMode, MAX_APP_ZOOM, MAX_CHROME_CONTRAST, MIN_APP_ZOOM,
     MIN_CHROME_CONTRAST, RailSide, UiDensity, WindowMaterial,
 };
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 pub const UI_FONT_SANS: &str = ".SystemUIFont";
@@ -51,20 +52,25 @@ pub fn window_background_for_material(material: WindowMaterial) -> WindowBackgro
 }
 
 /// Calm native macOS elevation for floating glass pills, sheets, and trays.
-pub fn floating_shadows() -> Vec<BoxShadow> {
+pub fn floating_shadows(is_dark: bool) -> Vec<BoxShadow> {
+    let (ambient_a, contact_a) = if is_dark {
+        (0.28, 0.18)
+    } else {
+        (0.11, 0.06)
+    };
     vec![
         BoxShadow {
-            color: Hsla::black().opacity(0.28),
-            offset: point(gpui_kit::px(0.0), gpui_kit::px(10.0)),
-            blur_radius: gpui_kit::px(28.0),
-            spread_radius: gpui_kit::px(-4.0),
+            color: Hsla::black().opacity(ambient_a),
+            offset: point(px(0.0), px(10.0)),
+            blur_radius: px(28.0),
+            spread_radius: px(-4.0),
             inset: false,
         },
         BoxShadow {
-            color: Hsla::black().opacity(0.18),
-            offset: point(gpui_kit::px(0.0), gpui_kit::px(2.0)),
-            blur_radius: gpui_kit::px(6.0),
-            spread_radius: gpui_kit::px(0.0),
+            color: Hsla::black().opacity(contact_a),
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(6.0),
+            spread_radius: px(0.0),
             inset: false,
         },
     ]
@@ -1437,6 +1443,9 @@ pub struct ThemeTokens {
     pub text_muted: Hsla,
     pub text_faint: Hsla,
     pub accent: Hsla,
+    pub success: Hsla,
+    pub warning: Hsla,
+    pub danger: Hsla,
     pub term_fg: Hsla,
     pub term_bg: Hsla,
     pub cursor_color: Hsla,
@@ -1653,8 +1662,23 @@ impl ThemeTokens {
             active_bg,
             text: kt.foreground,
             text_muted: mix_hsla(kt.foreground, term_bg_base, 0.34),
-            text_faint: mix_hsla(kt.foreground, term_bg_base, 0.52),
+            text_faint: mix_hsla(kt.foreground, term_bg_base, 0.43),
             accent: kt.primary,
+            success: if is_dark {
+                rgb_hex(0x4ADE80)
+            } else {
+                rgb_hex(0x15803D)
+            },
+            warning: if is_dark {
+                rgb_hex(0xE8B968)
+            } else {
+                rgb_hex(0xB45309)
+            },
+            danger: if is_dark {
+                rgb_hex(0xF87171)
+            } else {
+                rgb_hex(0xB91C1C)
+            },
             term_fg,
             term_bg: term_bg_base,
             cursor_color,
@@ -1791,7 +1815,7 @@ impl ThemeTokens {
 }
 
 pub struct AppThemeState {
-    pub settings: AppSettings,
+    pub settings: Arc<AppSettings>,
     pub tokens: ThemeTokens,
 }
 
@@ -1800,10 +1824,13 @@ impl Global for AppThemeState {}
 impl AppThemeState {
     pub fn new(settings: AppSettings, cx: &App) -> Self {
         let tokens = ThemeTokens::from_settings(&settings, cx);
-        Self { settings, tokens }
+        Self {
+            settings: Arc::new(settings),
+            tokens,
+        }
     }
 
-    pub fn set_state(&mut self, settings: AppSettings, tokens: ThemeTokens) {
+    pub fn set_state_arc(&mut self, settings: Arc<AppSettings>, tokens: ThemeTokens) {
         self.settings = settings;
         self.tokens = tokens;
     }

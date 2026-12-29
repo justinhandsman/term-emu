@@ -65,7 +65,7 @@ pub struct GitStashEntry {
     pub branch: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitRepoSnapshot {
     pub repo_root: PathBuf,
     pub branch: Option<String>,

@@ -4,29 +4,30 @@ use crate::actions::{
 use crate::agent_canvas::{
     effort_index_for_ratio, effort_slider_ratio_from_x, render_ambient_agent_backdrop,
     render_animated_theme_gradient_line, render_dot_matrix_wordmark, render_progress_ring,
-    render_sailry_effort_track, render_streaming_shimmer_bar, render_task_card_progress_bar,
-    render_working_ring, thinking_effort_colors,
+    render_sailry_effort_track, render_task_card_progress_bar, render_working_ring,
+    thinking_effort_colors,
 };
 use crate::agent_rich_blocks::{
-    RichBlockUiState, render_rich_grep_card, render_rich_markdown_body, render_rich_read_card,
-    render_smart_markdown_view, render_tool_script_card,
+    RichBlockUiState, extract_shell_error_snippet, render_rich_grep_card,
+    render_rich_markdown_body, render_rich_read_card, render_smart_markdown_view,
+    render_tool_script_card, summarize_shell_command,
 };
 use crate::motion::{
     nav_spring, popover_transition, progress_spring, sample_enter, sample_presence, slider_spring,
     smooth_reveal, spring_f32,
 };
 use crate::provider_assets::render_provider_svg;
+use crate::terminal_element::is_deferring_layout_resize;
 use crate::theme::{
-    AppThemeState, ThemeTokens, bubble_composer_shadows, floating_shadows, mix_hsla,
+    AppThemeState, ThemeTokens, bubble_composer_shadows, floating_shadows, legible_on, mix_hsla,
     popover_shadows, px, rgb_hex, top_dock_shadows,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::base::SelectableText;
+use gpui_kit::base::{ElementExt as _, SelectableText, TextSelectionScopeId};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::{FollowMode, ListAlignment, ListOffset, ListState, list};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
@@ -55,18 +56,20 @@ use term_core::{
     AgentIsolationMode, AgentKind, AgentPendingAlert, AgentPermissionMode, AgentPermissionPrompt,
     AgentPlanReviewMeta, AgentRunStatus, AgentSandboxMode, AgentSandboxPolicy, AgentSession,
     AgentSlashCommand, AgentStatusBarStyle, AgentSubagentDockStyle, AgentSubagentWorker,
-    AgentThinkingStyle, AgentToolCall, AgentToolCategory, AgentToolDisplay, AgentToolStatus,
+    AgentThinkingStyle, AgentToolCall, AgentToolCategory, AgentToolStatus,
     AgentToolVisualStyle, AgentTranscriptItem, AgentTranscriptState, AgentTranscriptWidth,
     AgentUserBubbleStyle, AppSettings, ContextSliceRole, CustomMcpServer,
     EPHEMERAL_SANDBOX_INSTALL_CMD, GitDiffScope, InstalledSkill,
-    IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo, McpServerEntry,
+    IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo, MAX_AGENT_FONT_SIZE,
+    MIN_AGENT_FONT_SIZE, McpServerEntry,
     OmpSessionSummary, PaneId, SessionCheckpointStore, build_builtin_browser_mcp_server,
     build_builtin_memory_mcp_server, build_builtin_workspace_mcp_server,
     build_isolation_mcp_servers, collect_git_modified_paths, compute_context_breakdown,
     compute_word_diff, default_notify_socket_path, default_plan_save_path, detect_git_context,
     detect_isolation_infra, discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
     ensure_layerfs_home_ready, format_relative_time, git_list_commits, git_repo_root,
-    git_unified_patch, image_attachment_from_bytes, is_os_sandbox_supported, isolation_env_vars,
+    git_unified_patch, image_attachment_from_bytes, invalidate_isolation_infra_cache,
+    is_os_sandbox_supported, isolation_env_vars,
     layerfs_mount_isolated_workspace, layerfs_publish_and_export, layerfs_workspace_cleanup,
     layerfs_workspace_commit, layerfs_workspace_status, list_omp_sessions,
     load_image_attachment_from_path, load_omp_live_config, now_unix_ms,
@@ -135,6 +138,10 @@ pub enum AgentPaneEvent {
     ActivityChanged,
     OpenFile {
         path: PathBuf,
+    },
+    OpenFileAtLine {
+        path: PathBuf,
+        line: usize,
     },
     OpenAgentSettings,
     RunInTerminal {
@@ -256,12 +263,25 @@ struct QuotedExcerpt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TranscriptRowSpec {
     FoldedWorkGroup {
+        group_key: String,
         start_idx: usize,
         end_idx: usize,
-        is_finished: bool,
         turn_idx: usize,
     },
+    ExpandedWorkGroupHeader {
+        group_key: String,
+        start_idx: usize,
+        end_idx: usize,
+        turn_idx: usize,
+    },
+    WorkGroupItem {
+        group_key: String,
+        item_idx: usize,
+        turn_idx: usize,
+        is_last: bool,
+    },
     GroupedReads {
+        group_key: String,
         start_idx: usize,
         end_idx: usize,
         turn_idx: usize,
@@ -272,6 +292,10 @@ enum TranscriptRowSpec {
     },
     BottomPad,
 }
+
+const FOLD_GRACE_DURATION: Duration = Duration::from_millis(1500);
+const FOLD_ASSISTANT_FAST_CAP: Duration = Duration::from_millis(600);
+const FOLD_HOVER_COOLDOWN: Duration = Duration::from_millis(350);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum PlanCardMode {
@@ -337,20 +361,35 @@ pub struct AgentPaneView {
     start_error: Option<String>,
     snapshot: AgentTranscriptState,
     last_revision: u64,
-    last_content_fingerprint: (usize, usize),
+    cached_diff_totals: (usize, usize),
+    cached_pending_approvals: (usize, usize),
+    cached_running_bg_jobs: usize,
+    cached_has_conversation: bool,
     transcript_list_state: ListState,
     render_rows: Vec<TranscriptRowSpec>,
     render_row_fingerprints: Vec<u64>,
     user_turn_row_indices: HashMap<usize, usize>,
     last_rows_session_id: Option<String>,
     cached_rows_revision: u64,
-    cached_rows_settings_sig: (bool, bool, bool, bool, u64),
+    cached_rows_settings_sig: (bool, bool, bool, u64),
     cached_rows_toggle_gen: u64,
     cached_rows_stream_gen: u64,
     cached_rows_rich_gen: u64,
+    cached_rows_fold_gen: u64,
     work_group_toggle_gen: u64,
     stream_reveal_gen: u64,
     rich_ui_gen: u64,
+    fold_clock_gen: u64,
+    seen_items_watermark: usize,
+    seen_running_tools: HashSet<String>,
+    tool_grace_deadlines: Vec<(String, Instant)>,
+    hovered_grace_tool: Option<(String, Option<Instant>)>,
+    pinned_open_tools: HashSet<String>,
+    last_visible_range: Rc<Cell<(usize, usize)>>,
+    search_auto_expanded_groups: HashSet<String>,
+    last_seen_diff_style: AgentDiffViewStyle,
+    last_stable_pane_width: Option<f32>,
+    _fold_timer: Option<Task<()>>,
     active_rail_turn: Option<usize>,
     last_emitted_sid: Option<String>,
     last_emitted_title: Option<String>,
@@ -406,8 +445,7 @@ pub struct AgentPaneView {
     inspecting_worker_id: Option<String>,
     inspecting_bg_job_id: Option<String>,
     expanded_read_groups: HashSet<String>,
-    expanded_work_groups: HashSet<String>,
-    collapsed_work_groups: HashSet<String>,
+    work_group_pins: HashMap<String, bool>,
     copied_item: Option<(String, Instant)>,
     _copied_clear_task: Option<Task<()>>,
     diff_style_override: Option<AgentDiffViewStyle>,
@@ -436,6 +474,7 @@ pub struct AgentPaneView {
     last_anim_frame: Instant,
     stream_reveal_bytes: HashMap<String, f32>,
     stream_reveal_scan_idx: usize,
+    stream_reveal_dirty_from: usize,
     has_catching_up_stream: bool,
     is_tab_visible: bool,
     has_unread_completion: bool,
@@ -446,6 +485,7 @@ pub struct AgentPaneView {
     image_cache_scanned_len: usize,
     tool_preview_cache: std::cell::RefCell<HashMap<String, (usize, Option<(PathBuf, bool)>)>>,
     rich_ui: RichBlockUiState,
+    selection_scope_id: TextSelectionScopeId,
     session_wakeup_tx: smol::channel::Sender<()>,
     _anim_clock_task: Option<Task<()>>,
     _poll_task: Task<()>,
@@ -519,7 +559,7 @@ impl AgentPaneView {
             InputState::new(window, cx).placeholder("Find in conversation…")
         });
         let rich_ui = RichBlockUiState::default();
-        let transcript_list_state = ListState::new(0, ListAlignment::Top, px(600.)).measure_all();
+        let transcript_list_state = ListState::new(0, ListAlignment::Top, px(240.)).measure_all();
         transcript_list_state.set_follow_mode(FollowMode::Tail);
         {
             let row_tvs = rich_ui.row_text_views_handle();
@@ -531,10 +571,13 @@ impl AgentPaneView {
                 states.iter().all(|tv| !tv.read(app).is_parsing())
             });
         }
+        let last_visible_range = Rc::new(Cell::new((0usize, 0usize)));
         {
             let weak_self = cx.weak_entity();
             let last_scrolled_up = Rc::new(Cell::new(false));
+            let vis_cell = Rc::clone(&last_visible_range);
             transcript_list_state.set_scroll_handler(move |event, _, cx| {
+                vis_cell.set((event.visible_range.start, event.visible_range.end));
                 // `ListState` holds a mutable borrow while invoking `scroll_handler`, so
                 // inspect only `ListScrollEvent` fields here (never re-borrow `ListState`).
                 let now_scrolled_up = !event.is_following_tail
@@ -542,7 +585,13 @@ impl AgentPaneView {
                 if last_scrolled_up.replace(now_scrolled_up) != now_scrolled_up {
                     let weak = weak_self.clone();
                     cx.defer(move |cx| {
-                        let _ = weak.update(cx, |_, cx| cx.notify());
+                        let _ = weak.update(cx, |this, cx| {
+                            this.hovered_grace_tool = None;
+                            if !now_scrolled_up && !this.tool_grace_deadlines.is_empty() {
+                                this.prune_expired_grace_tools(false, cx);
+                            }
+                            cx.notify();
+                        });
                     });
                 }
             });
@@ -554,7 +603,7 @@ impl AgentPaneView {
             window,
             |this, _, ev: &InputEvent, _window, cx| match ev {
                 InputEvent::Change => {
-                    this.recompute_transcript_search_matches(cx);
+                    this.recompute_transcript_search_matches(true, cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { shift, .. } => {
@@ -635,14 +684,14 @@ impl AgentPaneView {
 
         let git_ctx = detect_git_context(&cwd);
         let git_branch = git_ctx.as_ref().and_then(|g| g.branch.clone());
-        let git_dirty_count = collect_git_modified_paths(&cwd).len();
+        let git_dirty_count = 0usize;
         let (binary_override, mcp_servers) = collect_effective_mcp_servers(agent_kind, &cwd, cx);
         let omp_override_for_cfg = cx
             .global::<AppThemeState>()
             .settings
             .agent_omp_binary
             .clone();
-        let isolation_infra = detect_isolation_infra();
+        let isolation_infra = IsolationInfraStatus::default();
         let (isolation_mode, layerfs_store, sandbox_policy) = {
             let s = &cx.global::<AppThemeState>().settings;
             (
@@ -698,9 +747,10 @@ impl AgentPaneView {
         let omp_override_bg = omp_override_for_cfg;
         if !is_driver {
             cx.spawn(async move |this, cx| {
-                let (infra_after, mounted_ws, feedback, omp_comp) = cx
+                let (infra_after, mounted_ws, feedback, omp_comp, dirty_cnt) = cx
                     .background_executor()
                     .spawn(async move {
+                        let dirty_cnt = collect_git_modified_paths(&auto_cwd).len();
                         let omp_cfg = load_omp_live_config(omp_override_bg.as_deref());
                         let omp_comp = (
                             omp_cfg.compaction_enabled,
@@ -723,20 +773,23 @@ impl AgentPaneView {
                                     Some(ws),
                                     Some((format!("Auto-mounted LayerFS branch {}", branch), false)),
                                     omp_comp,
+                                    dirty_cnt,
                                 ),
                                 Err(err) => (
                                     detect_isolation_infra(),
                                     None,
                                     Some((format!("LayerFS auto-mount skipped: {err}"), false)),
                                     omp_comp,
+                                    dirty_cnt,
                                 ),
                             }
                         } else {
-                            (infra, None, None, omp_comp)
+                            (infra, None, None, omp_comp, dirty_cnt)
                         }
                     })
                     .await;
                 let _ = this.update(cx, |view, cx| {
+                    view.git_dirty_count = dirty_cnt;
                     view.omp_compaction_cfg = omp_comp;
                     view.isolation_infra = infra_after;
                     if let Some(ws) = mounted_ws
@@ -772,8 +825,13 @@ impl AgentPaneView {
         }
 
         let last_revision = snapshot.revision;
-        let last_content_fingerprint = transcript_content_fingerprint(&snapshot);
         let (cached_user_turns, cached_user_positions) = compute_user_turns_index(&snapshot.items);
+        let (
+            cached_diff_totals,
+            cached_pending_approvals,
+            cached_running_bg_jobs,
+            cached_has_conversation,
+        ) = compute_transcript_summary_stats(&snapshot.items);
         let mut initial_stream_bytes = HashMap::new();
         for it in &snapshot.items {
             match it {
@@ -787,18 +845,17 @@ impl AgentPaneView {
         let initial_stream_scan_idx = snapshot.items.len();
 
         // Event-driven wakeup task: sleeps with 0% CPU when idle, coalesces rapid streaming
-        // updates to ~30Hz while visible (or 4Hz on hidden background tabs), and only polls
-        // subagent JSONL logs while subagents are actually running.
+        // updates to ~30Hz while visible (or 4Hz on hidden background tabs), and tails
+        // running subagent JSONL logs off the UI thread.
         let poll_task = cx.spawn(async move |this, cx| {
             let mut subagent_tick: u32 = 0;
             loop {
                 let (has_running_subagents, is_visible) = this
                     .read_with(cx, |view, _| {
                         let sub = view
-                            .snapshot
-                            .subagents
-                            .iter()
-                            .any(|w| w.status == AgentToolStatus::Running || w.tool_count == 0);
+                            .session
+                            .as_ref()
+                            .is_some_and(AgentSession::has_pending_subagent_refresh);
                         (sub, view.is_tab_visible)
                     })
                     .unwrap_or((false, false));
@@ -838,19 +895,39 @@ impl AgentPaneView {
                 while session_wakeup_rx.try_recv().is_ok() {}
 
                 let should_tail_subagents = has_running_subagents && subagent_tick.is_multiple_of(2);
+                if should_tail_subagents {
+                    let refresh_handle = this
+                        .read_with(cx, |view, _| {
+                            view.session
+                                .as_ref()
+                                .filter(|s| s.has_pending_subagent_refresh())
+                                .map(AgentSession::subagent_refresh_handle)
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some(handle) = refresh_handle {
+                        cx.background_executor()
+                            .spawn(async move { handle.refresh_live_subagents() })
+                            .await;
+                    }
+                }
+
                 let keep_going = this
                     .update(cx, |view, cx| {
-                        if should_tail_subagents
-                            && view
-                                .snapshot
-                                .subagents
-                                .iter()
-                                .any(|w| w.status == AgentToolStatus::Running || w.tool_count == 0)
-                            && let Some(sess) = &view.session
-                        {
-                            sess.refresh_live_subagents();
+                        let anim_active = view._anim_clock_task.is_some()
+                            && view.is_tab_visible
+                            && view.snapshot.status.is_busy();
+                        if anim_active {
+                            // Animation clock drives ~30Hz repaints while busy; if this snapshot
+                            // just transitioned out of busy (e.g. Idle / WaitingApproval), notify
+                            // immediately so the final frame or approval card is never dropped.
+                            let changed = view.sync_session_snapshot(cx);
+                            if changed && !view.snapshot.status.is_busy() {
+                                cx.notify();
+                            }
+                        } else {
+                            view.poll_session(cx);
                         }
-                        view.poll_session(cx);
                     })
                     .is_ok();
                 if !keep_going {
@@ -885,6 +962,7 @@ impl AgentPaneView {
         .detach();
         let focus_handle = cx.focus_handle();
         let origin_cwd = cwd.clone();
+        let initial_items_len = snapshot.items.len();
         Self {
             pane_id,
             agent_kind,
@@ -897,20 +975,36 @@ impl AgentPaneView {
             start_error,
             snapshot,
             last_revision,
-            last_content_fingerprint,
+            cached_diff_totals,
+            cached_pending_approvals,
+            cached_running_bg_jobs,
+            cached_has_conversation,
             transcript_list_state,
             render_rows: Vec::new(),
             render_row_fingerprints: Vec::new(),
             user_turn_row_indices: HashMap::new(),
             last_rows_session_id: None,
             cached_rows_revision: u64::MAX,
-            cached_rows_settings_sig: (false, false, false, false, 0),
+            cached_rows_settings_sig: (false, false, false, 0),
             cached_rows_toggle_gen: u64::MAX,
             cached_rows_stream_gen: u64::MAX,
             cached_rows_rich_gen: u64::MAX,
+            cached_rows_fold_gen: u64::MAX,
             work_group_toggle_gen: 0,
             stream_reveal_gen: 0,
             rich_ui_gen: 0,
+            fold_clock_gen: 0,
+            seen_items_watermark: initial_items_len,
+            selection_scope_id: TextSelectionScopeId::new(),
+            seen_running_tools: HashSet::new(),
+            tool_grace_deadlines: Vec::new(),
+            hovered_grace_tool: None,
+            pinned_open_tools: HashSet::new(),
+            last_visible_range,
+            search_auto_expanded_groups: HashSet::new(),
+            last_seen_diff_style: cx.global::<AppThemeState>().settings.agent_diff_style,
+            last_stable_pane_width: None,
+            _fold_timer: None,
             active_rail_turn: None,
             last_emitted_sid: None,
             last_emitted_title: None,
@@ -966,8 +1060,7 @@ impl AgentPaneView {
             inspecting_worker_id: None,
             inspecting_bg_job_id: None,
             expanded_read_groups: HashSet::new(),
-            expanded_work_groups: HashSet::new(),
-            collapsed_work_groups: HashSet::new(),
+            work_group_pins: HashMap::new(),
             copied_item: None,
             _copied_clear_task: None,
             diff_style_override: None,
@@ -996,6 +1089,7 @@ impl AgentPaneView {
             last_anim_frame: Instant::now(),
             stream_reveal_bytes: initial_stream_bytes,
             stream_reveal_scan_idx: initial_stream_scan_idx,
+            stream_reveal_dirty_from: usize::MAX,
             has_catching_up_stream: false,
             is_tab_visible: true,
             has_unread_completion: false,
@@ -1074,6 +1168,274 @@ impl AgentPaneView {
         cx: &mut Context<Self>,
     ) {
         self.copy_text_with_feedback(key, text, cx);
+    }
+
+    pub(crate) fn pause_transcript_tail_follow(&mut self) {
+        if self.transcript_list_state.is_following_tail() {
+            self.transcript_list_state.pause_following_tail();
+        }
+    }
+
+    pub(crate) fn pin_tool_open_on_interaction(&mut self, call_id: &str, cx: &mut Context<Self>) {
+        let was_grace = self.tool_grace_deadlines.iter().any(|(id, _)| id == call_id);
+        let inserted = self.pinned_open_tools.insert(call_id.to_string());
+        if was_grace {
+            self.tool_grace_deadlines.retain(|(id, _)| id != call_id);
+            self.fold_clock_gen = self.fold_clock_gen.wrapping_add(1);
+        }
+        if inserted {
+            self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_tool_expanded_pub(&mut self, call_id: &str, cx: &mut Context<Self>) {
+        self.pause_transcript_tail_follow();
+        let was_expanded = self.snapshot.items.iter().any(|it| {
+            matches!(it, AgentTranscriptItem::Tool(tc) if tc.call_id == call_id && tc.expanded)
+        });
+        if was_expanded {
+            self.pinned_open_tools.remove(call_id);
+        } else {
+            self.pinned_open_tools.insert(call_id.to_string());
+            self.tool_grace_deadlines.retain(|(id, _)| id != call_id);
+        }
+        if let Some(sess) = &self.session {
+            sess.toggle_item_expanded(call_id);
+            self.poll_session(cx);
+        } else {
+            self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_customize_panel_pub(&mut self, cx: &mut Context<Self>) {
+        self.overlay = if self.overlay == ActiveOverlay::CustomizePanel {
+            ActiveOverlay::None
+        } else {
+            ActiveOverlay::CustomizePanel
+        };
+        cx.notify();
+    }
+
+    fn is_tool_in_spotlight_grace(&self, call_id: &str) -> bool {
+        self.tool_grace_deadlines.iter().any(|(id, _)| id == call_id)
+    }
+
+    fn update_fold_spotlight_on_snapshot(&mut self, cx: &mut Context<Self>) {
+        let len = self.snapshot.items.len();
+        if matches!(self.snapshot.status, AgentRunStatus::Connecting) {
+            self.seen_items_watermark = len;
+            self.seen_running_tools.clear();
+            self.tool_grace_deadlines.clear();
+            self._fold_timer = None;
+            return;
+        }
+        if len < self.seen_items_watermark {
+            self.seen_items_watermark = len;
+            self.seen_running_tools.clear();
+            self.tool_grace_deadlines.clear();
+            self._fold_timer = None;
+            return;
+        }
+
+        let now = Instant::now();
+        let mut any_running = false;
+        let mut saw_new_assistant = false;
+        let mut newly_completed: Vec<String> = Vec::new();
+
+        // Check previously running tools that may have completed before `seen_items_watermark`.
+        if !self.seen_running_tools.is_empty() {
+            let mut still_running = HashSet::new();
+            for item in &self.snapshot.items {
+                if let AgentTranscriptItem::Tool(tc) = item
+                    && self.seen_running_tools.contains(&tc.call_id)
+                {
+                    if tc.status == AgentToolStatus::Running {
+                        still_running.insert(tc.call_id.clone());
+                        any_running = true;
+                    } else if tc.status == AgentToolStatus::Completed
+                        && tc.exit_code.unwrap_or(0) == 0
+                        && !tc.call_id.starts_with("local-bash-")
+                        && !is_irc_write_tool(tc)
+                        && !tc.expanded
+                        && !self.pinned_open_tools.contains(&tc.call_id)
+                    {
+                        newly_completed.push(tc.call_id.clone());
+                    }
+                }
+            }
+            self.seen_running_tools = still_running;
+        }
+
+        // Scan only newly appended items from watermark onward.
+        for item in &self.snapshot.items[self.seen_items_watermark..] {
+            match item {
+                AgentTranscriptItem::Tool(tc) if !is_irc_write_tool(tc) => {
+                    if tc.status == AgentToolStatus::Running {
+                        self.seen_running_tools.insert(tc.call_id.clone());
+                        any_running = true;
+                    } else if tc.status == AgentToolStatus::Completed
+                        && tc.exit_code.unwrap_or(0) == 0
+                        && !tc.call_id.starts_with("local-bash-")
+                        && !tc.expanded
+                        && !self.pinned_open_tools.contains(&tc.call_id)
+                    {
+                        newly_completed.push(tc.call_id.clone());
+                    }
+                }
+                AgentTranscriptItem::Assistant { .. } => {
+                    saw_new_assistant = true;
+                }
+                _ => {}
+            }
+        }
+        self.seen_items_watermark = len;
+
+        // Also detect if any trailing tool in the active turn is still running.
+        if !any_running {
+            any_running = self.snapshot.items.iter().rev().take(8).any(|it| {
+                matches!(
+                    it,
+                    AgentTranscriptItem::Tool(t) if t.status == AgentToolStatus::Running
+                )
+            });
+        }
+
+        let mut grace_changed = false;
+        for cid in newly_completed {
+            if !self.tool_grace_deadlines.iter().any(|(id, _)| id == &cid) {
+                self.tool_grace_deadlines
+                    .push((cid, now + FOLD_GRACE_DURATION));
+                grace_changed = true;
+            }
+        }
+
+        if saw_new_assistant && !self.tool_grace_deadlines.is_empty() {
+            let cap_deadline = now + FOLD_ASSISTANT_FAST_CAP;
+            for (_, dl) in &mut self.tool_grace_deadlines {
+                if *dl > cap_deadline {
+                    *dl = cap_deadline;
+                }
+            }
+        }
+
+        // Enforce bounded spotlight cap (max 1 while any tool is running, max 2 otherwise).
+        let cap = if any_running { 1 } else { 2 };
+        let hovered_id = self
+            .hovered_grace_tool
+            .as_ref()
+            .map(|(id, _)| id.as_str())
+            .map(str::to_string);
+        while self.tool_grace_deadlines.len() > cap {
+            if let Some(pos) = self.tool_grace_deadlines.iter().position(|(id, _)| {
+                hovered_id.as_deref() != Some(id.as_str()) && !self.pinned_open_tools.contains(id)
+            }) {
+                self.tool_grace_deadlines.remove(pos);
+                grace_changed = true;
+            } else {
+                break;
+            }
+        }
+
+        if grace_changed {
+            self.fold_clock_gen = self.fold_clock_gen.wrapping_add(1);
+        }
+        self.schedule_fold_deadline_timer(cx);
+    }
+
+    fn schedule_fold_deadline_timer(&mut self, cx: &mut Context<Self>) {
+        if !self.is_tab_visible || self.tool_grace_deadlines.is_empty() {
+            self._fold_timer = None;
+            return;
+        }
+        let now = Instant::now();
+        let earliest = self
+            .tool_grace_deadlines
+            .iter()
+            .map(|(_, dl)| *dl)
+            .min()
+            .unwrap_or(now);
+        let wait = earliest
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(250));
+        self._fold_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |view, cx| {
+                view._fold_timer = None;
+                view.prune_expired_grace_tools(false, cx);
+            });
+        }));
+    }
+
+    fn prune_expired_grace_tools(&mut self, force_visible: bool, cx: &mut Context<Self>) {
+        if self.tool_grace_deadlines.is_empty() {
+            self._fold_timer = None;
+            return;
+        }
+        let now = Instant::now();
+        let following_tail = self.transcript_list_state.is_following_tail();
+        let dragging_sb = self.transcript_list_state.is_scrollbar_dragging();
+        let (_, vis_end) = self.last_visible_range.get();
+        let has_pending_approval =
+            self.cached_pending_approvals.0 > 0 || self.cached_pending_approvals.1 > 0;
+
+        let hovered_blocks = |cid: &str, hovered: &Option<(String, Option<Instant>)>| -> bool {
+            let Some((h_id, exit_at)) = hovered else {
+                return false;
+            };
+            if h_id != cid {
+                return false;
+            }
+            match exit_at {
+                None => true,
+                Some(exited) => now.saturating_duration_since(*exited) < FOLD_HOVER_COOLDOWN,
+            }
+        };
+
+        let mut changed = false;
+        let mut kept = Vec::with_capacity(self.tool_grace_deadlines.len());
+        let deadlines = std::mem::take(&mut self.tool_grace_deadlines);
+        for (cid, dl) in deadlines {
+            if now < dl {
+                kept.push((cid, dl));
+                continue;
+            }
+            if !force_visible {
+                if has_pending_approval || dragging_sb || hovered_blocks(&cid, &self.hovered_grace_tool) {
+                    kept.push((cid, now + Duration::from_millis(350)));
+                    continue;
+                }
+                if !following_tail {
+                    // Only fold below-viewport tools while the user is scrolled up reading earlier output.
+                    let row_of_tool = self.render_rows.iter().position(|spec| match spec {
+                        TranscriptRowSpec::Item { item_idx, .. } => matches!(
+                            self.snapshot.items.get(*item_idx),
+                            Some(AgentTranscriptItem::Tool(t)) if t.call_id == cid
+                        ),
+                        _ => false,
+                    });
+                    if let Some(r_ix) = row_of_tool
+                        && r_ix < vis_end
+                    {
+                        kept.push((cid, dl));
+                        continue;
+                    }
+                }
+            }
+            changed = true;
+        }
+        self.tool_grace_deadlines = kept;
+        if let Some((_, Some(exited))) = &self.hovered_grace_tool
+            && now.saturating_duration_since(*exited) >= FOLD_HOVER_COOLDOWN
+        {
+            self.hovered_grace_tool = None;
+        }
+        if changed {
+            self.fold_clock_gen = self.fold_clock_gen.wrapping_add(1);
+            cx.notify();
+        }
+        self.schedule_fold_deadline_timer(cx);
     }
 
     pub fn switch_agent_kind(&mut self, next: AgentKind, cx: &mut Context<Self>) {
@@ -1248,6 +1610,7 @@ impl AgentPaneView {
                     AgentTranscriptState::new(AgentKind::Omp, self.cwd.clone(), servers);
                 snap.status = AgentRunStatus::Error(err.to_string());
                 self.snapshot = snap;
+                self.reset_transcript_caches();
             }
         }
         cx.notify();
@@ -1374,6 +1737,7 @@ impl AgentPaneView {
                     AgentTranscriptState::new(self.agent_kind, self.cwd.clone(), servers);
                 snap.status = AgentRunStatus::Error(err.to_string());
                 self.snapshot = snap;
+                self.reset_transcript_caches();
             }
         }
     }
@@ -1401,7 +1765,7 @@ impl AgentPaneView {
 
     pub fn open_transcript_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.transcript_search_open = true;
-        self.recompute_transcript_search_matches(cx);
+        self.recompute_transcript_search_matches(true, cx);
         self.transcript_search_input
             .read(cx)
             .focus_handle(cx)
@@ -1430,21 +1794,33 @@ impl AgentPaneView {
         .detach();
     }
 
-    fn recompute_transcript_search_matches(&mut self, cx: &mut Context<Self>) {
+    fn recompute_transcript_search_matches(&mut self, scroll_to_match: bool, cx: &mut Context<Self>) {
         let q = self
             .transcript_search_input
             .read(cx)
             .value()
             .trim()
             .to_ascii_lowercase();
+        let prev_row = self
+            .transcript_search_matches
+            .get(self.transcript_search_cursor)
+            .copied();
+        let prev_anchor_item = prev_row.and_then(|r| {
+            self.render_rows.get(r).and_then(transcript_row_anchor_item)
+        });
         self.transcript_search_matches.clear();
-        self.transcript_search_cursor = 0;
         if q.is_empty() {
+            self.transcript_search_cursor = 0;
+            if !self.search_auto_expanded_groups.is_empty() {
+                self.search_auto_expanded_groups.clear();
+                self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
+            }
             return;
         }
         for (row_idx, spec) in self.render_rows.iter().enumerate() {
             let matches_row = match spec {
-                TranscriptRowSpec::Item { item_idx, .. } => self
+                TranscriptRowSpec::Item { item_idx, .. }
+                | TranscriptRowSpec::WorkGroupItem { item_idx, .. } => self
                     .snapshot
                     .items
                     .get(*item_idx)
@@ -1459,15 +1835,99 @@ impl AgentPaneView {
                     .items
                     .get(*start_idx..*end_idx)
                     .is_some_and(|slice| slice.iter().any(|it| transcript_item_contains(it, &q))),
-                TranscriptRowSpec::BottomPad => false,
+                TranscriptRowSpec::ExpandedWorkGroupHeader { .. }
+                | TranscriptRowSpec::BottomPad => false,
             };
             if matches_row {
                 self.transcript_search_matches.push(row_idx);
             }
         }
-        if let Some(&first_row) = self.transcript_search_matches.first() {
+        if self.transcript_search_matches.is_empty() {
+            self.transcript_search_cursor = 0;
+            return;
+        }
+        if let Some(anchor) = prev_anchor_item
+            && let Some(pos) = self.transcript_search_matches.iter().position(|&r| {
+                self.render_rows
+                    .get(r)
+                    .is_some_and(|spec| transcript_row_contains_item(spec, anchor))
+            })
+        {
+            self.transcript_search_cursor = pos;
+        } else if self.transcript_search_cursor >= self.transcript_search_matches.len() {
+            self.transcript_search_cursor = 0;
+        }
+        if scroll_to_match {
+            self.reveal_active_search_match(cx);
+        }
+    }
+
+    fn reveal_active_search_match(&mut self, cx: &mut Context<Self>) {
+        let Some(&row_idx) = self
+            .transcript_search_matches
+            .get(self.transcript_search_cursor)
+        else {
+            return;
+        };
+        if let Some(TranscriptRowSpec::FoldedWorkGroup { group_key, .. }) =
+            self.render_rows.get(row_idx).cloned()
+        {
+            let target_key = group_key.clone();
+            self.search_auto_expanded_groups.clear();
+            self.search_auto_expanded_groups.insert(target_key.clone());
+            self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
+            self.sync_transcript_rows(cx);
+            self.recompute_transcript_search_matches(false, cx);
+            if let Some(pos) = self.transcript_search_matches.iter().position(|&r| {
+                matches!(
+                    self.render_rows.get(r),
+                    Some(TranscriptRowSpec::WorkGroupItem { group_key: gk, .. }) if *gk == target_key
+                )
+            }) {
+                self.transcript_search_cursor = pos;
+                let expanded_row = self.transcript_search_matches[pos];
+                self.transcript_list_state.pause_following_tail();
+                self.transcript_list_state.scroll_to(ListOffset {
+                    item_ix: expanded_row,
+                    offset_in_item: px(0.0),
+                });
+                return;
+            }
+        } else if !self.search_auto_expanded_groups.is_empty() {
+            let active_group = match self.render_rows.get(row_idx) {
+                Some(TranscriptRowSpec::WorkGroupItem { group_key, .. }) => Some(group_key.clone()),
+                _ => None,
+            };
+            if active_group
+                .as_ref()
+                .is_none_or(|gk| !self.search_auto_expanded_groups.contains(gk))
+            {
+                let target_anchor = self
+                    .render_rows
+                    .get(row_idx)
+                    .and_then(transcript_row_anchor_item);
+                self.search_auto_expanded_groups.clear();
+                self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
+                self.sync_transcript_rows(cx);
+                self.recompute_transcript_search_matches(false, cx);
+                if let Some(anchor) = target_anchor
+                    && let Some(pos) = self.transcript_search_matches.iter().position(|&r| {
+                        self.render_rows
+                            .get(r)
+                            .is_some_and(|spec| transcript_row_contains_item(spec, anchor))
+                    })
+                {
+                    self.transcript_search_cursor = pos;
+                }
+            }
+        }
+        if let Some(&final_row) = self
+            .transcript_search_matches
+            .get(self.transcript_search_cursor)
+        {
+            self.transcript_list_state.pause_following_tail();
             self.transcript_list_state.scroll_to(ListOffset {
-                item_ix: first_row,
+                item_ix: final_row,
                 offset_in_item: px(0.0),
             });
         }
@@ -1484,11 +1944,7 @@ impl AgentPaneView {
             (self.transcript_search_cursor + 1) % len
         };
         self.transcript_search_cursor = next;
-        let row_idx = self.transcript_search_matches[next];
-        self.transcript_list_state.scroll_to(ListOffset {
-            item_ix: row_idx,
-            offset_in_item: px(0.0),
-        });
+        self.reveal_active_search_match(cx);
         cx.notify();
     }
 
@@ -1512,11 +1968,23 @@ impl AgentPaneView {
             }
         }
         self.stream_reveal_scan_idx = self.snapshot.items.len();
+        self.stream_reveal_dirty_from = usize::MAX;
         self.has_catching_up_stream = false;
+        self.seen_items_watermark = self.snapshot.items.len();
+        self.seen_running_tools.clear();
+        self.tool_grace_deadlines.clear();
+        self.hovered_grace_tool = None;
+        self.pinned_open_tools.clear();
+        self.work_group_pins.clear();
+        self.expanded_read_groups.clear();
+        self.search_auto_expanded_groups.clear();
+        self.diff_style_override = None;
+        self._fold_timer = None;
         self.image_cache_scanned_len = 0;
+        self.transcript_image_cache.clear();
         self.cached_rows_revision = u64::MAX;
         self.tool_preview_cache.borrow_mut().clear();
-        self.rich_ui.clear_render_caches();
+        self.rich_ui.clear_session_state();
         self.rebuild_transcript_caches();
     }
 
@@ -1524,6 +1992,12 @@ impl AgentPaneView {
         let (turns, positions) = compute_user_turns_index(&self.snapshot.items);
         self.cached_user_turns = turns;
         self.cached_user_positions = positions;
+        let (diffs, approvals, bg_jobs, has_conv) =
+            compute_transcript_summary_stats(&self.snapshot.items);
+        self.cached_diff_totals = diffs;
+        self.cached_pending_approvals = approvals;
+        self.cached_running_bg_jobs = bg_jobs;
+        self.cached_has_conversation = has_conv;
         self.sync_transcript_image_cache();
         if self.snapshot.items.len() < self.stream_reveal_scan_idx {
             self.stream_reveal_scan_idx = 0;
@@ -1583,6 +2057,8 @@ impl AgentPaneView {
         self.is_tab_visible = visible;
         if !visible {
             self._anim_clock_task = None;
+            self._fold_timer = None;
+            self.hovered_grace_tool = None;
         }
     }
 
@@ -1616,6 +2092,8 @@ impl AgentPaneView {
                                 || view.layerfs_busy);
                         if !active_now {
                             view._anim_clock_task = None;
+                            // Always paint one final settled frame before stopping the clock.
+                            cx.notify();
                             return false;
                         }
                         cx.notify();
@@ -1646,6 +2124,8 @@ impl AgentPaneView {
         self.is_tab_visible = true;
         self.active_rail_turn = None;
         let _ = self.sync_session_snapshot(cx);
+        // Synchronously fold tools that finished while unfocused before painting frame 1.
+        self.prune_expired_grace_tools(true, cx);
         self.emit_activity_if_changed(cx);
         if self.transcript_list_state.is_following_tail() {
             self.transcript_list_state.scroll_to_end();
@@ -1819,6 +2299,7 @@ impl AgentPaneView {
             if sess.sync_snapshot_into(&mut self.snapshot) {
                 self.last_revision = self.snapshot.revision;
                 self.rebuild_transcript_caches();
+                self.update_fold_spotlight_on_snapshot(cx);
                 if self.snapshot.config_option("thought_level").is_some()
                     || self.snapshot.config_option("thinking").is_some()
                 {
@@ -1845,8 +2326,6 @@ impl AgentPaneView {
                         title: effective_title,
                     });
                 }
-                let new_fp = transcript_content_fingerprint(&self.snapshot);
-                self.last_content_fingerprint = new_fp;
                 // Auto-expand the fused Tasks shelf smoothly when a new subagent or background
                 // job spawns, without fighting manual collapse for already-seen threads.
                 let total_tasks =
@@ -1897,6 +2376,7 @@ impl AgentPaneView {
         let mut catching_up = false;
 
         let mut any_byte_changed = false;
+        let mut earliest_changed = usize::MAX;
         for (idx, item) in self.snapshot.items.iter().enumerate().skip(start) {
             let (id, full_len) = match item {
                 AgentTranscriptItem::Assistant { id, text }
@@ -1908,6 +2388,7 @@ impl AgentPaneView {
                 if self.stream_reveal_bytes.get(id.as_str()).copied() != Some(target) {
                     self.stream_reveal_bytes.insert(id.clone(), target);
                     any_byte_changed = true;
+                    earliest_changed = earliest_changed.min(idx);
                 }
                 continue;
             }
@@ -1928,11 +2409,13 @@ impl AgentPaneView {
                 }
                 if cur.floor() as usize != prev_floor {
                     any_byte_changed = true;
+                    earliest_changed = earliest_changed.min(idx);
                 }
             } else {
                 let init = if is_streaming { 0.0 } else { target };
                 self.stream_reveal_bytes.insert(id.clone(), init);
                 any_byte_changed = true;
+                earliest_changed = earliest_changed.min(idx);
                 if init < target {
                     catching_up = true;
                     first_unsettled = first_unsettled.min(idx);
@@ -1941,6 +2424,7 @@ impl AgentPaneView {
         }
         if any_byte_changed {
             self.stream_reveal_gen = self.stream_reveal_gen.wrapping_add(1);
+            self.stream_reveal_dirty_from = self.stream_reveal_dirty_from.min(earliest_changed);
         }
 
         self.has_catching_up_stream = catching_up;
@@ -1966,16 +2450,7 @@ impl AgentPaneView {
     }
 
     fn has_conversation(&self) -> bool {
-        self.snapshot.items.iter().any(|it| {
-            matches!(
-                it,
-                AgentTranscriptItem::User { .. }
-                    | AgentTranscriptItem::Tool(_)
-                    | AgentTranscriptItem::Permission(_)
-                    | AgentTranscriptItem::Elicitation(_)
-                    | AgentTranscriptItem::Irc { .. }
-            )
-        })
+        self.cached_has_conversation
     }
 
     fn open_attach_image_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2505,7 +2980,7 @@ impl AgentPaneView {
     }
 
     fn update_agent_settings(&self, f: impl FnOnce(&mut AppSettings), cx: &mut Context<Self>) {
-        let mut next = cx.global::<AppThemeState>().settings.clone();
+        let mut next = (*cx.global::<AppThemeState>().settings).clone();
         f(&mut next);
         next.clamp();
         cx.emit(AgentPaneEvent::ApplySettings(Box::new(next)));
@@ -2804,6 +3279,10 @@ impl AgentPaneView {
                 self.overlay = ActiveOverlay::None;
                 self.update_agent_settings(|s| style.apply_preset_to(s), cx);
             }
+            LocalSlashAction::ToggleFoldWork => {
+                self.overlay = ActiveOverlay::None;
+                self.update_agent_settings(|s| s.agent_fold_work = !s.agent_fold_work, cx);
+            }
             LocalSlashAction::ToggleCustomizePanel => {
                 self.overlay = if self.overlay == ActiveOverlay::CustomizePanel {
                     ActiveOverlay::None
@@ -2925,6 +3404,7 @@ impl AgentPaneView {
                     AgentTranscriptState::new(self.agent_kind, self.cwd.clone(), servers);
                 snap.status = AgentRunStatus::Error(err.to_string());
                 self.snapshot = snap;
+                self.reset_transcript_caches();
             }
         }
         cx.notify();
@@ -3020,6 +3500,7 @@ impl AgentPaneView {
 
     fn refresh_layerfs_status(&mut self, cx: &mut Context<Self>) {
         let Some(handle) = self.layerfs_workspace.as_ref().map(|w| w.handle.clone()) else {
+            invalidate_isolation_infra_cache();
             self.isolation_infra = detect_isolation_infra();
             cx.notify();
             return;
@@ -3164,36 +3645,11 @@ impl AgentPaneView {
     }
 
     fn session_diff_totals(&self) -> (usize, usize) {
-        let mut added = 0;
-        let mut removed = 0;
-        for item in &self.snapshot.items {
-            if let AgentTranscriptItem::Tool(tc) = item {
-                if let Some(d) = &tc.diff {
-                    let (a, r) = d.line_stats();
-                    added += a;
-                    removed += r;
-                }
-                for d in &tc.extra_diffs {
-                    let (a, r) = d.line_stats();
-                    added += a;
-                    removed += r;
-                }
-            }
-        }
-        (added, removed)
+        self.cached_diff_totals
     }
 
     fn pending_approval_counts(&self) -> (usize, usize) {
-        let mut perms = 0;
-        let mut asks = 0;
-        for item in &self.snapshot.items {
-            match item {
-                AgentTranscriptItem::Permission(p) if p.resolved.is_none() => perms += 1,
-                AgentTranscriptItem::Elicitation(e) if e.resolved.is_none() => asks += 1,
-                _ => {}
-            }
-        }
-        (perms, asks)
+        self.cached_pending_approvals
     }
 
     fn has_secondary_input_focused(&self, window: &Window, cx: &App) -> bool {
@@ -3489,7 +3945,7 @@ impl AgentPaneView {
             .min_h_0()
             .w_full()
             .pt(px(top_pad_px))
-            .px(px(28.0))
+            .px(px(24.0))
             .pb(px(36.0))
             .flex()
             .flex_col()
@@ -3498,7 +3954,7 @@ impl AgentPaneView {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(col_max_w.min(720.0)))
+                    .max_w(px(col_max_w))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -3569,9 +4025,9 @@ impl AgentPaneView {
                                 .px(px(12.0))
                                 .py(px(8.0))
                                 .rounded(px(10.0))
-                                .bg(rgb_hex(0xEF4444).opacity(0.14))
+                                .bg(tokens.danger.opacity(0.14))
                                 .border_1()
-                                .border_color(rgb_hex(0xEF4444).opacity(0.36))
+                                .border_color(tokens.danger.opacity(0.36))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -3592,8 +4048,10 @@ impl AgentPaneView {
                     })
                     // Sleek integrated Sailry × TermEmu composer floating cleanly over the animated pixel field
                     .child(self.render_composer_dock(tokens, true, window, cx))
-                    .when_some(self.render_hero_recent_sessions(tokens, cx), |el, recent| {
-                        el.child(recent)
+                    .when(hero_style != AgentHeroStyle::Blank, |el| {
+                        el.when_some(self.render_hero_recent_sessions(tokens, cx), |el, recent| {
+                            el.child(recent)
+                        })
                     }),
             )
             .into_any_element()
@@ -3741,7 +4199,7 @@ impl AgentPaneView {
 
     // ── Virtualized Editorial Transcript (`ListState::measure_all` + Minimal Splice + Per-Row Fingerprints) ───
 
-    fn compute_row_fingerprint(&self, spec: &TranscriptRowSpec, fold_finished: bool) -> u64 {
+    fn compute_row_fingerprint(&self, spec: &TranscriptRowSpec) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         std::mem::discriminant(spec).hash(&mut h);
@@ -3769,6 +4227,7 @@ impl AgentPaneView {
                     tc.call_id.hash(h);
                     std::mem::discriminant(&tc.status).hash(h);
                     tc.expanded.hash(h);
+                    self.is_tool_in_spotlight_grace(&tc.call_id).hash(h);
                     tc.title.len().hash(h);
                     tc.input_json.len().hash(h);
                     tc.output_text.len().hash(h);
@@ -3847,7 +4306,10 @@ impl AgentPaneView {
 
         match spec {
             TranscriptRowSpec::BottomPad => {}
-            TranscriptRowSpec::Item { item_idx, turn_idx } => {
+            TranscriptRowSpec::Item { item_idx, turn_idx }
+            | TranscriptRowSpec::WorkGroupItem {
+                item_idx, turn_idx, ..
+            } => {
                 item_idx.hash(&mut h);
                 turn_idx.hash(&mut h);
                 if let Some(item) = self.snapshot.items.get(*item_idx) {
@@ -3855,61 +4317,47 @@ impl AgentPaneView {
                 }
             }
             TranscriptRowSpec::FoldedWorkGroup {
+                group_key,
                 start_idx,
                 end_idx,
-                is_finished,
+                turn_idx,
+            }
+            | TranscriptRowSpec::ExpandedWorkGroupHeader {
+                group_key,
+                start_idx,
+                end_idx,
                 turn_idx,
             } => {
+                group_key.hash(&mut h);
                 start_idx.hash(&mut h);
                 end_idx.hash(&mut h);
-                is_finished.hash(&mut h);
                 turn_idx.hash(&mut h);
                 if let Some(run) = self.snapshot.items.get(*start_idx..*end_idx) {
-                    let group_key = match run.first() {
-                        Some(AgentTranscriptItem::Thinking { id, .. }) => format!("wg-{id}"),
-                        Some(AgentTranscriptItem::Tool(tc)) => format!("wg-{}", tc.call_id),
-                        _ => format!("wg-{start_idx}"),
-                    };
-                    let default_open = !(*is_finished && fold_finished);
-                    let is_open = if default_open {
-                        !self.collapsed_work_groups.contains(&group_key)
-                    } else {
-                        self.expanded_work_groups.contains(&group_key)
-                    };
-                    is_open.hash(&mut h);
-                    if is_open {
-                        for it in run {
-                            hash_item(it, &mut h);
-                        }
-                    } else {
-                        for it in run {
-                            if let AgentTranscriptItem::Tool(tc) = it {
-                                std::mem::discriminant(&tc.status).hash(&mut h);
-                                tc.duration_ms.hash(&mut h);
-                            }
+                    for it in run {
+                        if let AgentTranscriptItem::Tool(tc) = it {
+                            std::mem::discriminant(&tc.status).hash(&mut h);
+                            tc.duration_ms.hash(&mut h);
+                            tc.diff.is_some().hash(&mut h);
+                            tc.extra_diffs.len().hash(&mut h);
                         }
                     }
                 }
             }
             TranscriptRowSpec::GroupedReads {
+                group_key,
                 start_idx,
                 end_idx,
                 turn_idx,
             } => {
+                group_key.hash(&mut h);
                 start_idx.hash(&mut h);
                 end_idx.hash(&mut h);
                 turn_idx.hash(&mut h);
-                if let Some(run) = self.snapshot.items.get(*start_idx..*end_idx) {
-                    let group_key = match run.first() {
-                        Some(AgentTranscriptItem::Tool(tc)) => format!("rg-{}", tc.call_id),
-                        _ => format!("rg-{start_idx}"),
-                    };
-                    let expanded = self.expanded_read_groups.contains(&group_key);
-                    expanded.hash(&mut h);
-                    if expanded {
-                        for it in run {
-                            hash_item(it, &mut h);
-                        }
+                let expanded = self.expanded_read_groups.contains(group_key);
+                expanded.hash(&mut h);
+                if expanded && let Some(run) = self.snapshot.items.get(*start_idx..*end_idx) {
+                    for it in run {
+                        hash_item(it, &mut h);
                     }
                 }
             }
@@ -3920,28 +4368,30 @@ impl AgentPaneView {
     fn sync_transcript_rows(&mut self, cx: &mut Context<Self>) {
         use std::hash::{Hash, Hasher};
         let settings = cx.global::<AppThemeState>().settings.clone();
+        if settings.agent_diff_style != self.last_seen_diff_style {
+            self.last_seen_diff_style = settings.agent_diff_style;
+            self.diff_style_override = None;
+        }
         let mut sh = std::collections::hash_map::DefaultHasher::new();
         (settings.agent_chat_style as u8).hash(&mut sh);
         (settings.agent_density as u8).hash(&mut sh);
         ((settings.agent_font_size * 10.0).round() as u16).hash(&mut sh);
-        ((settings.agent_line_height * 100.0).round() as u16).hash(&mut sh);
+        ((settings.app_zoom * 100.0).round() as u16).hash(&mut sh);
+        settings.font_family.hash(&mut sh);
         (settings.agent_font_style as u8).hash(&mut sh);
         (settings.agent_transcript_width as u8).hash(&mut sh);
         (settings.agent_user_bubble_style as u8).hash(&mut sh);
         (settings.agent_thinking_style as u8).hash(&mut sh);
         (settings.agent_tool_visual_style as u8).hash(&mut sh);
-        (settings.agent_tool_display as u8).hash(&mut sh);
         (settings.agent_diff_style as u8).hash(&mut sh);
-        settings.agent_fold_thinking.hash(&mut sh);
-        settings.agent_thought_lines.hash(&mut sh);
+        self.diff_style_override.map(|d| d as u8).hash(&mut sh);
         settings.agent_show_tool_timings.hash(&mut sh);
         settings.agent_show_heading_hashes.hash(&mut sh);
-        settings.agent_show_inline_git_chips.hash(&mut sh);
         let style_hash = sh.finish();
+        let hide_thinking = settings.agent_thinking_style == AgentThinkingStyle::Hidden;
         let sig = (
             settings.agent_fold_work,
-            settings.agent_fold_finished_work,
-            settings.agent_group_file_reads,
+            hide_thinking,
             self.snapshot.status.is_busy(),
             style_hash,
         );
@@ -3952,26 +4402,91 @@ impl AgentPaneView {
             && self.cached_rows_revision == self.snapshot.revision
             && self.cached_rows_settings_sig == sig
             && self.cached_rows_toggle_gen == self.work_group_toggle_gen
-            && self.cached_rows_stream_gen == self.stream_reveal_gen
             && self.cached_rows_rich_gen == self.rich_ui_gen
+            && self.cached_rows_fold_gen == self.fold_clock_gen
             && !self.rich_ui.has_running_scripts()
             && !self.render_rows.is_empty()
+            && self.transcript_list_state.item_count() == self.render_rows.len()
         {
+            if self.cached_rows_stream_gen == self.stream_reveal_gen {
+                return;
+            }
+            // Streaming-only fast path: row structure is unchanged; only re-fingerprint and
+            // remeasure rows overlapping modified streaming items down to `min_item_idx`.
+            self.cached_rows_stream_gen = self.stream_reveal_gen;
+            let min_item_idx = self
+                .stream_reveal_dirty_from
+                .min(self.stream_reveal_scan_idx.saturating_sub(1));
+            self.stream_reveal_dirty_from = usize::MAX;
+            for row_idx in (0..self.render_rows.len()).rev() {
+                let row_max_item = match &self.render_rows[row_idx] {
+                    TranscriptRowSpec::Item { item_idx, .. }
+                    | TranscriptRowSpec::WorkGroupItem { item_idx, .. } => *item_idx,
+                    TranscriptRowSpec::GroupedReads { end_idx, .. }
+                    | TranscriptRowSpec::FoldedWorkGroup { end_idx, .. }
+                    | TranscriptRowSpec::ExpandedWorkGroupHeader { end_idx, .. } => {
+                        end_idx.saturating_sub(1)
+                    }
+                    TranscriptRowSpec::BottomPad => continue,
+                };
+                if row_max_item < min_item_idx {
+                    break;
+                }
+                let fp = self.compute_row_fingerprint(&self.render_rows[row_idx]);
+                if self.render_row_fingerprints.get(row_idx).copied() != Some(fp) {
+                    if let Some(slot) = self.render_row_fingerprints.get_mut(row_idx) {
+                        *slot = fp;
+                    }
+                    self.transcript_list_state
+                        .remeasure_items(row_idx..row_idx + 1);
+                }
+            }
             return;
         }
 
         let style_changed =
-            !self.render_rows.is_empty() && self.cached_rows_settings_sig.4 != style_hash;
+            !self.render_rows.is_empty() && self.cached_rows_settings_sig.3 != style_hash;
+        self.stream_reveal_dirty_from = usize::MAX;
 
-        let (new_rows, new_user_map) = build_transcript_row_specs(
-            &self.snapshot.items,
-            sig.0,
-            sig.2,
-            sig.3,
-        );
+        let active_grace_ids: HashSet<&str> = self
+            .tool_grace_deadlines
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let active_subagent_parents: HashSet<&str> = self
+            .snapshot
+            .subagents
+            .iter()
+            .filter(|w| {
+                matches!(
+                    w.status,
+                    AgentToolStatus::Running | AgentToolStatus::Failed
+                )
+            })
+            .map(|w| w.parent_call_id.as_str())
+            .collect();
+        let running_script_call_ids: HashSet<&str> = self
+            .rich_ui
+            .code_runs
+            .iter()
+            .filter(|(_, r)| r.current_status() == crate::agent_rich_blocks::ScriptRunStatus::Running)
+            .filter_map(|(k, _)| k.strip_prefix("tool-script-"))
+            .collect();
+        let ctx_fold = BuildRowsFoldContext {
+            fold_work: settings.agent_fold_work,
+            hide_thinking,
+            is_session_busy: self.snapshot.status.is_busy(),
+            grace_call_ids: &active_grace_ids,
+            pinned_open_tools: &self.pinned_open_tools,
+            active_subagent_parents: &active_subagent_parents,
+            running_script_call_ids: &running_script_call_ids,
+            work_group_pins: &self.work_group_pins,
+            search_auto_expanded: &self.search_auto_expanded_groups,
+        };
+        let (new_rows, new_user_map) = build_transcript_row_specs(&self.snapshot.items, &ctx_fold);
         let new_fps: Vec<u64> = new_rows
             .iter()
-            .map(|spec| self.compute_row_fingerprint(spec, sig.1))
+            .map(|spec| self.compute_row_fingerprint(spec))
             .collect();
 
         let old_len = self.render_rows.len();
@@ -3988,8 +4503,11 @@ impl AgentPaneView {
             self.cached_rows_toggle_gen = self.work_group_toggle_gen;
             self.cached_rows_stream_gen = self.stream_reveal_gen;
             self.cached_rows_rich_gen = self.rich_ui_gen;
+            self.cached_rows_fold_gen = self.fold_clock_gen;
             if session_changed || new_len == 0 {
-                self.rich_ui.clear_render_caches();
+                self.rich_ui.clear_session_state();
+            } else {
+                self.rich_ui.prune_row_indices(new_len);
             }
             self.transcript_list_state.reset(new_len);
             self.transcript_list_state.set_follow_mode(FollowMode::Tail);
@@ -3998,6 +4516,24 @@ impl AgentPaneView {
             let plan = plan_transcript_row_diff(&self.render_rows, &new_rows);
             let old_end = old_len - plan.suffix;
             let new_end = new_len - plan.suffix;
+
+            // Preserve semantic scroll anchor if a splice overlaps the scrolled-up viewport top.
+            let was_following_tail = self.transcript_list_state.is_following_tail();
+            let semantic_restore = if !was_following_tail
+                && let Some((ref splice_old, _)) = plan.splice
+            {
+                let top = self.transcript_list_state.logical_scroll_top();
+                if splice_old.contains(&top.item_ix) {
+                    self.render_rows
+                        .get(top.item_ix)
+                        .and_then(transcript_row_anchor_item)
+                        .map(|anchor_item| (anchor_item, top.offset_in_item))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             let old_fps = std::mem::replace(&mut self.render_row_fingerprints, new_fps);
             self.render_rows = new_rows;
@@ -4008,12 +4544,28 @@ impl AgentPaneView {
             self.cached_rows_toggle_gen = self.work_group_toggle_gen;
             self.cached_rows_stream_gen = self.stream_reveal_gen;
             self.cached_rows_rich_gen = self.rich_ui_gen;
+            self.cached_rows_fold_gen = self.fold_clock_gen;
 
             if let Some((old_range, new_count)) = plan.splice {
+                self.rich_ui
+                    .remap_row_indices_for_splice(old_range.clone(), new_count);
                 self.transcript_list_state.splice(old_range, new_count);
+                self.rich_ui.prune_row_indices(new_len);
             }
             for range in plan.remeasure_ranges {
                 self.transcript_list_state.remeasure_items(range);
+            }
+
+            if let Some((anchor_item, offset_in_item)) = semantic_restore
+                && let Some(new_row_ix) = self
+                    .render_rows
+                    .iter()
+                    .position(|spec| transcript_row_contains_item(spec, anchor_item))
+            {
+                self.transcript_list_state.scroll_to(ListOffset {
+                    item_ix: new_row_ix,
+                    offset_in_item,
+                });
             }
 
             if style_changed {
@@ -4053,7 +4605,8 @@ impl AgentPaneView {
         }
 
         if self.transcript_search_open {
-            self.recompute_transcript_search_matches(cx);
+            // Live updates preserve cursor & viewport — never teleport back to Match #1.
+            self.recompute_transcript_search_matches(false, cx);
         }
     }
 
@@ -4084,8 +4637,6 @@ impl AgentPaneView {
         let chat_style = settings.agent_chat_style;
         let use_mono = settings.agent_font_style.uses_mono(chat_style);
         let user_bubble_style = settings.agent_user_bubble_style;
-        let fold_finished = settings.agent_fold_finished_work;
-        let group_reads = settings.agent_group_file_reads;
         let style_is_dark = tokens.is_dark;
         let style_border = tokens.border_subtle;
         let style_surface = if style_is_dark {
@@ -4105,6 +4656,7 @@ impl AgentPaneView {
                                         role_tag: &'static str,
                                         turn_num: usize|
               -> AnyElement {
+            let is_prose_turn = is_user || role_tag == "AGENT";
             match chat_style {
                 AgentChatStyle::Reader => {
                     if use_mono {
@@ -4120,14 +4672,13 @@ impl AgentPaneView {
                 AgentChatStyle::Spine => div()
                     .relative()
                     .pl(px(22.0))
-                    .pb(px(4.0))
                     .when(use_mono, |d| d.font_family(style_mono.clone()))
                     .child(
                         div()
                             .absolute()
                             .left(px(6.5))
                             .top_0()
-                            .bottom_0()
+                            .bottom(px(-item_gap))
                             .w(px(1.5))
                             .bg(style_border.opacity(0.85)),
                     )
@@ -4150,7 +4701,12 @@ impl AgentPaneView {
                     .child(el)
                     .into_any_element(),
                 AgentChatStyle::Console => {
-                    if is_user && user_bubble_style != AgentUserBubbleStyle::ConsoleRule {
+                    if is_user
+                        && !matches!(
+                            user_bubble_style,
+                            AgentUserBubbleStyle::ConsoleRule | AgentUserBubbleStyle::MinimalText
+                        )
+                    {
                         div()
                             .w_full()
                             .when(use_mono, |d| d.font_family(style_mono.clone()))
@@ -4185,7 +4741,7 @@ impl AgentPaneView {
                             .justify_end()
                             .child(div().w_full().max_w(px(620.0)).child(el))
                             .into_any_element()
-                    } else {
+                    } else if role_tag == "AGENT" {
                         div()
                             .w_full()
                             .flex()
@@ -4208,7 +4764,7 @@ impl AgentPaneView {
                                     .text_size(px(9.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(dot_color)
-                                    .child(role_tag.chars().next().unwrap_or('A').to_string()),
+                                    .child("A"),
                             )
                             .child(
                                 div()
@@ -4223,56 +4779,66 @@ impl AgentPaneView {
                                     .child(el),
                             )
                             .into_any_element()
+                    } else {
+                        // Keep tools, thinking, and work groups unboxed & aligned under the avatar column.
+                        div().w_full().pl(px(31.0)).child(el).into_any_element()
                     }
                 }
-                AgentChatStyle::Studio => div()
-                    .w_full()
-                    .rounded(px(10.0))
-                    .bg(style_card_surface)
-                    .border_1()
-                    .border_color(if is_user {
-                        style_accent.opacity(0.32)
-                    } else {
-                        style_border
-                    })
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(5.0))
-                            .rounded_t(px(9.0))
-                            .bg(style_surface)
-                            .border_b_1()
-                            .border_color(style_border.opacity(0.75))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
-                                    .child(
-                                        div()
-                                            .font_family(style_mono.clone())
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(style_muted)
-                                            .child(role_tag),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .font_family(style_mono.clone())
-                                    .text_size(px(9.5))
-                                    .text_color(style_faint)
-                                    .child(format!("#{}", turn_num + 1)),
-                            ),
-                    )
-                    .child(div().px(px(13.0)).py(px(10.0)).child(el))
-                    .into_any_element(),
+                AgentChatStyle::Studio => {
+                    if !is_prose_turn {
+                        return el;
+                    }
+                    div()
+                        .w_full()
+                        .rounded(px(10.0))
+                        .bg(style_card_surface)
+                        .border_1()
+                        .border_color(if is_user {
+                            style_accent.opacity(0.32)
+                        } else {
+                            style_border
+                        })
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded_t(px(9.0))
+                                .bg(style_surface)
+                                .border_b_1()
+                                .border_color(style_border.opacity(0.75))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(style_mono.clone())
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(style_muted)
+                                                .child(role_tag),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(style_mono.clone())
+                                        .text_size(px(9.5))
+                                        .text_color(style_faint)
+                                        .child(format!("#{}", turn_num + 1)),
+                                ),
+                        )
+                        .child(div().px(px(13.0)).py(px(10.0)).child(el))
+                        .into_any_element()
+                }
                 AgentChatStyle::SplitColumn => div()
                     .w_full()
                     .py(px(6.0))
@@ -4312,12 +4878,13 @@ impl AgentPaneView {
                     .child(div().flex_1().min_w_0().child(el))
                     .into_any_element(),
                 AgentChatStyle::Notebook => {
+                    if !is_prose_turn {
+                        return div().w_full().pl(px(72.0)).child(el).into_any_element();
+                    }
                     let cell_label = if is_user {
                         format!("In [{}]:", turn_num + 1)
-                    } else if role_tag == "AGENT" {
-                        format!("Out[{}]:", turn_num + 1)
                     } else {
-                        format!("[{}]", role_tag.to_ascii_lowercase())
+                        format!("Out[{}]:", turn_num + 1)
                     };
                     div()
                         .w_full()
@@ -4373,7 +4940,7 @@ impl AgentPaneView {
                     .w_full()
                     .py(px(if is_user { 6.0 } else { 4.0 }))
                     .when(
-                        is_user && user_bubble_style != AgentUserBubbleStyle::RightPill,
+                        is_user && user_bubble_style == AgentUserBubbleStyle::EditorialLeft,
                         |d| {
                             d.pl(px(12.0))
                                 .border_l_2()
@@ -4394,35 +4961,89 @@ impl AgentPaneView {
 
         let content_el: AnyElement = match spec {
             TranscriptRowSpec::FoldedWorkGroup {
+                group_key,
                 start_idx,
                 end_idx,
-                is_finished,
                 turn_idx,
             } => {
                 if let Some(run) = self.snapshot.items.get(start_idx..end_idx) {
-                    let has_running = run.iter().any(|it| {
-                        matches!(it, AgentTranscriptItem::Tool(t) if t.status == AgentToolStatus::Running)
-                    });
-                    let el = self.render_folded_work_group(
-                        start_idx,
+                    let el = self.render_work_group_header(
+                        &group_key,
                         run,
-                        is_finished,
-                        fold_finished,
-                        group_reads,
+                        false,
                         tokens,
                         cx,
                     );
-                    let dot = if has_running {
-                        rgb_hex(0xE8B968)
-                    } else {
-                        rgb_hex(0x8AC5BD)
-                    };
-                    wrap_for_chat_style(el, dot, false, "WORK", turn_idx)
+                    wrap_for_chat_style(el, tokens.accent, false, "WORK", turn_idx)
                 } else {
                     div().into_any_element()
                 }
             }
+            TranscriptRowSpec::ExpandedWorkGroupHeader {
+                group_key,
+                start_idx,
+                end_idx,
+                turn_idx,
+            } => {
+                if let Some(run) = self.snapshot.items.get(start_idx..end_idx) {
+                    let el = self.render_work_group_header(
+                        &group_key,
+                        run,
+                        true,
+                        tokens,
+                        cx,
+                    );
+                    wrap_for_chat_style(el, tokens.accent, false, "WORK", turn_idx)
+                } else {
+                    div().into_any_element()
+                }
+            }
+            TranscriptRowSpec::WorkGroupItem {
+                item_idx,
+                turn_idx,
+                is_last,
+                ..
+            } => {
+                let Some(item) = self.snapshot.items.get(item_idx) else {
+                    self.rich_ui.end_row_render();
+                    return div().into_any_element();
+                };
+                let is_tail_item = item_idx + 1 == self.snapshot.items.len();
+                let inner: AnyElement = match item {
+                    AgentTranscriptItem::Thinking {
+                        id,
+                        text,
+                        collapsed,
+                    } => {
+                        if settings.agent_thinking_style == AgentThinkingStyle::Hidden {
+                            div().into_any_element()
+                        } else {
+                            self.render_thinking_narrative(
+                                id,
+                                text,
+                                *collapsed,
+                                is_tail_item,
+                                tokens,
+                                cx,
+                            )
+                        }
+                    }
+                    AgentTranscriptItem::Tool(tc) => self.render_tool_item(tc, tokens, cx),
+                    _ => div().into_any_element(),
+                };
+                let rail_col = tokens.border_subtle.opacity(0.75);
+                let el = div()
+                    .pl(px(14.0))
+                    .ml(px(4.0))
+                    .border_l_1()
+                    .border_color(rail_col)
+                    .when(is_last, |d| d.pb(px(3.0)))
+                    .child(inner)
+                    .into_any_element();
+                wrap_for_chat_style(el, tokens.text_faint, false, "WORK", turn_idx)
+            }
             TranscriptRowSpec::GroupedReads {
+                group_key,
                 start_idx,
                 end_idx,
                 turn_idx,
@@ -4435,8 +5056,8 @@ impl AgentPaneView {
                             _ => None,
                         })
                         .collect();
-                    let el = self.render_grouped_reads(&run, tokens, cx);
-                    wrap_for_chat_style(el, rgb_hex(0x8AC5BD), false, "READ", turn_idx)
+                    let el = self.render_grouped_reads(&group_key, &run, tokens, cx);
+                    wrap_for_chat_style(el, tokens.accent, false, "READ", turn_idx)
                 } else {
                     div().into_any_element()
                 }
@@ -4471,7 +5092,7 @@ impl AgentPaneView {
                             tokens,
                             cx,
                         );
-                        wrap_for_chat_style(el, rgb_hex(0xD4A263), false, "THINK", turn_idx)
+                        wrap_for_chat_style(el, tokens.warning, false, "THINK", turn_idx)
                     }
                     AgentTranscriptItem::Assistant { id, text } => {
                         let el = self.render_assistant_editorial(
@@ -4481,10 +5102,34 @@ impl AgentPaneView {
                             tokens,
                             cx,
                         );
-                        wrap_for_chat_style(el, rgb_hex(0x5EB878), false, "AGENT", turn_idx)
+                        wrap_for_chat_style(el, tokens.success, false, "AGENT", turn_idx)
                     }
                     AgentTranscriptItem::Tool(tc) => {
+                        let in_grace = self.is_tool_in_spotlight_grace(&tc.call_id);
                         let el = self.render_tool_item(tc, tokens, cx);
+                        let el = if in_grace {
+                            let cid_hover = tc.call_id.clone();
+                            div()
+                                .id(SharedString::from(format!("grace-wrap-{}", tc.call_id)))
+                                .w_full()
+                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                    if *hovered {
+                                        this.hovered_grace_tool = Some((cid_hover.clone(), None));
+                                    } else if this
+                                        .hovered_grace_tool
+                                        .as_ref()
+                                        .is_some_and(|(id, _)| id == &cid_hover)
+                                    {
+                                        this.hovered_grace_tool =
+                                            Some((cid_hover.clone(), Some(Instant::now())));
+                                        this.schedule_fold_deadline_timer(cx);
+                                    }
+                                }))
+                                .child(el)
+                                .into_any_element()
+                        } else {
+                            el
+                        };
                         wrap_for_chat_style(
                             el,
                             tool_category_visual(tc.category).1,
@@ -4495,11 +5140,11 @@ impl AgentPaneView {
                     }
                     AgentTranscriptItem::Permission(p) => {
                         let el = self.render_permission_callout(p, tokens, cx);
-                        wrap_for_chat_style(el, rgb_hex(0xEAB308), false, "PERM", turn_idx)
+                        wrap_for_chat_style(el, tokens.warning, false, "PERM", turn_idx)
                     }
                     AgentTranscriptItem::Elicitation(e) => {
                         let el = self.render_elicitation_callout(e, tokens, cx);
-                        wrap_for_chat_style(el, rgb_hex(0x60A5FA), false, "ASK", turn_idx)
+                        wrap_for_chat_style(el, tokens.accent, false, "ASK", turn_idx)
                     }
                     AgentTranscriptItem::Compaction {
                         id,
@@ -4518,7 +5163,7 @@ impl AgentPaneView {
                         wrap_for_chat_style(
                             el,
                             if *is_error {
-                                rgb_hex(0xF27983)
+                                tokens.danger
                             } else {
                                 tokens.text_faint
                             },
@@ -4537,8 +5182,8 @@ impl AgentPaneView {
                         ..
                     } => {
                         let dot = match direction {
-                            AgentIrcDirection::PushbackToAgent => rgb_hex(0xE8B968),
-                            AgentIrcDirection::PushForwardToMain => rgb_hex(0x5EB878),
+                            AgentIrcDirection::PushbackToAgent => tokens.warning,
+                            AgentIrcDirection::PushForwardToMain => tokens.success,
                         };
                         let el = self.render_irc_relay_block(
                             id,
@@ -4561,6 +5206,7 @@ impl AgentPaneView {
 
         div()
             .w_full()
+            .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
             .px(px(24.0))
             .pt(px(top_pad_px))
             .pb(px(item_gap))
@@ -4661,6 +5307,19 @@ impl AgentPaneView {
                 )
         });
 
+        // Freeze transcript inner width during sidebar `panel_spring` transitions so GPUI
+        // `ListState::measure_all` does not run O(N) remeasures on every 1px spring frame.
+        let deferring_resize = is_deferring_layout_resize();
+        if !deferring_resize
+            && let Some(pb) = self.popover_anchors.pane.get()
+        {
+            let w = f32::from(pb.size.width);
+            if w > 120.0 {
+                self.last_stable_pane_width = Some(w);
+            }
+        }
+        let frozen_width = deferring_resize.then_some(self.last_stable_pane_width).flatten();
+
         let scroller = div()
             .id(("agent-transcript-viewport", self.pane_id.0.as_u128() as usize))
             .relative()
@@ -4668,7 +5327,14 @@ impl AgentPaneView {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .child(list_el)
+            .child(
+                div()
+                    .h_full()
+                    .min_h_0()
+                    .when_some(frozen_width, |d, w| d.w(gpui_kit::px(w)))
+                    .when(frozen_width.is_none(), |d| d.w_full())
+                    .child(list_el),
+            )
             .vertical_scrollbar(&self.transcript_list_state)
             .when_some(jump_pill, |el, pill| el.child(pill));
 
@@ -4681,20 +5347,23 @@ impl AgentPaneView {
             };
             div()
                 .id("agent-transcript-search")
+                .occlude()
                 .absolute()
                 .top(px(top_pad_px + 8.0))
                 .right(px(28.0))
                 .w(px(300.0))
+                .max_w(relative(0.92))
                 .px(px(10.0))
                 .py(px(6.0))
                 .rounded(px(10.0))
-                .bg(translucent_theme_surface(tokens, 0.04, 0.92))
+                .bg(translucent_theme_surface(tokens, 0.04, 0.94))
                 .border_1()
                 .border_color(tokens.border_strong)
                 .shadow(popover_shadows(tokens.is_dark))
                 .flex()
                 .items_center()
                 .gap(px(6.0))
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     Icon::new(IconName::Search)
@@ -4741,6 +5410,11 @@ impl AgentPaneView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.transcript_search_open = false;
                             this.transcript_search_matches.clear();
+                            if !this.search_auto_expanded_groups.is_empty() {
+                                this.search_auto_expanded_groups.clear();
+                                this.work_group_toggle_gen =
+                                    this.work_group_toggle_gen.wrapping_add(1);
+                            }
                             this.composer.read(cx).focus_handle(cx).focus(window, cx);
                             cx.notify();
                         })),
@@ -4762,16 +5436,17 @@ impl AgentPaneView {
             )
             .child(scroller)
             .when_some(search_bar, |el, bar| el.child(bar))
-            // Positional Right-Edge User-Message Sidebar (scrolls cleanly via MessageScrollerState)
+            // Positional Right-Edge User-Message Rail offset cleanly clear of the 16px scrollbar track.
             .when(show_rail && !rail_indices.is_empty(), |el| {
                 let is_dark = tokens.is_dark;
+                let accent = tokens.accent;
                 el.child(
                     div()
                         .absolute()
-                        .right(px(4.0))
+                        .right(px(16.0))
                         .top(px(top_pad_px + 6.0))
                         .bottom(px(20.0))
-                        .w(px(22.0))
+                        .w(px(18.0))
                         .children(rail_indices.into_iter().map(|ti| {
                             let snippet = user_turns
                                 .get(ti)
@@ -4779,14 +5454,14 @@ impl AgentPaneView {
                                 .unwrap_or("");
                             let pos_frac = user_positions.get(ti).copied().unwrap_or(0.05);
                             let is_active = ti == active_turn;
-                            let tick_w = if is_active { 14.0 } else { 9.0 };
+                            let tick_w = if is_active { 13.0 } else { 8.0 };
                             let maybe_row_idx = self.user_turn_row_indices.get(&ti).copied();
                             let bar_c = if is_active {
-                                rgb_hex(0xE8B968)
+                                accent
                             } else if is_dark {
-                                Hsla::white().opacity(0.48)
+                                Hsla::white().opacity(0.40)
                             } else {
-                                Hsla::black().opacity(0.42)
+                                Hsla::black().opacity(0.35)
                             };
                             let tip = if snippet.is_empty() {
                                 format!("Chat #{}", ti + 1)
@@ -4800,16 +5475,17 @@ impl AgentPaneView {
                                 .absolute()
                                 .right_0()
                                 .top(relative(pos_frac))
-                                .w(px(22.0))
+                                .w(px(18.0))
                                 .h(px(11.0))
                                 .flex()
                                 .items_center()
                                 .justify_end()
-                                .pr(px(3.0))
+                                .pr(px(2.0))
                                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.active_rail_turn = Some(ti);
+                                    this.pause_transcript_tail_follow();
                                     if let Some(r_idx) = maybe_row_idx {
                                         this.transcript_list_state.scroll_to(ListOffset {
                                             item_ix: r_idx,
@@ -4824,10 +5500,10 @@ impl AgentPaneView {
                                         .h(px(if is_active { 2.5 } else { 2.0 }))
                                         .rounded_full()
                                         .bg(bar_c)
-                                        .hover(|s| {
-                                            s.w(px(15.0))
+                                        .hover(move |s| {
+                                            s.w(px(14.0))
                                                 .h(px(2.5))
-                                                .bg(rgb_hex(0x8AC5BD))
+                                                .bg(accent)
                                         }),
                                 )
                         })),
@@ -4836,52 +5512,56 @@ impl AgentPaneView {
             .into_any_element()
     }
 
-    /// Reference Screenshot 11.32.52 / 11.33.18 PM `"Worked for 57.0s >"` foldable work cluster
-    /// with distinct tool icons (`🧠 📄 🖥 +4`) — expands/collapses cleanly in place with ZERO scroll jump!
-    #[allow(clippy::too_many_arguments)]
-    fn render_folded_work_group(
+    /// Collapsed work-cluster summary pill OR flat-expanded header row.
+    /// Expanding splices virtualized `WorkGroupItem` rows directly beneath this header,
+    /// keeping the header pixel-locked under the cursor with zero scroll jump.
+    fn render_work_group_header(
         &self,
-        start_idx: usize,
+        group_key: &str,
         run: &[AgentTranscriptItem],
-        is_finished: bool,
-        fold_finished: bool,
-        group_reads: bool,
+        is_open: bool,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let group_key = match run.first() {
-            Some(AgentTranscriptItem::Thinking { id, .. }) => format!("wg-{id}"),
-            Some(AgentTranscriptItem::Tool(tc)) => format!("wg-{}", tc.call_id),
-            _ => format!("wg-{start_idx}"),
-        };
-
-        let default_open = !(is_finished && fold_finished);
-        let is_open = if default_open {
-            !self.collapsed_work_groups.contains(&group_key)
-        } else {
-            self.expanded_work_groups.contains(&group_key)
-        };
-
         let mut total_ms: u64 = 0;
-        let mut tool_count = 0usize;
+        let mut failed_count = 0usize;
+        let mut total_added = 0usize;
+        let mut total_removed = 0usize;
+        let mut first_edit_path: Option<String> = None;
         let mut has_thinking = false;
-        let mut has_running = false;
         let mut icons: Vec<(IconName, Hsla)> = Vec::new();
+
         for it in run {
             match it {
                 AgentTranscriptItem::Thinking { .. } => {
                     if !has_thinking {
                         has_thinking = true;
-                        icons.push((IconName::Brain, rgb_hex(0xD4A263)));
+                        icons.push((IconName::Brain, tokens.warning));
                     }
                 }
                 AgentTranscriptItem::Tool(tc) => {
-                    tool_count += 1;
                     if let Some(d) = tc.duration_ms {
                         total_ms += d;
                     }
-                    if tc.status == AgentToolStatus::Running {
-                        has_running = true;
+                    if tc.status == AgentToolStatus::Failed || tc.exit_code.is_some_and(|c| c != 0)
+                    {
+                        failed_count += 1;
+                    }
+                    if let Some(diff) = &tc.diff {
+                        let (a, r) = diff.line_stats();
+                        total_added += a;
+                        total_removed += r;
+                        if first_edit_path.is_none() {
+                            first_edit_path = Some(diff.path.clone());
+                        }
+                    }
+                    for extra in &tc.extra_diffs {
+                        let (a, r) = extra.line_stats();
+                        total_added += a;
+                        total_removed += r;
+                        if first_edit_path.is_none() {
+                            first_edit_path = Some(extra.path.clone());
+                        }
                     }
                     let vis = tool_category_visual(tc.category);
                     if !icons.iter().any(|(ic, _)| *ic == vis.0) && icons.len() < 4 {
@@ -4891,147 +5571,54 @@ impl AgentPaneView {
                 _ => {}
             }
         }
-        let _ = tool_count;
-        let extra_steps = run.len().saturating_sub(icons.len());
+
+        let step_count = run.len();
         let show_timings = cx.global::<AppThemeState>().settings.agent_show_tool_timings;
-        let hide_thinking = cx.global::<AppThemeState>().settings.agent_thinking_style
-            == AgentThinkingStyle::Hidden;
         let semantic = summarize_work_group(run);
-        let heading = if has_running {
-            format!("Working · {semantic}")
-        } else if show_timings && total_ms >= 300 {
+        let heading = if show_timings && total_ms >= 300 {
             format!("{semantic} · {}", format_duration_ms(total_ms))
         } else {
             semantic
         };
-
-        let key_click = group_key.clone();
-        let total_items = self.snapshot.items.len();
-        let revealed_body = is_open.then(|| {
-            let mut inner_steps: Vec<AnyElement> = Vec::new();
-            let mut i = 0;
-            while i < run.len() {
-                if group_reads
-                    && let AgentTranscriptItem::Tool(tc) = &run[i]
-                    && tc.category == AgentToolCategory::Read
-                    && tc.status == AgentToolStatus::Completed
-                {
-                    let s = i;
-                    while i < run.len() {
-                        if let AgentTranscriptItem::Tool(t) = &run[i]
-                            && t.category == AgentToolCategory::Read
-                            && t.status == AgentToolStatus::Completed
-                        {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let reads: Vec<&AgentToolCall> = run[s..i]
-                        .iter()
-                        .filter_map(|it| match it {
-                            AgentTranscriptItem::Tool(t) => Some(t),
-                            _ => None,
-                        })
-                        .collect();
-                    if reads.len() >= 2 {
-                        inner_steps.push(self.render_grouped_reads(&reads, tokens, cx));
-                    } else if let Some(single) = reads.first() {
-                        inner_steps.push(self.render_tool_item(single, tokens, cx));
-                    }
-                    continue;
-                }
-                match &run[i] {
-                    AgentTranscriptItem::Thinking { id, text, collapsed } => {
-                        if !hide_thinking {
-                            let is_tail_item = start_idx + i + 1 == total_items;
-                            inner_steps.push(self.render_thinking_narrative(
-                                id,
-                                text,
-                                *collapsed,
-                                is_tail_item,
-                                tokens,
-                                cx,
-                            ));
-                        }
-                    }
-                    AgentTranscriptItem::Tool(tc) => {
-                        inner_steps.push(self.render_tool_item(tc, tokens, cx));
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
-            div()
-                .pl(px(16.0))
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .children(inner_steps)
-                .into_any_element()
-        });
+        let has_diff_stats = total_added > 0 || total_removed > 0;
+        let key_click = group_key.to_string();
+        let hover_bg = tokens.hover_bg;
 
         div()
-            .id(SharedString::from(format!("work-grp-{group_key}")))
-            .py(px(2.0))
+            .id(SharedString::from(format!("work-grp-hdr-{group_key}")))
+            .cursor_pointer()
+            .w_full()
+            .px(px(6.0))
+            .py(px(3.5))
+            .rounded(px(6.0))
+            .hover(move |s| s.bg(hover_bg))
             .flex()
-            .flex_col()
-            .gap(px(5.0))
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.pause_transcript_tail_follow();
+                let next_open = !is_open;
+                this.work_group_pins.insert(key_click.clone(), next_open);
+                if !next_open {
+                    this.search_auto_expanded_groups.remove(&key_click);
+                }
+                this.work_group_toggle_gen = this.work_group_toggle_gen.wrapping_add(1);
+                cx.notify();
+            }))
             .child(
                 div()
-                    .id(SharedString::from(format!("work-grp-hdr-{group_key}")))
-                    .cursor_pointer()
-                    .py(px(2.5))
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .text_size(px(12.2))
-                    .text_color(tokens.text_muted)
-                    .hover(|s| s.text_color(tokens.text))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if default_open {
-                            if !this.collapsed_work_groups.remove(&key_click) {
-                                this.collapsed_work_groups.insert(key_click.clone());
-                            }
-                        } else if !this.expanded_work_groups.remove(&key_click) {
-                            this.expanded_work_groups.insert(key_click.clone());
-                        }
-                        this.work_group_toggle_gen = this.work_group_toggle_gen.wrapping_add(1);
-                        cx.notify();
-                    }))
-                    .when(has_running, |el| el.child(render_working_ring(self.anim_phase, 12.0, tokens)))
-                    .child(if has_running {
-                        ShimmerText::new(heading)
-                            .duration(Duration::from_millis(1800))
-                            .highlight_color(tokens.accent)
-                            .font_weight(FontWeight::MEDIUM)
-                            .into_any_element()
+                    .gap(px(7.0))
+                    .text_size(px(12.0))
+                    .text_color(if is_open {
+                        tokens.text
                     } else {
-                        div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(heading)
-                            .into_any_element()
+                        tokens.text_muted
                     })
-                    // Distinct Lucide tool icon strip (`🧠 📄 🖥 +4` like Screenshot 11.33.18 PM!)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.5))
-                            .children(icons.into_iter().map(|(ic, col)| {
-                                Icon::new(ic).size(px(11.5)).text_color(col.opacity(0.85))
-                            }))
-                            .when(extra_steps > 0, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_color(tokens.text_faint)
-                                        .child(format!("+{extra_steps}")),
-                                )
-                            }),
-                    )
                     .child(
                         Icon::new(if is_open {
                             IconName::ChevronDown
@@ -5039,10 +5626,107 @@ impl AgentPaneView {
                             IconName::ChevronRight
                         })
                         .size(px(11.0))
-                        .text_color(tokens.text_faint),
+                        .text_color(tokens.text_faint)
+                        .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(icons.into_iter().map(|(ic, col)| {
+                                Icon::new(ic).size(px(11.5)).text_color(col.opacity(0.85))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(heading),
+                    )
+                    .when(failed_count > 0, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(tokens.danger.opacity(if tokens.is_dark { 0.16 } else { 0.12 }))
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(tokens.danger)
+                                .child(format!("× {failed_count} failed")),
+                        )
+                    })
+                    .when(has_diff_stats, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.4))
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(total_added > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_color(tokens.success)
+                                            .child(format!("+{total_added}")),
+                                    )
+                                })
+                                .when(total_removed > 0, |d| {
+                                    d.child(
+                                        div()
+                                            .text_color(tokens.danger)
+                                            .child(format!("-{total_removed}")),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when_some(first_edit_path, |row, focus_path| {
+                        let gid = group_key.to_string();
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("work-grp-diff-{gid}")))
+                                .cursor_pointer()
+                                .px(px(5.5))
+                                .py(px(1.5))
+                                .rounded(px(4.5))
+                                .bg(tokens.accent.opacity(if tokens.is_dark { 0.14 } else { 0.10 }))
+                                .hover(|s| s.bg(tokens.accent.opacity(0.24)))
+                                .text_size(px(10.2))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.accent)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_diff_review(Some(focus_path.clone()), true, cx);
+                                }))
+                                .child("Diff"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .font_family(tokens.ui_mono.clone())
+                            .text_size(px(10.2))
+                            .text_color(tokens.text_faint)
+                            .child(format!(
+                                "{step_count} step{}",
+                                if step_count == 1 { "" } else { "s" }
+                            )),
                     ),
             )
-            .when_some(revealed_body, |el, body| el.child(body))
             .into_any_element()
     }
 
@@ -5173,37 +5857,13 @@ impl AgentPaneView {
         )
         .clamp(0.0, 1.0);
 
-        let active_accent = if is_dark {
-            rgb_hex(0x8B7CF6)
-        } else {
-            tokens.accent
-        };
-        let active_text_col = if is_dark {
-            rgb_hex(0xE6E9EF)
-        } else {
-            tokens.text
-        };
+        let active_accent = tokens.accent;
+        let active_text_col = tokens.text;
         let muted_text_col = tokens.text_muted;
-        let faint_col = if is_dark {
-            rgb_hex(0x99948C)
-        } else {
-            tokens.text_faint
-        };
-        let done_col = if is_dark {
-            rgb_hex(0x67DF9F)
-        } else {
-            rgb_hex(0x16A34A)
-        };
-        let card_bg = if is_dark {
-            rgb_hex(0x232220)
-        } else {
-            cx.theme().popover
-        };
-        let border_subtle = if is_dark {
-            Hsla::white().opacity(0.08)
-        } else {
-            Hsla::black().opacity(0.09)
-        };
+        let faint_col = tokens.text_faint;
+        let done_col = tokens.success;
+        let card_bg = translucent_theme_surface(tokens, 0.03, 0.94);
+        let border_subtle = tokens.border_subtle;
 
         let mut body_rows: Vec<AnyElement> = Vec::with_capacity(plan.len() + 4);
         let mut last_phase: Option<String> = None;
@@ -5256,11 +5916,7 @@ impl AgentPaneView {
                     .child(
                         Icon::new(IconName::Check)
                             .size(px(10.0))
-                            .text_color(if is_dark {
-                                rgb_hex(0x161614)
-                            } else {
-                                Hsla::white()
-                            }),
+                            .text_color(legible_on(done_col, rgb_hex(0x0B0D10), Hsla::white())),
                     )
                     .into_any_element()
             } else if is_skip {
@@ -5348,7 +6004,9 @@ impl AgentPaneView {
 
         let card = div()
             .id("agent-todo-pane-popover")
+            .occlude()
             .w(px(420.0))
+            .max_w(relative(0.92))
             .rounded(px(14.0))
             .bg(card_bg)
             .border_1()
@@ -5358,6 +6016,7 @@ impl AgentPaneView {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .w_full()
@@ -5600,7 +6259,7 @@ impl AgentPaneView {
         let has_checkpoint = self.snapshot.checkpoints.has_checkpoint_for_turn(turn_num);
         let settings = &cx.global::<AppThemeState>().settings;
         let font_sz = settings.agent_font_size;
-        let line_h = font_sz * settings.agent_line_height.clamp(1.25, 1.85);
+        let line_h = font_sz * settings.agent_density.line_height();
         let use_mono = settings.agent_font_style.uses_mono(settings.agent_chat_style);
         let style = settings.agent_user_bubble_style;
         let bg = translucent_theme_surface(tokens, 0.08, 0.62);
@@ -5767,16 +6426,21 @@ impl AgentPaneView {
             return bubble;
         }
         let align_right = style == AgentUserBubbleStyle::RightPill;
-        let is_dark = tokens.is_dark;
+        let grp_name = SharedString::from(format!("u-turn-grp-{id}"));
+        let hover_bg = tokens.hover_bg;
         div()
+            .id(SharedString::from(format!("u-turn-wrap-{id}")))
+            .group(grp_name.clone())
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(3.0))
+            .gap(px(2.5))
             .child(bubble)
             .child(
                 div()
                     .w_full()
+                    .opacity(0.0)
+                    .group_hover(grp_name, |s| s.opacity(1.0))
                     .flex()
                     .when(align_right, |d| d.justify_end())
                     .child(
@@ -5786,13 +6450,7 @@ impl AgentPaneView {
                             .px(px(6.5))
                             .py(px(1.5))
                             .rounded(px(5.0))
-                            .hover(move |s| {
-                                s.bg(if is_dark {
-                                    Hsla::white().opacity(0.07)
-                                } else {
-                                    Hsla::black().opacity(0.05)
-                                })
-                            })
+                            .hover(move |s| s.bg(hover_bg))
                             .flex()
                             .items_center()
                             .gap(px(4.0))
@@ -5833,35 +6491,26 @@ impl AgentPaneView {
             return div().into_any_element();
         }
         let use_mono = settings.agent_font_style.uses_mono(settings.agent_chat_style);
-        let line_h_mult = settings.agent_line_height.clamp(1.25, 1.85);
-        let fold_thinking = settings.agent_fold_thinking;
-        let max_lines = settings.agent_thought_lines.clamp(1, 12) as usize;
+        let line_h_mult = settings.agent_density.line_height();
+        let max_lines = 2usize;
         let font_sz = (settings.agent_font_size - 1.0).max(11.0);
         let line_h = font_sz * line_h_mult;
-        let ink = if tokens.is_dark {
-            rgb_hex(0xADA8A2)
-        } else {
-            rgb_hex(0x5B554E)
-        };
-        let warm_amber = rgb_hex(0xD4A263);
+        let ink = tokens.text_muted;
+        let warm_amber = tokens.warning;
         let (visible_text, is_catching_up) = self.visible_stream_text(id, text);
         let is_live_tail = is_catching_up || (self.snapshot.status.is_busy() && is_tail_item);
-        let effectively_folded = fold_thinking && collapsed;
+        // Clicking a thinking row ALWAYS toggles collapse cleanly (no fold_thinking lock bug).
+        let effectively_folded = collapsed;
         let id_owned = id.to_string();
+        // Smooth 1-pass pulse color driven by existing `anim_phase` (replaces 120Hz `ShimmerText`).
+        let live_pulse = 0.5 + 0.5 * (self.anim_phase * 2.2).sin();
+        let live_text_col = mix_hsla(tokens.text_muted, tokens.accent, 0.35 + 0.45 * live_pulse);
 
         match thinking_style {
             AgentThinkingStyle::Hidden => div().into_any_element(),
             AgentThinkingStyle::Timeline => {
                 let milestones = parse_thinking_milestones(visible_text);
                 let step_count = milestones.len().max(1);
-                let live_elapsed = is_live_tail
-                    .then(|| {
-                        self.snapshot
-                            .usage
-                            .turn_started_ms
-                            .map(|start| format_duration_ms(now_unix_ms().saturating_sub(start)))
-                    })
-                    .flatten();
                 let header_label = if is_live_tail {
                     "Thinking…".to_string()
                 } else if step_count > 1 {
@@ -5881,10 +6530,15 @@ impl AgentPaneView {
                     .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
                     .text_size(px(font_sz))
                     .italic()
-                    .text_color(tokens.text_muted)
+                    .text_color(if is_live_tail && !effectively_folded {
+                        live_text_col
+                    } else {
+                        tokens.text_muted
+                    })
                     .hover(|s| s.text_color(tokens.text))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pause_transcript_tail_follow();
                         if let Some(sess) = &this.session {
                             sess.toggle_item_expanded(&id_owned);
                             this.poll_session(cx);
@@ -5901,23 +6555,7 @@ impl AgentPaneView {
                             })
                             .child("*"),
                     )
-                    .child(if is_live_tail && !effectively_folded {
-                        ShimmerText::new(header_label)
-                            .duration(Duration::from_millis(1800))
-                            .highlight_color(tokens.accent)
-                            .into_any_element()
-                    } else {
-                        div().child(header_label).into_any_element()
-                    })
-                    .when_some(live_elapsed, |row, el| {
-                        row.child(
-                            div()
-                                .font_family(tokens.ui_mono.clone())
-                                .text_size(px(10.5))
-                                .text_color(tokens.text_faint)
-                                .child(el),
-                        )
-                    })
+                    .child(div().child(header_label))
                     .child(
                         Icon::new(if effectively_folded {
                             IconName::ChevronRight
@@ -6021,16 +6659,18 @@ impl AgentPaneView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.5))
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .left(px(-15.5))
-                                        .top(px(5.5))
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .bg(dot_col),
-                                )
+                                .when(total_steps > 1, |d| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .left(px(-15.5))
+                                            .top(px(5.5))
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(dot_col),
+                                    )
+                                })
                                 .when_some(title, |d, t| {
                                     d.child(
                                         div()
@@ -6108,24 +6748,22 @@ impl AgentPaneView {
                             .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
                             .text_size(px(font_sz))
                             .italic()
-                            .text_color(tokens.text_muted)
+                            .text_color(if is_live_tail {
+                                live_text_col
+                            } else {
+                                tokens.text_muted
+                            })
                             .hover(|s| s.text_color(tokens.text))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pause_transcript_tail_follow();
                                 if let Some(sess) = &this.session {
                                     sess.toggle_item_expanded(&id_owned);
                                     this.poll_session(cx);
                                 }
                             }))
                             .child(Icon::new(IconName::Brain).size(px(12.0)).text_color(warm_amber))
-                            .child(if is_live_tail {
-                                ShimmerText::new(header_label)
-                                    .duration(Duration::from_millis(1800))
-                                    .highlight_color(warm_amber)
-                                    .into_any_element()
-                            } else {
-                                div().truncate().child(header_label).into_any_element()
-                            })
+                            .child(div().truncate().child(header_label))
                             .child(
                                 Icon::new(if effectively_folded {
                                     IconName::ChevronRight
@@ -6183,13 +6821,13 @@ impl AgentPaneView {
                     clean_text
                 };
                 let use_stream_fade = !truncated && is_live_tail;
-                let header_label = match (heading, truncated, effectively_folded) {
-                    (Some(h), true, _) => format!("Thought · {h} ({line_count} lines)"),
-                    (Some(h), false, true) => format!("Thought · {h}"),
-                    (Some(h), false, false) => format!("Thinking · {h}"),
-                    (None, true, _) => format!("Thought ({line_count} lines)"),
-                    (None, false, true) => "Thought".to_string(),
-                    (None, false, false) => "Thinking…".to_string(),
+                let header_label = match (heading, is_live_tail, truncated) {
+                    (Some(h), true, _) => format!("Thinking · {h}"),
+                    (Some(h), false, true) => format!("Thought · {h} ({line_count} lines)"),
+                    (Some(h), false, false) => format!("Thought · {h}"),
+                    (None, true, _) => "Thinking…".to_string(),
+                    (None, false, true) => format!("Thought ({line_count} lines)"),
+                    (None, false, false) => "Thought".to_string(),
                 };
 
                 div()
@@ -6208,10 +6846,15 @@ impl AgentPaneView {
                             .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
                             .text_size(px(font_sz))
                             .italic()
-                            .text_color(tokens.text_muted)
+                            .text_color(if use_stream_fade && !effectively_folded {
+                                live_text_col
+                            } else {
+                                tokens.text_muted
+                            })
                             .hover(|s| s.text_color(tokens.text))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                this.pause_transcript_tail_follow();
                                 if let Some(sess) = &this.session {
                                     sess.toggle_item_expanded(&id_owned);
                                     this.poll_session(cx);
@@ -6222,14 +6865,7 @@ impl AgentPaneView {
                                     .size(px(12.5))
                                     .text_color(warm_amber),
                             )
-                            .child(if use_stream_fade && !effectively_folded {
-                                ShimmerText::new(header_label)
-                                    .duration(Duration::from_millis(1800))
-                                    .highlight_color(warm_amber)
-                                    .into_any_element()
-                            } else {
-                                div().child(header_label).into_any_element()
-                            })
+                            .child(div().child(header_label))
                             .child(
                                 Icon::new(if effectively_folded {
                                     IconName::ChevronRight
@@ -6279,12 +6915,16 @@ impl AgentPaneView {
         let use_stream_fade =
             is_catching_up || (self.snapshot.status.is_busy() && is_tail_item);
 
+        let asst_grp = SharedString::from(format!("asst-grp-{id}"));
+        let hover_bg = tokens.hover_bg;
+
         div()
             .id(SharedString::from(format!("asst-{id}")))
+            .group(asst_grp.clone())
             .py(px(2.0))
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(5.0))
             .child(render_rich_markdown_body(
                 self,
                 id,
@@ -6294,12 +6934,15 @@ impl AgentPaneView {
                 tokens,
                 cx,
             ))
-            .when(text.trim().len() >= 12, |el| {
+            .when(!use_stream_fade && text.trim().len() >= 12, |el| {
                 el.child(
                     div()
                         .flex()
                         .items_center()
                         .gap(px(6.0))
+                        .when(!copied, |d| {
+                            d.opacity(0.0).group_hover(asst_grp, |s| s.opacity(1.0))
+                        })
                         .child(
                             div()
                                 .id(SharedString::from(format!("asst-copy-{id}")))
@@ -6307,19 +6950,13 @@ impl AgentPaneView {
                                 .px(px(6.0))
                                 .py(px(2.0))
                                 .rounded(px(5.0))
-                                .hover(|s| {
-                                    s.bg(if tokens.is_dark {
-                                        Hsla::white().opacity(0.06)
-                                    } else {
-                                        Hsla::black().opacity(0.05)
-                                    })
-                                })
+                                .hover(move |s| s.bg(hover_bg))
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
                                 .text_size(px(10.5))
                                 .text_color(if copied {
-                                    rgb_hex(0x5EB878)
+                                    tokens.success
                                 } else {
                                     tokens.text_faint
                                 })
@@ -6344,20 +6981,13 @@ impl AgentPaneView {
                         .child({
                             let quote_id = id.to_string();
                             let quote_text = text.trim().chars().take(600).collect::<String>();
-                            let is_dark = tokens.is_dark;
                             div()
                                 .id(SharedString::from(format!("asst-quote-{id}")))
                                 .cursor_pointer()
                                 .px(px(6.0))
                                 .py(px(2.0))
                                 .rounded(px(5.0))
-                                .hover(move |s| {
-                                    s.bg(if is_dark {
-                                        Hsla::white().opacity(0.06)
-                                    } else {
-                                        Hsla::black().opacity(0.05)
-                                    })
-                                })
+                                .hover(move |s| s.bg(hover_bg))
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
@@ -6380,19 +7010,16 @@ impl AgentPaneView {
             .into_any_element()
     }
 
-    /// Reference Screenshot 11.18.57 PM compact collapsed cluster (`⚙ 📄 +N`) expanding into clickable file rows.
+    /// Compact collapsed file-read cluster expanding into clickable file rows.
     fn render_grouped_reads(
         &self,
+        group_key: &str,
         calls: &[&AgentToolCall],
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let group_key = calls
-            .first()
-            .map(|c| c.call_id.clone())
-            .unwrap_or_default();
-        let expanded = self.expanded_read_groups.contains(&group_key);
-        let key_click = group_key.clone();
+        let expanded = self.expanded_read_groups.contains(group_key);
+        let key_click = group_key.to_string();
 
         let paths: Vec<(String, Option<(PathBuf, bool)>)> = calls
             .iter()
@@ -6417,11 +7044,7 @@ impl AgentPaneView {
                 if d == 1 { "" } else { "s" }
             ),
         };
-        let hover_bg = if tokens.is_dark {
-            Hsla::white().opacity(0.06)
-        } else {
-            Hsla::black().opacity(0.05)
-        };
+        let hover_bg = tokens.hover_bg;
 
         let revealed_paths = expanded.then(|| {
             div()
@@ -6461,9 +7084,9 @@ impl AgentPaneView {
                             })
                             .size(px(11.5))
                             .text_color(if is_dir {
-                                rgb_hex(0xE8B968)
+                                tokens.warning
                             } else {
-                                rgb_hex(0x8AC5BD).opacity(0.85)
+                                tokens.accent.opacity(0.85)
                             }),
                         )
                         .child(div().font_family(tokens.ui_mono.clone()).child(rel))
@@ -6481,33 +7104,40 @@ impl AgentPaneView {
                 div()
                     .id(SharedString::from(format!("read-grp-hdr-{group_key}")))
                     .cursor_pointer()
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .text_size(px(12.0))
                     .text_color(tokens.text_muted)
-                    .hover(|s| s.text_color(tokens.text))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.pause_transcript_tail_follow();
                         if !this.expanded_read_groups.remove(&key_click) {
                             this.expanded_read_groups.insert(key_click.clone());
                         }
                         this.work_group_toggle_gen = this.work_group_toggle_gen.wrapping_add(1);
                         cx.notify();
                     }))
-                    .child(Icon::new(IconName::FileText).size(px(12.5)))
-                    .child(group_summary)
                     .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(tokens.text_faint)
-                            .child(format!("+{}", calls.len())),
-                    ),
+                        Icon::new(if expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(px(10.5))
+                        .text_color(tokens.text_faint),
+                    )
+                    .child(Icon::new(IconName::FileText).size(px(12.0)))
+                    .child(group_summary),
             )
             .when_some(revealed_paths, |el, body| el.child(body))
             .into_any_element()
     }
 
-    // ── Tool Renderers matching Reference Screenshot 11.18.57 PM ─────────────
+    // ── Tool Renderers ───────────────────────────────────────────────────────
 
     fn render_tool_item(
         &self,
@@ -6519,28 +7149,38 @@ impl AgentPaneView {
             .global::<AppThemeState>()
             .settings
             .agent_tool_visual_style;
+        let in_grace = self.is_tool_in_spotlight_grace(&tc.call_id);
+        let force_framed = tool_vis == AgentToolVisualStyle::FramedCards;
         if tool_vis == AgentToolVisualStyle::Minimal {
+            if tc.category == AgentToolCategory::Subagent {
+                return self.render_subagent_inline_row(tc, tokens, cx);
+            }
             return self.render_minimal_tool_row(tc, tokens, cx);
         }
-        if tool_vis == AgentToolVisualStyle::RichInline {
+        if matches!(
+            tool_vis,
+            AgentToolVisualStyle::RichInline | AgentToolVisualStyle::FramedCards
+        ) {
             match tc.category {
                 AgentToolCategory::Search
                     if !tc.output_text.trim().is_empty()
                         || tc.status == AgentToolStatus::Running
                         || tc.expanded =>
                 {
-                    return render_rich_grep_card(self, tc, tokens, cx);
+                    return render_rich_grep_card(self, tc, in_grace, force_framed, tokens, cx);
                 }
                 AgentToolCategory::Read
-                    if !tc.output_text.trim().is_empty() || tc.expanded =>
+                    if !tc.output_text.trim().is_empty()
+                        || tc.status == AgentToolStatus::Running
+                        || tc.expanded =>
                 {
-                    return render_rich_read_card(self, tc, tokens, cx);
+                    return render_rich_read_card(self, tc, in_grace, force_framed, tokens, cx);
                 }
                 _ => {}
             }
         }
         match tc.category {
-            AgentToolCategory::Shell => self.render_shell_block(tc, tokens, cx),
+            AgentToolCategory::Shell => self.render_shell_block(tc, in_grace, tokens, cx),
             AgentToolCategory::Edit if tc.diff.is_some() => {
                 self.render_diff_card(tc, tokens, cx)
             }
@@ -6559,11 +7199,15 @@ impl AgentPaneView {
     ) -> AnyElement {
         let show_timings = cx.global::<AppThemeState>().settings.agent_show_tool_timings;
         let call_id = tc.call_id.clone();
-        let summary = tc
-            .intent
-            .clone()
-            .or_else(|| tc.file_path.as_ref().map(|p| self.relative_display_path(p)))
-            .unwrap_or_else(|| tc.title.clone());
+        let summary = if tc.category == AgentToolCategory::Shell {
+            let cmd = extract_command_preview(&tc.input_json, &tc.title);
+            summarize_shell_command(&cmd, tc.intent.as_deref(), &tc.title)
+        } else {
+            tc.intent
+                .clone()
+                .or_else(|| tc.file_path.as_ref().map(|p| self.relative_display_path(p)))
+                .unwrap_or_else(|| tc.title.clone())
+        };
         let status_glyph = match tc.status {
             AgentToolStatus::Running => "◌",
             AgentToolStatus::Completed => "·",
@@ -6654,99 +7298,172 @@ impl AgentPaneView {
             .into_any_element()
     }
 
-    /// Reference Screenshot 11.18.57 PM Bash/Shell Block:
-    /// - Completed & collapsed: clean single borderless row `[>_]  Read Sailry welcome.go...`
-    /// - Running OR expanded OR RichInline: `[>_] **Bash** <summary>` above a dark rounded surface with
-    ///   warm olive-yellow command, centered `Expand ⌄` divider, and streaming output below!
+    /// Bash/Shell block:
+    /// - Completed or failed (unexpanded): quiet single borderless row `[>_] Bash <summary>  <meta> >`
+    ///   (with a 1-line error snippet beneath failed calls). Click anywhere to expand.
+    /// - Running, user-expanded, or FramedCards: inline syntax-highlighted command + output.
     fn render_shell_block(
         &self,
         tc: &AgentToolCall,
+        in_grace: bool,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let settings = &cx.global::<AppThemeState>().settings;
         let tool_vis = settings.agent_tool_visual_style;
         let show_timings = settings.agent_show_tool_timings;
-        let detailed_cards = settings.agent_tool_display == AgentToolDisplay::DetailedCards
-            || tool_vis == AgentToolVisualStyle::FramedCards;
+        let detailed_cards = tool_vis == AgentToolVisualStyle::FramedCards;
         let command_preview = extract_command_preview(&tc.input_json, &tc.title);
-        let is_script_tool = matches!(
-            tc.language.as_deref(),
-            Some("python") | Some("javascript") | Some("typescript")
-        ) || matches!(
-            tc.name.to_ascii_lowercase().as_str(),
-            "python" | "python3" | "eval"
-        ) || command_preview.lines().count() >= 3;
-        let rich_inline_card = tool_vis == AgentToolVisualStyle::RichInline
-            && (!command_preview.trim().is_empty()
-                || !tc.output_text.trim().is_empty()
-                || !tc.terminal_output.trim().is_empty());
+        let block_id = format!("tool-script-{}", tc.call_id);
+        let has_active_local_run = self.rich_ui_ref().is_script_running(&block_id);
         let show_card = tc.status == AgentToolStatus::Running
-            || tc.status == AgentToolStatus::Failed
             || tc.expanded
+            || in_grace
             || detailed_cards
-            || rich_inline_card
-            || is_script_tool;
-        let summary = tc
-            .intent
-            .clone()
-            .unwrap_or_else(|| tc.title.clone());
-        let call_id = tc.call_id.clone();
+            || has_active_local_run;
 
         if !show_card {
+            let summary =
+                summarize_shell_command(&command_preview, tc.intent.as_deref(), &tc.title);
+            let call_id = tc.call_id.clone();
+            let is_failed = tc.status == AgentToolStatus::Failed
+                || tc.exit_code.is_some_and(|code| code != 0);
+            let tool_label = match tc.name.to_ascii_lowercase().as_str() {
+                "python" | "python3" => "Python",
+                "eval" => "Eval",
+                _ => "Bash",
+            };
+            let icon_col = if is_failed {
+                tokens.danger
+            } else {
+                tokens.text_muted
+            };
+            let hover_bg = tokens.hover_bg;
+            let error_snippet = is_failed
+                .then(|| {
+                    let raw = if !tc.terminal_output.is_empty() {
+                        &tc.terminal_output
+                    } else {
+                        &tc.output_text
+                    };
+                    extract_shell_error_snippet(raw)
+                })
+                .flatten();
+
             return div()
                 .id(SharedString::from(format!("sh-row-{}", tc.call_id)))
                 .cursor_pointer()
-                .py(px(1.5))
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .hover(move |s| s.bg(hover_bg))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .text_size(px(12.2))
-                .text_color(tokens.text_muted)
-                .hover(|s| s.text_color(tokens.text))
+                .flex_col()
+                .gap(px(2.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(sess) = &this.session {
-                        sess.toggle_item_expanded(&call_id);
-                        this.poll_session(cx);
-                    }
+                    this.toggle_tool_expanded_pub(&call_id, cx);
                 }))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .w_full()
                         .flex()
                         .items_center()
+                        .justify_between()
                         .gap(px(8.0))
+                        .text_size(px(11.8))
+                        .text_color(tokens.text_muted)
                         .child(
-                            Icon::new(IconName::SquareTerminal)
-                                .size(px(12.5))
-                                .text_color(rgb_hex(0x8AC5BD)),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.5))
+                                .child(
+                                    Icon::new(IconName::SquareTerminal)
+                                        .size(px(11.5))
+                                        .text_color(icon_col)
+                                        .flex_shrink_0(),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if is_failed {
+                                            tokens.danger
+                                        } else {
+                                            tokens.text_muted
+                                        })
+                                        .child(tool_label),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(11.0))
+                                        .text_color(tokens.text)
+                                        .child(summary),
+                                ),
                         )
-                        .child(div().min_w_0().truncate().child(summary)),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .when_some(show_timings.then_some(tc.duration_ms).flatten(), |el, d| {
-                            el.child(
-                                div()
-                                    .font_family(tokens.ui_mono.clone())
-                                    .text_size(px(10.5))
-                                    .text_color(tokens.text_faint)
-                                    .child(format_duration_ms(d)),
-                            )
-                        })
                         .child(
-                            Icon::new(IconName::ChevronRight)
-                                .size(px(11.0))
-                                .text_color(tokens.text_faint),
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when(is_failed, |el| {
+                                    let badge = tc
+                                        .exit_code
+                                        .map(|c| format!("exit {c}"))
+                                        .unwrap_or_else(|| "failed".to_string());
+                                    el.child(
+                                        div()
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(tokens.danger.opacity(if tokens.is_dark {
+                                                0.16
+                                            } else {
+                                                0.12
+                                            }))
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(9.8))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(tokens.danger)
+                                            .child(badge),
+                                    )
+                                })
+                                .when_some(show_timings.then_some(tc.duration_ms).flatten(), |el, d| {
+                                    el.child(
+                                        div()
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.2))
+                                            .text_color(tokens.text_faint)
+                                            .child(format_duration_ms(d)),
+                                    )
+                                })
+                                .child(
+                                    Icon::new(IconName::ChevronRight)
+                                        .size(px(10.5))
+                                        .text_color(tokens.text_faint),
+                                ),
                         ),
                 )
+                .when_some(error_snippet, |el, snippet| {
+                    el.child(
+                        div()
+                            .pl(px(19.0))
+                            .min_w_0()
+                            .truncate()
+                            .font_family(tokens.ui_mono.clone())
+                            .text_size(px(10.6))
+                            .text_color(tokens.danger.opacity(0.90))
+                            .child(snippet),
+                    )
+                })
                 .into_any_element();
         }
 
@@ -6763,25 +7480,140 @@ impl AgentPaneView {
             return self.render_borderless_tool_row(tc, tokens, cx);
         };
         let style = self.effective_diff_style(cx);
-        let (added, removed) = diff.line_stats();
+        let (mut added, mut removed) = diff.line_stats();
+        for extra in &tc.extra_diffs {
+            let (a, r) = extra.line_stats();
+            added += a;
+            removed += r;
+        }
+        let extra_files = tc.extra_diffs.len();
         let rel_path = self.relative_display_path(&diff.path);
         let open_path = self.resolve_path(&diff.path);
         let is_dark = tokens.is_dark;
+        let in_grace = self.is_tool_in_spotlight_grace(&tc.call_id);
+        let fold_work = cx.global::<AppThemeState>().settings.agent_fold_work;
+        let show_body = tc.expanded
+            || in_grace
+            || (!fold_work && style != AgentDiffViewStyle::Compact);
         let card_bg = if is_dark {
-            rgb_hex(0x131416).opacity(0.80)
+            mix_hsla(tokens.term_bg, Hsla::black(), 0.22).opacity(0.88)
         } else {
-            Hsla::black().opacity(0.035)
+            Hsla::black().opacity(0.032)
         };
-        let border_c = if is_dark {
-            Hsla::white().opacity(0.09)
-        } else {
-            Hsla::black().opacity(0.10)
-        };
+        let border_c = tokens.border_subtle;
+        let hover_bg = tokens.hover_bg;
         let call_id = tc.call_id.clone();
+        let call_id_row = tc.call_id.clone();
+
+        if !show_body {
+            let pane_rel = self.relative_display_path(&diff.path);
+            return div()
+                .id(SharedString::from(format!("diff-row-{}", tc.call_id)))
+                .cursor_pointer()
+                .w_full()
+                .px(px(6.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .hover(move |s| s.bg(hover_bg))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_tool_expanded_pub(&call_id_row, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.5))
+                        .child(
+                            Icon::new(IconName::FileCode)
+                                .size(px(11.5))
+                                .text_color(tokens.warning)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child("Edited"),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text)
+                                .child(if extra_files > 0 {
+                                    format!("{rel_path} (+{extra_files} more)")
+                                } else {
+                                    rel_path
+                                }),
+                        )
+                        .when(added > 0, |r| {
+                            r.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(tokens.success)
+                                    .child(format!("+{added}")),
+                            )
+                        })
+                        .when(removed > 0, |r| {
+                            r.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(tokens.danger)
+                                    .child(format!("−{removed}")),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("diff-row-pane-{}", tc.call_id)))
+                                .cursor_pointer()
+                                .px(px(5.5))
+                                .py(px(1.5))
+                                .rounded(px(4.5))
+                                .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
+                                .text_size(px(10.2))
+                                .text_color(tokens.text_faint)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_diff_review(Some(pane_rel.clone()), false, cx);
+                                }))
+                                .child("Diff Pane"),
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronRight)
+                                .size(px(10.5))
+                                .text_color(tokens.text_faint),
+                        ),
+                )
+                .into_any_element();
+        }
 
         div()
             .id(SharedString::from(format!("diff-{}", tc.call_id)))
-            .rounded(px(10.0))
+            .rounded(px(9.0))
             .bg(card_bg)
             .border_1()
             .border_color(border_c)
@@ -6791,7 +7623,7 @@ impl AgentPaneView {
             .child(
                 div()
                     .px(px(11.0))
-                    .py(px(6.5))
+                    .py(px(6.0))
                     .border_b_1()
                     .border_color(border_c.opacity(0.65))
                     .flex()
@@ -6815,29 +7647,33 @@ impl AgentPaneView {
                             .child(
                                 Icon::new(IconName::FileCode)
                                     .size(px(12.0))
-                                    .text_color(rgb_hex(0xE8B968)),
+                                    .text_color(tokens.warning),
                             )
                             .child(
                                 div()
-                                    .font_family("Menlo")
-                                    .text_size(px(11.5))
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(11.4))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(tokens.text)
                                     .truncate()
-                                    .child(rel_path),
+                                    .child(if extra_files > 0 {
+                                        format!("{rel_path} (+{extra_files} more)")
+                                    } else {
+                                        rel_path
+                                    }),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .font_family("Menlo")
-                                    .text_color(rgb_hex(0x5EB878))
+                                    .text_size(px(10.8))
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_color(tokens.success)
                                     .child(format!("+{added}")),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .font_family("Menlo")
-                                    .text_color(rgb_hex(0xF27983))
+                                    .text_size(px(10.8))
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_color(tokens.danger)
                                     .child(format!("−{removed}")),
                             ),
                     )
@@ -6860,7 +7696,7 @@ impl AgentPaneView {
                                     .py(px(2.0))
                                     .rounded(px(5.0))
                                     .bg(if active {
-                                        Hsla::white().opacity(0.11)
+                                        tokens.active_bg
                                     } else {
                                         Hsla::transparent_black()
                                     })
@@ -6871,6 +7707,7 @@ impl AgentPaneView {
                                         tokens.text_muted
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pause_transcript_tail_follow();
                                         this.diff_style_override = Some(st);
                                         cx.notify();
                                     }))
@@ -6884,7 +7721,7 @@ impl AgentPaneView {
                                     .px(px(6.0))
                                     .py(px(2.0))
                                     .rounded(px(5.0))
-                                    .hover(|s| s.bg(Hsla::white().opacity(0.08)))
+                                    .hover(move |s| s.bg(hover_bg))
                                     .text_size(px(10.0))
                                     .text_color(tokens.text_muted)
                                     .tooltip(|w, cx| {
@@ -6901,10 +7738,7 @@ impl AgentPaneView {
                                     .cursor_pointer()
                                     .px(px(4.0))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(sess) = &this.session {
-                                            sess.toggle_item_expanded(&call_id);
-                                            this.poll_session(cx);
-                                        }
+                                        this.toggle_tool_expanded_pub(&call_id, cx);
                                     }))
                                     .child(
                                         Icon::new(if tc.expanded {
@@ -6918,16 +7752,11 @@ impl AgentPaneView {
                             ),
                     ),
             )
-            .when_some(
-                (style != AgentDiffViewStyle::Compact || tc.expanded)
-                    .then(|| render_inline_diff_body(diff, style, tc.expanded, tokens)),
-                |el, body| el.child(body),
-            )
+            .child(render_inline_diff_body(diff, style, tc.expanded, tokens))
             .into_any_element()
     }
 
-    /// Clean single-line Task summary matching Console/Reader:
-    /// `[status] Task <N> agents ... background <elapsed> [Done] >` (clickable -> Worker Peek).
+    /// Clean single-line Task summary (clickable -> Worker Peek).
     fn render_subagent_inline_row(
         &self,
         tc: &AgentToolCall,
@@ -6954,12 +7783,8 @@ impl AgentPaneView {
             .iter()
             .filter(|w| w.status == AgentToolStatus::Failed)
             .count();
-        let emerald = if tokens.is_dark {
-            rgb_hex(0x22C55E)
-        } else {
-            rgb_hex(0x16A34A)
-        };
-        let fail_red = rgb_hex(0xF27983);
+        let emerald = tokens.success;
+        let fail_red = tokens.danger;
         let all_done = running == 0 && !workers.is_empty() && failed == 0;
         let has_failed = running == 0 && failed > 0;
         let elapsed_ms = tc.duration_ms.or_else(|| {
@@ -6969,10 +7794,6 @@ impl AgentPaneView {
                 .max()
                 .filter(|ms| *ms > 0)
         });
-        let bg_meta = match (show_timings, elapsed_ms) {
-            (true, Some(ms)) => format!("background {}", format_duration_ms(ms)),
-            _ => "background".to_string(),
-        };
         let agents_label = if workers.is_empty() {
             tc.title.clone()
         } else if running > 0 {
@@ -6990,23 +7811,26 @@ impl AgentPaneView {
                 if workers.len() == 1 { "" } else { "s" }
             )
         };
+        let hover_bg = tokens.hover_bg;
 
         div()
             .id(SharedString::from(format!("sub-inline-{}", tc.call_id)))
             .cursor_pointer()
             .w_full()
-            .py(px(2.5))
+            .px(px(6.0))
+            .py(px(3.0))
+            .rounded(px(6.0))
+            .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .text_size(px(12.0))
+            .text_size(px(11.8))
             .text_color(if has_failed {
                 fail_red
             } else {
                 tokens.text_muted
             })
-            .hover(|s| s.text_color(tokens.text))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(wid) = &first_wid {
@@ -7050,7 +7874,7 @@ impl AgentPaneView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(if running > 0 {
                                 tokens.accent
                             } else {
@@ -7065,34 +7889,19 @@ impl AgentPaneView {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
-                    .child(
-                        div()
-                            .font_family(tokens.ui_mono.clone())
-                            .text_size(px(10.5))
-                            .text_color(tokens.text_faint)
-                            .child(bg_meta),
-                    )
-                    .when(all_done, |el| {
-                        el.child(
+                    .gap(px(6.0))
+                    .when_some(show_timings.then_some(elapsed_ms).flatten(), |row, ms| {
+                        row.child(
                             div()
-                                .flex_shrink_0()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded_full()
-                                .bg(emerald.opacity(0.18))
-                                .border_1()
-                                .border_color(emerald.opacity(0.42))
                                 .font_family(tokens.ui_mono.clone())
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(emerald)
-                                .child("Done"),
+                                .text_size(px(10.2))
+                                .text_color(tokens.text_faint)
+                                .child(format_duration_ms(ms)),
                         )
                     })
                     .child(
                         Icon::new(IconName::ChevronRight)
-                            .size(px(11.0))
+                            .size(px(10.5))
                             .text_color(tokens.text_faint),
                     ),
             )
@@ -7110,33 +7919,28 @@ impl AgentPaneView {
         let call_id = tc.call_id.clone();
         let settings = &cx.global::<AppThemeState>().settings;
         let show_timings = settings.agent_show_tool_timings;
-        let detailed_cards = settings.agent_tool_display == AgentToolDisplay::DetailedCards
-            || settings.agent_tool_visual_style == AgentToolVisualStyle::FramedCards;
+        let detailed_cards = settings.agent_tool_visual_style == AgentToolVisualStyle::FramedCards;
         let is_dark = tokens.is_dark;
-        let status_col = tool_status_color(tc.status);
-        let status_label = match tc.status {
-            AgentToolStatus::Running => "Running",
-            AgentToolStatus::Completed => "Done",
-            AgentToolStatus::Failed => "Failed",
+        let status_badge: Option<(&'static str, Hsla)> = match tc.status {
+            AgentToolStatus::Running => Some(("Running", tokens.warning)),
+            AgentToolStatus::Completed => None,
+            AgentToolStatus::Failed => Some(("Failed", tokens.danger)),
         };
+        let hover_bg = tokens.hover_bg;
 
         div()
             .id(SharedString::from(format!("mcp-tc-{}", tc.call_id)))
-            .when(detailed_cards && !tc.expanded, |d| {
+            .when(detailed_cards, |d| {
                 d.px(px(10.0))
                     .py(px(6.0))
                     .rounded(px(9.0))
                     .bg(if is_dark {
-                        rgb_hex(0x131416).opacity(0.68)
+                        mix_hsla(tokens.term_bg, Hsla::black(), 0.22).opacity(0.84)
                     } else {
-                        Hsla::black().opacity(0.035)
+                        Hsla::black().opacity(0.032)
                     })
                     .border_1()
-                    .border_color(if is_dark {
-                        Hsla::white().opacity(0.08)
-                    } else {
-                        Hsla::black().opacity(0.08)
-                    })
+                    .border_color(tokens.border_subtle)
             })
             .flex()
             .flex_col()
@@ -7145,20 +7949,19 @@ impl AgentPaneView {
                 div()
                     .id(SharedString::from(format!("mcp-tc-h-{}", tc.call_id)))
                     .cursor_pointer()
-                    .py(px(2.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .text_size(px(12.0))
+                    .text_size(px(11.8))
                     .text_color(tokens.text_muted)
-                    .hover(|s| s.text_color(tokens.text))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(sess) = &this.session {
-                            sess.toggle_item_expanded(&call_id);
-                            this.poll_session(cx);
-                        }
+                        this.toggle_tool_expanded_pub(&call_id, cx);
                     }))
                     .child(
                         div()
@@ -7168,24 +7971,28 @@ impl AgentPaneView {
                             .items_center()
                             .gap(px(7.0))
                             .child(if tc.status == AgentToolStatus::Running {
-                                render_working_ring(self.anim_phase, 12.0, tokens)
+                                render_working_ring(self.anim_phase, 11.5, tokens)
                             } else {
                                 Icon::new(IconName::Blocks)
-                                    .size(px(12.5))
-                                    .text_color(rgb_hex(0x6BB5AC))
+                                    .size(px(12.0))
+                                    .text_color(if tc.status == AgentToolStatus::Failed {
+                                        tokens.danger
+                                    } else {
+                                        tokens.accent
+                                    })
                                     .into_any_element()
                             })
                             .child(
                                 div()
-                                    .px(px(6.0))
+                                    .px(px(5.5))
                                     .py(px(1.0))
-                                    .rounded(px(5.0))
-                                    .bg(rgb_hex(0x4C847E).opacity(0.20))
+                                    .rounded(px(4.5))
+                                    .bg(tokens.accent.opacity(if is_dark { 0.14 } else { 0.10 }))
                                     .border_1()
-                                    .border_color(rgb_hex(0x8AC5BD).opacity(0.32))
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb_hex(0x9AD2CA))
+                                    .border_color(tokens.accent.opacity(if is_dark { 0.28 } else { 0.22 }))
+                                    .text_size(px(10.2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.accent)
                                     .child(server.to_string()),
                             )
                             .child(
@@ -7193,7 +8000,7 @@ impl AgentPaneView {
                                     .min_w_0()
                                     .truncate()
                                     .font_family(tokens.ui_mono.clone())
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.2))
                                     .text_color(tokens.text)
                                     .child(tool.to_string()),
                             ),
@@ -7208,28 +8015,30 @@ impl AgentPaneView {
                                 el.child(
                                     div()
                                         .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(10.5))
+                                        .text_size(px(10.2))
                                         .text_color(tokens.text_faint)
                                         .child(format_duration_ms(d)),
                                 )
                             })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.5))
-                                    .text_size(px(10.5))
-                                    .text_color(status_col)
-                                    .child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(status_col))
-                                    .child(status_label),
-                            )
+                            .when_some(status_badge, |row, (lbl, col)| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.5))
+                                        .text_size(px(10.2))
+                                        .text_color(col)
+                                        .child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(col))
+                                        .child(lbl),
+                                )
+                            })
                             .child(
                                 Icon::new(if tc.expanded {
                                     IconName::ChevronDown
                                 } else {
                                     IconName::ChevronRight
                                 })
-                                .size(px(11.0))
+                                .size(px(10.5))
                                 .text_color(tokens.text_faint),
                             ),
                     ),
@@ -7252,6 +8061,8 @@ impl AgentPaneView {
         if tc.sources.is_empty() {
             return base;
         }
+        let hover_bg = tokens.hover_bg;
+        let extra = tc.sources.len().saturating_sub(3);
         div()
             .flex()
             .flex_col()
@@ -7262,32 +8073,53 @@ impl AgentPaneView {
                     .pl(px(20.0))
                     .flex()
                     .flex_wrap()
-                    .gap(px(6.0))
-                    .children(tc.sources.iter().enumerate().map(|(i, (title, url))| {
+                    .gap(px(5.0))
+                    .children(tc.sources.iter().take(3).enumerate().map(|(i, (title, url))| {
                         let short: String = title.chars().take(36).collect();
+                        let open_url = url.clone();
                         div()
                             .id(SharedString::from(format!("web-src-{}-{i}", tc.call_id)))
+                            .cursor_pointer()
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded_full()
-                            .bg(Hsla::white().opacity(0.05))
+                            .bg(tokens.hover_bg)
                             .border_1()
-                            .border_color(Hsla::white().opacity(0.09))
+                            .border_color(tokens.border_subtle)
+                            .hover(move |s| s.bg(hover_bg).border_color(tokens.accent.opacity(0.45)))
                             .flex()
                             .items_center()
                             .gap(px(4.0))
                             .text_size(px(10.5))
                             .text_color(tokens.text_muted)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                if open_url.starts_with("http://")
+                                    || open_url.starts_with("https://")
+                                {
+                                    cx.open_url(&open_url);
+                                }
+                            })
                             .child(Icon::new(IconName::ExternalLink).size(px(9.5)))
                             .child(if short.is_empty() { url.clone() } else { short })
-                    })),
+                    }))
+                    .when(extra > 0, |row| {
+                        row.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .text_size(px(10.2))
+                                .text_color(tokens.text_faint)
+                                .child(format!("+{extra} more")),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
-    /// Crisp borderless single-line (or framed card) tool row matching Screenshot 11.18.57 PM.
-    /// Clicking any file or folder read/listed/searched by the agent opens a preview pane right
-    /// beside the Agent; the chevron toggle expands the raw tool I/O drawer independently.
+    /// Crisp borderless single-line (or framed card) tool row.
+    /// Clicking the row expands/collapses the tool I/O drawer; clicking the file/folder target opens it.
     fn render_borderless_tool_row(
         &self,
         tc: &AgentToolCall,
@@ -7296,17 +8128,11 @@ impl AgentPaneView {
     ) -> AnyElement {
         let (mut icon, mut accent) = tool_category_visual(tc.category);
         let call_id_row = tc.call_id.clone();
-        let call_id_chevron = tc.call_id.clone();
         let settings = &cx.global::<AppThemeState>().settings;
         let show_timings = settings.agent_show_tool_timings;
-        let detailed_cards = settings.agent_tool_display == AgentToolDisplay::DetailedCards
-            || settings.agent_tool_visual_style == AgentToolVisualStyle::FramedCards;
+        let detailed_cards = settings.agent_tool_visual_style == AgentToolVisualStyle::FramedCards;
         let is_dark = tokens.is_dark;
-        let hover_bg = if is_dark {
-            Hsla::white().opacity(0.055)
-        } else {
-            Hsla::black().opacity(0.045)
-        };
+        let hover_bg = tokens.hover_bg;
         let subtitle = tc
             .intent
             .clone()
@@ -7316,28 +8142,23 @@ impl AgentPaneView {
         let is_dir_target = preview_target.as_ref().is_some_and(|(_, is_dir)| *is_dir);
         if is_dir_target {
             icon = IconName::Folder;
-            accent = rgb_hex(0xE8B968);
+            accent = tokens.warning;
         }
-        let row_open_path = preview_target.as_ref().map(|(p, _)| p.clone());
-        let badge_open_path = row_open_path.clone();
+        let open_path = preview_target.map(|(p, _)| p);
 
         div()
             .id(SharedString::from(format!("tool-row-{}", tc.call_id)))
-            .when(detailed_cards && !tc.expanded, |d| {
+            .when(detailed_cards, |d| {
                 d.px(px(10.0))
                     .py(px(5.5))
                     .rounded(px(9.0))
                     .bg(if is_dark {
-                        rgb_hex(0x131416).opacity(0.68)
+                        mix_hsla(tokens.term_bg, Hsla::black(), 0.22).opacity(0.84)
                     } else {
-                        Hsla::black().opacity(0.035)
+                        Hsla::black().opacity(0.032)
                     })
                     .border_1()
-                    .border_color(if is_dark {
-                        Hsla::white().opacity(0.08)
-                    } else {
-                        Hsla::black().opacity(0.08)
-                    })
+                    .border_color(tokens.border_subtle)
             })
             .flex()
             .flex_col()
@@ -7346,26 +8167,19 @@ impl AgentPaneView {
                 div()
                     .id(SharedString::from(format!("tool-hdr-{}", tc.call_id)))
                     .cursor_pointer()
-                    .px(px(4.0))
-                    .mx(px(-4.0))
-                    .py(px(2.0))
+                    .px(px(6.0))
+                    .py(px(3.0))
                     .rounded(px(6.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
-                    .text_size(px(12.2))
+                    .text_size(px(11.8))
                     .text_color(tokens.text_muted)
                     .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(p) = &row_open_path {
-                            cx.emit(AgentPaneEvent::OpenFile { path: p.clone() });
-                            cx.stop_propagation();
-                        } else if let Some(sess) = &this.session {
-                            sess.toggle_item_expanded(&call_id_row);
-                            this.poll_session(cx);
-                        }
+                        this.toggle_tool_expanded_pub(&call_id_row, cx);
                     }))
                     .child(
                         div()
@@ -7373,20 +8187,37 @@ impl AgentPaneView {
                             .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(7.5))
                             .child(if tc.status == AgentToolStatus::Running {
-                                render_working_ring(self.anim_phase, 12.0, tokens)
+                                render_working_ring(self.anim_phase, 11.5, tokens)
                             } else {
                                 Icon::new(icon)
-                                    .size(px(12.5))
+                                    .size(px(12.0))
                                     .text_color(if tc.status == AgentToolStatus::Failed {
-                                        rgb_hex(0xF27983)
+                                        tokens.danger
                                     } else {
                                         accent.opacity(0.88)
                                     })
                                     .into_any_element()
                             })
-                            .child(div().min_w_0().truncate().child(subtitle)),
+                            .child(match open_path {
+                                Some(p) => div()
+                                    .id(SharedString::from(format!("tool-open-{}", tc.call_id)))
+                                    .cursor_pointer()
+                                    .min_w_0()
+                                    .truncate()
+                                    .hover(|s| s.underline().text_color(tokens.text))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.stop_propagation();
+                                        cx.emit(AgentPaneEvent::OpenFile { path: p.clone() });
+                                    }))
+                                    .child(subtitle)
+                                    .into_any_element(),
+                                None => div().min_w_0().truncate().child(subtitle).into_any_element(),
+                            }),
                     )
                     .child(
                         div()
@@ -7398,59 +8229,19 @@ impl AgentPaneView {
                                 el.child(
                                     div()
                                         .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(10.5))
+                                        .text_size(px(10.2))
                                         .text_color(tokens.text_faint)
                                         .child(format_duration_ms(d)),
                                 )
                             })
-                            .when_some(badge_open_path, |el, p| {
-                                el.child(
-                                    div()
-                                        .id(SharedString::from(format!("tool-open-{}", tc.call_id)))
-                                        .cursor_pointer()
-                                        .text_size(px(10.5))
-                                        .text_color(rgb_hex(0x8AC5BD))
-                                        .hover(|s| s.underline())
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation()
-                                        })
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.emit(AgentPaneEvent::OpenFile { path: p.clone() });
-                                            cx.stop_propagation();
-                                        }))
-                                        .child(if is_dir_target { "Browse" } else { "Preview" }),
-                                )
-                            })
                             .child(
-                                div()
-                                    .id(SharedString::from(format!("tool-exp-{}", tc.call_id)))
-                                    .cursor_pointer()
-                                    .w(px(20.0))
-                                    .h(px(20.0))
-                                    .rounded(px(4.5))
-                                    .hover(move |s| s.bg(hover_bg))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(sess) = &this.session {
-                                            sess.toggle_item_expanded(&call_id_chevron);
-                                            this.poll_session(cx);
-                                        }
-                                        cx.stop_propagation();
-                                    }))
-                                    .child(
-                                        Icon::new(if tc.expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .size(px(10.5))
-                                        .text_color(tokens.text_faint),
-                                    ),
+                                Icon::new(if tc.expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(px(10.5))
+                                .text_color(tokens.text_faint),
                             ),
                     ),
             )
@@ -7468,12 +8259,17 @@ impl AgentPaneView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_dark = tokens.is_dark;
         let pretty_input = pretty_json_clip(&tc.input_json, 2200);
-        let output_clip: String = strip_ansi_basic(&tc.output_text)
+        let raw_output = if !tc.terminal_output.trim().is_empty() {
+            tc.terminal_output.as_str()
+        } else {
+            tc.output_text.as_str()
+        };
+        let output_clip: String = strip_ansi_basic(raw_output)
             .chars()
             .take(3600)
             .collect();
+        let has_result = !output_clip.trim().is_empty();
         let copy_key = format!("io-{}", tc.call_id);
         let copied = self.is_copied(&copy_key);
         let copy_text = format!(
@@ -7482,26 +8278,24 @@ impl AgentPaneView {
             pretty_input,
             output_clip
         );
-        let status_col = tool_status_color(tc.status);
+        let status_col = match tc.status {
+            AgentToolStatus::Running => tokens.warning,
+            AgentToolStatus::Completed => tokens.success,
+            AgentToolStatus::Failed => tokens.danger,
+        };
         let status_label = match tc.status {
             AgentToolStatus::Running => "Running",
             AgentToolStatus::Completed => "Completed",
             AgentToolStatus::Failed => "Failed",
         };
-        let border_c = if is_dark {
-            Hsla::white().opacity(0.09)
-        } else {
-            Hsla::black().opacity(0.09)
-        };
+        let border_c = tokens.border_subtle;
+        let drawer_bg = translucent_theme_surface(tokens, 0.02, 0.86);
+        let hover_bg = tokens.hover_bg;
 
         div()
             .ml(px(18.0))
             .rounded(px(9.0))
-            .bg(if is_dark {
-                rgb_hex(0x121417).opacity(0.88)
-            } else {
-                Hsla::black().opacity(0.04)
-            })
+            .bg(drawer_bg)
             .border_1()
             .border_color(border_c)
             .overflow_hidden()
@@ -7514,7 +8308,7 @@ impl AgentPaneView {
                     .py(px(5.5))
                     .border_b_1()
                     .border_color(border_c.opacity(0.75))
-                    .bg(if is_dark {
+                    .bg(if tokens.is_dark {
                         Hsla::white().opacity(0.025)
                     } else {
                         Hsla::black().opacity(0.025)
@@ -7563,19 +8357,13 @@ impl AgentPaneView {
                             .px(px(6.0))
                             .py(px(2.0))
                             .rounded(px(5.0))
-                            .hover(|s| {
-                                s.bg(if is_dark {
-                                    Hsla::white().opacity(0.08)
-                                } else {
-                                    Hsla::black().opacity(0.06)
-                                })
-                            })
+                            .hover(move |s| s.bg(hover_bg))
                             .flex()
                             .items_center()
                             .gap(px(4.0))
                             .text_size(px(10.0))
                             .text_color(if copied {
-                                rgb_hex(0x5EB878)
+                                tokens.success
                             } else {
                                 tokens.text_muted
                             })
@@ -7612,9 +8400,15 @@ impl AgentPaneView {
                         let in_lines: Vec<&str> = pretty_input.lines().collect();
                         let in_total = in_lines.len();
                         let in_key = format!("io-in-{}", tc.call_id);
-                        let in_collapsed = self.rich_ui.is_output_collapsed(&in_key, in_total > 6);
-                        let in_text = if in_collapsed && in_total > 6 {
-                            in_lines[..6].join("\n")
+                        let default_in_collapsed = has_result || in_total > 6;
+                        let in_collapsed =
+                            self.rich_ui.is_output_collapsed(&in_key, default_in_collapsed);
+                        let in_text = if in_collapsed {
+                            if has_result {
+                                String::new()
+                            } else {
+                                in_lines[..in_total.min(6)].join("\n")
+                            }
                         } else {
                             pretty_input.clone()
                         };
@@ -7636,46 +8430,64 @@ impl AgentPaneView {
                                                 .text_color(tokens.text_faint)
                                                 .child("ARGUMENTS"),
                                         )
-                                        .when(in_total > 6, |r| {
+                                        .when(default_in_collapsed, |r| {
                                             r.child(
                                                 div()
-                                                    .id(SharedString::from(format!("io-in-tog-{}", tc.call_id)))
+                                                    .id(SharedString::from(format!(
+                                                        "io-in-tog-{}",
+                                                        tc.call_id
+                                                    )))
                                                     .cursor_pointer()
                                                     .text_size(px(10.0))
                                                     .text_color(tokens.accent)
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.pause_transcript_tail_follow();
                                                         this.rich_ui_mut()
-                                                            .toggle_output_collapsed(in_key_click.clone(), true);
+                                                            .toggle_output_collapsed(
+                                                                in_key_click.clone(),
+                                                                default_in_collapsed,
+                                                            );
                                                         cx.notify();
                                                     }))
                                                     .child(if in_collapsed {
-                                                        format!("Show all {in_total} lines")
+                                                        if has_result {
+                                                            format!("Show ({in_total} lines)")
+                                                        } else {
+                                                            format!("Show all {in_total} lines")
+                                                        }
                                                     } else {
-                                                        "Collapse".to_string()
+                                                        "Hide".to_string()
                                                     }),
                                             )
                                         }),
                                 )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("io-in-{}", tc.call_id)))
-                                        .overflow_hidden()
-                                        .text_color(tokens.text_muted)
-                                        .child(
-                                            SelectableText::new(
-                                                SharedString::from(format!(
-                                                    "io-in-txt-{}",
-                                                    tc.call_id
-                                                )),
-                                                in_text,
-                                            )
-                                            .in_paint_order(),
-                                        ),
-                                ),
+                                .when(!in_text.is_empty(), |c| {
+                                    c.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "io-in-{}",
+                                                tc.call_id
+                                            )))
+                                            .overflow_hidden()
+                                            .text_color(tokens.text_muted)
+                                            .child(
+                                                SelectableText::new(
+                                                    SharedString::from(format!(
+                                                        "io-in-txt-{}",
+                                                        tc.call_id
+                                                    )),
+                                                    in_text,
+                                                )
+                                                .in_paint_order(),
+                                            ),
+                                    )
+                                }),
                         )
                     })
-                    .when(!output_clip.trim().is_empty(), |el| {
+                    .when(has_result, |el| {
                         let out_lines: Vec<&str> = output_clip.lines().collect();
                         let out_total = out_lines.len();
                         let out_key = format!("io-out-{}", tc.call_id);
@@ -7706,14 +8518,23 @@ impl AgentPaneView {
                                         .when(out_total > 8, |r| {
                                             r.child(
                                                 div()
-                                                    .id(SharedString::from(format!("io-out-tog-{}", tc.call_id)))
+                                                    .id(SharedString::from(format!(
+                                                        "io-out-tog-{}",
+                                                        tc.call_id
+                                                    )))
                                                     .cursor_pointer()
                                                     .text_size(px(10.0))
                                                     .text_color(tokens.accent)
-                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.pause_transcript_tail_follow();
                                                         this.rich_ui_mut()
-                                                            .toggle_output_collapsed(out_key_click.clone(), true);
+                                                            .toggle_output_collapsed(
+                                                                out_key_click.clone(),
+                                                                true,
+                                                            );
                                                         cx.notify();
                                                     }))
                                                     .child(if out_collapsed {
@@ -7751,11 +8572,11 @@ impl AgentPaneView {
     fn render_permission_callout(
         &self,
         p: &AgentPermissionPrompt,
-        _tokens: &ThemeTokens,
+        tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let prompt_id = p.id.clone();
-        let amber = rgb_hex(0xEAB308);
+        let warn_col = tokens.warning;
         div()
             .id(SharedString::from(format!("perm-{}", p.id)))
             .py(px(5.0))
@@ -7768,19 +8589,25 @@ impl AgentPaneView {
                     .items_center()
                     .gap(px(7.0))
                     .text_size(px(12.5))
-                    .text_color(amber)
-                    .child(Icon::new(IconName::ShieldAlert).size(px(13.5)).text_color(amber))
+                    .text_color(tokens.text)
+                    .child(
+                        Icon::new(IconName::ShieldAlert)
+                            .size(px(13.5))
+                            .text_color(warn_col),
+                    )
                     .child(
                         div()
                             .font_weight(FontWeight::MEDIUM)
+                            .text_color(warn_col)
                             .child(p.tool_name.clone()),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .font_family("Menlo")
+                            .font_family(tokens.ui_mono.clone())
                             .text_size(px(12.0))
+                            .text_color(tokens.text)
                             .child(
                                 SelectableText::new(
                                     SharedString::from(format!("perm-sum-{}", p.id)),
@@ -7793,7 +8620,7 @@ impl AgentPaneView {
                         el.child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(rgb_hex(0x5EB878))
+                                .text_color(tokens.success)
                                 .child(format!("· {res}")),
                         )
                     }),
@@ -8216,7 +9043,7 @@ impl AgentPaneView {
                     render_smart_markdown_view(
                         self,
                         SharedString::from(format!("plan-md-{}", e.id)),
-                        linked,
+                        &linked,
                         false,
                         tokens,
                         cx,
@@ -8872,6 +9699,9 @@ impl AgentPaneView {
     }
 
     fn sync_elicitation_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cached_pending_approvals.1 == 0 {
+            return;
+        }
         let pending = self.snapshot.items.iter().find_map(|it| match it {
             AgentTranscriptItem::Elicitation(e)
                 if e.resolved.is_none() && e.plan_review.is_none() =>
@@ -9015,7 +9845,7 @@ impl AgentPaneView {
                         .child(
                             Icon::new(IconName::Check)
                                 .size(px(12.0))
-                                .text_color(rgb_hex(0x5EB878)),
+                                .text_color(tokens.success),
                         )
                         .child(
                             div()
@@ -9030,7 +9860,7 @@ impl AgentPaneView {
                         .flex_shrink_0()
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb_hex(0x5EB878))
+                        .text_color(tokens.success)
                         .child(resolved_lbl.clone()),
                 )
                 .into_any_element();
@@ -9123,7 +9953,7 @@ impl AgentPaneView {
                                     .flex_shrink_0()
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb_hex(0xE8B968))
+                                    .text_color(tokens.warning)
                                     .child("Required"),
                             )
                         }),
@@ -9374,7 +10204,11 @@ impl AgentPaneView {
                                             d.child(
                                                 Icon::new(IconName::Check)
                                                     .size(px(10.0))
-                                                    .text_color(Hsla::white()),
+                                                    .text_color(legible_on(
+                                                        accent,
+                                                        rgb_hex(0x0B0D10),
+                                                        Hsla::white(),
+                                                    )),
                                             )
                                         }),
                                 )
@@ -9477,7 +10311,11 @@ impl AgentPaneView {
                                                     d.child(
                                                         Icon::new(IconName::Check)
                                                             .size(px(10.0))
-                                                            .text_color(Hsla::white()),
+                                                            .text_color(legible_on(
+                                                                accent,
+                                                                rgb_hex(0x0B0D10),
+                                                                Hsla::white(),
+                                                            )),
                                                     )
                                                 }),
                                         )
@@ -9636,7 +10474,7 @@ impl AgentPaneView {
                                 .child(render_smart_markdown_view(
                                     self,
                                     SharedString::from(format!("elicit-md-{}", e.id)),
-                                    e.message.clone(),
+                                    &e.message,
                                     false,
                                     tokens,
                                     cx,
@@ -9862,12 +10700,12 @@ impl AgentPaneView {
         let is_err = error.is_some();
         let label = format_compaction_divider_label(tokens_before, tokens_after, error);
         let line_color = if is_err {
-            rgb_hex(0xEF4444).opacity(0.32)
+            tokens.danger.opacity(0.36)
         } else {
             tokens.border_subtle.opacity(0.85)
         };
         let label_color = if is_err {
-            rgb_hex(0xFCA5A5)
+            tokens.danger
         } else {
             tokens.text_faint
         };
@@ -9904,14 +10742,9 @@ impl AgentPaneView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_dark = tokens.is_dark;
-        let emerald = if is_dark {
-            rgb_hex(0x22C55E)
-        } else {
-            rgb_hex(0x16A34A)
-        };
-        let fail_red = rgb_hex(0xF27983);
-        let amber = rgb_hex(0xE8B968);
+        let emerald = tokens.success;
+        let fail_red = tokens.danger;
+        let amber = tokens.warning;
 
         let status_lower = status
             .map(|s| s.trim().to_ascii_lowercase())
@@ -9938,23 +10771,24 @@ impl AgentPaneView {
                 && id.starts_with("irc-result-")
                 && !is_failed);
 
+        // One concise directional title + one status pill (never double "Done").
         let (accent, kind_label, icon) = match direction {
             AgentIrcDirection::PushbackToAgent => {
                 if to.contains("/effort") || to.contains("/model") {
                     (tokens.accent, "Subagent Config", IconName::ArrowRight)
                 } else {
-                    (amber, "IRC → Subagent", IconName::ArrowRight)
+                    (amber, "IRC", IconName::ArrowRight)
                 }
             }
             AgentIrcDirection::PushForwardToMain => {
                 if is_failed {
-                    (fail_red, "Subagent Failed", IconName::CircleX)
-                } else if is_done || id.starts_with("irc-result-") {
-                    (emerald, "Subagent Done → Main", IconName::Check)
+                    (fail_red, "Subagent", IconName::CircleX)
+                } else if is_result_done {
+                    (emerald, "Subagent", IconName::Check)
                 } else if !to.eq_ignore_ascii_case("main") {
-                    (rgb_hex(0x5EB878), "IRC · Peer", IconName::ArrowRight)
+                    (emerald, "IRC · Peer", IconName::ArrowRight)
                 } else {
-                    (rgb_hex(0x5EB878), "IRC → Main", IconName::ArrowLeft)
+                    (emerald, "IRC", IconName::ArrowLeft)
                 }
             }
         };
@@ -9972,8 +10806,6 @@ impl AgentPaneView {
                 .any(|w| w.id == worker_id);
         let worker_id_owned = worker_id.to_string();
 
-        let bg = accent.opacity(if is_dark { 0.085 } else { 0.075 });
-        let border_c = accent.opacity(if is_dark { 0.34 } else { 0.38 });
         let status_label = status
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -9983,20 +10815,10 @@ impl AgentPaneView {
             Some(
                 div()
                     .flex_shrink_0()
-                    .px(px(6.5))
-                    .py(px(1.5))
-                    .rounded_full()
-                    .bg(emerald.opacity(0.18))
-                    .border_1()
-                    .border_color(emerald.opacity(0.42))
-                    .flex()
-                    .items_center()
-                    .gap(px(3.5))
                     .font_family(tokens.ui_mono.clone())
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(emerald)
-                    .child(Icon::new(IconName::Check).size(px(10.0)).text_color(emerald))
                     .child("Done")
                     .into_any_element(),
             )
@@ -10004,24 +10826,14 @@ impl AgentPaneView {
             Some(
                 div()
                     .flex_shrink_0()
-                    .px(px(6.5))
-                    .py(px(1.5))
+                    .px(px(6.0))
+                    .py(px(1.0))
                     .rounded_full()
-                    .bg(fail_red.opacity(0.16))
-                    .border_1()
-                    .border_color(fail_red.opacity(0.42))
-                    .flex()
-                    .items_center()
-                    .gap(px(3.5))
+                    .bg(fail_red.opacity(0.14))
                     .font_family(tokens.ui_mono.clone())
-                    .text_size(px(9.5))
+                    .text_size(px(9.8))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(fail_red)
-                    .child(
-                        Icon::new(IconName::CircleX)
-                            .size(px(10.0))
-                            .text_color(fail_red),
-                    )
                     .child(if is_cancelled { "Cancelled" } else { "Failed" })
                     .into_any_element(),
             )
@@ -10035,20 +10847,9 @@ impl AgentPaneView {
             Some(
                 div()
                     .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded_full()
-                    .bg(emerald.opacity(0.14))
-                    .border_1()
-                    .border_color(emerald.opacity(0.34))
-                    .flex()
-                    .items_center()
-                    .gap(px(3.0))
                     .font_family(tokens.ui_mono.clone())
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(emerald)
-                    .child(Icon::new(IconName::Check).size(px(9.5)).text_color(emerald))
+                    .text_size(px(10.0))
+                    .text_color(tokens.text_faint)
                     .child(delivered_text)
                     .into_any_element(),
             )
@@ -10056,15 +10857,8 @@ impl AgentPaneView {
             Some(
                 div()
                     .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded_full()
-                    .bg(amber.opacity(0.16))
-                    .border_1()
-                    .border_color(amber.opacity(0.38))
                     .font_family(tokens.ui_mono.clone())
-                    .text_size(px(9.5))
-                    .font_weight(FontWeight::MEDIUM)
+                    .text_size(px(10.0))
                     .text_color(amber)
                     .child("Sending…")
                     .into_any_element(),
@@ -10073,17 +10867,9 @@ impl AgentPaneView {
             status_label.map(|st| {
                 div()
                     .flex_shrink_0()
-                    .px(px(6.0))
-                    .py(px(1.5))
-                    .rounded_full()
-                    .bg(if is_dark {
-                        Hsla::white().opacity(0.08)
-                    } else {
-                        Hsla::black().opacity(0.06)
-                    })
                     .font_family(tokens.ui_mono.clone())
-                    .text_size(px(9.5))
-                    .text_color(tokens.text_muted)
+                    .text_size(px(10.0))
+                    .text_color(tokens.text_faint)
                     .child(st)
                     .into_any_element()
             })
@@ -10113,140 +10899,120 @@ impl AgentPaneView {
         div()
             .id(SharedString::from(format!("irc-block-{id}")))
             .w_full()
-            .rounded(px(9.5))
-            .bg(bg)
-            .border_1()
-            .border_color(border_c)
-            .overflow_hidden()
+            .pl(px(10.0))
+            .py(px(4.0))
+            .border_l_2()
+            .border_color(accent.opacity(0.65))
             .flex()
-            .items_stretch()
-            .child(div().w(px(3.5)).flex_shrink_0().bg(accent))
+            .flex_col()
+            .gap(px(4.0))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(12.0))
-                    .py(px(8.5))
                     .flex()
-                    .flex_col()
-                    .gap(px(5.0))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
+                            .min_w_0()
+                            .child(Icon::new(icon).size(px(11.5)).text_color(accent))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .min_w_0()
-                                    .child(
-                                        Icon::new(icon)
-                                            .size(px(11.5))
-                                            .text_color(accent),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.8))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(accent)
-                                            .child(kind_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("irc-agent-{id}")))
-                                            .px(px(6.0))
-                                            .py(px(1.0))
-                                            .rounded(px(4.5))
-                                            .bg(accent.opacity(0.16))
-                                            .font_family(tokens.ui_mono.clone())
-                                            .text_size(px(10.2))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(tokens.text)
-                                            .when(has_worker, |d| {
-                                                let wid = worker_id_owned.clone();
-                                                d.cursor_pointer()
-                                                    .hover(move |s| s.bg(accent.opacity(0.28)))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.select_dock_task(
-                                                            DockTaskRef::Worker(wid.clone()),
-                                                            None,
-                                                            cx,
-                                                        );
-                                                    }))
-                                            })
-                                            .child(format!("{from} → {to}")),
-                                    ),
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.text_muted)
+                                    .child(kind_label),
                             )
-                            .when_some(status_pill, |el, pill| el.child(pill)),
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("irc-agent-{id}")))
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(tokens.hover_bg)
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.2))
+                                    .text_color(tokens.text)
+                                    .when(has_worker, |d| {
+                                        let wid = worker_id_owned.clone();
+                                        d.cursor_pointer()
+                                            .hover(move |s| s.bg(accent.opacity(0.22)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_dock_task(
+                                                    DockTaskRef::Worker(wid.clone()),
+                                                    None,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
+                                    .child(format!("{from} → {to}")),
+                            ),
                     )
-                    .when(!display_body.is_empty(), |el| {
-                        el.child(
+                    .when_some(status_pill, |el, pill| el.child(pill)),
+            )
+            .when(!display_body.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
                             div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.2))
-                                        .line_height(px(18.0))
-                                        .text_color(tokens.text)
-                                        .child({
-                                            let ctx =
-                                                self.rich_ui.cached_autolink_context(&self.cwd);
-                                            let linked = term_core::autolink_agent_markdown(
-                                                &display_body,
-                                                &ctx,
-                                            );
-                                            render_smart_markdown_view(
-                                                self,
-                                                SharedString::from(format!("irc-md-{id}")),
-                                                linked,
-                                                false,
-                                                tokens,
-                                                cx,
-                                            )
-                                        }),
-                                )
-                                .when(is_long_body, |body_el| {
-                                    body_el.child(
-                                        div().flex().items_center().child(
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "irc-body-tog-{id}"
-                                                )))
-                                                .cursor_pointer()
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.5))
-                                                .hover(move |s| s.bg(accent.opacity(0.16)))
-                                                .font_family(tokens.ui_mono.clone())
-                                                .text_size(px(10.2))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(accent)
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.rich_ui_mut().toggle_output_collapsed(
-                                                        body_key_click.clone(),
-                                                        true,
-                                                    );
-                                                    cx.notify();
-                                                }))
-                                                .child(if is_collapsed {
-                                                    "Show full output"
-                                                } else {
-                                                    "Collapse"
-                                                }),
-                                        ),
+                                .text_size(px(12.2))
+                                .line_height(px(18.0))
+                                .text_color(tokens.text)
+                                .child({
+                                    let ctx = self.rich_ui.cached_autolink_context(&self.cwd);
+                                    let linked =
+                                        term_core::autolink_agent_markdown(&display_body, &ctx);
+                                    render_smart_markdown_view(
+                                        self,
+                                        SharedString::from(format!("irc-md-{id}")),
+                                        &linked,
+                                        false,
+                                        tokens,
+                                        cx,
                                     )
                                 }),
                         )
-                    }),
-            )
+                        .when(is_long_body, |body_el| {
+                            body_el.child(
+                                div().flex().items_center().child(
+                                    div()
+                                        .id(SharedString::from(format!("irc-body-tog-{id}")))
+                                        .cursor_pointer()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.5))
+                                        .hover(move |s| s.bg(accent.opacity(0.16)))
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.2))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(accent)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pause_transcript_tail_follow();
+                                            this.rich_ui_mut().toggle_output_collapsed(
+                                                body_key_click.clone(),
+                                                true,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child(if is_collapsed {
+                                            "Show full output"
+                                        } else {
+                                            "Collapse"
+                                        }),
+                                ),
+                            )
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -10277,9 +11043,13 @@ impl AgentPaneView {
                 .px(px(11.0))
                 .py(px(6.5))
                 .rounded(px(8.0))
-                .bg(Hsla::white().opacity(0.05))
+                .bg(if tokens.is_dark {
+                    Hsla::white().opacity(0.05)
+                } else {
+                    Hsla::black().opacity(0.04)
+                })
                 .border_1()
-                .border_color(Hsla::white().opacity(0.09))
+                .border_color(tokens.border_subtle)
                 .text_size(px(11.5))
                 .text_color(tokens.text_muted)
                 .child(
@@ -10303,16 +11073,16 @@ impl AgentPaneView {
             .px(px(11.0))
             .py(px(8.0))
             .rounded(px(8.0))
-            .bg(rgb_hex(0xEF4444).opacity(0.14))
+            .bg(tokens.danger.opacity(0.12))
             .border_1()
-            .border_color(rgb_hex(0xEF4444).opacity(0.35))
+            .border_color(tokens.danger.opacity(0.36))
             .flex()
             .flex_col()
             .gap(px(7.0))
             .child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(rgb_hex(0xFCA5A5))
+                    .text_color(tokens.danger)
                     .child(
                         SelectableText::new(
                             SharedString::from(format!("notice-err-txt-{id_owned}")),
@@ -10425,6 +11195,7 @@ impl AgentPaneView {
         let prompt_reveal = (!worker.task_prompt.trim().is_empty())
             .then(|| {
                 let prompt_text = worker.task_prompt.clone();
+                let worker_id_for_sel = worker.id.clone();
                 let text_muted = tokens.text_muted;
                 let inner_bg = if is_dark {
                     Hsla::white().opacity(0.03)
@@ -10445,7 +11216,15 @@ impl AgentPaneView {
                             .text_size(px(12.0))
                             .line_height(px(18.0))
                             .text_color(text_muted)
-                            .child(prompt_text)
+                            .child(
+                                SelectableText::new(
+                                    SharedString::from(format!(
+                                        "worker-prompt-txt-{worker_id_for_sel}"
+                                    )),
+                                    prompt_text,
+                                )
+                                .in_paint_order(),
+                            )
                             .into_any_element()
                     },
                 )
@@ -11069,7 +11848,7 @@ impl AgentPaneView {
                                                             "worker-md-{}",
                                                             worker.id
                                                         )),
-                                                        linked,
+                                                        &linked,
                                                         false,
                                                         tokens,
                                                         cx,
@@ -11240,19 +12019,76 @@ impl AgentPaneView {
                                         reduce_motion,
                                     )),
                             )
-                            .child(
+                            .child({
+                                let bg_copy_key = format!("bgjob-out-{}", job.call_id);
+                                let bg_copied = self.is_copied(&bg_copy_key);
+                                let bg_out_copy = output_body.clone();
                                 div()
-                                    .p(px(13.0))
                                     .rounded(px(10.0))
                                     .bg(card_bg)
                                     .border_1()
                                     .border_color(border_c)
-                                    .font_family(tokens.ui_mono.clone())
-                                    .text_size(px(11.5))
-                                    .line_height(px(17.5))
-                                    .text_color(tokens.text)
-                                    .child(output_body),
-                            ),
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .border_b_1()
+                                            .border_color(border_c)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.2))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(tokens.text_faint)
+                                                    .child("Output"),
+                                            )
+                                            .child(
+                                                Button::new("bgjob-copy-output")
+                                                    .icon(if bg_copied {
+                                                        IconName::Check
+                                                    } else {
+                                                        IconName::Copy
+                                                    })
+                                                    .label(if bg_copied {
+                                                        "Copied"
+                                                    } else {
+                                                        "Copy"
+                                                    })
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.copy_text_with_feedback(
+                                                            bg_copy_key.clone(),
+                                                            bg_out_copy.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .p(px(13.0))
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(11.5))
+                                            .line_height(px(17.5))
+                                            .text_color(tokens.text)
+                                            .child(
+                                                SelectableText::new(
+                                                    SharedString::from(format!(
+                                                        "bgjob-out-txt-{}",
+                                                        job.call_id
+                                                    )),
+                                                    output_body,
+                                                )
+                                                .in_paint_order(),
+                                            ),
+                                    )
+                            }),
                     ),
             )
             .vertical_scrollbar(&self.worker_scroll)
@@ -11271,18 +12107,27 @@ impl AgentPaneView {
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
         let settings = cx.global::<AppThemeState>().settings.clone();
-        let show_workers = settings.agent_show_live_workers;
-        let show_provider_icon = settings.agent_show_provider_icon;
         let composer_shape = settings.agent_composer_shape;
         let composer_layout = settings.agent_composer_layout;
         let status_bar_style = settings.agent_status_bar_style;
         let ctx_bar_style = settings.agent_context_bar_style;
-        let custom_radius = settings.agent_composer_radius.clamp(0.0, 28.0);
+        let native_radius = composer_shape.native_radius_px();
         let col_max_w = settings.agent_transcript_width.max_width_px();
         let is_full_extended = composer_shape == AgentComposerShape::FullExtended;
         let full_bleed_dock = is_full_extended && !hero_mode;
         let is_chat_bubble = composer_shape == AgentComposerShape::ChatBubble;
         let is_working = self.snapshot.status.is_busy();
+        let pane_zoom = crate::theme::app_zoom();
+        let measured_pane_w = self
+            .popover_anchors
+            .pane
+            .get()
+            .map(|b| f32::from(b.size.width) / pane_zoom);
+        let measured_pane_h = self
+            .popover_anchors
+            .pane
+            .get()
+            .map(|b| f32::from(b.size.height) / pane_zoom);
         let composer_bg = match composer_shape {
             AgentComposerShape::FullExtended => translucent_theme_surface(tokens, 0.02, 0.78),
             AgentComposerShape::ChatBubble => translucent_theme_surface(tokens, 0.06, 0.72),
@@ -11307,35 +12152,6 @@ impl AgentPaneView {
             Hsla::white().opacity(0.08)
         } else {
             Hsla::black().opacity(0.06)
-        };
-        let anim_phase = self.anim_phase;
-        let reduce_motion = cx.reduce_motion();
-        let build_top_shimmer = |shape: AgentComposerShape, full_bleed: bool| -> AnyElement {
-            let inset_x = if full_bleed {
-                0.0
-            } else {
-                match shape {
-                    AgentComposerShape::FullExtended => 0.0,
-                    AgentComposerShape::DockedFlat => 4.0,
-                    AgentComposerShape::FloatingCard => 10.0,
-                    AgentComposerShape::ChatBubble => 16.0,
-                }
-            };
-            div()
-                .absolute()
-                .top_0()
-                .left(px(inset_x))
-                .right(px(inset_x))
-                .h(px(2.0))
-                .overflow_hidden()
-                .when(!full_bleed, |d| d.rounded_full())
-                .child(render_streaming_shimmer_bar(
-                    anim_phase,
-                    tokens,
-                    2.0,
-                    reduce_motion,
-                ))
-                .into_any_element()
         };
 
         let model_opt = self.snapshot.config_option("model");
@@ -11394,7 +12210,9 @@ impl AgentPaneView {
             }
         };
 
-        // Compact single-row composer folding when `keep_composer_open == false` & unfocused
+        // Compact single-row composer folding when `keep_composer_open == false` & unfocused.
+        // Never collapse while a pending approval/elicitation or checkpoint restore awaits input
+        // (`WaitingApproval.is_busy()` is false, so collapsing would hide the only approval dock).
         if !hero_mode
             && !settings.agent_keep_composer_open
             && !self.composer_focused
@@ -11402,6 +12220,8 @@ impl AgentPaneView {
             && self.pending_attachments.is_empty()
             && self.overlay == ActiveOverlay::None
             && !is_working
+            && self.cached_pending_approvals == (0, 0)
+            && self.confirm_restore_turn.is_none()
         {
             let title = self
                 .snapshot
@@ -11467,9 +12287,9 @@ impl AgentPaneView {
                 .when(!full_bleed_dock, |d| {
                     let r = match composer_shape {
                         AgentComposerShape::ChatBubble => 19.0,
-                        AgentComposerShape::DockedFlat => custom_radius.min(14.0),
+                        AgentComposerShape::DockedFlat => native_radius,
                         AgentComposerShape::FloatingCard | AgentComposerShape::FullExtended => {
-                            custom_radius
+                            native_radius
                         }
                     };
                     d.rounded(px(r))
@@ -11527,8 +12347,8 @@ impl AgentPaneView {
         });
 
         let bg_jobs_running = self.running_background_jobs_count();
-        let has_workers =
-            show_workers && (!self.snapshot.subagents.is_empty() || bg_jobs_running > 0);
+        let has_workers = settings.agent_subagent_dock_style != AgentSubagentDockStyle::Hidden
+            && (!self.snapshot.subagents.is_empty() || bg_jobs_running > 0);
         let total_pending_approvals = pending_perms + pending_asks;
         let oldest_pending_approval = self.snapshot.items.iter().find(|it| match it {
             AgentTranscriptItem::Permission(p) => p.resolved.is_none(),
@@ -11687,7 +12507,7 @@ impl AgentPaneView {
                                                         cx.notify();
                                                     }
                                                 }))
-                                                .child("Move to Session ↵"),
+                                                .child("Send now ↵"),
                                         )
                                         .child(
                                             div()
@@ -11832,7 +12652,9 @@ impl AgentPaneView {
                     .into_any_element()
             });
 
-        let activity_ticker_el = show_activity_ticker.then(|| {
+        // Unified 24px upper bar merging live activity ticker (left) + context readout (right)
+        // with a clean integrated 2px progress hairline directly underneath (no double stacking).
+        let unified_top_bar_el = (show_activity_ticker || show_ctx_progress_bar).then(|| {
             let elapsed_str = self
                 .snapshot
                 .usage
@@ -11843,44 +12665,6 @@ impl AgentPaneView {
             let summary = self
                 .active_turn_activity_summary()
                 .unwrap_or_else(|| "Working…".to_string());
-            div()
-                .id("composer-activity-ticker")
-                .w_full()
-                .px(px(6.0))
-                .py(px(2.0))
-                .flex()
-                .items_center()
-                .gap(px(7.0))
-                .child(render_working_ring(self.anim_phase, 11.5, tokens))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(tokens.ui_mono.clone())
-                        .text_size(px(10.8))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.text_muted)
-                        .child(elapsed_str),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(1.0))
-                        .h(px(10.0))
-                        .bg(tokens.border_subtle),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(11.0))
-                        .text_color(tokens.text_muted)
-                        .child(summary),
-                )
-                .into_any_element()
-        });
-
-        let ctx_progress_bar_el = show_ctx_progress_bar.then(|| {
             let tip = ctx_tip.clone();
             let pct_label = ctx_pct_str.clone();
             let win_label = ctx_window_label.to_ascii_uppercase();
@@ -11889,60 +12673,118 @@ impl AgentPaneView {
             } else {
                 tokens.text_faint
             };
+
             div()
-                .id("composer-context-progress-bar")
-                .cursor_pointer()
+                .id("composer-unified-status-bar")
                 .w_full()
-                .px(px(4.0))
-                .py(px(2.0))
-                .rounded(px(6.0))
-                .hover(move |s| s.bg(hover_bg.opacity(0.65)))
                 .flex()
                 .flex_col()
                 .gap(px(3.0))
-                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.overlay = if this.overlay == ActiveOverlay::ContextBreakdown {
-                        ActiveOverlay::None
-                    } else {
-                        ActiveOverlay::ContextBreakdown
-                    };
-                    cx.notify();
-                }))
                 .child(
                     div()
                         .w_full()
+                        .min_h(px(22.0))
+                        .px(px(2.0))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .font_family(tokens.ui_mono.clone())
-                        .text_size(px(9.8))
-                        .child(div().text_color(pct_col).child(pct_label))
-                        .child(div().text_color(tokens.text_faint).child(win_label)),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(2.5))
-                        .rounded_full()
-                        .bg(ctx_track_col)
-                        .overflow_hidden()
-                        .child(
+                        .gap(px(10.0))
+                        .child(if show_activity_ticker {
                             div()
-                                .h_full()
-                                .rounded_full()
-                                .w(relative(smooth_ctx_ratio.max(0.004)))
-                                .bg(ring_col),
-                        ),
+                                .id("composer-activity-ticker")
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(render_working_ring(self.anim_phase, 11.5, tokens))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.text_muted)
+                                        .child(elapsed_str),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(1.0))
+                                        .h(px(10.0))
+                                        .bg(tokens.border_subtle),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(tokens.text_muted)
+                                        .child(summary),
+                                )
+                                .into_any_element()
+                        } else {
+                            div().flex_1().into_any_element()
+                        })
+                        .when(show_ctx_progress_bar, |row| {
+                            row.child(
+                                div()
+                                    .id("composer-context-progress-bar")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .hover(move |s| s.bg(hover_bg))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.5))
+                                    .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.overlay =
+                                            if this.overlay == ActiveOverlay::ContextBreakdown {
+                                                ActiveOverlay::None
+                                            } else {
+                                                ActiveOverlay::ContextBreakdown
+                                            };
+                                        cx.notify();
+                                    }))
+                                    .child(div().text_color(pct_col).child(pct_label))
+                                    .child(div().text_color(tokens.text_faint).child("·"))
+                                    .child(div().text_color(tokens.text_faint).child(win_label)),
+                            )
+                        }),
                 )
+                .when(show_ctx_progress_bar, |bar| {
+                    bar.child(
+                        div()
+                            .w_full()
+                            .h(px(2.0))
+                            .rounded_full()
+                            .bg(ctx_track_col)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .rounded_full()
+                                    .w(relative(smooth_ctx_ratio.max(0.004)))
+                                    .bg(ring_col),
+                            ),
+                    )
+                })
                 .into_any_element()
         });
 
-        // Build upper accessories: activity ticker, full-width context bar, quiet status strip + approvals/queue.
+        // Build upper accessories: unified activity + context bar, quiet status strip + approvals/queue.
         let upper_accessories = div()
             .w_full()
-            .when(full_bleed_dock, |d| d.px(px(22.0)))
+            .when(full_bleed_dock, |d| d.px(px(24.0)))
             .child(
                 div()
                     .w_full()
@@ -11952,8 +12794,7 @@ impl AgentPaneView {
                     .flex()
                     .flex_col()
                     .gap(px(4.0))
-            .when_some(activity_ticker_el, |el, ticker| el.child(ticker))
-            .when_some(ctx_progress_bar_el, |el, bar| el.child(bar))
+            .when_some(unified_top_bar_el, |el, bar| el.child(bar))
             // 1. Single quiet 24px status strip (elapsed time, approvals, todos, context ring)
             .when(show_status_row, |el| {
                 let pulse_alpha = 0.45 + 0.45 * (self.anim_phase * 1.4).sin().abs();
@@ -12100,6 +12941,12 @@ impl AgentPaneView {
                 } else {
                     rgb_hex(0xEAB308).opacity(0.45)
                 };
+                let approval_max_h = {
+                    let base_cap = if is_structured_form { 520.0 } else { 220.0 };
+                    measured_pane_h
+                        .map(|h| (h * 0.65).clamp(140.0, base_cap))
+                        .unwrap_or(base_cap)
+                };
                 let dock = div()
                     .rounded(px(if is_structured_form { 12.0 } else { 11.0 }))
                     .bg(dock_bg)
@@ -12108,7 +12955,7 @@ impl AgentPaneView {
                     .shadow(popover_shadows(is_dark))
                     .px(px(if is_structured_form { 14.0 } else { 12.0 }))
                     .py(px(if is_structured_form { 12.0 } else { 8.0 }))
-                    .max_h(px(if is_structured_form { 520.0 } else { 220.0 }))
+                    .max_h(px(approval_max_h))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -12768,11 +13615,11 @@ impl AgentPaneView {
                     .cursor_pointer()
                     .child(bounds_probe(Rc::clone(&self.popover_anchors.model_trigger)))
                     .h(px(if is_bubble_layout { 24.0 } else { 27.0 }))
-                    .pl(px(if show_provider_icon { 5.0 } else { 9.0 }))
+                    .pl(px(5.0))
                     .pr(px(9.0))
                     .rounded_full()
                     .bg(if self.overlay == ActiveOverlay::ModelAndProvider {
-                        Hsla::white().opacity(0.14)
+                        tokens.active_bg
                     } else if is_dark {
                         Hsla::white().opacity(0.07)
                     } else {
@@ -12782,7 +13629,7 @@ impl AgentPaneView {
                     .border_color(if self.overlay == ActiveOverlay::ModelAndProvider {
                         prov_col.opacity(0.55)
                     } else {
-                        Hsla::white().opacity(0.10)
+                        tokens.border_subtle
                     })
                     .hover(move |s| s.bg(hover_bg))
                     .flex()
@@ -12803,44 +13650,23 @@ impl AgentPaneView {
                         }
                         cx.notify();
                     }))
-                    .when(show_provider_icon, |el| {
+                    .child({
                         let badge_sz = if is_bubble_layout { 16.0 } else { 19.0 };
-                        el.child(
-                            div()
-                                .w(px(badge_sz))
-                                .h(px(badge_sz))
-                                .rounded_full()
-                                .bg(prov_col.opacity(0.18))
-                                .border_1()
-                                .border_color(prov_col.opacity(0.44))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(render_provider_svg(
-                                    &prov_key,
-                                    if is_bubble_layout { 10.0 } else { 11.5 },
-                                    prov_col,
-                                )),
-                        )
-                    })
-                    .when(!show_provider_icon, |el| {
-                        el.child(
-                            div()
-                                .w(px(6.0))
-                                .h(px(6.0))
-                                .rounded_full()
-                                .bg(thinking_effort_colors(&thinking_val, tokens).0),
-                        )
-                    })
-                    .when(model_has_provider_prefix, |el| {
-                        el.child(
-                            div()
-                                .max_w(px(90.0))
-                                .truncate()
-                                .text_size(px(10.0))
-                                .text_color(tokens.text_faint)
-                                .child(prov_name.clone()),
-                        )
+                        div()
+                            .w(px(badge_sz))
+                            .h(px(badge_sz))
+                            .rounded_full()
+                            .bg(prov_col.opacity(0.18))
+                            .border_1()
+                            .border_color(prov_col.opacity(0.44))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(render_provider_svg(
+                                &prov_key,
+                                if is_bubble_layout { 10.0 } else { 11.5 },
+                                prov_col,
+                            ))
                     })
                     .child(div().max_w(px(150.0)).truncate().child(model_label))
                     .child({
@@ -12891,12 +13717,14 @@ impl AgentPaneView {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(mo) = this.snapshot.config_option("mode")
-                            && let Some(next) = mo
+                            && mo.options.len() > 1
+                        {
+                            let cur_idx = mo
                                 .options
                                 .iter()
-                                .find(|o| o.value != mo.current_value)
-                                .map(|o| o.value.clone())
-                        {
+                                .position(|o| o.value == mo.current_value)
+                                .unwrap_or(0);
+                            let next = mo.options[(cur_idx + 1) % mo.options.len()].value.clone();
                             let id = mo.id.clone();
                             if let Some(sess) = &this.session {
                                 sess.set_config_option(&id, &next);
@@ -12916,11 +13744,13 @@ impl AgentPaneView {
         let cost_usd = self.snapshot.usage.cost_usd;
         let show_tokens = settings.agent_show_token_counts && (in_tokens > 0 || out_tokens > 0);
         let show_cost = settings.agent_show_session_cost && cost_usd > 0.0005;
+        let wide_enough_for_telemetry = measured_pane_w.is_none_or(|w| w >= 460.0);
 
         // Inline telemetry inside composer toolbar for Reader (`InlineComposer`) mode
         let inline_telemetry_el: Option<AnyElement> = (status_bar_style
             == AgentStatusBarStyle::InlineComposer
             && !hero_mode
+            && wide_enough_for_telemetry
             && (show_tokens || show_cost))
             .then(|| {
                 div()
@@ -13636,8 +14466,6 @@ impl AgentPaneView {
                         .w_full()
                         .px(px(if full_bleed_dock { 0.0 } else { 6.0 }))
                         .pt(px(2.0))
-                        .opacity(0.84)
-                        .hover(|s| s.opacity(1.0))
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -13681,13 +14509,10 @@ impl AgentPaneView {
                             .bg(translucent_theme_surface(tokens, 0.03, 0.56))
                             .border_1()
                             .border_color(tokens.border_subtle)
-                            .opacity(0.96)
                     })
                     .when(!(hero_mode && !full_bleed_dock), |d| {
                         d.px(px(if full_bleed_dock { 0.0 } else { 6.0 }))
                             .pt(px(if full_bleed_dock { 3.0 } else { 2.0 }))
-                            .opacity(0.82)
-                            .hover(|s| s.opacity(1.0))
                     })
                     .flex()
                     .flex_wrap()
@@ -13750,16 +14575,16 @@ impl AgentPaneView {
         });
 
         let (chassis_radius, pad_x, pad_t, pad_b) = match composer_shape {
-            AgentComposerShape::FloatingCard => (custom_radius, 13.0, 10.0, 9.0),
-            AgentComposerShape::FullExtended => (custom_radius.min(14.0), 15.0, 11.0, 10.0),
+            AgentComposerShape::FloatingCard => (native_radius, 13.0, 10.0, 9.0),
+            AgentComposerShape::FullExtended => (native_radius, 15.0, 11.0, 10.0),
             AgentComposerShape::ChatBubble => {
                 if is_bubble_layout {
                     (24.0, 16.0, 8.5, 8.5)
                 } else {
-                    (22.0, 16.0, 10.5, 9.5)
+                    (native_radius, 16.0, 10.5, 9.5)
                 }
             }
-            AgentComposerShape::DockedFlat => (custom_radius.min(14.0), 13.0, 10.0, 9.0),
+            AgentComposerShape::DockedFlat => (native_radius, 13.0, 10.0, 9.0),
         };
 
         let bottom_slot: AnyElement = if is_inspecting_sub {
@@ -14003,14 +14828,10 @@ impl AgentPaneView {
                 .relative()
                 .w_full()
                 .when(full_bleed_dock, |d| {
-                    d.px(px(22.0)).pt(px(12.0)).pb(px(10.0))
+                    d.px(px(24.0)).pt(px(12.0)).pb(px(10.0))
                 })
                 .when(!full_bleed_dock, |d| {
                     d.px(px(pad_x)).pt(px(pad_t)).pb(px(pad_b))
-                })
-                // Left-to-right theme-matched loading shimmer along the top of the chat bar while working
-                .when(is_working, |d| {
-                    d.child(build_top_shimmer(composer_shape, full_bleed_dock))
                 })
                 .child(
                     div()
@@ -14116,7 +14937,7 @@ impl AgentPaneView {
                     .border_1()
                     .border_color(border_c)
                     .when(composer_shape == AgentComposerShape::FloatingCard, |el| {
-                        el.shadow(floating_shadows())
+                        el.shadow(floating_shadows(is_dark))
                     })
                     .when(composer_shape == AgentComposerShape::FullExtended, |el| {
                         el.shadow(top_dock_shadows(is_dark))
@@ -14224,6 +15045,10 @@ impl AgentPaneView {
             .snapshot
             .config_option("thought_level")
             .or_else(|| self.snapshot.config_option("thinking"));
+        let mode_opt = self.snapshot.config_option("mode");
+        let mode_label = mode_opt
+            .map(|o| o.current_label().to_string())
+            .unwrap_or_else(|| "Default".to_string());
         let (fallback_model_id, fallback_model_label) =
             self.agent_kind.default_model_placeholder();
         let model_raw_id = model_opt
@@ -14289,7 +15114,7 @@ impl AgentPaneView {
             .flex_shrink_0()
             .w_full()
             .min_h(px(30.0))
-            .px(px(12.0))
+            .px(px(24.0))
             .py(px(3.5))
             .bg(bar_bg)
             .border_t_1()
@@ -14374,9 +15199,7 @@ impl AgentPaneView {
                                 }
                                 cx.notify();
                             }))
-                            .when(settings.agent_show_provider_icon, |row| {
-                                row.child(render_provider_svg(&prov_key, 11.0, prov_col))
-                            })
+                            .child(render_provider_svg(&prov_key, 11.0, prov_col))
                             .child(div().max_w(px(140.0)).truncate().child(model_label))
                             .child(
                                 div()
@@ -14390,6 +15213,45 @@ impl AgentPaneView {
                                     .text_color(tokens.text_faint),
                             ),
                     )
+                    .when(mode_opt.is_some(), |row| {
+                        row.child(
+                            div()
+                                .id("docked-mode-btn")
+                                .cursor_pointer()
+                                .h(px(22.0))
+                                .px(px(6.0))
+                                .rounded(px(5.0))
+                                .hover(move |s| s.bg(hover_bg))
+                                .flex()
+                                .items_center()
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.5))
+                                .text_color(tokens.text_muted)
+                                .tooltip(|w, cx| {
+                                    Tooltip::new("Click to cycle agent mode").build(w, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(mo) = this.snapshot.config_option("mode")
+                                        && mo.options.len() > 1
+                                    {
+                                        let cur_idx = mo
+                                            .options
+                                            .iter()
+                                            .position(|o| o.value == mo.current_value)
+                                            .unwrap_or(0);
+                                        let next =
+                                            mo.options[(cur_idx + 1) % mo.options.len()].value.clone();
+                                        let id = mo.id.clone();
+                                        if let Some(sess) = &this.session {
+                                            sess.set_config_option(&id, &next);
+                                            this.poll_session(cx);
+                                        }
+                                    }
+                                }))
+                                .child(mode_label),
+                        )
+                    })
                     .child(sep())
                     // Workspace + Git branch
                     .child(
@@ -14456,7 +15318,7 @@ impl AgentPaneView {
                                         .when(self.git_dirty_count > 0, |d| {
                                             d.child(
                                                 div()
-                                                    .text_color(rgb_hex(0xEAB308))
+                                                    .text_color(tokens.warning)
                                                     .child(format!("*{}", self.git_dirty_count)),
                                             )
                                         }),
@@ -14628,11 +15490,7 @@ impl AgentPaneView {
 
     /// Active background job count (shell / eval / wait tools still running).
     fn running_background_jobs_count(&self) -> usize {
-        self.snapshot
-            .items
-            .iter()
-            .filter(|it| matches!(it, AgentTranscriptItem::Tool(tc) if is_background_job_tool(tc)))
-            .count()
+        self.cached_running_bg_jobs
     }
 
     fn all_dock_tasks(&self) -> Vec<DockTaskRef> {
@@ -14810,13 +15668,9 @@ impl AgentPaneView {
         let chip_hover_bg = translucent_theme_surface(tokens, 0.10, 0.68);
         let pulse_alpha = 0.50 + 0.45 * (self.anim_phase * 1.6).sin().abs();
         let theme_run_col = tokens.accent;
-        let amber_run_col = rgb_hex(0xF59E0B);
-        let theme_ok_col = if is_dark {
-            rgb_hex(0x22C55E)
-        } else {
-            rgb_hex(0x16A34A)
-        };
-        let theme_err_col = tokens.ansi_palette[1];
+        let amber_run_col = tokens.warning;
+        let theme_ok_col = tokens.success;
+        let theme_err_col = tokens.danger;
 
         enum EntryItem<'a> {
             Worker(&'a AgentSubagentWorker),
@@ -14856,7 +15710,7 @@ impl AgentPaneView {
             let tape_bg = translucent_theme_surface(tokens, 0.03, 0.76);
             let card_div_border = tokens.border_subtle.opacity(0.65);
             let entry_count = all_entries.len();
-            let use_equal_cols = entry_count <= 4;
+            let use_equal_cols = entry_count <= 3;
 
             let mut tape_cards: Vec<AnyElement> = Vec::with_capacity(entry_count);
             if expanded {
@@ -14938,7 +15792,7 @@ impl AgentPaneView {
                                     .id(SharedString::from(format!("tape-card-w-{}", w.id)))
                                     .cursor_pointer()
                                     .when(use_equal_cols, |d| d.flex_1().min_w_0())
-                                    .when(!use_equal_cols, |d| d.w(px(196.0)).flex_shrink_0())
+                                    .when(!use_equal_cols, |d| d.w(px(220.0)).flex_shrink_0())
                                     .px(px(10.0))
                                     .py(px(7.5))
                                     .bg(card_bg)
@@ -15052,7 +15906,7 @@ impl AgentPaneView {
                                     .id(SharedString::from(format!("tape-card-j-{}", tc.call_id)))
                                     .cursor_pointer()
                                     .when(use_equal_cols, |d| d.flex_1().min_w_0())
-                                    .when(!use_equal_cols, |d| d.w(px(196.0)).flex_shrink_0())
+                                    .when(!use_equal_cols, |d| d.w(px(220.0)).flex_shrink_0())
                                     .px(px(10.0))
                                     .py(px(7.5))
                                     .when(inspected, |d| {
@@ -15186,7 +16040,7 @@ impl AgentPaneView {
                 .flex()
                 .flex_col()
                 .when_some(cards_row, |d, row| d.child(row))
-                // Integrated Tape Progress Bar strip along bottom edge
+                // Integrated Tape Progress Bar strip along bottom edge (track hidden once all workers settle)
                 .child(
                     div()
                         .w_full()
@@ -15197,8 +16051,9 @@ impl AgentPaneView {
                         })
                         .flex()
                         .items_center()
+                        .justify_between()
                         .gap(px(10.0))
-                        .child(
+                        .child(if running_count > 0 {
                             div()
                                 .flex_1()
                                 .h(px(2.5))
@@ -15224,8 +16079,11 @@ impl AgentPaneView {
                                     bar.child(
                                         div().h_full().w(relative(failed_frac)).bg(theme_err_col),
                                     )
-                                }),
-                        )
+                                })
+                                .into_any_element()
+                        } else {
+                            div().flex_1().into_any_element()
+                        })
                         .child(
                             div()
                                 .id("dock-tape-toggle")
@@ -15669,12 +16527,14 @@ impl AgentPaneView {
         ];
         div()
             .id("agent-handoff-overlay")
+            .occlude()
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
             .bg(Hsla::black().opacity((if is_dark { 0.35 } else { 0.20 }) * open_t))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 this.overlay = ActiveOverlay::None;
@@ -15684,6 +16544,7 @@ impl AgentPaneView {
                 div()
                     .id("agent-handoff-card")
                     .w(px(340.0))
+                    .max_w(relative(0.92))
                     .p(px(14.0))
                     .rounded(px(13.0))
                     .bg(pop_bg)
@@ -16706,7 +17567,7 @@ impl AgentPaneView {
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
         let settings = cx.global::<AppThemeState>().settings.clone();
-        let pop_bg = translucent_theme_surface(tokens, 0.04, 0.94);
+        let pop_bg = translucent_theme_surface(tokens, 0.04, 0.96);
         let hover_bg = tokens.hover_bg;
         let seg_track_bg = if is_dark {
             Hsla::white().opacity(0.045)
@@ -16722,15 +17583,6 @@ impl AgentPaneView {
         let faint_col = tokens.text_faint;
         let mono_font = tokens.ui_mono.clone();
 
-        let section_hdr = |label: &'static str| -> AnyElement {
-            div()
-                .text_size(px(10.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(faint_col)
-                .child(label.to_ascii_uppercase())
-                .into_any_element()
-        };
-
         let control_row = |label: &'static str, control: AnyElement| -> AnyElement {
             div()
                 .w_full()
@@ -16740,9 +17592,9 @@ impl AgentPaneView {
                 .gap(px(10.0))
                 .child(
                     div()
-                        .w(px(74.0))
+                        .w(px(66.0))
                         .flex_shrink_0()
-                        .text_size(px(11.2))
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(muted_col)
                         .child(label),
@@ -16763,7 +17615,7 @@ impl AgentPaneView {
                         .cursor_pointer()
                         .flex_1()
                         .min_w_0()
-                        .h(px(22.0))
+                        .h(px(23.0))
                         .px(px(5.0))
                         .rounded(px(5.5))
                         .when(active, |d| {
@@ -16773,7 +17625,7 @@ impl AgentPaneView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(10.3))
+                        .text_size(px(10.5))
                         .font_weight(if active {
                             FontWeight::SEMIBOLD
                         } else {
@@ -16802,150 +17654,131 @@ impl AgentPaneView {
                 .into_any_element()
         };
 
-        let build_stepper = |id_prefix: &'static str,
-                             value_text: String,
-                             dec_fn: Box<dyn Fn(&mut AppSettings)>,
-                             inc_fn: Box<dyn Fn(&mut AppSettings)>,
-                             cx: &mut Context<Self>|
-         -> AnyElement {
-            div()
-                .h(px(26.0))
-                .p(px(2.0))
-                .rounded(px(7.5))
-                .bg(seg_track_bg)
-                .border_1()
-                .border_color(border_subtle.opacity(0.75))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("cust-{id_prefix}-dec")))
-                        .cursor_pointer()
-                        .w(px(28.0))
-                        .h_full()
-                        .rounded(px(5.5))
-                        .hover(move |s| s.bg(hover_bg))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(mono_font.clone())
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(text_col)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_agent_settings(|s| dec_fn(s), cx);
-                        }))
-                        .child("−"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .justify_center()
-                        .font_family(mono_font.clone())
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(text_col)
-                        .child(value_text),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("cust-{id_prefix}-inc")))
-                        .cursor_pointer()
-                        .w(px(28.0))
-                        .h_full()
-                        .rounded(px(5.5))
-                        .hover(move |s| s.bg(hover_bg))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(mono_font.clone())
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(text_col)
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_agent_settings(|s| inc_fn(s), cx);
-                        }))
-                        .child("+"),
-                )
-                .into_any_element()
-        };
+        // 1. Flagship styles (Reader | Console | Zen) — orthogonal to Fold work
+        let style_seg = build_segmented(
+            "style",
+            AgentChatStyle::FLAGSHIPS
+                .iter()
+                .copied()
+                .map(|preset| {
+                    (
+                        preset.label(),
+                        settings.agent_chat_style == preset,
+                        Box::new(move |s: &mut AppSettings| preset.apply_preset_to(s))
+                            as Box<dyn Fn(&mut AppSettings)>,
+                    )
+                })
+                .collect(),
+            cx,
+        );
 
-        // Section 1: 8 curated view presets in a crisp 4×2 grid (Reader & Console first!)
-        let ordered_presets = [
-            AgentChatStyle::Reader,
-            AgentChatStyle::Console,
-            AgentChatStyle::Spine,
-            AgentChatStyle::Messenger,
-            AgentChatStyle::Studio,
-            AgentChatStyle::SplitColumn,
-            AgentChatStyle::Notebook,
-            AgentChatStyle::Zen,
-        ];
-        let mut preset_rows: Vec<AnyElement> = Vec::with_capacity(2);
-        for (row_i, chunk) in ordered_presets.chunks(4).enumerate() {
-            let mut row_els: Vec<AnyElement> = Vec::with_capacity(4);
-            for (col_i, preset) in chunk.iter().copied().enumerate() {
-                let active = settings.agent_chat_style == preset;
-                let tip = preset.tagline();
-                row_els.push(
-                    div()
-                        .id(SharedString::from(format!("cust-preset-{row_i}-{col_i}")))
-                        .cursor_pointer()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(28.0))
-                        .px(px(6.0))
-                        .rounded(px(7.5))
-                        .bg(if active { seg_active_bg } else { seg_track_bg })
-                        .border_1()
-                        .border_color(if active {
-                            seg_active_border
-                        } else {
-                            border_subtle.opacity(0.75)
-                        })
-                        .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(11.0))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active { accent } else { text_col })
-                        .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.update_agent_settings(|s| preset.apply_preset_to(s), cx);
-                        }))
-                        .child(div().truncate().child(preset.label()))
-                        .into_any_element(),
-                );
-            }
-            preset_rows.push(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .children(row_els)
-                    .into_any_element(),
-            );
-        }
-        let presets_grid = div()
+        // 2. Prominent Fold Work toggle
+        let fold_on = settings.agent_fold_work;
+        let fold_row = div()
+            .id("cust-fold-work-row")
+            .cursor_pointer()
             .w_full()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(8.5))
+            .bg(if fold_on { seg_active_bg } else { seg_track_bg })
+            .border_1()
+            .border_color(if fold_on {
+                seg_active_border
+            } else {
+                border_subtle.opacity(0.75)
+            })
+            .when(!fold_on, |d| d.hover(move |s| s.bg(hover_bg)))
             .flex()
-            .flex_col()
-            .gap(px(5.0))
-            .children(preset_rows);
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.update_agent_settings(|s| s.agent_fold_work = !s.agent_fold_work, cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(text_col)
+                            .child("Fold work")
+                            .child(
+                                div()
+                                    .font_family(mono_font.clone())
+                                    .text_size(px(9.5))
+                                    .text_color(faint_col)
+                                    .child("⌘⇧F"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.2))
+                            .text_color(muted_col)
+                            .child("Show tools briefly, then fold"),
+                    ),
+            )
+            .child(
+                Switch::new("cust-fold-work-sw")
+                    .checked(fold_on)
+                    .xsmall()
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        let next = *checked;
+                        this.update_agent_settings(|s| s.agent_fold_work = next, cx);
+                    })),
+            );
 
-        // Section 2: Typography & Reading
+        // 3. Tools & 4. Thinking
+        let tool_short = |v: AgentToolVisualStyle| match v {
+            AgentToolVisualStyle::RichInline => "Inline",
+            AgentToolVisualStyle::CompactRows => "Compact",
+            AgentToolVisualStyle::FramedCards => "Framed",
+            AgentToolVisualStyle::Minimal => "Minimal",
+        };
+        let tools_seg = build_segmented(
+            "tools",
+            AgentToolVisualStyle::ALL
+                .iter()
+                .copied()
+                .map(|v| {
+                    (
+                        tool_short(v),
+                        settings.agent_tool_visual_style == v,
+                        Box::new(move |s: &mut AppSettings| s.agent_tool_visual_style = v)
+                            as Box<dyn Fn(&mut AppSettings)>,
+                    )
+                })
+                .collect(),
+            cx,
+        );
+        let thinking_seg = build_segmented(
+            "thinking",
+            AgentThinkingStyle::ALL
+                .iter()
+                .copied()
+                .map(|v| {
+                    (
+                        v.label(),
+                        settings.agent_thinking_style == v,
+                        Box::new(move |s: &mut AppSettings| s.agent_thinking_style = v)
+                            as Box<dyn Fn(&mut AppSettings)>,
+                    )
+                })
+                .collect(),
+            cx,
+        );
+
+        // 5. Text: Font + Size stepper + Width + Density (syncing line_height)
         let font_seg = build_segmented(
             "font",
             AgentFontStyle::ALL
@@ -16962,24 +17795,91 @@ impl AgentPaneView {
                 .collect(),
             cx,
         );
-        let size_stepper = build_stepper(
-            "size",
-            format!("{:.1}px", settings.agent_font_size),
-            Box::new(|s: &mut AppSettings| s.agent_font_size = (s.agent_font_size - 0.5).clamp(11.0, 18.0)),
-            Box::new(|s: &mut AppSettings| s.agent_font_size = (s.agent_font_size + 0.5).clamp(11.0, 18.0)),
-            cx,
-        );
-        let line_stepper = build_stepper(
-            "line",
-            format!("{:.2}×", settings.agent_line_height),
-            Box::new(|s: &mut AppSettings| {
-                s.agent_line_height = (s.agent_line_height - 0.05).clamp(1.25, 1.85);
-            }),
-            Box::new(|s: &mut AppSettings| {
-                s.agent_line_height = (s.agent_line_height + 0.05).clamp(1.25, 1.85);
-            }),
-            cx,
-        );
+        let size_stepper = div()
+            .flex_shrink_0()
+            .h(px(27.0))
+            .p(px(2.0))
+            .rounded(px(7.5))
+            .bg(seg_track_bg)
+            .border_1()
+            .border_color(border_subtle.opacity(0.75))
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .id("cust-size-dec")
+                    .cursor_pointer()
+                    .w(px(22.0))
+                    .h_full()
+                    .rounded(px(5.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(mono_font.clone())
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(text_col)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.update_agent_settings(
+                            |s| {
+                                s.agent_font_size = (s.agent_font_size - 0.5)
+                                    .clamp(MIN_AGENT_FONT_SIZE, MAX_AGENT_FONT_SIZE);
+                            },
+                            cx,
+                        );
+                    }))
+                    .child("−"),
+            )
+            .child(
+                div()
+                    .w(px(38.0))
+                    .flex()
+                    .justify_center()
+                    .font_family(mono_font.clone())
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text_col)
+                    .child(format!("{:.1}", settings.agent_font_size)),
+            )
+            .child(
+                div()
+                    .id("cust-size-inc")
+                    .cursor_pointer()
+                    .w(px(22.0))
+                    .h_full()
+                    .rounded(px(5.0))
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_family(mono_font.clone())
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(text_col)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.update_agent_settings(
+                            |s| {
+                                s.agent_font_size = (s.agent_font_size + 0.5)
+                                    .clamp(MIN_AGENT_FONT_SIZE, MAX_AGENT_FONT_SIZE);
+                            },
+                            cx,
+                        );
+                    }))
+                    .child("+"),
+            );
+        let text_top_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(div().flex_1().min_w_0().child(font_seg))
+            .child(size_stepper)
+            .into_any_element();
+
         let width_seg = build_segmented(
             "width",
             AgentTranscriptWidth::ALL
@@ -17005,87 +17905,17 @@ impl AgentPaneView {
                     (
                         v.label(),
                         settings.agent_density == v,
-                        Box::new(move |s: &mut AppSettings| s.agent_density = v)
-                            as Box<dyn Fn(&mut AppSettings)>,
-                    )
-                })
-                .collect(),
-            cx,
-        );
-
-        // Section 3: Messages & Tool Blocks
-        let prompts_seg = build_segmented(
-            "prompts",
-            AgentUserBubbleStyle::ALL
-                .iter()
-                .copied()
-                .map(|v| {
-                    (
-                        v.label(),
-                        settings.agent_user_bubble_style == v,
-                        Box::new(move |s: &mut AppSettings| s.agent_user_bubble_style = v)
-                            as Box<dyn Fn(&mut AppSettings)>,
-                    )
-                })
-                .collect(),
-            cx,
-        );
-        let thinking_seg = build_segmented(
-            "thinking",
-            AgentThinkingStyle::ALL
-                .iter()
-                .copied()
-                .map(|v| {
-                    (
-                        v.label(),
-                        settings.agent_thinking_style == v,
-                        Box::new(move |s: &mut AppSettings| s.agent_thinking_style = v)
-                            as Box<dyn Fn(&mut AppSettings)>,
-                    )
-                })
-                .collect(),
-            cx,
-        );
-        let tools_seg = build_segmented(
-            "tools",
-            AgentToolVisualStyle::ALL
-                .iter()
-                .copied()
-                .map(|v| {
-                    (
-                        v.label(),
-                        settings.agent_tool_visual_style == v,
                         Box::new(move |s: &mut AppSettings| {
-                            s.agent_tool_visual_style = v;
-                            s.agent_tool_display = if v == AgentToolVisualStyle::FramedCards {
-                                AgentToolDisplay::DetailedCards
-                            } else {
-                                AgentToolDisplay::CompactRows
-                            };
+                            s.agent_density = v;
+                            s.agent_line_height = v.line_height();
                         }) as Box<dyn Fn(&mut AppSettings)>,
                     )
                 })
                 .collect(),
             cx,
         );
-        let diffs_seg = build_segmented(
-            "diffs",
-            AgentDiffViewStyle::ALL
-                .iter()
-                .copied()
-                .map(|v| {
-                    (
-                        v.label(),
-                        settings.agent_diff_style == v,
-                        Box::new(move |s: &mut AppSettings| s.agent_diff_style = v)
-                            as Box<dyn Fn(&mut AppSettings)>,
-                    )
-                })
-                .collect(),
-            cx,
-        );
 
-        // Section 4: Composer, Docks & Backdrop
+        // 6. Composer (syncing native radius) & 7. Backdrop
         let composer_shape_label = |v: AgentComposerShape| match v {
             AgentComposerShape::FloatingCard => "Floating",
             AgentComposerShape::FullExtended => "Extended",
@@ -17101,93 +17931,21 @@ impl AgentPaneView {
                     (
                         composer_shape_label(v),
                         settings.agent_composer_shape == v,
-                        Box::new(move |s: &mut AppSettings| s.agent_composer_shape = v)
-                            as Box<dyn Fn(&mut AppSettings)>,
+                        Box::new(move |s: &mut AppSettings| {
+                            s.agent_composer_shape = v;
+                            s.agent_composer_radius = v.native_radius_px();
+                        }) as Box<dyn Fn(&mut AppSettings)>,
                     )
                 })
                 .collect(),
             cx,
         );
-        let layout_label = |v: AgentComposerLayout| match v {
-            AgentComposerLayout::Standard => "Standard",
-            AgentComposerLayout::BubbleInline => "Inline",
-            AgentComposerLayout::TopToolbar => "Top Bar",
+        let backdrop_label = |v: AgentBackdropStyle| match v {
+            AgentBackdropStyle::ThemeMatch => "Theme",
+            AgentBackdropStyle::Riot => "Riot",
+            AgentBackdropStyle::UnderGlow => "Glow",
+            AgentBackdropStyle::MinimalGlass => "Glass",
         };
-        let layout_seg = build_segmented(
-            "layout",
-            AgentComposerLayout::ALL
-                .iter()
-                .copied()
-                .map(|v| {
-                    (
-                        layout_label(v),
-                        settings.agent_composer_layout == v,
-                        Box::new(move |s: &mut AppSettings| s.agent_composer_layout = v)
-                            as Box<dyn Fn(&mut AppSettings)>,
-                    )
-                })
-                .collect(),
-            cx,
-        );
-        let radius_stepper = build_stepper(
-            "radius",
-            format!("{:.0}px", settings.agent_composer_radius),
-            Box::new(|s: &mut AppSettings| {
-                s.agent_composer_radius = (s.agent_composer_radius - 2.0).clamp(0.0, 28.0);
-            }),
-            Box::new(|s: &mut AppSettings| {
-                s.agent_composer_radius = (s.agent_composer_radius + 2.0).clamp(0.0, 28.0);
-            }),
-            cx,
-        );
-        let status_bar_seg = build_segmented(
-            "status",
-            AgentStatusBarStyle::ALL
-                .iter()
-                .copied()
-                .map(|v| {
-                    (
-                        v.label(),
-                        settings.agent_status_bar_style == v,
-                        Box::new(move |s: &mut AppSettings| s.agent_status_bar_style = v)
-                            as Box<dyn Fn(&mut AppSettings)>,
-                    )
-                })
-                .collect(),
-            cx,
-        );
-        let ctx_bar_seg = build_segmented(
-            "ctx",
-            AgentContextBarStyle::ALL
-                .iter()
-                .copied()
-                .map(|v| {
-                    (
-                        v.label(),
-                        settings.agent_context_bar_style == v,
-                        Box::new(move |s: &mut AppSettings| s.agent_context_bar_style = v)
-                            as Box<dyn Fn(&mut AppSettings)>,
-                    )
-                })
-                .collect(),
-            cx,
-        );
-        let subagent_seg = build_segmented(
-            "subagents",
-            AgentSubagentDockStyle::ALL
-                .iter()
-                .copied()
-                .map(|v| {
-                    (
-                        v.label(),
-                        settings.agent_subagent_dock_style == v,
-                        Box::new(move |s: &mut AppSettings| s.agent_subagent_dock_style = v)
-                            as Box<dyn Fn(&mut AppSettings)>,
-                    )
-                })
-                .collect(),
-            cx,
-        );
         let backdrop_seg = build_segmented(
             "backdrop",
             AgentBackdropStyle::ALL
@@ -17195,7 +17953,7 @@ impl AgentPaneView {
                 .copied()
                 .map(|v| {
                     (
-                        v.label(),
+                        backdrop_label(v),
                         settings.agent_backdrop_style == v,
                         Box::new(move |s: &mut AppSettings| s.agent_backdrop_style = v)
                             as Box<dyn Fn(&mut AppSettings)>,
@@ -17205,148 +17963,56 @@ impl AgentPaneView {
             cx,
         );
 
-        // Section 5: Chrome & Telemetry Toggles (2-column grid of 12 crisp checkable pills)
-        let toggle_specs: Vec<(&'static str, bool, Box<dyn Fn(&mut AppSettings)>)> = vec![
-            (
-                "Activity ticker",
-                settings.agent_show_activity_ticker,
-                Box::new(|s| s.agent_show_activity_ticker = !s.agent_show_activity_ticker),
-            ),
-            (
-                "Token counts",
-                settings.agent_show_token_counts,
-                Box::new(|s| s.agent_show_token_counts = !s.agent_show_token_counts),
-            ),
-            (
-                "Session cost",
-                settings.agent_show_session_cost,
-                Box::new(|s| s.agent_show_session_cost = !s.agent_show_session_cost),
-            ),
-            (
-                "Tool timings",
-                settings.agent_show_tool_timings,
-                Box::new(|s| s.agent_show_tool_timings = !s.agent_show_tool_timings),
-            ),
-            (
-                "Git SHA chips",
-                settings.agent_show_inline_git_chips,
-                Box::new(|s| s.agent_show_inline_git_chips = !s.agent_show_inline_git_chips),
-            ),
-            (
-                "Heading ##",
-                settings.agent_show_heading_hashes,
-                Box::new(|s| s.agent_show_heading_hashes = !s.agent_show_heading_hashes),
-            ),
-            (
-                "Fold work",
-                settings.agent_fold_work,
-                Box::new(|s| s.agent_fold_work = !s.agent_fold_work),
-            ),
-            (
-                "Fold thinking",
-                settings.agent_fold_thinking,
-                Box::new(|s| s.agent_fold_thinking = !s.agent_fold_thinking),
-            ),
-            (
-                "Group reads",
-                settings.agent_group_file_reads,
-                Box::new(|s| s.agent_group_file_reads = !s.agent_group_file_reads),
-            ),
-            (
-                "Prompt rail",
-                settings.agent_show_prompt_rail,
-                Box::new(|s| s.agent_show_prompt_rail = !s.agent_show_prompt_rail),
-            ),
-            (
-                "Provider icon",
-                settings.agent_show_provider_icon,
-                Box::new(|s| s.agent_show_provider_icon = !s.agent_show_provider_icon),
-            ),
-            (
-                "Keep open",
-                settings.agent_keep_composer_open,
-                Box::new(|s| s.agent_keep_composer_open = !s.agent_keep_composer_open),
-            ),
-        ];
-        let mut toggle_rows: Vec<AnyElement> = Vec::with_capacity(6);
-        let mut toggle_iter = toggle_specs.into_iter().enumerate();
-        while let Some((idx_a, (lbl_a, on_a, fn_a))) = toggle_iter.next() {
-            let make_pill = |idx: usize,
-                             lbl: &'static str,
-                             on: bool,
-                             mutate: Box<dyn Fn(&mut AppSettings)>,
-                             cx: &mut Context<Self>|
-             -> AnyElement {
+        // 8. Single unified Usage & timings toggle
+        let usage_on = settings.agent_show_token_counts
+            || settings.agent_show_session_cost
+            || settings.agent_show_tool_timings;
+        let usage_row = div()
+            .id("cust-usage-timings-row")
+            .cursor_pointer()
+            .w_full()
+            .pt(px(4.0))
+            .border_t_1()
+            .border_color(border_subtle.opacity(0.65))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let next = !usage_on;
+                this.update_agent_settings(
+                    |s| {
+                        s.agent_show_token_counts = next;
+                        s.agent_show_session_cost = next;
+                        s.agent_show_tool_timings = next;
+                    },
+                    cx,
+                );
+            }))
+            .child(
                 div()
-                    .id(SharedString::from(format!("cust-tog-{idx}")))
-                    .cursor_pointer()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(27.0))
-                    .px(px(8.5))
-                    .rounded(px(7.0))
-                    .bg(if on { seg_active_bg } else { seg_track_bg })
-                    .border_1()
-                    .border_color(if on {
-                        seg_active_border
-                    } else {
-                        border_subtle.opacity(0.72)
-                    })
-                    .when(!on, |d| d.hover(move |s| s.bg(hover_bg)))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_agent_settings(|s| mutate(s), cx);
-                    }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.0))
-                            .font_weight(if on {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if on { text_col } else { muted_col })
-                            .child(lbl),
-                    )
-                    .child(if on {
-                        Icon::new(IconName::Check)
-                            .size(px(11.0))
-                            .text_color(accent)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(border_subtle)
-                            .into_any_element()
-                    })
-                    .into_any_element()
-            };
-
-            let left_pill = make_pill(idx_a, lbl_a, on_a, fn_a, cx);
-            let right_pill = toggle_iter
-                .next()
-                .map(|(idx_b, (lbl_b, on_b, fn_b))| make_pill(idx_b, lbl_b, on_b, fn_b, cx));
-
-            toggle_rows.push(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(left_pill)
-                    .when_some(right_pill, |r, p| r.child(p))
-                    .into_any_element(),
+                    .text_size(px(11.2))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(muted_col)
+                    .child("Show usage & timings"),
+            )
+            .child(
+                Switch::new("cust-usage-timings-sw")
+                    .checked(usage_on)
+                    .xsmall()
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        let next = *checked;
+                        this.update_agent_settings(
+                            |s| {
+                                s.agent_show_token_counts = next;
+                                s.agent_show_session_cost = next;
+                                s.agent_show_tool_timings = next;
+                            },
+                            cx,
+                        );
+                    })),
             );
-        }
 
         let bottom_offset = if settings.agent_status_bar_style == AgentStatusBarStyle::DockedFooter {
             42.0
@@ -17360,11 +18026,11 @@ impl AgentPaneView {
             .absolute()
             .bottom(px(bottom_offset - (1.0 - open_t) * 8.0))
             .right(px(16.0))
-            .w(px(460.0))
+            .w(px(368.0))
             .max_w(relative(0.92))
-            .max_h(px(580.0))
+            .max_h(relative(0.84))
             .opacity(open_t)
-            .rounded(px(14.0))
+            .rounded(px(13.0))
             .bg(pop_bg)
             .border_1()
             .border_color(tokens.border_strong)
@@ -17374,12 +18040,12 @@ impl AgentPaneView {
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation())
-            // Fixed studio header
+            // Crisp single-line header
             .child(
                 div()
                     .flex_shrink_0()
-                    .px(px(14.0))
-                    .py(px(9.5))
+                    .px(px(13.0))
+                    .py(px(8.5))
                     .border_b_1()
                     .border_color(border_subtle)
                     .flex()
@@ -17390,14 +18056,14 @@ impl AgentPaneView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
-                            .child(Icon::new(IconName::Palette).size(px(13.5)).text_color(accent))
+                            .gap(px(6.5))
+                            .child(Icon::new(IconName::Palette).size(px(13.0)).text_color(accent))
                             .child(
                                 div()
-                                    .text_size(px(12.2))
+                                    .text_size(px(12.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(text_col)
-                                    .child("Customize Agent View"),
+                                    .child("Customize"),
                             ),
                     )
                     .child(
@@ -17405,7 +18071,7 @@ impl AgentPaneView {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(3.0))
                             .child(
                                 Button::new("cust-reset-defaults")
                                     .icon(IconName::RotateCcw)
@@ -17423,7 +18089,7 @@ impl AgentPaneView {
                             .child(
                                 Button::new("cust-full-settings")
                                     .icon(IconName::Settings)
-                                    .label("Full Settings")
+                                    .label("Settings")
                                     .xsmall()
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -17446,88 +18112,28 @@ impl AgentPaneView {
                             ),
                     ),
             )
-            // Scrollable studio controls body
+            // Compact flat 8-control card (scrolls only on very short horizontal splits)
             .child(
                 div()
                     .id("customize-studio-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .px(px(14.0))
-                    .py(px(12.0))
+                    .px(px(13.0))
+                    .py(px(11.0))
                     .flex()
                     .flex_col()
-                    .gap(px(13.0))
-                    // Section 1: Presets
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(section_hdr("Presets"))
-                            .child(presets_grid),
-                    )
-                    // Section 2: Typography & Reading
-                    .child(
-                        div()
-                            .pt(px(2.0))
-                            .border_t_1()
-                            .border_color(border_subtle.opacity(0.65))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.5))
-                            .child(section_hdr("Typography & Reading"))
-                            .child(control_row("Font", font_seg))
-                            .child(control_row("Size", size_stepper))
-                            .child(control_row("Line", line_stepper))
-                            .child(control_row("Width", width_seg))
-                            .child(control_row("Density", density_seg)),
-                    )
-                    // Section 3: Messages & Tool Blocks
-                    .child(
-                        div()
-                            .pt(px(2.0))
-                            .border_t_1()
-                            .border_color(border_subtle.opacity(0.65))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.5))
-                            .child(section_hdr("Messages & Tool Blocks"))
-                            .child(control_row("Prompts", prompts_seg))
-                            .child(control_row("Thinking", thinking_seg))
-                            .child(control_row("Tools", tools_seg))
-                            .child(control_row("Diffs", diffs_seg)),
-                    )
-                    // Section 4: Composer, Docks & Backdrop
-                    .child(
-                        div()
-                            .pt(px(2.0))
-                            .border_t_1()
-                            .border_color(border_subtle.opacity(0.65))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.5))
-                            .child(section_hdr("Composer, Docks & Backdrop"))
-                            .child(control_row("Composer", composer_seg))
-                            .child(control_row("Layout", layout_seg))
-                            .child(control_row("Radius", radius_stepper))
-                            .child(control_row("Status Bar", status_bar_seg))
-                            .child(control_row("Context", ctx_bar_seg))
-                            .child(control_row("Subagents", subagent_seg))
-                            .child(control_row("Backdrop", backdrop_seg)),
-                    )
-                    // Section 5: Chrome & Telemetry Toggles
-                    .child(
-                        div()
-                            .pt(px(2.0))
-                            .border_t_1()
-                            .border_color(border_subtle.opacity(0.65))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(section_hdr("Chrome & Telemetry"))
-                            .children(toggle_rows),
-                    ),
+                    .gap(px(8.5))
+                    .child(control_row("Style", style_seg))
+                    .child(fold_row)
+                    .child(control_row("Tools", tools_seg))
+                    .child(control_row("Thinking", thinking_seg))
+                    .child(control_row("Text", text_top_row))
+                    .child(control_row("Width", width_seg))
+                    .child(control_row("Density", density_seg))
+                    .child(control_row("Composer", composer_seg))
+                    .child(control_row("Backdrop", backdrop_seg))
+                    .child(usage_row),
             )
             .into_any_element()
     }
@@ -17603,9 +18209,9 @@ impl AgentPaneView {
             .collect();
 
         let status_col = if ratio >= 0.88 {
-            rgb_hex(0xF27983)
+            tokens.danger
         } else if ratio >= 0.68 {
-            rgb_hex(0xE8B968)
+            tokens.warning
         } else {
             tokens.text
         };
@@ -17614,16 +18220,13 @@ impl AgentPaneView {
             breakdown.tokens_before_auto_compact,
             breakdown.auto_compact_label.as_ref(),
         ) {
-            (Some(0), Some(lbl)) => (
-                format!("Compacting at {lbl}"),
-                rgb_hex(0xF27983),
-            ),
+            (Some(0), Some(lbl)) => (format!("Compacting at {lbl}"), tokens.danger),
             (Some(left), Some(lbl)) => {
                 let tight = left < breakdown.context_window / 10;
                 (
                     format!("{} left · @{lbl}", format_tokens(left)),
                     if tight {
-                        rgb_hex(0xE8B968)
+                        tokens.warning
                     } else {
                         tokens.text_muted
                     },
@@ -17680,7 +18283,9 @@ impl AgentPaneView {
             .max_width_px();
         let card = div()
             .id("agent-context-popover")
+            .occlude()
             .w(px(372.0))
+            .max_w(relative(0.92))
             .rounded(px(12.0))
             .bg(pop_bg)
             .border_1()
@@ -17690,6 +18295,7 @@ impl AgentPaneView {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             // 1. Hero utilization readout + segmented bar with compaction threshold marker
             .child(
                 div()
@@ -18057,12 +18663,14 @@ impl AgentPaneView {
         let active_bg = tokens.active_bg;
         div()
             .id("agent-slash-popover")
+            .occlude()
             .absolute()
             .left_0()
             .when(hero_mode, |d| d.top(px(110.0 + slide)))
             .when(!hero_mode, |d| d.bottom(px(108.0 - slide)))
             .opacity(open_t)
             .w(px(440.0))
+            .max_w(relative(0.96))
             .h(px(pop_h))
             .rounded(px(12.0))
             .bg(pop_bg)
@@ -18071,6 +18679,7 @@ impl AgentPaneView {
             .shadow(popover_shadows(tokens.is_dark))
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .id("agent-slash-popover-scroll")
@@ -19595,6 +20204,10 @@ impl AgentPaneView {
         cx: &Context<Self>,
     ) -> AnyElement {
         if let (Some(pane), Some(trig)) = (self.popover_anchors.pane.get(), trigger_slot.get()) {
+            // Bounds<Pixels> from `bounds_probe` are ALREADY in zoomed screen pixels.
+            // Scale logical card dimensions by `app_zoom()` once and apply positions via
+            // `gpui_kit::px(...)` directly so non-1.0 zoom never double-scales coordinates.
+            let zoom = crate::theme::app_zoom();
             let pane_x: f32 = pane.origin.x.into();
             let pane_y: f32 = pane.origin.y.into();
             let pane_w: f32 = pane.size.width.into();
@@ -19608,29 +20221,37 @@ impl AgentPaneView {
                 && trig_bottom >= -4.0
                 && trig_top <= pane_h + 4.0
             {
-                let edge_pad = 12.0;
-                let gap = 6.0;
-                let slide = (1.0 - open_t) * 6.0;
-                let max_left = (pane_w - card_w - edge_pad).max(edge_pad);
+                let edge_pad = 12.0 * zoom;
+                let gap = 6.0 * zoom;
+                let slide = (1.0 - open_t) * 6.0 * zoom;
+                let eff_card_w = (pane_w - 2.0 * edge_pad).max(120.0).min(card_w * zoom);
+                let eff_card_h = est_card_h * zoom;
+                let max_left = (pane_w - eff_card_w - edge_pad).max(edge_pad);
                 let left = trig_left.clamp(edge_pad, max_left);
 
                 let space_below = (pane_h - trig_bottom - gap - edge_pad).max(0.0);
                 let space_above = (trig_top - gap - edge_pad).max(0.0);
                 let open_below = if hero_mode {
-                    space_below >= est_card_h || space_below >= space_above
+                    space_below >= eff_card_h || space_below >= space_above
                 } else {
-                    space_above < est_card_h && space_below > space_above
+                    space_above < eff_card_h && space_below > space_above
                 };
 
-                let mut container = div().occlude().absolute().left(px(left)).opacity(open_t);
+                let mut container = div()
+                    .occlude()
+                    .absolute()
+                    .left(gpui_kit::px(left))
+                    .max_w(gpui_kit::px((pane_w - 2.0 * edge_pad).max(120.0)))
+                    .opacity(open_t)
+                    .on_scroll(|_, _, cx| cx.stop_propagation());
                 if open_below {
-                    let max_top = (pane_h - est_card_h - edge_pad).max(edge_pad);
+                    let max_top = (pane_h - eff_card_h - edge_pad).max(edge_pad);
                     let top = (trig_bottom + gap).min(max_top) - slide;
-                    container = container.top(px(top));
+                    container = container.top(gpui_kit::px(top));
                 } else {
-                    let max_bottom = (pane_h - est_card_h - edge_pad).max(edge_pad);
+                    let max_bottom = (pane_h - eff_card_h - edge_pad).max(edge_pad);
                     let bottom = (pane_h - trig_top + gap).min(max_bottom) - slide;
-                    container = container.bottom(px(bottom));
+                    container = container.bottom(gpui_kit::px(bottom));
                 }
                 return container.child(card).into_any_element();
             }
@@ -19762,7 +20383,8 @@ impl Render for AgentPaneView {
         // long chats and background tabs consume zero CPU/GPU battery!
         let has_running_scripts = self.rich_ui.has_running_scripts();
         let needs_clock = self.is_tab_visible
-            && (is_streaming
+            && (self.is_actively_working()
+                || is_streaming
                 || stream_catching_up
                 || has_running_workers
                 || has_running_scripts
@@ -19787,15 +20409,8 @@ impl Render for AgentPaneView {
         });
 
         let pane_key = self.pane_id.0.as_u128() as u64;
-        let stage_id = if is_hero {
-            "hero".to_string()
-        } else if let Some(w) = inspected_worker.as_ref() {
-            format!("worker-{}", w.id)
-        } else if let Some(j) = inspected_bg_job.as_ref() {
-            format!("bgjob-{}", j.call_id)
-        } else {
-            "main".to_string()
-        };
+        // Never re-key the background stage on Worker/BG Peek overlay state (eliminates flash).
+        let stage_id = if is_hero { "hero" } else { "main" };
         let stage_t = sample_enter(
             SharedString::from(format!("agent-stage-{pane_key}-{stage_id}")),
             175,
@@ -19875,12 +20490,81 @@ impl Render for AgentPaneView {
             cx,
         );
 
+        let peek_task_stepper = |id_prefix: &'static str, cx: &mut Context<Self>| -> Option<AnyElement> {
+            let all_tasks = self.all_dock_tasks();
+            let total_tasks = all_tasks.len();
+            if total_tasks <= 1 {
+                return None;
+            }
+            let idx_display = self.inspected_task_index(&all_tasks).map(|i| i + 1).unwrap_or(1);
+            let hover_bg = tokens.hover_bg;
+            Some(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-prev")))
+                            .cursor_pointer()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(|w, cx| Tooltip::new("Previous task ([ or ⌥←)").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_inspected_task(-1, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::ChevronLeft)
+                                    .size(px(12.0))
+                                    .text_color(tokens.text_muted),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(3.0))
+                            .font_family(tokens.ui_mono.clone())
+                            .text_size(px(10.0))
+                            .text_color(tokens.text_faint)
+                            .child(format!("{idx_display}/{total_tasks}")),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-next")))
+                            .cursor_pointer()
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .hover(move |s| s.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .tooltip(|w, cx| Tooltip::new("Next task (] or ⌥→)").build(w, cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.step_inspected_task(1, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::ChevronRight)
+                                    .size(px(12.0))
+                                    .text_color(tokens.text_muted),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        };
+
         let worker_peek_overlay = if let Some(worker) = inspected_worker.as_ref() {
             let is_dark_pk = tokens.is_dark;
-            let peek_bg = translucent_theme_surface(&tokens, 0.04, 0.95);
+            let peek_bg = translucent_theme_surface(&tokens, 0.04, 0.96);
             let split_sid = self.snapshot.session_id.clone();
             let split_cwd = self.cwd.clone();
             let split_agent = self.agent_kind;
+            let stepper_el = peek_task_stepper("worker-peek", cx);
             Some(
                 div()
                     .id("agent-worker-peek-backdrop")
@@ -19945,6 +20629,7 @@ impl Render for AgentPaneView {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
+                                            .when_some(stepper_el, |row, st| row.child(st))
                                             .when_some(split_sid, |row, sid| {
                                                 row.child(
                                                     Button::new("worker-peek-open-split")
@@ -19983,7 +20668,8 @@ impl Render for AgentPaneView {
             )
         } else if let Some(job) = inspected_bg_job.as_ref() {
             let is_dark_pk = tokens.is_dark;
-            let peek_bg = translucent_theme_surface(&tokens, 0.04, 0.95);
+            let peek_bg = translucent_theme_surface(&tokens, 0.04, 0.96);
+            let stepper_el = peek_task_stepper("bgjob-peek", cx);
             Some(
                 div()
                     .id("agent-bgjob-peek-backdrop")
@@ -20043,15 +20729,22 @@ impl Render for AgentPaneView {
                                             .child("Background Job Peek"),
                                     )
                                     .child(
-                                        Button::new("bgjob-peek-close")
-                                            .icon(IconName::X)
-                                            .ghost()
-                                            .xsmall()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.inspecting_bg_job_id = None;
-                                                this.composer.read(cx).focus_handle(cx).focus(window, cx);
-                                                cx.notify();
-                                            })),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when_some(stepper_el, |row, st| row.child(st))
+                                            .child(
+                                                Button::new("bgjob-peek-close")
+                                                    .icon(IconName::X)
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.inspecting_bg_job_id = None;
+                                                        this.composer.read(cx).focus_handle(cx).focus(window, cx);
+                                                        cx.notify();
+                                                    })),
+                                            ),
                                     ),
                             )
                             .child(self.render_bg_job_inspector(job, &tokens, stage_t, cx)),
@@ -20088,7 +20781,7 @@ impl Render for AgentPaneView {
                     } else {
                         div()
                             .flex_shrink_0()
-                            .px(px(22.0))
+                            .px(px(24.0))
                             .pb(px(if is_docked_footer { 8.0 } else { 14.0 }))
                             .pt(px(4.0))
                             .child(
@@ -20258,6 +20951,7 @@ impl Render for AgentPaneView {
 
         div()
             .id(("agent-pane-root", self.pane_id.0.as_u128() as usize))
+            .key_context("AgentPane")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &ToggleFind, window, cx| {
                 this.open_transcript_search(window, cx);
@@ -20336,6 +21030,7 @@ impl Render for AgentPaneView {
             .when_some(customize_overlay, |el, ov| el.child(ov))
             .when_some(worker_peek_overlay, |el, ov| el.child(ov))
             .when_some(lightbox_overlay, |el, ov| el.child(ov))
+            .text_selection_scope(self.selection_scope_id)
     }
 }
 
@@ -20507,16 +21202,20 @@ fn render_inline_diff_body(
     let new_lines: Vec<&str> = diff.new_text.lines().collect();
     let cap = if expanded { 80 } else { 14 };
 
-    let del_bg = rgb_hex(0xF27983).opacity(0.11);
-    let del_word_bg = rgb_hex(0xF27983).opacity(0.28);
-    let add_bg = rgb_hex(0x5EB878).opacity(0.11);
-    let add_word_bg = rgb_hex(0x5EB878).opacity(0.28);
+    let del_fg = tokens.danger;
+    let add_fg = tokens.success;
+    let del_bg = del_fg.opacity(0.11);
+    let del_word_bg = del_fg.opacity(0.26);
+    let add_bg = add_fg.opacity(0.11);
+    let add_word_bg = add_fg.opacity(0.26);
 
     if style == AgentDiffViewStyle::Split {
-        let rows = old_lines.len().max(new_lines.len()).min(cap);
+        let total_rows = old_lines.len().max(new_lines.len());
+        let rows = total_rows.min(cap);
+        let hidden = total_rows.saturating_sub(rows);
         return div()
             .p(px(8.0))
-            .font_family("Menlo")
+            .font_family(tokens.ui_mono.clone())
             .text_size(px(11.0))
             .line_height(px(16.5))
             .flex()
@@ -20546,11 +21245,7 @@ fn render_inline_diff_body(
                             } else {
                                 del_bg
                             })
-                            .text_color(if same {
-                                tokens.text_muted
-                            } else {
-                                rgb_hex(0xF27983)
-                            })
+                            .text_color(if same { tokens.text_muted } else { del_fg })
                             .child(if same {
                                 div().truncate().child(l.to_string())
                             } else {
@@ -20568,11 +21263,7 @@ fn render_inline_diff_body(
                             } else {
                                 add_bg
                             })
-                            .text_color(if same {
-                                tokens.text_muted
-                            } else {
-                                rgb_hex(0x5EB878)
-                            })
+                            .text_color(if same { tokens.text_muted } else { add_fg })
                             .child(if same {
                                 div().truncate().child(r.to_string())
                             } else {
@@ -20580,19 +21271,40 @@ fn render_inline_diff_body(
                             }),
                     )
             }))
+            .when(hidden > 0, |d| {
+                d.child(
+                    div()
+                        .pt(px(4.0))
+                        .px(px(6.0))
+                        .text_size(px(10.2))
+                        .text_color(tokens.text_faint)
+                        .child(format!("+{hidden} more lines · Open Diff Pane")),
+                )
+            })
             .into_any_element();
     }
 
     let mut rows: Vec<AnyElement> = Vec::new();
     let max_old = old_lines.len().min(cap);
     let max_new = new_lines.len().min(cap);
+    let hidden = old_lines
+        .len()
+        .saturating_sub(max_old)
+        .saturating_add(new_lines.len().saturating_sub(max_new));
     let paired = old_lines.len() == new_lines.len();
+    let paired_diffs: Vec<(Vec<term_core::WordDiffSpan>, Vec<term_core::WordDiffSpan>)> = if paired
+    {
+        old_lines
+            .iter()
+            .zip(new_lines.iter())
+            .take(max_old.max(max_new))
+            .map(|(old_l, new_l)| compute_word_diff(old_l, new_l))
+            .collect()
+    } else {
+        Vec::new()
+    };
     for (i, line) in old_lines.iter().take(max_old).enumerate() {
-        let spans = if paired {
-            Some(compute_word_diff(line, new_lines[i]).0)
-        } else {
-            None
-        };
+        let spans = paired_diffs.get(i).map(|(old_sp, _)| old_sp);
         rows.push(
             div()
                 .w_full()
@@ -20601,10 +21313,10 @@ fn render_inline_diff_body(
                 .bg(del_bg)
                 .flex()
                 .gap(px(6.0))
-                .text_color(rgb_hex(0xF27983))
+                .text_color(del_fg)
                 .child("−")
                 .child(if let Some(sp) = spans {
-                    render_word_spans(&sp, del_word_bg)
+                    render_word_spans(sp, del_word_bg)
                 } else {
                     div().child((*line).to_string())
                 })
@@ -20612,11 +21324,7 @@ fn render_inline_diff_body(
         );
     }
     for (i, line) in new_lines.iter().take(max_new).enumerate() {
-        let spans = if paired {
-            Some(compute_word_diff(old_lines[i], line).1)
-        } else {
-            None
-        };
+        let spans = paired_diffs.get(i).map(|(_, new_sp)| new_sp);
         rows.push(
             div()
                 .w_full()
@@ -20625,10 +21333,10 @@ fn render_inline_diff_body(
                 .bg(add_bg)
                 .flex()
                 .gap(px(6.0))
-                .text_color(rgb_hex(0x5EB878))
+                .text_color(add_fg)
                 .child("+")
                 .child(if let Some(sp) = spans {
-                    render_word_spans(&sp, add_word_bg)
+                    render_word_spans(sp, add_word_bg)
                 } else {
                     div().child((*line).to_string())
                 })
@@ -20638,12 +21346,22 @@ fn render_inline_diff_body(
 
     div()
         .py(px(6.0))
-        .font_family("Menlo")
+        .font_family(tokens.ui_mono.clone())
         .text_size(px(11.0))
         .line_height(px(16.5))
         .flex()
         .flex_col()
         .children(rows)
+        .when(hidden > 0, |d| {
+            d.child(
+                div()
+                    .pt(px(4.0))
+                    .px(px(10.0))
+                    .text_size(px(10.2))
+                    .text_color(tokens.text_faint)
+                    .child(format!("+{hidden} more lines · Open Diff Pane")),
+            )
+        })
         .into_any_element()
 }
 
@@ -20754,14 +21472,44 @@ struct TranscriptRowDiffPlan {
 fn same_surviving_group_row(a: &TranscriptRowSpec, b: &TranscriptRowSpec) -> bool {
     match (a, b) {
         (
-            TranscriptRowSpec::FoldedWorkGroup { start_idx: sa, .. },
-            TranscriptRowSpec::FoldedWorkGroup { start_idx: sb, .. },
-        ) => sa == sb,
+            TranscriptRowSpec::FoldedWorkGroup { group_key: ka, .. }
+            | TranscriptRowSpec::ExpandedWorkGroupHeader { group_key: ka, .. },
+            TranscriptRowSpec::FoldedWorkGroup { group_key: kb, .. }
+            | TranscriptRowSpec::ExpandedWorkGroupHeader { group_key: kb, .. },
+        ) => ka == kb,
         (
-            TranscriptRowSpec::GroupedReads { start_idx: sa, .. },
-            TranscriptRowSpec::GroupedReads { start_idx: sb, .. },
-        ) => sa == sb,
+            TranscriptRowSpec::GroupedReads { group_key: ka, .. },
+            TranscriptRowSpec::GroupedReads { group_key: kb, .. },
+        ) => ka == kb,
         _ => false,
+    }
+}
+
+fn transcript_row_anchor_item(spec: &TranscriptRowSpec) -> Option<usize> {
+    match spec {
+        TranscriptRowSpec::Item { item_idx, .. }
+        | TranscriptRowSpec::WorkGroupItem { item_idx, .. } => Some(*item_idx),
+        TranscriptRowSpec::FoldedWorkGroup { start_idx, .. }
+        | TranscriptRowSpec::ExpandedWorkGroupHeader { start_idx, .. }
+        | TranscriptRowSpec::GroupedReads { start_idx, .. } => Some(*start_idx),
+        TranscriptRowSpec::BottomPad => None,
+    }
+}
+
+fn transcript_row_contains_item(spec: &TranscriptRowSpec, idx: usize) -> bool {
+    match spec {
+        TranscriptRowSpec::Item { item_idx, .. }
+        | TranscriptRowSpec::WorkGroupItem { item_idx, .. } => *item_idx == idx,
+        TranscriptRowSpec::FoldedWorkGroup {
+            start_idx, end_idx, ..
+        }
+        | TranscriptRowSpec::ExpandedWorkGroupHeader {
+            start_idx, end_idx, ..
+        }
+        | TranscriptRowSpec::GroupedReads {
+            start_idx, end_idx, ..
+        } => idx >= *start_idx && idx < *end_idx,
+        TranscriptRowSpec::BottomPad => false,
     }
 }
 
@@ -20795,8 +21543,8 @@ fn plan_transcript_row_diff(
         };
     }
 
-    // Row count changed, but any leading `FoldedWorkGroup` / `GroupedReads` with the same
-    // `start_idx` survives in-place (e.g. a trailing live tool folding into the work group).
+    // Row count changed, but any leading `FoldedWorkGroup` / `ExpandedWorkGroupHeader` /
+    // `GroupedReads` with the same `group_key` survives in-place (pixel-locked under cursor).
     let mut splice_start = prefix;
     while splice_start < old_end
         && splice_start < new_end
@@ -20806,8 +21554,9 @@ fn plan_transcript_row_diff(
     }
 
     let splice = Some((splice_start..old_end, new_end - splice_start));
-    let remeasure_ranges = if new_end > prefix {
-        vec![prefix..new_end]
+    // `splice()` already marks newly inserted rows `Unmeasured`; only remeasure surviving prefix rows.
+    let remeasure_ranges = if splice_start > prefix {
+        vec![prefix..splice_start]
     } else {
         Vec::new()
     };
@@ -20820,55 +21569,148 @@ fn plan_transcript_row_diff(
     }
 }
 
-/// Builds the virtualized `MessageScroller` row specification from `snapshot.items`,
-/// folding consecutive completed tool calls into semantic work groups while keeping
-/// the active/streaming tail unfolded.
+struct BuildRowsFoldContext<'a> {
+    fold_work: bool,
+    hide_thinking: bool,
+    is_session_busy: bool,
+    grace_call_ids: &'a HashSet<&'a str>,
+    pinned_open_tools: &'a HashSet<String>,
+    active_subagent_parents: &'a HashSet<&'a str>,
+    running_script_call_ids: &'a HashSet<&'a str>,
+    work_group_pins: &'a HashMap<String, bool>,
+    search_auto_expanded: &'a HashSet<String>,
+}
+
+fn work_group_key_for_run(start_idx: usize, run: &[AgentTranscriptItem]) -> String {
+    match run.first() {
+        Some(AgentTranscriptItem::Thinking { id, .. }) => format!("wg-{id}"),
+        Some(AgentTranscriptItem::Tool(tc)) => format!("wg-{}", tc.call_id),
+        _ => format!("wg-{start_idx}"),
+    }
+}
+
+fn read_group_key_for_run(start_idx: usize, run: &[AgentTranscriptItem]) -> String {
+    match run.first() {
+        Some(AgentTranscriptItem::Tool(tc)) => format!("rg-{}", tc.call_id),
+        _ => format!("rg-{start_idx}"),
+    }
+}
+
+fn item_is_foldable_now(
+    item: &AgentTranscriptItem,
+    is_tail_item: bool,
+    ctx: &BuildRowsFoldContext<'_>,
+) -> bool {
+    match item {
+        AgentTranscriptItem::Thinking { .. } => {
+            if ctx.hide_thinking {
+                return false;
+            }
+            !(ctx.is_session_busy && is_tail_item)
+        }
+        AgentTranscriptItem::Tool(tc) => {
+            if is_irc_write_tool(tc) {
+                return false;
+            }
+            if tc.status == AgentToolStatus::Running {
+                return false;
+            }
+            if tc.status == AgentToolStatus::Failed || tc.exit_code.is_some_and(|c| c != 0) {
+                return false;
+            }
+            if tc.call_id.starts_with("local-bash-") {
+                return false;
+            }
+            if tc.expanded || ctx.pinned_open_tools.contains(&tc.call_id) {
+                return false;
+            }
+            if ctx.grace_call_ids.contains(tc.call_id.as_str()) {
+                return false;
+            }
+            if ctx.active_subagent_parents.contains(tc.call_id.as_str()) {
+                return false;
+            }
+            if ctx.running_script_call_ids.contains(tc.call_id.as_str()) {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Builds virtualized `ListState` row specifications from `snapshot.items`.
+/// When `fold_work` is enabled, consecutive settled tool/work steps collapse by default
+/// into a single `FoldedWorkGroup` pill while running, failed, spotlight-grace, and
+/// user-pinned tools stay visible; expanding a group emits flat virtualized `WorkGroupItem` rows.
 fn build_transcript_row_specs(
     items: &[AgentTranscriptItem],
-    fold_work: bool,
-    group_reads: bool,
-    is_session_busy: bool,
+    ctx: &BuildRowsFoldContext<'_>,
 ) -> (Vec<TranscriptRowSpec>, HashMap<usize, usize>) {
     let mut rows: Vec<TranscriptRowSpec> = Vec::with_capacity(items.len() + 1);
     let mut user_turn_rows: HashMap<usize, usize> = HashMap::new();
     let mut cur_user_turn_idx = 0usize;
     let mut idx = 0usize;
+    let total_len = items.len();
 
-    while idx < items.len() {
-        if fold_work && is_foldable_work_item(&items[idx]) {
+    while idx < total_len {
+        if ctx.hide_thinking && matches!(items[idx], AgentTranscriptItem::Thinking { .. }) {
+            idx += 1;
+            continue;
+        }
+
+        if ctx.fold_work && item_is_foldable_now(&items[idx], idx + 1 == total_len, ctx) {
             let start = idx;
-            while idx < items.len() && is_foldable_work_item(&items[idx]) {
+            while idx < total_len && item_is_foldable_now(&items[idx], idx + 1 == total_len, ctx) {
                 idx += 1;
             }
-            // Keep any trailing running tool(s) visible outside the folded prefix!
-            let mut split_end = idx;
-            while split_end > start
-                && matches!(
-                    &items[split_end - 1],
-                    AgentTranscriptItem::Tool(t) if t.status == AgentToolStatus::Running
-                )
-            {
-                split_end -= 1;
-            }
-            if split_end.saturating_sub(start) >= 2 {
-                let has_following = items[split_end..].iter().any(|it| {
-                    matches!(
-                        it,
-                        AgentTranscriptItem::Assistant { .. } | AgentTranscriptItem::User { .. }
-                    )
-                }) || !is_session_busy;
-                let has_running_in_prefix = items[start..split_end].iter().any(|it| {
-                    matches!(it, AgentTranscriptItem::Tool(t) if t.status == AgentToolStatus::Running)
+            let run = &items[start..idx];
+            let has_tool = run.iter().any(|it| matches!(it, AgentTranscriptItem::Tool(_)));
+            if run.len() >= 2 && has_tool {
+                let group_key = work_group_key_for_run(start, run);
+                // Inherit an explicit open pin if a newly completed outer tool merged a pinned inner group.
+                let inherited_open = run.iter().any(|it| match it {
+                    AgentTranscriptItem::Tool(t) => {
+                        let k = format!("wg-{}", t.call_id);
+                        ctx.work_group_pins.get(&k).copied() == Some(true)
+                            || ctx.search_auto_expanded.contains(&k)
+                    }
+                    AgentTranscriptItem::Thinking { id, .. } => {
+                        let k = format!("wg-{id}");
+                        ctx.work_group_pins.get(&k).copied() == Some(true)
+                            || ctx.search_auto_expanded.contains(&k)
+                    }
+                    _ => false,
                 });
-                rows.push(TranscriptRowSpec::FoldedWorkGroup {
-                    start_idx: start,
-                    end_idx: split_end,
-                    is_finished: !has_running_in_prefix && has_following,
-                    turn_idx: cur_user_turn_idx,
-                });
-                for live_i in split_end..idx {
-                    rows.push(TranscriptRowSpec::Item {
-                        item_idx: live_i,
+                let is_open = match ctx.work_group_pins.get(&group_key).copied() {
+                    Some(explicit) => explicit,
+                    None => ctx.search_auto_expanded.contains(&group_key) || inherited_open,
+                };
+                if is_open {
+                    rows.push(TranscriptRowSpec::ExpandedWorkGroupHeader {
+                        group_key: group_key.clone(),
+                        start_idx: start,
+                        end_idx: idx,
+                        turn_idx: cur_user_turn_idx,
+                    });
+                    for item_i in start..idx {
+                        if ctx.hide_thinking
+                            && matches!(items[item_i], AgentTranscriptItem::Thinking { .. })
+                        {
+                            continue;
+                        }
+                        rows.push(TranscriptRowSpec::WorkGroupItem {
+                            group_key: group_key.clone(),
+                            item_idx: item_i,
+                            turn_idx: cur_user_turn_idx,
+                            is_last: item_i + 1 == idx,
+                        });
+                    }
+                } else {
+                    rows.push(TranscriptRowSpec::FoldedWorkGroup {
+                        group_key,
+                        start_idx: start,
+                        end_idx: idx,
                         turn_idx: cur_user_turn_idx,
                     });
                 }
@@ -20877,16 +21719,21 @@ fn build_transcript_row_specs(
             idx = start;
         }
 
-        if group_reads
+        // Always group consecutive completed reads when fold_work is off.
+        if !ctx.fold_work
             && let AgentTranscriptItem::Tool(tc) = &items[idx]
             && tc.category == AgentToolCategory::Read
             && tc.status == AgentToolStatus::Completed
+            && !tc.expanded
+            && !ctx.grace_call_ids.contains(tc.call_id.as_str())
         {
             let start = idx;
-            while idx < items.len() {
+            while idx < total_len {
                 if let AgentTranscriptItem::Tool(t) = &items[idx]
                     && t.category == AgentToolCategory::Read
                     && t.status == AgentToolStatus::Completed
+                    && !t.expanded
+                    && !ctx.grace_call_ids.contains(t.call_id.as_str())
                 {
                     idx += 1;
                 } else {
@@ -20894,7 +21741,9 @@ fn build_transcript_row_specs(
                 }
             }
             if idx - start >= 2 {
+                let group_key = read_group_key_for_run(start, &items[start..idx]);
                 rows.push(TranscriptRowSpec::GroupedReads {
+                    group_key,
                     start_idx: start,
                     end_idx: idx,
                     turn_idx: cur_user_turn_idx,
@@ -21302,52 +22151,52 @@ fn sample_prompt_rail_indices(total: usize, active: usize, cap: usize) -> Vec<us
     out
 }
 
-fn transcript_content_fingerprint(snap: &AgentTranscriptState) -> (usize, usize) {
-    let mut bytes = 0usize;
-    for item in &snap.items {
+fn compute_transcript_summary_stats(
+    items: &[AgentTranscriptItem],
+) -> ((usize, usize), (usize, usize), usize, bool) {
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let mut perms = 0usize;
+    let mut asks = 0usize;
+    let mut running_bg_jobs = 0usize;
+    let mut has_conversation = false;
+    for item in items {
         match item {
-            AgentTranscriptItem::User { text, .. } => bytes += text.len(),
-            AgentTranscriptItem::Thinking { text, .. } => bytes += text.len(),
-            AgentTranscriptItem::Assistant { text, .. } => bytes += text.len(),
-            AgentTranscriptItem::Tool(tc) => {
-                bytes += tc.output_text.len() + tc.terminal_output.len() + tc.input_json.len();
+            AgentTranscriptItem::User { .. } | AgentTranscriptItem::Irc { .. } => {
+                has_conversation = true;
             }
-            AgentTranscriptItem::Permission(p) => bytes += p.summary.len(),
-            AgentTranscriptItem::Elicitation(e) => {
-                bytes += e.message.len();
-                if let Some(meta) = &e.plan_review {
-                    bytes = bytes
-                        .wrapping_add(meta.content.len())
-                        .wrapping_add(meta.plan_path.as_deref().map_or(0, str::len));
+            AgentTranscriptItem::Tool(tc) => {
+                has_conversation = true;
+                if is_background_job_tool(tc) {
+                    running_bg_jobs += 1;
+                }
+                if let Some(d) = &tc.diff {
+                    let (a, r) = d.line_stats();
+                    added += a;
+                    removed += r;
+                }
+                for d in &tc.extra_diffs {
+                    let (a, r) = d.line_stats();
+                    added += a;
+                    removed += r;
                 }
             }
-            AgentTranscriptItem::Compaction {
-                tokens_before,
-                tokens_after,
-                error,
-                ..
-            } => {
-                bytes = bytes
-                    .wrapping_add(tokens_before.unwrap_or(0) as usize)
-                    .wrapping_add(tokens_after.unwrap_or(0) as usize)
-                    .wrapping_add(error.as_deref().map_or(0, str::len));
+            AgentTranscriptItem::Permission(p) => {
+                has_conversation = true;
+                if p.resolved.is_none() {
+                    perms += 1;
+                }
             }
-            AgentTranscriptItem::Notice { text, .. } => bytes += text.len(),
-            AgentTranscriptItem::Irc {
-                from,
-                to,
-                body,
-                status,
-                ..
-            } => {
-                bytes += from.len()
-                    + to.len()
-                    + body.len()
-                    + status.as_deref().map_or(0, str::len);
+            AgentTranscriptItem::Elicitation(e) => {
+                has_conversation = true;
+                if e.resolved.is_none() {
+                    asks += 1;
+                }
             }
+            _ => {}
         }
     }
-    (snap.items.len(), bytes)
+    ((added, removed), (perms, asks), running_bg_jobs, has_conversation)
 }
 
 fn format_compaction_divider_label(
@@ -21402,14 +22251,6 @@ fn resolve_irc_worker_id(label: &str) -> &str {
         .map(|(head, _)| head)
         .unwrap_or(without_role);
     without_subpath.trim()
-}
-
-fn is_foldable_work_item(item: &AgentTranscriptItem) -> bool {
-    match item {
-        AgentTranscriptItem::Thinking { .. } => true,
-        AgentTranscriptItem::Tool(tc) => !is_irc_write_tool(tc),
-        _ => false,
-    }
 }
 
 fn pretty_json_clip(raw: &str, max_chars: usize) -> String {
@@ -21628,7 +22469,7 @@ fn translucent_theme_surface(tokens: &ThemeTokens, tint_accent: f32, glass_alpha
     let alpha = if tokens.pane_bg.a >= 0.99 {
         1.0
     } else {
-        tokens.pane_bg.a.max(glass_alpha_floor).min(0.90)
+        tokens.pane_bg.a.max(glass_alpha_floor).min(0.96)
     };
     tinted.opacity(alpha)
 }
@@ -21896,12 +22737,14 @@ enum LocalSlashAction {
     OpenSecretsVault,
     OpenMemory,
     ApplyChatStyle(AgentChatStyle),
+    ToggleFoldWork,
     ToggleCustomizePanel,
     Btw { prompt: Option<String> },
     Handoff(Option<AgentKind>),
 }
 
 const LOCAL_SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("fold", "Toggle Fold Work (collapse completed tool calls into compact groups)"),
     ("reader", "Switch to Reader View preset (editorial prose, rich inline cards)"),
     ("console", "Switch to Console View preset (monospace stream, Tape dock & footer bar)"),
     ("customize", "Open live Customize Studio popover (`/customize`, `/style`)"),
@@ -21978,6 +22821,7 @@ fn parse_local_slash_command(input: &str) -> Option<LocalSlashAction> {
         "memory" | "memories" => Some(LocalSlashAction::OpenMemory),
         "reader" => Some(LocalSlashAction::ApplyChatStyle(AgentChatStyle::Reader)),
         "console" => Some(LocalSlashAction::ApplyChatStyle(AgentChatStyle::Console)),
+        "fold" => Some(LocalSlashAction::ToggleFoldWork),
         "customize" | "style" => Some(LocalSlashAction::ToggleCustomizePanel),
         "agent" | "agents" => Some(LocalSlashAction::OpenAgentSwitcher),
         "omp" => Some(LocalSlashAction::SwitchAgent(AgentKind::Omp)),
@@ -23032,19 +23876,173 @@ mod tests {
             mk("r2", AgentToolCategory::Edit, AgentToolStatus::Completed),
             mk("r3", AgentToolCategory::Shell, AgentToolStatus::Running),
         ];
-        let (rows, turns) = build_transcript_row_specs(&items, true, true, true);
+        let grace: HashSet<&str> = HashSet::new();
+        let pinned = HashSet::new();
+        let empty_str_set: HashSet<&str> = HashSet::new();
+        let gpins = HashMap::new();
+        let search_exp = HashSet::new();
+        let ctx = BuildRowsFoldContext {
+            fold_work: true,
+            hide_thinking: false,
+            is_session_busy: true,
+            grace_call_ids: &grace,
+            pinned_open_tools: &pinned,
+            active_subagent_parents: &empty_str_set,
+            running_script_call_ids: &empty_str_set,
+            work_group_pins: &gpins,
+            search_auto_expanded: &search_exp,
+        };
+        let (rows, turns) = build_transcript_row_specs(&items, &ctx);
         assert_eq!(turns.get(&0).copied(), Some(0));
         assert!(matches!(
             rows.get(1),
             Some(TranscriptRowSpec::FoldedWorkGroup {
                 start_idx: 1,
                 end_idx: 3,
-                is_finished: false,
                 ..
             })
         ));
         assert!(matches!(
             rows.get(2),
+            Some(TranscriptRowSpec::Item { item_idx: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn fold_work_spotlight_grace_failed_and_expanded_flat_rows() {
+        let mk = |id: &str, cat: AgentToolCategory, status: AgentToolStatus| {
+            AgentTranscriptItem::Tool(AgentToolCall {
+                call_id: id.into(),
+                name: "t".into(),
+                mcp_server: None,
+                mcp_tool: None,
+                category: cat,
+                title: id.into(),
+                intent: None,
+                status,
+                input_json: String::new(),
+                output_text: String::new(),
+                terminal_output: String::new(),
+                exit_code: None,
+                language: None,
+                file_path: None,
+                diff: None,
+                extra_diffs: Vec::new(),
+                sources: Vec::new(),
+                match_count: None,
+                started_ms: 0,
+                duration_ms: None,
+                expanded: false,
+            })
+        };
+        let items = vec![
+            mk("t1", AgentToolCategory::Read, AgentToolStatus::Completed),
+            mk("t2", AgentToolCategory::Search, AgentToolStatus::Completed),
+            mk("t3", AgentToolCategory::Shell, AgentToolStatus::Completed),
+            mk("t4", AgentToolCategory::Shell, AgentToolStatus::Failed),
+        ];
+        let mut grace: HashSet<&str> = HashSet::new();
+        grace.insert("t3");
+        let pinned = HashSet::new();
+        let empty_str_set: HashSet<&str> = HashSet::new();
+        let mut gpins = HashMap::new();
+        let search_exp = HashSet::new();
+
+        // 1. t3 in spotlight grace + t4 failed stay unfolded; t1..t2 fold into FoldedWorkGroup.
+        let ctx = BuildRowsFoldContext {
+            fold_work: true,
+            hide_thinking: false,
+            is_session_busy: false,
+            grace_call_ids: &grace,
+            pinned_open_tools: &pinned,
+            active_subagent_parents: &empty_str_set,
+            running_script_call_ids: &empty_str_set,
+            work_group_pins: &gpins,
+            search_auto_expanded: &search_exp,
+        };
+        let (rows, _) = build_transcript_row_specs(&items, &ctx);
+        let group_key = match rows.first() {
+            Some(TranscriptRowSpec::FoldedWorkGroup {
+                group_key,
+                start_idx: 0,
+                end_idx: 2,
+                ..
+            }) => group_key.clone(),
+            other => panic!("expected FoldedWorkGroup(0..2), got {other:?}"),
+        };
+        assert!(matches!(
+            rows.get(1),
+            Some(TranscriptRowSpec::Item { item_idx: 2, .. })
+        ));
+        assert!(matches!(
+            rows.get(2),
+            Some(TranscriptRowSpec::Item { item_idx: 3, .. })
+        ));
+
+        // 2. Pinning the group open emits flat virtualized ExpandedWorkGroupHeader + WorkGroupItem rows.
+        gpins.insert(group_key.clone(), true);
+        let ctx_open = BuildRowsFoldContext {
+            fold_work: true,
+            hide_thinking: false,
+            is_session_busy: false,
+            grace_call_ids: &grace,
+            pinned_open_tools: &pinned,
+            active_subagent_parents: &empty_str_set,
+            running_script_call_ids: &empty_str_set,
+            work_group_pins: &gpins,
+            search_auto_expanded: &search_exp,
+        };
+        let (rows_open, _) = build_transcript_row_specs(&items, &ctx_open);
+        assert!(matches!(
+            rows_open.first(),
+            Some(TranscriptRowSpec::ExpandedWorkGroupHeader {
+                start_idx: 0,
+                end_idx: 2,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rows_open.get(1),
+            Some(TranscriptRowSpec::WorkGroupItem {
+                item_idx: 0,
+                is_last: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rows_open.get(2),
+            Some(TranscriptRowSpec::WorkGroupItem {
+                item_idx: 1,
+                is_last: true,
+                ..
+            })
+        ));
+
+        // 3. After grace expires, t3 folds into 0..3 while failed t4 stays visible.
+        let grace_empty: HashSet<&str> = HashSet::new();
+        let gpins_empty = HashMap::new();
+        let ctx_later = BuildRowsFoldContext {
+            fold_work: true,
+            hide_thinking: false,
+            is_session_busy: false,
+            grace_call_ids: &grace_empty,
+            pinned_open_tools: &pinned,
+            active_subagent_parents: &empty_str_set,
+            running_script_call_ids: &empty_str_set,
+            work_group_pins: &gpins_empty,
+            search_auto_expanded: &search_exp,
+        };
+        let (rows_later, _) = build_transcript_row_specs(&items, &ctx_later);
+        assert!(matches!(
+            rows_later.first(),
+            Some(TranscriptRowSpec::FoldedWorkGroup {
+                start_idx: 0,
+                end_idx: 3,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rows_later.get(1),
             Some(TranscriptRowSpec::Item { item_idx: 3, .. })
         ));
     }
@@ -23087,9 +24085,9 @@ mod tests {
         let old_grow = vec![
             user.clone(),
             TranscriptRowSpec::FoldedWorkGroup {
+                group_key: "wg-t1".into(),
                 start_idx: 1,
                 end_idx: 4,
-                is_finished: false,
                 turn_idx: 0,
             },
             pad.clone(),
@@ -23097,9 +24095,9 @@ mod tests {
         let new_grow = vec![
             user.clone(),
             TranscriptRowSpec::FoldedWorkGroup {
+                group_key: "wg-t1".into(),
                 start_idx: 1,
                 end_idx: 5,
-                is_finished: true,
                 turn_idx: 0,
             },
             pad.clone(),
@@ -23116,9 +24114,9 @@ mod tests {
         let old_fold = vec![
             user.clone(),
             TranscriptRowSpec::FoldedWorkGroup {
+                group_key: "wg-t1".into(),
                 start_idx: 1,
                 end_idx: 5,
-                is_finished: false,
                 turn_idx: 0,
             },
             TranscriptRowSpec::Item {
@@ -23130,9 +24128,9 @@ mod tests {
         let new_fold = vec![
             user.clone(),
             TranscriptRowSpec::FoldedWorkGroup {
+                group_key: "wg-t1".into(),
                 start_idx: 1,
                 end_idx: 6,
-                is_finished: true,
                 turn_idx: 0,
             },
             pad.clone(),
@@ -23145,12 +24143,13 @@ mod tests {
 
         // 3. Fold-in plus newly appended trailing item:
         //    [User, FWG(1..5), Item(5), BottomPad] -> [User, FWG(1..6), Item(6), Item(7), BottomPad]
+        //    Only surviving row 1 is remeasured; rows 2..4 are freshly spliced (measured by GPUI).
         let new_fold_append = vec![
             user.clone(),
             TranscriptRowSpec::FoldedWorkGroup {
+                group_key: "wg-t1".into(),
                 start_idx: 1,
                 end_idx: 6,
-                is_finished: false,
                 turn_idx: 0,
             },
             TranscriptRowSpec::Item {
@@ -23165,12 +24164,13 @@ mod tests {
         ];
         let plan_fold_append = plan_transcript_row_diff(&old_fold, &new_fold_append);
         assert_eq!(plan_fold_append.splice, Some((2..3, 2)));
-        assert_eq!(plan_fold_append.remeasure_ranges, vec![1..4]);
+        assert_eq!(plan_fold_append.remeasure_ranges, vec![1..2]);
 
         // 4. Surviving GroupedReads absorbs trailing read item without splicing row 1.
         let old_reads = vec![
             user.clone(),
             TranscriptRowSpec::GroupedReads {
+                group_key: "rg-r1".into(),
                 start_idx: 2,
                 end_idx: 4,
                 turn_idx: 0,
@@ -23184,6 +24184,7 @@ mod tests {
         let new_reads = vec![
             user.clone(),
             TranscriptRowSpec::GroupedReads {
+                group_key: "rg-r1".into(),
                 start_idx: 2,
                 end_idx: 5,
                 turn_idx: 0,
@@ -23194,7 +24195,7 @@ mod tests {
         assert_eq!(plan_reads.splice, Some((2..3, 0)));
         assert_eq!(plan_reads.remeasure_ranges, vec![1..2]);
 
-        // 5. Pure append without surviving group splices at end and remeasures only new row.
+        // 5. Pure append without surviving group splices at end; no duplicate remeasure needed.
         let old_append = vec![user.clone(), pad.clone()];
         let new_append = vec![
             user,
@@ -23206,7 +24207,7 @@ mod tests {
         ];
         let plan_append = plan_transcript_row_diff(&old_append, &new_append);
         assert_eq!(plan_append.splice, Some((1..1, 1)));
-        assert_eq!(plan_append.remeasure_ranges, vec![1..2]);
+        assert!(plan_append.remeasure_ranges.is_empty());
     }
 
     #[test]
@@ -23360,18 +24361,48 @@ mod tests {
             })
         };
 
-        assert!(!is_foldable_work_item(&make_tool(
-            "write",
-            Some("agent://WorkerA")
-        )));
-        assert!(!is_foldable_work_item(&make_tool(
-            "Write",
-            Some("agent://WorkerA/effort")
-        )));
-        assert!(is_foldable_work_item(&make_tool(
-            "write",
-            Some("src/main.rs")
-        )));
+        let grace: HashSet<&str> = HashSet::new();
+        let pinned = HashSet::new();
+        let empty_str_set: HashSet<&str> = HashSet::new();
+        let gpins = HashMap::new();
+        let search_exp = HashSet::new();
+        let ctx = BuildRowsFoldContext {
+            fold_work: true,
+            hide_thinking: true,
+            is_session_busy: false,
+            grace_call_ids: &grace,
+            pinned_open_tools: &pinned,
+            active_subagent_parents: &empty_str_set,
+            running_script_call_ids: &empty_str_set,
+            work_group_pins: &gpins,
+            search_auto_expanded: &search_exp,
+        };
+
+        assert!(!item_is_foldable_now(
+            &make_tool("write", Some("agent://WorkerA")),
+            false,
+            &ctx
+        ));
+        assert!(!item_is_foldable_now(
+            &make_tool("Write", Some("agent://WorkerA/effort")),
+            false,
+            &ctx
+        ));
+        assert!(item_is_foldable_now(
+            &make_tool("write", Some("src/main.rs")),
+            false,
+            &ctx
+        ));
+        // Hidden thinking is excluded from folded work counts too.
+        assert!(!item_is_foldable_now(
+            &AgentTranscriptItem::Thinking {
+                id: "th-1".into(),
+                text: "hidden".into(),
+                collapsed: true,
+            },
+            false,
+            &ctx
+        ));
     }
 
     #[test]
@@ -23425,10 +24456,14 @@ mod tests {
             parse_local_slash_command("/style"),
             Some(LocalSlashAction::ToggleCustomizePanel)
         );
+        assert_eq!(
+            parse_local_slash_command("/fold"),
+            Some(LocalSlashAction::ToggleFoldWork)
+        );
 
         let all = matching_slash_commands("/", &[], &[]);
         let names: Vec<&str> = all.iter().map(|c| c.name.as_str()).collect();
-        for expected in ["reader", "console", "customize", "style"] {
+        for expected in ["reader", "console", "customize", "style", "fold"] {
             assert!(names.contains(&expected), "missing /{expected} in {names:?}");
         }
         assert_eq!(

@@ -116,6 +116,8 @@ pub enum PaletteAction {
     SaveFile,
     OpenAgent,
     OpenAgentHistory,
+    ToggleFoldWork,
+    CustomizeAgentView,
     ResumeAgentSession { cwd: PathBuf, session_id: String },
     OpenAgentKind(AgentKind),
     OpenBrowser,
@@ -506,6 +508,28 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 shortcut: sc("open_agent_history"),
                 is_active: false,
                 action: PaletteAction::OpenAgentHistory,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: if settings.agent_fold_work {
+                    "Agent: Disable Fold Work".into()
+                } else {
+                    "Agent: Enable Fold Work".into()
+                },
+                detail: "collapse completed tool calls into compact work groups".into(),
+                icon: PaletteIcon::Glyph(IconName::Layers),
+                shortcut: sc("toggle_fold_work"),
+                is_active: settings.agent_fold_work,
+                action: PaletteAction::ToggleFoldWork,
+            },
+            PaletteItem {
+                section: PaletteSection::Actions,
+                label: "Customize Agent View".into(),
+                detail: "style presets, folding, tools, typography & chrome".into(),
+                icon: PaletteIcon::Glyph(IconName::SlidersHorizontal),
+                shortcut: None,
+                is_active: false,
+                action: PaletteAction::CustomizeAgentView,
             },
             PaletteItem {
                 section: PaletteSection::Actions,

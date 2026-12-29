@@ -1,8 +1,7 @@
 use crate::actions::{SHORTCUT_DEFS, effective_binding, format_keystroke_display};
 use crate::agent_canvas::{
     effort_index_for_ratio, effort_slider_ratio_from_x, render_ambient_agent_backdrop,
-    render_animated_theme_gradient_line, render_sailry_effort_track, render_streaming_shimmer_bar,
-    thinking_effort_colors,
+    render_animated_theme_gradient_line, render_sailry_effort_track, thinking_effort_colors,
 };
 use crate::agent_pane::infer_provider_meta;
 use crate::motion::{nav_spring, sample_enter, slider_spring, spring_f32};
@@ -35,8 +34,8 @@ use std::time::Instant;
 #[derive(Clone, Copy)]
 struct SettingsThinkingSliderDrag;
 
-fn settings_slider_anim_phase(window: &mut Window, reduce_motion: bool) -> f32 {
-    if reduce_motion {
+fn settings_slider_anim_phase(window: &mut Window, reduce_motion: bool, active: bool) -> f32 {
+    if reduce_motion || !active {
         return 0.0;
     }
     static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -49,10 +48,10 @@ use term_core::{
     AgentContextBarStyle, AgentDensity, AgentDiffViewStyle, AgentFontStyle, AgentHeroStyle,
     AgentInterfaceMode, AgentIsolationMode, AgentKind, AgentOpenPlacement, AgentPermissionMode,
     AgentSandboxMode, AgentStatusBarStyle, AgentSubagentDockStyle, AgentThinkingStyle,
-    AgentToolDisplay, AgentToolVisualStyle, AgentTranscriptWidth, AgentUserBubbleStyle,
-    AppSettings, AppearanceMode, BellBehavior,
-    CloseOnExit, ColorAdjustments, CursorStyleSetting, DEFAULT_SEMANTIC_ESCAPE_CHARS,
-    EPHEMERAL_SANDBOX_INSTALL_CMD, EditorKeymap, LAYERFS_INSTALL_CMD, LayoutMode,
+    AgentToolVisualStyle, AgentTranscriptWidth, AgentUserBubbleStyle, AppSettings,
+    AppearanceMode, BellBehavior, CloseOnExit, ColorAdjustments, CursorStyleSetting,
+    DEFAULT_SEMANTIC_ESCAPE_CHARS, EPHEMERAL_SANDBOX_INSTALL_CMD, EditorKeymap,
+    LAYERFS_INSTALL_CMD, LayoutMode, MAX_AGENT_FONT_SIZE, MIN_AGENT_FONT_SIZE,
     NOTIFICATION_SOUNDS, OMP_PROVIDERS, OmpConfigEntry, OmpProviderCategory,
     OmpProviderConnectionState, OmpValueType, PaneId, PromptClockStyle, PromptColorScheme,
     PromptDirectoryStyle, PromptFill, PromptFrame, PromptGitStyle, PromptPreset, PromptSegment,
@@ -268,11 +267,7 @@ pub struct SettingsControls {
     pub scroll_speed: Entity<SliderState>,
     pub viewer_font_size: Entity<SliderState>,
     pub app_zoom: Entity<SliderState>,
-    pub agent_thought_lines: Entity<SliderState>,
-    pub agent_visible_turns: Entity<SliderState>,
     pub agent_font_size: Entity<SliderState>,
-    pub agent_line_height: Entity<SliderState>,
-    pub agent_composer_radius: Entity<SliderState>,
     pub agent_omp_binary_input: Entity<InputState>,
     pub agent_claude_binary_input: Entity<InputState>,
     pub agent_antigravity_binary_input: Entity<InputState>,
@@ -408,11 +403,13 @@ impl SettingsControls {
         let scroll_speed = make_slider(50.0, 250.0, 10.0, initial.scroll_speed_percent as f32, cx);
         let viewer_font_size = make_slider(10.0, 18.0, 0.5, initial.viewer_font_size, cx);
         let app_zoom = make_slider(0.80, 1.30, 0.02, initial.app_zoom, cx);
-        let agent_thought_lines = make_slider(1.0, 12.0, 1.0, initial.agent_thought_lines as f32, cx);
-        let agent_visible_turns = make_slider(2.0, 100.0, 2.0, initial.agent_visible_turns as f32, cx);
-        let agent_font_size = make_slider(11.5, 16.5, 0.5, initial.agent_font_size, cx);
-        let agent_line_height = make_slider(1.25, 1.85, 0.05, initial.agent_line_height, cx);
-        let agent_composer_radius = make_slider(0.0, 28.0, 2.0, initial.agent_composer_radius, cx);
+        let agent_font_size = make_slider(
+            MIN_AGENT_FONT_SIZE,
+            MAX_AGENT_FONT_SIZE,
+            0.5,
+            initial.agent_font_size,
+            cx,
+        );
         let omp_compact_threshold = make_slider(15.0, 95.0, 1.0, 40.0, cx);
         let omp_compact_reserve = make_slider(2_048.0, 131_072.0, 2_048.0, 16_384.0, cx);
         let omp_compact_keep = make_slider(2_048.0, 131_072.0, 2_048.0, 20_480.0, cx);
@@ -638,20 +635,8 @@ impl SettingsControls {
         });
         bind_slider!(viewer_font_size, |s: &mut AppSettings, v| s.viewer_font_size = v);
         bind_slider!(app_zoom, |s: &mut AppSettings, v| s.app_zoom = v);
-        bind_slider!(agent_thought_lines, |s: &mut AppSettings, v: f32| {
-            s.agent_thought_lines = v.round().clamp(1.0, 12.0) as u8;
-        });
-        bind_slider!(agent_visible_turns, |s: &mut AppSettings, v: f32| {
-            s.agent_visible_turns = v.round().clamp(2.0, 100.0) as u16;
-        });
         bind_slider!(agent_font_size, |s: &mut AppSettings, v: f32| {
-            s.agent_font_size = (v * 2.0).round() / 2.0;
-        });
-        bind_slider!(agent_line_height, |s: &mut AppSettings, v: f32| {
-            s.agent_line_height = ((v * 20.0).round() / 20.0).clamp(1.25, 1.85);
-        });
-        bind_slider!(agent_composer_radius, |s: &mut AppSettings, v: f32| {
-            s.agent_composer_radius = v.round().clamp(0.0, 28.0);
+            s.agent_font_size = ((v * 2.0).round() / 2.0).clamp(MIN_AGENT_FONT_SIZE, MAX_AGENT_FONT_SIZE);
         });
 
         macro_rules! bind_omp_slider {
@@ -738,11 +723,7 @@ impl SettingsControls {
             scroll_speed,
             viewer_font_size,
             app_zoom,
-            agent_thought_lines,
-            agent_visible_turns,
             agent_font_size,
-            agent_line_height,
-            agent_composer_radius,
             agent_omp_binary_input,
             agent_claude_binary_input,
             agent_antigravity_binary_input,
@@ -806,11 +787,7 @@ impl SettingsControls {
         set_val!(self.scroll_speed, settings.scroll_speed_percent as f32);
         set_val!(self.viewer_font_size, settings.viewer_font_size);
         set_val!(self.app_zoom, settings.app_zoom);
-        set_val!(self.agent_thought_lines, settings.agent_thought_lines as f32);
-        set_val!(self.agent_visible_turns, settings.agent_visible_turns as f32);
         set_val!(self.agent_font_size, settings.agent_font_size);
-        set_val!(self.agent_line_height, settings.agent_line_height);
-        set_val!(self.agent_composer_radius, settings.agent_composer_radius);
         set_text!(self.font_family_input, &settings.font_family);
         set_text!(
             self.default_shell_input,
@@ -3151,43 +3128,6 @@ fn render_appearance_page(
                         )
                         .child(accent_strip),
                 )
-                .child(setting_row(
-                    "Agent backdrop gradient",
-                    Some("Match the gradient behind the Agent UI to the selected color scheme."),
-                    tokens,
-                    segmented_control(
-                        "appearance-agent-backdrop-style",
-                        [
-                            (
-                                "Match Theme",
-                                settings.agent_backdrop_style == AgentBackdropStyle::ThemeMatch,
-                            ),
-                            (
-                                "Riot",
-                                settings.agent_backdrop_style == AgentBackdropStyle::Riot,
-                            ),
-                            (
-                                "Under Glow",
-                                settings.agent_backdrop_style == AgentBackdropStyle::UnderGlow,
-                            ),
-                            (
-                                "Glass",
-                                settings.agent_backdrop_style == AgentBackdropStyle::MinimalGlass,
-                            ),
-                        ],
-                        |this, idx, cx| {
-                            let st = match idx {
-                                0 => AgentBackdropStyle::ThemeMatch,
-                                1 => AgentBackdropStyle::Riot,
-                                2 => AgentBackdropStyle::UnderGlow,
-                                _ => AgentBackdropStyle::MinimalGlass,
-                            };
-                            this.mutate_settings(|s| s.agent_backdrop_style = st, cx);
-                        },
-                        tokens,
-                        cx,
-                    ),
-                ))
                 .child(filter_bar)
                 .child(
                     div()
@@ -6297,8 +6237,7 @@ fn render_agent_appearance_preview(
     let composer_layout = settings.agent_composer_layout;
     let is_full_extended = composer_shape == AgentComposerShape::FullExtended;
     let is_chat_bubble = composer_shape == AgentComposerShape::ChatBubble;
-    let framed_tools = settings.agent_tool_visual_style == AgentToolVisualStyle::FramedCards
-        || settings.agent_tool_display == AgentToolDisplay::DetailedCards;
+    let framed_tools = settings.agent_tool_visual_style == AgentToolVisualStyle::FramedCards;
     let mini_composer_bg = match composer_shape {
         AgentComposerShape::FullExtended => {
             if is_dark {
@@ -6326,19 +6265,17 @@ fn render_agent_appearance_preview(
         .flex()
         .items_center()
         .gap(px(5.0))
-        .when(settings.agent_show_provider_icon, |p| {
-            p.child(
-                div()
-                    .w(px(15.0))
-                    .h(px(15.0))
-                    .rounded_full()
-                    .bg(rgb_hex(0x38BDF8).opacity(0.20))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(render_provider_svg("google", 9.5, rgb_hex(0x38BDF8))),
-            )
-        })
+        .child(
+            div()
+                .w(px(15.0))
+                .h(px(15.0))
+                .rounded_full()
+                .bg(rgb_hex(0x38BDF8).opacity(0.20))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(render_provider_svg("google", 9.5, rgb_hex(0x38BDF8))),
+        )
         .child(
             div()
                 .text_size(px(10.0))
@@ -6482,12 +6419,6 @@ fn render_agent_appearance_preview(
                 None,
             ),
         };
-    let mini_shimmer_inset = match composer_shape {
-        AgentComposerShape::FullExtended => 0.0,
-        AgentComposerShape::DockedFlat => 4.0,
-        AgentComposerShape::FloatingCard => 8.0,
-        AgentComposerShape::ChatBubble => 14.0,
-    };
     let (mini_box_footer, mini_outer_footer) = if is_full_extended {
         (mini_bubble_footer, None)
     } else {
@@ -6506,38 +6437,19 @@ fn render_agent_appearance_preview(
                 .py(px(9.0))
         })
         .when(!is_full_extended, |d| {
-            let r = match composer_shape {
-                AgentComposerShape::ChatBubble => {
-                    (settings.agent_composer_radius * 0.85).clamp(10.0, 22.0)
-                }
-                AgentComposerShape::FloatingCard | AgentComposerShape::DockedFlat => {
-                    (settings.agent_composer_radius * 0.78).clamp(0.0, 20.0)
-                }
-                AgentComposerShape::FullExtended => 0.0,
-            };
+            let r = (composer_shape.native_radius_px() * 0.80).clamp(0.0, 20.0);
             d.px(px(if is_chat_bubble { 12.0 } else { 10.0 }))
                 .py(px(7.0))
                 .rounded(px(r))
                 .border_1()
                 .border_color(tokens.border_subtle)
                 .when(composer_shape == AgentComposerShape::FloatingCard, |el| {
-                    el.shadow(floating_shadows())
+                    el.shadow(floating_shadows(is_dark))
                 })
                 .when(is_chat_bubble, |el| {
                     el.shadow(bubble_composer_shadows(is_dark))
                 })
         })
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .left(px(mini_shimmer_inset))
-                .right(px(mini_shimmer_inset))
-                .h(px(2.0))
-                .overflow_hidden()
-                .when(!is_full_extended, |d| d.rounded_full())
-                .child(render_streaming_shimmer_bar(1.9, tokens, 2.0, false)),
-        )
         .child(
             div()
                 .w_full()
@@ -6645,7 +6557,7 @@ fn render_agent_appearance_preview(
         .child({
             let user_text = "Refactor model picker & icons";
             let work_text = if settings.agent_fold_work {
-                "Worked for 12.4s · +3"
+                "Worked · 3 steps  +12 −4"
             } else {
                 "Read agent_pane.rs · 24ms"
             };
@@ -7229,16 +7141,14 @@ fn render_agent_appearance_preview(
                     .into_any_element(),
             };
 
-            let show_tape_strip = settings.agent_show_live_workers
-                && settings.agent_subagent_dock_style == AgentSubagentDockStyle::TapeStrip;
-            let show_subagent_pills = settings.agent_show_live_workers
-                && settings.agent_subagent_dock_style == AgentSubagentDockStyle::CompactPills;
+            let show_tape_strip =
+                settings.agent_subagent_dock_style == AgentSubagentDockStyle::TapeStrip;
+            let show_subagent_pills =
+                settings.agent_subagent_dock_style == AgentSubagentDockStyle::CompactPills;
             let show_context_progress = matches!(
                 settings.agent_context_bar_style,
                 AgentContextBarStyle::ProgressBar | AgentContextBarStyle::Both
-            ) || (settings.agent_show_context_line
-                && settings.agent_context_bar_style != AgentContextBarStyle::Hidden
-                && settings.agent_context_bar_style != AgentContextBarStyle::RingChip);
+            );
 
             div()
                 .w_full()
@@ -7663,7 +7573,7 @@ fn render_composer_shape_mini_preview(
                         .bg(card_bg)
                         .border_1()
                         .border_color(border_c)
-                        .shadow(floating_shadows())
+                        .shadow(floating_shadows(is_dark))
                         .px(px(5.0))
                         .py(px(3.0))
                         .flex()
@@ -7706,149 +7616,6 @@ fn render_composer_shape_mini_preview(
                                 .child(div().w(px(18.0)).h(px(3.5)).rounded_full().bg(line_c))
                                 .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(accent)),
                         ),
-                )
-                .into_any_element(),
-        })
-        .into_any_element()
-}
-
-fn render_composer_layout_mini_preview(
-    layout: AgentComposerLayout,
-    is_dark: bool,
-    tokens: &crate::theme::ThemeTokens,
-    selected: bool,
-) -> AnyElement {
-    let shell_bg = tokens.term_bg;
-    let card_bg = if is_dark {
-        rgb_hex(0x212429)
-    } else {
-        Hsla::white()
-    };
-    let line_c = if is_dark {
-        Hsla::white().opacity(0.18)
-    } else {
-        Hsla::black().opacity(0.15)
-    };
-    let pill_c = if is_dark {
-        Hsla::white().opacity(0.24)
-    } else {
-        Hsla::black().opacity(0.18)
-    };
-    let accent = tokens.accent;
-    let border_c = if selected {
-        accent.opacity(0.70)
-    } else {
-        tokens.border_strong
-    };
-
-    div()
-        .w(px(110.0))
-        .h(px(48.0))
-        .rounded(px(7.0))
-        .bg(shell_bg)
-        .border_1()
-        .border_color(border_c)
-        .p(px(6.0))
-        .flex()
-        .flex_col()
-        .justify_center()
-        .child(match layout {
-            AgentComposerLayout::Standard => div()
-                .w_full()
-                .h(px(32.0))
-                .rounded(px(6.0))
-                .bg(card_bg)
-                .border_1()
-                .border_color(tokens.border_subtle)
-                .px(px(6.0))
-                .py(px(5.0))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .child(div().w(px(52.0)).h(px(3.5)).rounded_full().bg(line_c))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(3.0))
-                                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(pill_c))
-                                .child(div().w(px(28.0)).h(px(6.0)).rounded_full().bg(pill_c)),
-                        )
-                        .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(accent)),
-                )
-                .into_any_element(),
-            AgentComposerLayout::BubbleInline => div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(4.5))
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(20.0))
-                        .rounded_full()
-                        .bg(card_bg)
-                        .border_1()
-                        .border_color(tokens.border_subtle)
-                        .px(px(6.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(pill_c))
-                                .child(div().w(px(42.0)).h(px(3.5)).rounded_full().bg(line_c)),
-                        )
-                        .child(div().w(px(9.0)).h(px(9.0)).rounded_full().bg(accent)),
-                )
-                .child(
-                    div()
-                        .px(px(4.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(div().w(px(26.0)).h(px(4.5)).rounded_full().bg(pill_c))
-                        .child(div().w(px(18.0)).h(px(4.0)).rounded_full().bg(line_c)),
-                )
-                .into_any_element(),
-            AgentComposerLayout::TopToolbar => div()
-                .w_full()
-                .h(px(34.0))
-                .rounded(px(6.0))
-                .bg(card_bg)
-                .border_1()
-                .border_color(tokens.border_subtle)
-                .px(px(6.0))
-                .py(px(4.0))
-                .flex()
-                .flex_col()
-                .justify_between()
-                .child(
-                    div()
-                        .pb(px(3.5))
-                        .border_b_1()
-                        .border_color(tokens.border_subtle)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().w(px(30.0)).h(px(5.0)).rounded_full().bg(pill_c))
-                        .child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(line_c)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().w(px(46.0)).h(px(3.5)).rounded_full().bg(line_c))
-                        .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(accent)),
                 )
                 .into_any_element(),
         })
@@ -8312,37 +8079,9 @@ fn render_agent_page(
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.0))
-                                    .pb(px(4.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(tokens.text)
-                                                    .child("Agent layout preset"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(tokens.text_muted)
-                                                    .child("Pick one of 8 curated conversation layouts (Editorial, Timeline, Terminal, Dialogue, Cards, Ledger, Cells, Whisper)."),
-                                            ),
-                                    )
-                                    .child(render_agent_layout_preset_gallery(settings, tokens, cx)),
-                            )
-                            .child(card_divider(tokens))
                             .child(setting_row(
                                 "Fold work",
-                                Some("Groups omp's tool calls and thoughts under a \"Worked for 1m 20s\" row, one line per step."),
+                                Some("Shows tool calls briefly as they complete, then collapses them into a single summary pill. Toggle anytime with ⌘⇧F or /fold."),
                                 tokens,
                                 Switch::new("agent-fold-work")
                                     .checked(settings.agent_fold_work)
@@ -8354,71 +8093,8 @@ fn render_agent_page(
                             ))
                             .child(card_divider(tokens))
                             .child(setting_row(
-                                "Fold finished work",
-                                Some("Finished work shows only its heading and tool icons; click it to list the steps."),
-                                tokens,
-                                Switch::new("agent-fold-finished-work")
-                                    .checked(settings.agent_fold_finished_work)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        let val = *v;
-                                        this.mutate_settings(
-                                            |s| s.agent_fold_finished_work = val,
-                                            cx,
-                                        );
-                                    }))
-                                    .into_any_element(),
-                            ))
-                            .child(card_divider(tokens))
-                            .child(setting_row(
-                                "Fold thinking",
-                                Some("Reads a thought as a \"Thought\" row that opens into its full reasoning."),
-                                tokens,
-                                Switch::new("agent-fold-thinking")
-                                    .checked(settings.agent_fold_thinking)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        let val = *v;
-                                        this.mutate_settings(|s| s.agent_fold_thinking = val, cx);
-                                    }))
-                                    .into_any_element(),
-                            ))
-                            .child(card_divider(tokens))
-                            .child(setting_slider_row(
-                                "Thought lines",
-                                Some("How many lines a folded thinking step shows before it's cut off."),
-                                format!("{} lines", settings.agent_thought_lines),
-                                &c.agent_thought_lines,
-                                !settings.agent_fold_thinking,
-                                tokens,
-                            ))
-                            .child(card_divider(tokens))
-                            .child(setting_slider_row(
-                                "Visible chats",
-                                Some("Recent user turns kept rendered in long conversations; earlier turns collapse above."),
-                                format!("{} turns", settings.agent_visible_turns),
-                                &c.agent_visible_turns,
-                                false,
-                                tokens,
-                            ))
-                            .child(card_divider(tokens))
-                            .child(setting_row(
-                                "Context line",
-                                Some("The line along the top of omp's composer that fills as the conversation uses its context window; a click on it shows what fills it. Off, the composer draws none."),
-                                tokens,
-                                Switch::new("agent-context-line")
-                                    .checked(settings.agent_show_context_line)
-                                    .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                        let val = *v;
-                                        this.mutate_settings(
-                                            |s| s.agent_show_context_line = val,
-                                            cx,
-                                        );
-                                    }))
-                                    .into_any_element(),
-                            ))
-                            .child(card_divider(tokens))
-                            .child(setting_row(
                                 "Keep composer open",
-                                Some("omp's composer stays open in full when you move to another pane."),
+                                Some("Keep the composer open in full when you move focus to another pane."),
                                 tokens,
                                 Switch::new("agent-keep-composer-open")
                                     .checked(settings.agent_keep_composer_open)
@@ -8435,9 +8111,8 @@ fn render_agent_page(
                     ))
                     .child(footnote_lines(
                         &[
-                            "Fold work: Off, each call shows on its own.",
-                            "Fold thinking: Off, its steps show in full.",
-                            "Keep composer open: Off, it folds to one row — the session's name, active model and usage — giving its room to the conversation.",
+                            "Fold work: Off keeps every tool call expanded individually. Failed tools always stay visible.",
+                            "Keep composer open: Off folds the unfocused composer to one compact bar unless an approval prompt is pending.",
                         ],
                         tokens,
                     )),
@@ -8533,7 +8208,11 @@ fn render_agent_page(
                                                     .gap(px(6.0))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.mutate_settings(
-                                                            |s| s.agent_composer_shape = shape,
+                                                            |s| {
+                                                                s.agent_composer_shape = shape;
+                                                                s.agent_composer_radius =
+                                                                    shape.native_radius_px();
+                                                            },
                                                             cx,
                                                         );
                                                     }))
@@ -8565,117 +8244,12 @@ fn render_agent_page(
                                         )),
                                 ),
                         )
-                        .child(card_divider(tokens))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(tokens.text)
-                                                .child("Chat box layout"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(tokens.text_muted)
-                                                .child("Arrange the text input, model controls, and Send button inside the chat box."),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_stretch()
-                                        .gap(px(8.0))
-                                        .children(AgentComposerLayout::ALL.iter().copied().map(
-                                            |layout| {
-                                                let selected =
-                                                    settings.agent_composer_layout == layout;
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "composer-layout-card-{}",
-                                                        layout.label()
-                                                    )))
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .p(px(8.0))
-                                                    .rounded(px(9.0))
-                                                    .border_1()
-                                                    .border_color(if selected {
-                                                        accent.opacity(0.75)
-                                                    } else {
-                                                        tokens.border_subtle
-                                                    })
-                                                    .bg(if selected {
-                                                        active_bg
-                                                    } else {
-                                                        gpui_kit::transparent_black()
-                                                    })
-                                                    .when(!selected, |d| {
-                                                        d.hover(move |s| s.bg(hover_bg))
-                                                    })
-                                                    .flex()
-                                                    .flex_col()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.mutate_settings(
-                                                            |s| s.agent_composer_layout = layout,
-                                                            cx,
-                                                        );
-                                                    }))
-                                                    .child(render_composer_layout_mini_preview(
-                                                        layout, is_dark, tokens, selected,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.5))
-                                                            .font_weight(if selected {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
-                                                                FontWeight::MEDIUM
-                                                            })
-                                                            .text_color(if selected {
-                                                                tokens.text
-                                                            } else {
-                                                                tokens.text_muted
-                                                            })
-                                                            .child(layout.label()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(10.0))
-                                                            .text_color(tokens.text_faint)
-                                                            .child(layout.description()),
-                                                    )
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(card_divider(tokens))
-                        .child(setting_slider_row(
-                            "Composer corner radius",
-                            Some("Roundness of the floating chat box container (0–28px)."),
-                            format!("{:.0}px", settings.agent_composer_radius),
-                            &c.agent_composer_radius,
-                            false,
-                            tokens,
-                        ))
                         .into_any_element()
                 },
             ))
             .child(section_block(
                 "Telemetry, Docks & Status Bar",
-                Some("Configure the bottom status bar, context window meter, subagent dock, live activity ticker, and quick controls."),
+                Some("Configure the bottom status bar, context window meter, subagent dock, live activity ticker, and telemetry."),
                 tokens,
                 div()
                     .flex()
@@ -8718,7 +8292,7 @@ fn render_agent_page(
                     .child(card_divider(tokens))
                     .child(setting_row(
                         "Context meter style",
-                        Some("Display context window usage as a full-width progress bar, compact ring chip, both, or hidden."),
+                        Some("Display context window usage as a progress bar, compact ring chip, both, or hidden."),
                         tokens,
                         segmented_control(
                             "agent-context-bar-style",
@@ -8750,22 +8324,7 @@ fn render_agent_page(
                                     2 => AgentContextBarStyle::Both,
                                     _ => AgentContextBarStyle::Hidden,
                                 };
-                                this.mutate_settings(
-                                    |s| {
-                                        s.agent_context_bar_style = st;
-                                        s.agent_show_context_ring = matches!(
-                                            st,
-                                            AgentContextBarStyle::RingChip
-                                                | AgentContextBarStyle::Both
-                                        );
-                                        s.agent_show_context_line = matches!(
-                                            st,
-                                            AgentContextBarStyle::ProgressBar
-                                                | AgentContextBarStyle::Both
-                                        );
-                                    },
-                                    cx,
-                                );
+                                this.mutate_settings(|s| s.agent_context_bar_style = st, cx);
                             },
                             tokens,
                             cx,
@@ -8801,14 +8360,7 @@ fn render_agent_page(
                                     1 => AgentSubagentDockStyle::CompactPills,
                                     _ => AgentSubagentDockStyle::Hidden,
                                 };
-                                this.mutate_settings(
-                                    |s| {
-                                        s.agent_subagent_dock_style = st;
-                                        s.agent_show_live_workers =
-                                            st != AgentSubagentDockStyle::Hidden;
-                                    },
-                                    cx,
-                                );
+                                this.mutate_settings(|s| s.agent_subagent_dock_style = st, cx);
                             },
                             tokens,
                             cx,
@@ -8817,7 +8369,7 @@ fn render_agent_page(
                     .child(card_divider(tokens))
                     .child(setting_row(
                         "Live activity ticker",
-                        Some("Display a subtle streaming status ticker with live tool & thinking progress."),
+                        Some("Display a streaming status ticker with live tool & thinking progress."),
                         tokens,
                         Switch::new("agent-activity-ticker")
                             .checked(settings.agent_show_activity_ticker)
@@ -8832,27 +8384,25 @@ fn render_agent_page(
                     ))
                     .child(card_divider(tokens))
                     .child(setting_row(
-                        "Show token counters (↓ / ↑)",
-                        Some("Display live input and output token counts in the Agent footer."),
+                        "Show usage & timings",
+                        Some("Display token counts, estimated session cost, and tool execution durations."),
                         tokens,
-                        Switch::new("agent-token-counts")
-                            .checked(settings.agent_show_token_counts)
+                        Switch::new("agent-usage-timings")
+                            .checked(
+                                settings.agent_show_token_counts
+                                    || settings.agent_show_session_cost
+                                    || settings.agent_show_tool_timings,
+                            )
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
                                 let val = *v;
-                                this.mutate_settings(|s| s.agent_show_token_counts = val, cx);
-                            }))
-                            .into_any_element(),
-                    ))
-                    .child(card_divider(tokens))
-                    .child(setting_row(
-                        "Show session cost ($)",
-                        Some("Show estimated cumulative session cost alongside token usage."),
-                        tokens,
-                        Switch::new("agent-session-cost")
-                            .checked(settings.agent_show_session_cost)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                let val = *v;
-                                this.mutate_settings(|s| s.agent_show_session_cost = val, cx);
+                                this.mutate_settings(
+                                    |s| {
+                                        s.agent_show_token_counts = val;
+                                        s.agent_show_session_cost = val;
+                                        s.agent_show_tool_timings = val;
+                                    },
+                                    cx,
+                                );
                             }))
                             .into_any_element(),
                     ))
@@ -8860,7 +8410,7 @@ fn render_agent_page(
             ))
             .child(section_block(
                 "Canvas & Hero",
-                Some("Tune the translucent atmospheric canvas, welcome hero, and peripheral chrome inside Agent panes."),
+                Some("Tune the atmospheric backdrop, welcome hero, and prompt minimap inside Agent panes."),
                 tokens,
                 div()
                     .flex()
@@ -8936,32 +8486,6 @@ fn render_agent_page(
                     ))
                     .child(card_divider(tokens))
                     .child(setting_row(
-                        "Provider badge in composer",
-                        Some("Lead the active model pill with a crisp provider brand icon."),
-                        tokens,
-                        Switch::new("agent-provider-icon")
-                            .checked(settings.agent_show_provider_icon)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                let val = *v;
-                                this.mutate_settings(|s| s.agent_show_provider_icon = val, cx);
-                            }))
-                            .into_any_element(),
-                    ))
-                    .child(card_divider(tokens))
-                    .child(setting_row(
-                        "Live Subagent dock",
-                        Some("Dock clickable subagent & background job cards above the composer."),
-                        tokens,
-                        Switch::new("agent-show-workers")
-                            .checked(settings.agent_show_live_workers)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                let val = *v;
-                                this.mutate_settings(|s| s.agent_show_live_workers = val, cx);
-                            }))
-                            .into_any_element(),
-                    ))
-                    .child(card_divider(tokens))
-                    .child(setting_row(
                         "Right-edge prompt rail",
                         Some("Subtle turn minimap ticks along the right margin for fast navigation."),
                         tokens,
@@ -8970,19 +8494,6 @@ fn render_agent_page(
                             .on_click(cx.listener(|this, v: &bool, _, cx| {
                                 let val = *v;
                                 this.mutate_settings(|s| s.agent_show_prompt_rail = val, cx);
-                            }))
-                            .into_any_element(),
-                    ))
-                    .child(card_divider(tokens))
-                    .child(setting_row(
-                        "Context usage ring",
-                        Some("Show a 16×16 circular context meter beside the Send button."),
-                        tokens,
-                        Switch::new("agent-context-ring")
-                            .checked(settings.agent_show_context_ring)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                let val = *v;
-                                this.mutate_settings(|s| s.agent_show_context_ring = val, cx);
                             }))
                             .into_any_element(),
                     ))
@@ -9029,15 +8540,6 @@ fn render_agent_page(
                         tokens,
                     ))
                     .child(card_divider(tokens))
-                    .child(setting_slider_row(
-                        "Line height",
-                        Some("Line spacing multiplier for Agent transcript prose (1.25–1.85×)."),
-                        format!("{:.2}×", settings.agent_line_height),
-                        &c.agent_line_height,
-                        false,
-                        tokens,
-                    ))
-                    .child(card_divider(tokens))
                     .child(setting_row(
                         "Transcript width",
                         Some("Maximum reading measure for messages and the composer dock."),
@@ -9078,7 +8580,7 @@ fn render_agent_page(
                     .child(card_divider(tokens))
                     .child(setting_row(
                         "Message density",
-                        Some("Vertical breathing room between transcript items."),
+                        Some("Vertical breathing room and line spacing between transcript items."),
                         tokens,
                         segmented_control(
                             "agent-density",
@@ -9096,37 +8598,17 @@ fn render_agent_page(
                                     1 => AgentDensity::Comfortable,
                                     _ => AgentDensity::Spacious,
                                 };
-                                this.mutate_settings(|s| s.agent_density = d, cx);
+                                this.mutate_settings(
+                                    |s| {
+                                        s.agent_density = d;
+                                        s.agent_line_height = d.line_height();
+                                    },
+                                    cx,
+                                );
                             },
                             tokens,
                             cx,
                         ),
-                    ))
-                    .child(card_divider(tokens))
-                    .child(setting_row(
-                        "Show heading ## markers",
-                        Some("Prefix Markdown headings with subtle monospace `#` / `##` glyphs."),
-                        tokens,
-                        Switch::new("agent-heading-hashes")
-                            .checked(settings.agent_show_heading_hashes)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                let val = *v;
-                                this.mutate_settings(|s| s.agent_show_heading_hashes = val, cx);
-                            }))
-                            .into_any_element(),
-                    ))
-                    .child(card_divider(tokens))
-                    .child(setting_row(
-                        "Inline Git commit SHA chips",
-                        Some("Render commit hashes in responses as clickable diff-inspect chips."),
-                        tokens,
-                        Switch::new("agent-inline-git-chips")
-                            .checked(settings.agent_show_inline_git_chips)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                let val = *v;
-                                this.mutate_settings(|s| s.agent_show_inline_git_chips = val, cx);
-                            }))
-                            .into_any_element(),
                     ))
                     .child(card_divider(tokens))
                     .child(setting_row(
@@ -9244,40 +8726,11 @@ fn render_agent_page(
                                     2 => AgentToolVisualStyle::FramedCards,
                                     _ => AgentToolVisualStyle::Minimal,
                                 };
-                                this.mutate_settings(
-                                    |s| {
-                                        s.agent_tool_visual_style = st;
-                                        match st {
-                                            AgentToolVisualStyle::CompactRows => {
-                                                s.agent_tool_display =
-                                                    AgentToolDisplay::CompactRows;
-                                            }
-                                            AgentToolVisualStyle::FramedCards => {
-                                                s.agent_tool_display =
-                                                    AgentToolDisplay::DetailedCards;
-                                            }
-                                            _ => {}
-                                        }
-                                    },
-                                    cx,
-                                );
+                                this.mutate_settings(|s| s.agent_tool_visual_style = st, cx);
                             },
                             tokens,
                             cx,
                         ),
-                    ))
-                    .child(card_divider(tokens))
-                    .child(setting_row(
-                        "Show tool timings",
-                        Some("Display elapsed execution duration badges beside completed tool calls."),
-                        tokens,
-                        Switch::new("agent-tool-timings")
-                            .checked(settings.agent_show_tool_timings)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                let val = *v;
-                                this.mutate_settings(|s| s.agent_show_tool_timings = val, cx);
-                            }))
-                            .into_any_element(),
                     ))
                     .child(card_divider(tokens))
                     .child(setting_row(
@@ -9302,19 +8755,6 @@ fn render_agent_page(
                             tokens,
                             cx,
                         ),
-                    ))
-                    .child(card_divider(tokens))
-                    .child(setting_row(
-                        "Group consecutive file reads",
-                        Some("Collapse adjacent `read` calls into a compact clickable file tree."),
-                        tokens,
-                        Switch::new("agent-group-reads")
-                            .checked(settings.agent_group_file_reads)
-                            .on_click(cx.listener(|this, v: &bool, _, cx| {
-                                let val = *v;
-                                this.mutate_settings(|s| s.agent_group_file_reads = val, cx);
-                            }))
-                            .into_any_element(),
                     ))
                     .into_any_element(),
             ))
@@ -9548,8 +8988,11 @@ fn render_agent_page(
                                 .unwrap_or(4);
                             let active_lvl = THINK_LEVELS[cur_idx];
                             let (effort_fg, effort_bg) = thinking_effort_colors(active_lvl, tokens);
-                            let slider_phase =
-                                settings_slider_anim_phase(window, cx.reduce_motion());
+                            let slider_phase = settings_slider_anim_phase(
+                                window,
+                                cx.reduce_motion(),
+                                shell.settings_thinking_drag_ratio.is_some(),
+                            );
                             let target_ratio = shell
                                 .settings_thinking_drag_ratio
                                 .unwrap_or_else(|| {
@@ -12205,8 +11648,8 @@ fn render_search_results_page(
         ("Scrollbar visibility & scroll speed multiplier", "Terminal", SettingsCategory::Terminal),
         ("Default shell, startup directory & confirm close running pane", "Terminal", SettingsCategory::Terminal),
         ("Agent opens (Split, Replace, New tab) & Visual Agent (ACP) vs CLI Terminal", "Agent", SettingsCategory::Agent),
-        ("Agent layout presets (Editorial, Timeline, Terminal, Dialogue, Cards, Ledger, Cells, Whisper), Fold work, Fold thinking, Thought lines, Visible chats & Context line", "Agent", SettingsCategory::Agent),
-        ("Agent Appearance (Backdrop, Welcome hero, Transcript width, Density, Font size, User bubble, Composer shape)", "Agent", SettingsCategory::Agent),
+        ("Fold work (show tools briefly then fold, ⌘⇧F, /fold) & Keep composer open", "Agent", SettingsCategory::Agent),
+        ("Agent Appearance (Reader, Console, Zen presets, Backdrop, Welcome hero, Transcript width, Density, Font size, Thinking, Tool block style, Diff layout, Usage & timings, Composer shape)", "Agent", SettingsCategory::Agent),
         ("Models & Providers (Google, Anthropic, OpenAI, Fireworks tiers, Prompt cache, WebSockets, Model roles)", "Agent", SettingsCategory::Agent),
         ("OMP compaction sliders (threshold %, reserve tokens, keep recent, mid-turn, extended context) & retry backoff", "Agent", SettingsCategory::Agent),
         ("OMP tools, todo reminders, prewalk handoff, binary path, LSP diagnostics, memory backend, subagents, LayerFS & Ephemeral Sandbox isolation", "Agent", SettingsCategory::Agent),

@@ -354,6 +354,8 @@ pub struct BrowserPaneView {
     is_pip: bool,
     last_agent_action: Option<(String, Instant)>,
     focus_handle: FocusHandle,
+    poll_wake_tx: smol::channel::Sender<()>,
+    _poll_task: gpui_kit::Task<()>,
     _subs: Vec<Subscription>,
 }
 
@@ -402,23 +404,54 @@ impl BrowserPaneView {
             },
         ));
 
-        // Poll native WKWebView URL/title/loading state gently at ~3Hz
-        cx.spawn(async move |this, cx| {
+        // Poll native WKWebView URL/title/loading state adaptively: ~3Hz while loading/active,
+        // ~0.6Hz when idle visible, skip Objective-C queries while hidden, and wake immediately
+        // on tab activation or navigate().
+        let (poll_wake_tx, poll_wake_rx) = smol::channel::bounded::<()>(1);
+        let poll_task = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(320))
-                    .await;
+                let delay_ms = this
+                    .read_with(cx, |view, _| {
+                        if !view.native_visible.get() {
+                            2500
+                        } else if view.loading || view.last_agent_action.is_some() {
+                            320
+                        } else {
+                            1500
+                        }
+                    })
+                    .unwrap_or(2500);
+                let woke = smol::future::or(
+                    async {
+                        match poll_wake_rx.recv().await {
+                            Ok(()) => Some(()),
+                            Err(_) => None,
+                        }
+                    },
+                    async {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(delay_ms))
+                            .await;
+                        Some(())
+                    },
+                )
+                .await;
+                if woke.is_none() {
+                    break;
+                }
+                while poll_wake_rx.try_recv().is_ok() {}
                 let keep = this
                     .update(cx, |view, cx| {
-                        view.poll_native_meta(cx);
+                        if view.native_visible.get() {
+                            view.poll_native_meta(cx);
+                        }
                     })
                     .is_ok();
                 if !keep {
                     break;
                 }
             }
-        })
-        .detach();
+        });
 
         Self {
             pane_id,
@@ -436,6 +469,8 @@ impl BrowserPaneView {
             is_pip,
             last_agent_action: None,
             focus_handle: cx.focus_handle(),
+            poll_wake_tx,
+            _poll_task: poll_task,
             _subs: subs,
         }
     }
@@ -464,6 +499,7 @@ impl BrowserPaneView {
 
     pub fn mark_agent_action(&mut self, label: impl Into<String>, cx: &mut Context<Self>) {
         self.last_agent_action = Some((label.into(), Instant::now()));
+        let _ = self.poll_wake_tx.try_send(());
         cx.notify();
     }
 
@@ -472,6 +508,9 @@ impl BrowserPaneView {
             self.native_visible.set(visible);
             if let Some(wv) = &self.webview {
                 wv.set_visible(visible);
+            }
+            if visible {
+                let _ = self.poll_wake_tx.try_send(());
             }
         }
     }
@@ -572,6 +611,7 @@ impl BrowserPaneView {
         if let Some(wv) = &self.webview {
             wv.load_url(&normalized);
         }
+        let _ = self.poll_wake_tx.try_send(());
         cx.emit(BrowserPaneEvent::MetaChanged {
             pane_id: self.pane_id,
             url: self.url.clone(),
@@ -584,6 +624,7 @@ impl BrowserPaneView {
         if let Some(wv) = &self.webview {
             wv.go_back();
         }
+        let _ = self.poll_wake_tx.try_send(());
         cx.notify();
     }
 
@@ -591,6 +632,7 @@ impl BrowserPaneView {
         if let Some(wv) = &self.webview {
             wv.go_forward();
         }
+        let _ = self.poll_wake_tx.try_send(());
         cx.notify();
     }
 
@@ -599,6 +641,7 @@ impl BrowserPaneView {
             wv.reload();
         }
         self.loading = true;
+        let _ = self.poll_wake_tx.try_send(());
         cx.notify();
     }
 

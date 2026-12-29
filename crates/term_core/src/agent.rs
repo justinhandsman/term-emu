@@ -18,8 +18,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use uuid::Uuid;
 
@@ -1106,24 +1106,25 @@ pub struct AgentInlineDiff {
 
 impl AgentInlineDiff {
     pub fn line_stats(&self) -> (usize, usize) {
-        let old_lines: Vec<&str> = self.old_text.lines().collect();
-        let new_lines: Vec<&str> = self.new_text.lines().collect();
-        let mut prefix = 0;
-        while prefix < old_lines.len()
-            && prefix < new_lines.len()
-            && old_lines[prefix] == new_lines[prefix]
-        {
-            prefix += 1;
-        }
-        let mut suffix = 0;
-        while suffix + prefix < old_lines.len()
-            && suffix + prefix < new_lines.len()
-            && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
-        {
-            suffix += 1;
-        }
-        let removed = old_lines.len().saturating_sub(prefix + suffix);
-        let added = new_lines.len().saturating_sub(prefix + suffix);
+        let old_count = self.old_text.lines().count();
+        let new_count = self.new_text.lines().count();
+        let prefix = self
+            .old_text
+            .lines()
+            .zip(self.new_text.lines())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let max_suffix = old_count.min(new_count).saturating_sub(prefix);
+        let suffix = self
+            .old_text
+            .lines()
+            .rev()
+            .zip(self.new_text.lines().rev())
+            .take(max_suffix)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let removed = old_count.saturating_sub(prefix + suffix);
+        let added = new_count.saturating_sub(prefix + suffix);
         (added, removed)
     }
 }
@@ -2557,7 +2558,22 @@ impl AgentTranscriptState {
         self.bump();
     }
 
-    pub(crate) fn upsert_tool(&mut self, incoming: AgentToolCall) {
+    pub(crate) fn upsert_tool(&mut self, mut incoming: AgentToolCall) {
+        const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+        if incoming.output_text.len() > MAX_TOOL_OUTPUT_BYTES {
+            let head_end = incoming.output_text.floor_char_boundary(160 * 1024);
+            let tail_start = incoming
+                .output_text
+                .ceil_char_boundary(incoming.output_text.len() - 80 * 1024);
+            let omitted = tail_start.saturating_sub(head_end);
+            let mut capped = String::with_capacity(MAX_TOOL_OUTPUT_BYTES + 64);
+            capped.push_str(&incoming.output_text[..head_end]);
+            capped.push_str(&format!(
+                "\n… [{omitted} bytes truncated for memory efficiency] …\n"
+            ));
+            capped.push_str(&incoming.output_text[tail_start..]);
+            incoming.output_text = capped;
+        }
         self.compact_trailing_expanded_skill_user();
         let mut edit_capture: Option<(bool, Vec<(String, Option<AgentInlineDiff>)>)> = None;
         if let Some(existing) = self.items.iter_mut().rev().find_map(|item| match item {
@@ -3390,15 +3406,25 @@ fn sync_transcript_state_incremental(src: &AgentTranscriptState, dest: &mut Agen
     if dest.plan != src.plan {
         dest.plan.clone_from(&src.plan);
     }
-    dest.plan_draft.clone_from(&src.plan_draft);
-    dest.subagents.clone_from(&src.subagents);
-    dest.usage.clone_from(&src.usage);
+    if dest.plan_draft != src.plan_draft {
+        dest.plan_draft.clone_from(&src.plan_draft);
+    }
+    if dest.subagents != src.subagents {
+        dest.subagents.clone_from(&src.subagents);
+    }
+    if dest.usage != src.usage {
+        dest.usage.clone_from(&src.usage);
+    }
     if dest.model_context_windows.len() != src.model_context_windows.len() {
         dest.model_context_windows
             .clone_from(&src.model_context_windows);
     }
-    dest.compaction.clone_from(&src.compaction);
-    dest.retry.clone_from(&src.retry);
+    if dest.compaction != src.compaction {
+        dest.compaction.clone_from(&src.compaction);
+    }
+    if dest.retry != src.retry {
+        dest.retry.clone_from(&src.retry);
+    }
     if dest.queued_messages != src.queued_messages {
         dest.queued_messages.clone_from(&src.queued_messages);
     }
@@ -3413,16 +3439,50 @@ fn sync_transcript_state_incremental(src: &AgentTranscriptState, dest: &mut Agen
             .clone_from(&src.pending_bash_context);
     }
 
-    // Incremental transcript item sync: reuse unchanged historical items without reallocating.
+    // Incremental transcript item sync: reuse unchanged historical items without reallocating,
+    // and append only newly streamed byte deltas onto growing Assistant/Thinking tails.
     if src.items.len() < dest.items.len() {
         dest.items.clone_from(&src.items);
     } else {
         let shared = dest.items.len();
         for i in 0..shared {
-            let is_active_tail = i + 2 >= src.items.len()
-                && matches!(&src.items[i], AgentTranscriptItem::Tool(tc) if tc.status == AgentToolStatus::Running);
-            if is_active_tail || !items_same_fast(&dest.items[i], &src.items[i]) {
-                dest.items[i].clone_from(&src.items[i]);
+            let is_active_tool = matches!(
+                &src.items[i],
+                AgentTranscriptItem::Tool(tc) if tc.status == AgentToolStatus::Running
+            ) || matches!(
+                &dest.items[i],
+                AgentTranscriptItem::Tool(tc) if tc.status == AgentToolStatus::Running
+            );
+            if !is_active_tool && items_same_fast(&dest.items[i], &src.items[i]) {
+                continue;
+            }
+            match (&mut dest.items[i], &src.items[i]) {
+                (
+                    AgentTranscriptItem::Assistant { id: da, text: dt },
+                    AgentTranscriptItem::Assistant { id: sa, text: st },
+                ) if da == sa && st.len() > dt.len() && st.starts_with(dt.as_str()) => {
+                    dt.push_str(&st[dt.len()..]);
+                }
+                (
+                    AgentTranscriptItem::Thinking {
+                        id: da,
+                        text: dt,
+                        collapsed: dc,
+                    },
+                    AgentTranscriptItem::Thinking {
+                        id: sa,
+                        text: st,
+                        collapsed: sc,
+                    },
+                ) if da == sa && st.len() >= dt.len() && st.starts_with(dt.as_str()) => {
+                    if st.len() > dt.len() {
+                        dt.push_str(&st[dt.len()..]);
+                    }
+                    *dc = *sc;
+                }
+                _ => {
+                    dest.items[i].clone_from(&src.items[i]);
+                }
             }
         }
         if src.items.len() > shared {
@@ -3481,6 +3541,151 @@ impl AgentCheckpointHandle {
     }
 }
 
+/// Cloneable background handle for tailing OMP subagent files off the UI thread.
+#[derive(Clone)]
+pub struct SubagentRefreshHandle {
+    agent_kind: AgentKind,
+    state: Arc<Mutex<AgentTranscriptState>>,
+    subagent_tail_cache: Arc<Mutex<HashMap<String, (u64, u64, bool, u64)>>>,
+    backfilled_completed: Arc<Mutex<HashSet<String>>>,
+    parent_jsonl_cursor: Arc<Mutex<u64>>,
+    cached_parent_jsonl: Arc<Mutex<Option<(String, PathBuf)>>>,
+}
+
+impl SubagentRefreshHandle {
+    pub fn refresh_live_subagents(&self) {
+        if self.agent_kind != AgentKind::Omp {
+            return;
+        }
+        let (session_id, workers_to_check) = {
+            let st = self.state.lock();
+            let Some(sid) = st.session_id.clone() else {
+                return;
+            };
+            let backfilled = self.backfilled_completed.lock();
+            let ids: Vec<(String, bool)> = st
+                .subagents
+                .iter()
+                .filter(|w| {
+                    w.status == AgentToolStatus::Running || !backfilled.contains(&w.id)
+                })
+                .map(|w| (w.id.clone(), w.status == AgentToolStatus::Running))
+                .collect();
+            (sid, ids)
+        };
+        if workers_to_check.is_empty() {
+            return;
+        }
+
+        let parent_path = {
+            let cached = self.cached_parent_jsonl.lock().clone();
+            if let Some((cached_sid, p)) = cached
+                && cached_sid == session_id
+                && p.is_file()
+            {
+                p
+            } else if let Some(found) = find_omp_session_jsonl(&session_id) {
+                *self.cached_parent_jsonl.lock() = Some((session_id.clone(), found.clone()));
+                *self.parent_jsonl_cursor.lock() = 0;
+                found
+            } else {
+                return;
+            }
+        };
+
+        // 1. Tail newly appended complete lines from the parent session JSONL.
+        let parent_chunk = {
+            let mut cursor = self.parent_jsonl_cursor.lock();
+            read_new_complete_lines(&parent_path, &mut cursor)
+        };
+        if let Some(chunk) = parent_chunk {
+            let (parent_workers, parent_irc_blocks) =
+                parse_omp_parent_jsonl_subagent_updates(&chunk);
+            if !parent_workers.is_empty() || !parent_irc_blocks.is_empty() {
+                let mut st = self.state.lock();
+                if st.session_id.as_deref() != Some(session_id.as_str()) {
+                    return;
+                }
+                if !parent_workers.is_empty() {
+                    st.upsert_subagents(parent_workers);
+                }
+                if !parent_irc_blocks.is_empty() {
+                    st.apply_parsed_irc_blocks(parent_irc_blocks);
+                }
+            }
+        }
+
+        // 2. Tail each running (or one-shot completed 0-tool) subagent's files.
+        let Some(stem) = parent_path.file_stem().and_then(|s| s.to_str()) else {
+            return;
+        };
+        let Some(parent_dir) = parent_path.parent() else {
+            return;
+        };
+        let subagent_dir = parent_dir.join(stem);
+
+        let now = now_unix_ms();
+        let mut updates: Vec<(String, SubagentLiveActivity)> = Vec::new();
+        let mut completed_checked: Vec<String> = Vec::new();
+        {
+            let mut cache = self.subagent_tail_cache.lock();
+            for (worker_id, is_running) in workers_to_check {
+                if !is_running {
+                    completed_checked.push(worker_id.clone());
+                }
+                let (last_jsonl_len, last_md_len, last_has_tombstone, last_checked_ms) =
+                    cache.get(&worker_id).copied().unwrap_or((0, 0, false, 0));
+                if is_running && last_checked_ms > 0 && now.saturating_sub(last_checked_ms) < 250 {
+                    continue;
+                }
+                if let Some((new_jsonl_len, new_md_len, new_has_tombstone, activity)) =
+                    read_omp_subagent_live_activity_in_dir(
+                        &subagent_dir,
+                        &worker_id,
+                        last_jsonl_len,
+                        last_md_len,
+                        last_has_tombstone,
+                    )
+                {
+                    cache.insert(
+                        worker_id.clone(),
+                        (new_jsonl_len, new_md_len, new_has_tombstone, now),
+                    );
+                    updates.push((worker_id, activity));
+                } else {
+                    cache.insert(
+                        worker_id,
+                        (last_jsonl_len, last_md_len, last_has_tombstone, now),
+                    );
+                }
+            }
+        }
+        if !completed_checked.is_empty() {
+            let mut backfilled = self.backfilled_completed.lock();
+            for id in completed_checked {
+                backfilled.insert(id);
+            }
+        }
+
+        if updates.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock();
+        if st.session_id.as_deref() != Some(session_id.as_str()) {
+            return;
+        }
+        let mut changed = false;
+        for (worker_id, activity) in updates {
+            if apply_subagent_live_activity(&mut st, &worker_id, activity) {
+                changed = true;
+            }
+        }
+        if changed {
+            st.bump();
+        }
+    }
+}
+
 pub struct AgentSession {
     agent_kind: AgentKind,
     state: Arc<Mutex<AgentTranscriptState>>,
@@ -3490,8 +3695,10 @@ pub struct AgentSession {
     binary_path: PathBuf,
     env_extra: Vec<(String, String)>,
     temp_files: Mutex<Vec<PathBuf>>,
-    subagent_tail_cache: Mutex<HashMap<String, (u64, u64, bool, u64)>>,
-    parent_jsonl_cursor: Mutex<u64>,
+    subagent_tail_cache: Arc<Mutex<HashMap<String, (u64, u64, bool, u64)>>>,
+    backfilled_completed: Arc<Mutex<HashSet<String>>>,
+    parent_jsonl_cursor: Arc<Mutex<u64>>,
+    cached_parent_jsonl: Arc<Mutex<Option<(String, PathBuf)>>>,
     local_bash_cancel: Arc<AtomicBool>,
 }
 
@@ -3607,8 +3814,10 @@ impl AgentSession {
             binary_path,
             env_extra,
             temp_files: Mutex::new(temp_files),
-            subagent_tail_cache: Mutex::new(HashMap::new()),
-            parent_jsonl_cursor: Mutex::new(0),
+            subagent_tail_cache: Arc::new(Mutex::new(HashMap::new())),
+            backfilled_completed: Arc::new(Mutex::new(HashSet::new())),
+            parent_jsonl_cursor: Arc::new(Mutex::new(0)),
+            cached_parent_jsonl: Arc::new(Mutex::new(None)),
             local_bash_cancel: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -3617,107 +3826,32 @@ impl AgentSession {
         self.agent_kind
     }
 
+    pub fn has_pending_subagent_refresh(&self) -> bool {
+        if self.agent_kind != AgentKind::Omp {
+            return false;
+        }
+        let st = self.state.lock();
+        let backfilled = self.backfilled_completed.lock();
+        st.subagents.iter().any(|w| {
+            w.status == AgentToolStatus::Running || !backfilled.contains(&w.id)
+        })
+    }
+
+    pub fn subagent_refresh_handle(&self) -> SubagentRefreshHandle {
+        SubagentRefreshHandle {
+            agent_kind: self.agent_kind,
+            state: Arc::clone(&self.state),
+            subagent_tail_cache: Arc::clone(&self.subagent_tail_cache),
+            backfilled_completed: Arc::clone(&self.backfilled_completed),
+            parent_jsonl_cursor: Arc::clone(&self.parent_jsonl_cursor),
+            cached_parent_jsonl: Arc::clone(&self.cached_parent_jsonl),
+        }
+    }
+
     /// Tails the OMP parent session JSONL and subagent transcripts/artifacts on disk to backfill
     /// live tool calls, completion/cancellation status, outputs, and bidirectional IRC messages.
     pub fn refresh_live_subagents(&self) {
-        if self.agent_kind != AgentKind::Omp {
-            return;
-        }
-        let (session_id, worker_ids) = {
-            let st = self.state.lock();
-            let Some(sid) = st.session_id.clone() else {
-                return;
-            };
-            let ids: Vec<String> = st
-                .subagents
-                .iter()
-                .filter(|w| w.status == AgentToolStatus::Running || w.tool_count == 0)
-                .map(|w| w.id.clone())
-                .collect();
-            (sid, ids)
-        };
-        if worker_ids.is_empty() {
-            return;
-        }
-
-        let Some(parent_path) = find_omp_session_jsonl(&session_id) else {
-            return;
-        };
-
-        // 1. Tail newly appended complete lines from the parent session JSONL.
-        let parent_chunk = {
-            let mut cursor = self.parent_jsonl_cursor.lock();
-            read_new_complete_lines(&parent_path, &mut cursor)
-        };
-        if let Some(chunk) = parent_chunk {
-            let (parent_workers, parent_irc_blocks) =
-                parse_omp_parent_jsonl_subagent_updates(&chunk);
-            if !parent_workers.is_empty() || !parent_irc_blocks.is_empty() {
-                let mut st = self.state.lock();
-                if !parent_workers.is_empty() {
-                    st.upsert_subagents(parent_workers);
-                }
-                if !parent_irc_blocks.is_empty() {
-                    st.apply_parsed_irc_blocks(parent_irc_blocks);
-                }
-            }
-        }
-
-        // 2. Tail each running or zero-tool subagent's `.jsonl`, `.md`, and `.jsonl.tombstone`.
-        let Some(stem) = parent_path.file_stem().and_then(|s| s.to_str()) else {
-            return;
-        };
-        let Some(parent_dir) = parent_path.parent() else {
-            return;
-        };
-        let subagent_dir = parent_dir.join(stem);
-
-        let now = now_unix_ms();
-        let mut updates: Vec<(String, SubagentLiveActivity)> = Vec::new();
-        {
-            let mut cache = self.subagent_tail_cache.lock();
-            for worker_id in worker_ids {
-                let (last_jsonl_len, last_md_len, last_has_tombstone, last_checked_ms) =
-                    cache.get(&worker_id).copied().unwrap_or((0, 0, false, 0));
-                if last_checked_ms > 0 && now.saturating_sub(last_checked_ms) < 250 {
-                    continue;
-                }
-                if let Some((new_jsonl_len, new_md_len, new_has_tombstone, activity)) =
-                    read_omp_subagent_live_activity_in_dir(
-                        &subagent_dir,
-                        &worker_id,
-                        last_jsonl_len,
-                        last_md_len,
-                        last_has_tombstone,
-                    )
-                {
-                    cache.insert(
-                        worker_id.clone(),
-                        (new_jsonl_len, new_md_len, new_has_tombstone, now),
-                    );
-                    updates.push((worker_id, activity));
-                } else {
-                    cache.insert(
-                        worker_id,
-                        (last_jsonl_len, last_md_len, last_has_tombstone, now),
-                    );
-                }
-            }
-        }
-
-        if updates.is_empty() {
-            return;
-        }
-        let mut st = self.state.lock();
-        let mut changed = false;
-        for (worker_id, activity) in updates {
-            if apply_subagent_live_activity(&mut st, &worker_id, activity) {
-                changed = true;
-            }
-        }
-        if changed {
-            st.bump();
-        }
+        self.subagent_refresh_handle().refresh_live_subagents();
     }
 
     pub fn sandbox_policy(&self) -> &AgentSandboxPolicy {
@@ -4441,7 +4575,9 @@ impl AgentSession {
             prev
         };
         self.subagent_tail_cache.lock().clear();
+        self.backfilled_completed.lock().clear();
         *self.parent_jsonl_cursor.lock() = 0;
+        *self.cached_parent_jsonl.lock() = None;
 
         let mut needs_respawn = should_respawn_for_workspace_change(
             self.agent_kind,
@@ -4684,7 +4820,9 @@ impl AgentSession {
             (busy, prev_sid)
         };
         self.subagent_tail_cache.lock().clear();
+        self.backfilled_completed.lock().clear();
         *self.parent_jsonl_cursor.lock() = 0;
+        *self.cached_parent_jsonl.lock() = None;
 
         let mut guard = self.backend.lock();
         if let Some(SessionBackend::Acp(wire)) = guard.as_mut() {
@@ -4869,7 +5007,6 @@ pub fn spawn_local_bash_into_state(
                     let safe_cut = tc.terminal_output.ceil_char_boundary(cut);
                     tc.terminal_output.drain(..safe_cut);
                 }
-                tc.output_text = tc.terminal_output.clone();
             }
             st.bump();
         };
@@ -4951,6 +5088,7 @@ pub fn spawn_local_bash_into_state(
                 tc.output_text = tc.terminal_output.clone();
                 tc.status = AgentToolStatus::Failed;
             } else {
+                tc.output_text = tc.terminal_output.clone();
                 tc.status = if exit_code == Some(0) {
                     AgentToolStatus::Completed
                 } else {
@@ -5099,17 +5237,44 @@ fn spawn_omp_acp_session(
         }
     });
 
-    // Background hook #2: tail OMP's live session JSONL file for real-time mid-turn
-    // context occupancy, token breakdown, and exact USD cost directly from OMP!
+    // Background hook #2: incrementally tail OMP's live session JSONL file for real-time
+    // mid-turn context occupancy, token breakdown, and exact USD cost with low idle wakeups.
     let state_usage = Arc::downgrade(&state);
     thread::spawn(move || {
         let mut cached_path: Option<(String, PathBuf)> = None;
-        let mut last_sig: Option<(u64, std::time::SystemTime)> = None;
+        let mut usage_cursor: u64 = 0;
+        let mut usage_acc = AgentUsageMetrics::default();
+        let mut last_miss_sid: Option<String> = None;
+        let mut last_miss_probe: Option<std::time::Instant> = None;
+        let mut settle_polls_left: u8 = 0;
         loop {
-            thread::sleep(std::time::Duration::from_millis(750));
             let Some(st_arc) = state_usage.upgrade() else {
                 break;
             };
+            let is_busy = {
+                let st = st_arc.lock();
+                if matches!(st.status, AgentRunStatus::Error(_)) {
+                    break;
+                }
+                st.status.is_busy()
+            };
+            if is_busy {
+                settle_polls_left = 2;
+            }
+            let sleep_ms = if is_busy || settle_polls_left > 0 {
+                750
+            } else {
+                6_000
+            };
+            if !is_busy && settle_polls_left > 0 {
+                settle_polls_left -= 1;
+            }
+            thread::sleep(std::time::Duration::from_millis(sleep_ms));
+
+            let Some(st_arc) = state_usage.upgrade() else {
+                break;
+            };
+            // Re-read current session_id AFTER sleeping so session switches never cross-contaminate.
             let sid = {
                 let st = st_arc.lock();
                 if matches!(st.status, AgentRunStatus::Error(_)) {
@@ -5125,61 +5290,79 @@ fn spawn_omp_acp_session(
                 && p.is_file()
             {
                 p.clone()
-            } else if let Some(found) = find_omp_session_jsonl(&sid) {
-                cached_path = Some((sid.clone(), found.clone()));
-                last_sig = None;
-                found
             } else {
-                continue;
+                // Avoid rescanning ~/.omp/agent/sessions/*/* every 750ms before the file exists.
+                if last_miss_sid.as_deref() == Some(sid.as_str())
+                    && last_miss_probe
+                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(4))
+                {
+                    continue;
+                }
+                last_miss_sid = Some(sid.clone());
+                last_miss_probe = Some(std::time::Instant::now());
+                if let Some(found) = find_omp_session_jsonl(&sid) {
+                    cached_path = Some((sid.clone(), found.clone()));
+                    usage_cursor = 0;
+                    usage_acc = AgentUsageMetrics::default();
+                    last_miss_sid = None;
+                    last_miss_probe = None;
+                    found
+                } else {
+                    continue;
+                }
             };
+            // Check truncation explicitly before reading so even 0-byte or partial-line
+            // truncations reset `usage_acc` and never double-count.
             let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
-            let Ok(modified) = meta.modified() else {
+            if meta.len() < usage_cursor {
+                usage_cursor = 0;
+                usage_acc = AgentUsageMetrics::default();
+            }
+            let Some(chunk) = read_new_complete_lines(&path, &mut usage_cursor) else {
                 continue;
             };
-            let sig = (meta.len(), modified);
-            if last_sig == Some(sig) {
+            parse_omp_session_jsonl_usage_into(&chunk, &mut usage_acc);
+            let parsed = &usage_acc;
+            let mut st = st_arc.lock();
+            if st.session_id.as_deref() != Some(sid.as_str()) {
                 continue;
             }
-            last_sig = Some(sig);
-            if let Some(parsed) = parse_omp_session_jsonl_usage(&path) {
-                let mut st = st_arc.lock();
-                let mut changed = false;
-                if parsed.context_tokens > 0 && st.usage.context_tokens != parsed.context_tokens {
-                    st.usage.context_tokens = parsed.context_tokens;
-                    changed = true;
-                }
-                if parsed.input_tokens != st.usage.input_tokens {
-                    st.usage.input_tokens = parsed.input_tokens;
-                    changed = true;
-                }
-                if parsed.output_tokens != st.usage.output_tokens {
-                    st.usage.output_tokens = parsed.output_tokens;
-                    changed = true;
-                }
-                if parsed.cache_read_tokens != st.usage.cache_read_tokens {
-                    st.usage.cache_read_tokens = parsed.cache_read_tokens;
-                    changed = true;
-                }
-                if parsed.cache_write_tokens != st.usage.cache_write_tokens {
-                    st.usage.cache_write_tokens = parsed.cache_write_tokens;
-                    changed = true;
-                }
-                if parsed.reasoning_tokens != st.usage.reasoning_tokens {
-                    st.usage.reasoning_tokens = parsed.reasoning_tokens;
-                    changed = true;
-                }
-                if parsed.cost_usd > st.usage.cost_usd {
-                    st.usage.cost_usd = parsed.cost_usd;
-                    changed = true;
-                }
-                if st.sync_context_window_from_model() {
-                    changed = true;
-                }
-                if changed {
-                    st.bump();
-                }
+            let mut changed = false;
+            if parsed.context_tokens > 0 && st.usage.context_tokens != parsed.context_tokens {
+                st.usage.context_tokens = parsed.context_tokens;
+                changed = true;
+            }
+            if parsed.input_tokens != st.usage.input_tokens {
+                st.usage.input_tokens = parsed.input_tokens;
+                changed = true;
+            }
+            if parsed.output_tokens != st.usage.output_tokens {
+                st.usage.output_tokens = parsed.output_tokens;
+                changed = true;
+            }
+            if parsed.cache_read_tokens != st.usage.cache_read_tokens {
+                st.usage.cache_read_tokens = parsed.cache_read_tokens;
+                changed = true;
+            }
+            if parsed.cache_write_tokens != st.usage.cache_write_tokens {
+                st.usage.cache_write_tokens = parsed.cache_write_tokens;
+                changed = true;
+            }
+            if parsed.reasoning_tokens != st.usage.reasoning_tokens {
+                st.usage.reasoning_tokens = parsed.reasoning_tokens;
+                changed = true;
+            }
+            if parsed.cost_usd > st.usage.cost_usd {
+                st.usage.cost_usd = parsed.cost_usd;
+                changed = true;
+            }
+            if st.sync_context_window_from_model() {
+                changed = true;
+            }
+            if changed {
+                st.bump();
             }
         }
     });
@@ -8439,6 +8622,11 @@ fn extract_tool_output(update: &Value) -> String {
 }
 
 fn load_omp_model_context_windows(omp_bin: &Path) -> HashMap<String, u64> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, HashMap<String, u64>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = cache.lock().get(omp_bin) {
+        return cached.clone();
+    }
     let Ok(out) = Command::new(omp_bin)
         .args(["models", "--json"])
         .output()
@@ -8451,7 +8639,11 @@ fn load_omp_model_context_windows(omp_bin: &Path) -> HashMap<String, u64> {
     let Ok(raw) = String::from_utf8(out.stdout) else {
         return HashMap::new();
     };
-    parse_omp_models_context_windows(&raw)
+    let parsed = parse_omp_models_context_windows(&raw);
+    if !parsed.is_empty() {
+        cache.lock().insert(omp_bin.to_path_buf(), parsed.clone());
+    }
+    parsed
 }
 
 pub fn parse_omp_models_context_windows(raw: &str) -> HashMap<String, u64> {
@@ -10099,9 +10291,18 @@ pub fn parse_omp_session_jsonl_usage(path: &Path) -> Option<AgentUsageMetrics> {
 
 pub fn parse_omp_session_jsonl_usage_str(raw: &str) -> AgentUsageMetrics {
     let mut out = AgentUsageMetrics::default();
+    parse_omp_session_jsonl_usage_into(raw, &mut out);
+    out
+}
+
+fn parse_omp_session_jsonl_usage_into(raw: &str, out: &mut AgentUsageMetrics) {
     for line in raw.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        // Fast pre-filter skips huge user/toolResult lines without invoking serde_json.
+        if !trimmed.contains("\"usage\"") && !trimmed.contains("\"compaction\"") {
             continue;
         }
         let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
@@ -10151,7 +10352,6 @@ pub fn parse_omp_session_jsonl_usage_str(raw: &str) -> AgentUsageMetrics {
             _ => {}
         }
     }
-    out
 }
 
 /// Color/semantic role for a single slice inside the stacked Context Breakdown bar

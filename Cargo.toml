@@ -3,7 +3,7 @@ members = ["crates/term_core", "crates/term_app"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.92"
+version = "0.1.93"
 edition = "2024"
 license = "MIT"
 
@@ -27,3 +27,8 @@ raw-window-handle = "0.6"
 # Optimize dependencies (GPUI, Bezel, Alacritty) even in dev builds for smooth 120Hz frames.
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -211,8 +212,19 @@ pub fn load_file_for_viewer(path: &Path) -> Result<FileViewerContent> {
     if meta.is_dir() {
         return load_directory_for_viewer(path, false);
     }
+    if !meta.is_file() {
+        return Ok(FileViewerContent::Binary {
+            size_bytes: meta.len(),
+            hint: "Special file".to_string(),
+        });
+    }
     let size_bytes = meta.len();
-    let raw = fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let mut raw = Vec::with_capacity((size_bytes as usize).min(MAX_VIEWER_BYTES + 1));
+    fs::File::open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?
+        .take((MAX_VIEWER_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read {}", path.display()))?;
     let truncated = raw.len() > MAX_VIEWER_BYTES;
     let slice = if truncated {
         &raw[..MAX_VIEWER_BYTES]
@@ -387,6 +399,20 @@ pub fn collect_git_working_diffs(root: &Path) -> Vec<GitFileDiff> {
                 continue;
             }
             let full = root.join(rel);
+            let Ok(meta) = fs::metadata(&full) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > 256 * 1024 {
+                files.push(GitFileDiff {
+                    path: rel.to_string(),
+                    status: GitFileStatus::Untracked,
+                    added: 0,
+                    removed: 0,
+                    is_binary: true,
+                    lines: Vec::new(),
+                });
+                continue;
+            }
             let Ok(bytes) = fs::read(&full) else {
                 continue;
             };

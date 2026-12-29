@@ -8,7 +8,7 @@ use gpui_kit::component::input::{
     Position, Redo, Search, SelectAll, TabSize, Undo,
 };
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, Rope};
+use gpui_kit::component::{ActiveTheme as _, Icon, Rope, RopeExt as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Action, App, AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
@@ -2167,8 +2167,7 @@ impl Render for FilePreviewPaneView {
                 });
             }
             let pos = ed.read(cx).cursor_position();
-            let text_val = ed.read(cx).value();
-            let lines = text_val.as_ref().lines().count().max(1);
+            let lines = ed.read(cx).text().lines_len().max(1);
             let editor_el = Editor::new(ed)
                 .appearance(false)
                 .bordered(false)

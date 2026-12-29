@@ -1,5 +1,7 @@
 use crate::actions::{CopySelection, PasteClipboard, TerminalBackTab, TerminalTab};
-use crate::terminal_element::{PaneMetrics, TerminalElement, TerminalOverlayProps};
+use crate::terminal_element::{
+    PaneMetrics, TerminalElement, TerminalOverlayProps, TerminalPrepaintCache,
+};
 use crate::theme::{AppThemeState, popover_shadows, px};
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::TermMode;
@@ -98,7 +100,10 @@ pub struct TerminalPaneView {
     pub pane_id: PaneId,
     pub engine: Arc<TerminalEngine>,
     metrics: Arc<Mutex<PaneMetrics>>,
+    prepaint_cache: Arc<Mutex<TerminalPrepaintCache>>,
     pub focus_handle: FocusHandle,
+    is_tab_visible: bool,
+    window_active: bool,
     marked_text: Option<String>,
     command_buf: String,
     selecting: bool,
@@ -114,7 +119,8 @@ pub struct TerminalPaneView {
     find_case_sensitive: bool,
     find_regex: bool,
     find_error: Option<String>,
-    search_matches: Vec<SearchMatch>,
+    search_matches: Arc<Vec<SearchMatch>>,
+    search_rev: u64,
     active_match_idx: usize,
     _wakeup_task: Task<()>,
     _blink_task: Option<Task<()>>,
@@ -165,7 +171,11 @@ impl TerminalPaneView {
         let wakeup_task = cx.spawn_in(window, async move |this, cx| {
             while rx.recv().await.is_ok() {
                 let notes = engine_for_task.drain_notifications();
+                let mut tab_visible = true;
+                let mut full_rate = true;
                 let res = this.update_in(cx, |view, _window, cx| {
+                    tab_visible = view.is_tab_visible;
+                    full_rate = view.is_tab_visible && view.window_active;
                     for note in notes {
                         match note {
                             TerminalNotification::Title(title) => {
@@ -219,16 +229,21 @@ impl TerminalPaneView {
                             TerminalNotification::OutputActivity => {}
                         }
                     }
-                    if view.find_open && !view.find_query.is_empty() {
-                        view.run_search();
+                    // Keep visible unfocused windows updating at the throttled 4Hz cadence
+                    // (side-by-side / second-monitor logs), while skipping hidden tabs entirely.
+                    if tab_visible {
+                        if view.find_open && !view.find_query.is_empty() {
+                            view.run_search();
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
                 });
                 if res.is_err() {
                     break;
                 }
+                let coalesce_ms = if full_rate { 8 } else { 250 };
                 cx.background_executor()
-                    .timer(Duration::from_millis(8))
+                    .timer(Duration::from_millis(coalesce_ms))
                     .await;
             }
         });
@@ -264,7 +279,10 @@ impl TerminalPaneView {
             pane_id,
             engine,
             metrics: Arc::new(Mutex::new(PaneMetrics::default())),
+            prepaint_cache: Arc::new(Mutex::new(TerminalPrepaintCache::default())),
             focus_handle,
+            is_tab_visible: true,
+            window_active: true,
             marked_text: None,
             command_buf: String::new(),
             selecting: false,
@@ -280,7 +298,8 @@ impl TerminalPaneView {
             find_case_sensitive: false,
             find_regex: false,
             find_error: None,
-            search_matches: Vec::new(),
+            search_matches: Arc::new(Vec::new()),
+            search_rev: 0,
             active_match_idx: 0,
             _wakeup_task: wakeup_task,
             _blink_task: None,
@@ -291,8 +310,38 @@ impl TerminalPaneView {
         view
     }
 
+    pub fn set_tab_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.is_tab_visible == visible {
+            return;
+        }
+        self.is_tab_visible = visible;
+        let blink = cx.global::<AppThemeState>().settings.cursor_blink;
+        self.sync_cursor_blink_task(blink, cx);
+        if visible {
+            if self.find_open && !self.find_query.is_empty() {
+                self.run_search();
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.window_active == active {
+            return;
+        }
+        self.window_active = active;
+        let blink = cx.global::<AppThemeState>().settings.cursor_blink;
+        self.sync_cursor_blink_task(blink, cx);
+        if active && self.is_tab_visible {
+            if self.find_open && !self.find_query.is_empty() {
+                self.run_search();
+            }
+            cx.notify();
+        }
+    }
+
     fn sync_cursor_blink_task(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if !enabled || !self.is_focused {
+        if !enabled || !self.is_focused || !self.is_tab_visible || !self.window_active {
             self._blink_task = None;
             self.cursor_blink_on = true;
             return;
@@ -345,18 +394,19 @@ impl TerminalPaneView {
         };
         match self.engine.search_with_options(&self.find_query, opts) {
             Ok(hits) => {
-                self.search_matches = hits;
+                self.search_matches = Arc::new(hits);
                 self.find_error = None;
                 if self.active_match_idx >= self.search_matches.len() {
                     self.active_match_idx = 0;
                 }
             }
             Err(err) => {
-                self.search_matches.clear();
+                self.search_matches = Arc::new(Vec::new());
                 self.active_match_idx = 0;
                 self.find_error = Some(err);
             }
         }
+        self.search_rev = self.search_rev.wrapping_add(1);
     }
 
     pub fn toggle_find(&mut self, cx: &mut Context<Self>) {
@@ -364,8 +414,9 @@ impl TerminalPaneView {
         if !self.find_open {
             self.find_query.clear();
             self.find_error = None;
-            self.search_matches.clear();
+            self.search_matches = Arc::new(Vec::new());
             self.active_match_idx = 0;
+            self.search_rev = self.search_rev.wrapping_add(1);
         }
         cx.notify();
     }
@@ -376,6 +427,7 @@ impl TerminalPaneView {
         }
         let len = self.search_matches.len() as isize;
         self.active_match_idx = (self.active_match_idx as isize + delta).rem_euclid(len) as usize;
+        self.search_rev = self.search_rev.wrapping_add(1);
         let line = self.search_matches[self.active_match_idx].line;
         self.engine.scroll_to_line(line);
         cx.notify();
@@ -494,7 +546,7 @@ impl TerminalPaneView {
     pub(crate) fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
@@ -639,12 +691,12 @@ impl TerminalPaneView {
             if cx.global::<AppThemeState>().settings.scroll_to_bottom_on_input {
                 self.engine.scroll_to_bottom();
             }
-            window.refresh();
+            cx.notify();
             cx.stop_propagation();
         }
     }
 
-    fn send_terminal_tab(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_terminal_tab(&mut self, shift: bool, _window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_paste.is_some() || self.find_open {
             return;
         }
@@ -663,7 +715,7 @@ impl TerminalPaneView {
             if cx.global::<AppThemeState>().settings.scroll_to_bottom_on_input {
                 self.engine.scroll_to_bottom();
             }
-            window.refresh();
+            cx.notify();
         }
     }
 
@@ -740,6 +792,7 @@ impl TerminalPaneView {
             ) {
                 self.engine.write_bytes(&bytes);
             }
+            cx.stop_propagation();
             return;
         }
         if event.button == MouseButton::Right {
@@ -1001,7 +1054,8 @@ impl Render for TerminalPaneView {
         let overlay = TerminalOverlayProps {
             is_focused,
             cursor_blink_on: self.cursor_blink_on || !settings.cursor_blink,
-            search_matches: self.search_matches.clone(),
+            search_matches: Arc::clone(&self.search_matches),
+            search_rev: self.search_rev,
             active_match_idx: self.active_match_idx,
             marked_text: self.marked_text.clone().map(SharedString::from),
             hovered_link: self.hovered_link.as_ref().map(|h| (h.row, h.cols.clone())),
@@ -1023,6 +1077,7 @@ impl Render for TerminalPaneView {
             ElementId::Name(SharedString::from(format!("term-el-{}", self.pane_id.0))),
             Arc::clone(&self.engine),
             Arc::clone(&self.metrics),
+            Arc::clone(&self.prepaint_cache),
             tokens.clone(),
             self.focus_handle.clone(),
             cx.entity(),

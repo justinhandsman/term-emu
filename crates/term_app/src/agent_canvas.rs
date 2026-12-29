@@ -644,15 +644,14 @@ pub fn render_ambient_agent_backdrop(
     let pane_a = tokens.pane_bg.a.clamp(0.18, 1.0);
     let is_solid = pane_a >= 0.99;
 
-    // Gentle 120Hz Lissajous drift on the oversized grainy mesh layer (zero edge seams)
-    let (drift_x, drift_y) = if reduce_motion {
+    // Gentle Lissajous drift on the welcome hero only; freeze during active chat
+    // to eliminate idle/streaming GPU texture thrash behind the virtualized transcript.
+    let (drift_x, drift_y) = if reduce_motion || !is_hero {
         (0.0_f32, 0.0_f32)
     } else {
-        let amp_x = if is_hero { 26.0 } else { 14.0 };
-        let amp_y = if is_hero { 18.0 } else { 10.0 };
         (
-            (phase * 0.28).sin() * amp_x,
-            (phase * 0.21 + 1.15).cos() * amp_y,
+            (phase * 0.28).sin() * 26.0,
+            (phase * 0.21 + 1.15).cos() * 18.0,
         )
     };
     let bleed = 36.0_f32;
@@ -982,26 +981,6 @@ fn paint_streaming_shimmer_beam(
             ),
         ));
     });
-}
-
-/// Reusable top-edge left-to-right loading shimmer bar (e.g. along the top of the chat bar
-/// while the agent is working, matching the top pane panel beam).
-pub fn render_streaming_shimmer_bar(
-    phase: f32,
-    tokens: &ThemeTokens,
-    height_px: f32,
-    reduce_motion: bool,
-) -> AnyElement {
-    let pal = PixelThemePalette::from_tokens(tokens);
-    canvas(
-        move |_bounds, _window, _cx| (),
-        move |bounds: Bounds<Pixels>, (), window, _cx| {
-            paint_streaming_shimmer_beam(bounds, phase, pal, height_px, reduce_motion, window);
-        },
-    )
-    .w_full()
-    .h(zpx(height_px))
-    .into_any_element()
 }
 
 /// Maps pointer X inside a thinking effort slider container to normalized `[0.0, 1.0]`

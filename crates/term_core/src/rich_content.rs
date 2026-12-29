@@ -285,24 +285,20 @@ fn extract_fence_title(info: &str, code: &str) -> Option<String> {
     None
 }
 
-fn is_reusable_script(lang: &str, code: &str, line_count: usize, is_runnable: bool) -> bool {
+fn is_reusable_script(_lang: &str, code: &str, line_count: usize, is_runnable: bool) -> bool {
+    if !is_runnable {
+        return false;
+    }
     if line_count >= 5 {
         return true;
     }
-    if is_runnable {
-        let trimmed = code.trim();
-        if line_count >= 3
-            || trimmed.starts_with("#!")
+    let trimmed = code.trim();
+    line_count >= 3
+        && (trimmed.starts_with("#!")
             || trimmed.contains("def ")
             || trimmed.contains("import ")
             || trimmed.contains("from ")
-            || trimmed.contains("function ")
-            || trimmed.contains("const ")
-        {
-            return true;
-        }
-    }
-    matches!(lang, "python" | "sql" | "rust" | "go") && line_count >= 4
+            || trimmed.contains("function "))
 }
 
 // ── Smart Autolinking for Agent Output (Linear, GitHub, Files, URLs) ──────────
@@ -689,8 +685,8 @@ fn strip_optional_line_suffix(s: &str) -> (&str, Option<&str>) {
     (s, None)
 }
 
-/// Classifies a standalone lowercase Git commit SHA (`7..=12` or `40` hex chars containing
-/// at least one digit and one lowercase hex letter `a..=f`) into a `termemu-commit://` link.
+/// Parses a standalone lowercase Git commit SHA if explicitly handled elsewhere.
+#[allow(dead_code)]
 fn classify_git_commit_sha(token: &str) -> Option<(String, String)> {
     let len = token.len();
     if !((7..=12).contains(&len) || len == 40) {
@@ -946,9 +942,6 @@ fn autolink_single_token(
     }
     if let Some((scheme, target)) = classify_file_or_dir_token(token) {
         return Some((token.to_string(), format!("{scheme}{target}")));
-    }
-    if let Some((label, url)) = classify_git_commit_sha(token) {
-        return Some((label, url));
     }
     None
 }
@@ -2067,6 +2060,9 @@ pub fn extract_chart_from_output(output: &str) -> Option<ChartSpec> {
         if let Ok(spec) = parse_chart_spec(trimmed) {
             return Some(spec);
         }
+    }
+    if !trimmed.contains("```") {
+        return None;
     }
     for seg in parse_rich_markdown(trimmed) {
         if let RichMarkdownSegment::Chart(ChartBlock::Ready { spec, .. }) = seg {
@@ -3836,11 +3832,11 @@ for p in pathlib.Path("crates").rglob("*.rs"):
         assert!(out.contains("[Existing](https://example.com)"), "existing link untouched:\n{out}");
         assert!(out.contains("```\nAIR-9999\nPatientQAPanel.tsx\n```"), "fenced block untouched:\n{out}");
 
-        // Git commit SHA chips and multi-range file line suffixes
+        // Bare hex tokens stay unlinked (no false-positive SHA chip noise); multi-range file refs still link
         let git_sample = "Commits `d0e852dfe` and cba9f4e21 touch `rules.py:44-71` and `service.py:163-168,392-397`, not `deadbeef` or `12345678` or `a1b2c3`.";
         let git_out = autolink_agent_markdown(git_sample, &ctx);
-        assert!(git_out.contains("[d0e852dfe](termemu-commit://d0e852dfe)"), "git_out:\n{git_out}");
-        assert!(git_out.contains("[cba9f4e21](termemu-commit://cba9f4e21)"), "git_out:\n{git_out}");
+        assert!(git_out.contains("`d0e852dfe`"), "bare hex should stay inline code:\n{git_out}");
+        assert!(!git_out.contains("termemu-commit://"), "bare hex must not auto-chip:\n{git_out}");
         assert!(git_out.contains("[rules.py:44-71](termemu-file://rules.py#L44-71)"), "git_out:\n{git_out}");
         assert!(git_out.contains("[service.py:163-168,392-397](termemu-file://service.py#L163-168,392-397)"), "git_out:\n{git_out}");
         assert!(git_out.contains("`deadbeef`"), "all-alpha hex word should not link:\n{git_out}");

@@ -1,6 +1,6 @@
 use crate::motion::sample_enter;
 use crate::shell::ShellView;
-use crate::theme::{AppThemeState, mix_hsla, popover_shadows, px, rgb_hex};
+use crate::theme::{AppThemeState, app_zoom, mix_hsla, popover_shadows, px, rgb_hex};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -118,6 +118,46 @@ impl RenameTabState {
 const MENU_W: f32 = 228.0;
 const SUBMENU_W: f32 = 164.0;
 
+/// Computes exact raw window-pixel `(menu_x, menu_y, flip_submenu_left)` for a right-click
+/// context menu given raw cursor coordinates (`raw_x`, `raw_y`), viewport size (`vp_w`, `vp_h`),
+/// logical pre-zoom dimensions (`menu_w`, `submenu_w`, `menu_h`), and the current UI `zoom`.
+///
+/// Anchors the menu corner directly at the cursor: opens below-right by default, flips left
+/// when overflowing the right edge, and flips upward when overflowing the bottom edge.
+fn compute_context_menu_placement(
+    raw_x: f32,
+    raw_y: f32,
+    vp_w: f32,
+    vp_h: f32,
+    menu_w: f32,
+    submenu_w: f32,
+    menu_h: f32,
+    zoom: f32,
+) -> (f32, f32, bool) {
+    let z = zoom.max(0.5);
+    let pad = 8.0 * z;
+    let w_px = menu_w * z;
+    let sub_px = submenu_w * z;
+    let h_px = menu_h * z;
+
+    let max_x = (vp_w - w_px - pad).max(pad);
+    let menu_x = if raw_x + w_px + pad > vp_w && raw_x - w_px >= pad {
+        raw_x - w_px
+    } else {
+        raw_x.clamp(pad, max_x)
+    };
+
+    let max_y = (vp_h - h_px - pad).max(pad);
+    let menu_y = if raw_y + h_px + pad > vp_h && raw_y - h_px >= pad {
+        raw_y - h_px
+    } else {
+        raw_y.clamp(pad, max_y)
+    };
+
+    let flip_submenu_left = menu_x + w_px + sub_px + (12.0 * z) > vp_w;
+    (menu_x, menu_y, flip_submenu_left)
+}
+
 pub fn render_pane_context_menu(
     shell: &ShellView,
     window: &mut Window,
@@ -151,22 +191,58 @@ pub fn render_pane_context_menu(
         .active_tab()
         .is_some_and(|t| t.maximized_pane == Some(menu.pane_id));
 
+    let zoom = app_zoom();
     let vp = window.viewport_size();
     let vp_w = f32::from(vp.width).max(320.0);
     let vp_h = f32::from(vp.height).max(240.0);
-    let est_h = if is_file {
-        286.0
-    } else if is_agent {
-        420.0
+
+    // Exact logical height from the rows/dividers that will be rendered below.
+    let (row_count, divider_count) = if is_agent {
+        let mut r = 10usize;
+        if pane_count > 1 || is_maximized {
+            r += 1;
+        }
+        if pane_count > 1 {
+            r += 1;
+        }
+        (r, 2usize)
+    } else if is_file {
+        let mut r = 6usize + usize::from(is_dirty_file);
+        if pane_count > 1 || is_maximized {
+            r += 1;
+        }
+        if pane_count > 1 {
+            r += 1;
+        }
+        (r, 2usize)
     } else {
-        318.0
+        let mut r = 11usize;
+        if pane_count > 1 || is_maximized {
+            r += 1;
+        }
+        if pane_count > 1 {
+            r += 1;
+        }
+        (r, 2usize)
     };
+    let total_children = row_count + divider_count;
+    let est_h = (row_count as f32) * 31.0
+        + (divider_count as f32) * 9.0
+        + (total_children.saturating_sub(1) as f32)
+        + 12.0;
 
     let raw_x = f32::from(menu.position.x);
     let raw_y = f32::from(menu.position.y);
-    let menu_x = raw_x.clamp(8.0, (vp_w - MENU_W - 8.0).max(8.0));
-    let menu_y = raw_y.clamp(8.0, (vp_h - est_h - 8.0).max(8.0));
-    let flip_submenu_left = menu_x + MENU_W + SUBMENU_W + 12.0 > vp_w;
+    let (menu_x, menu_y, flip_submenu_left) = compute_context_menu_placement(
+        raw_x,
+        raw_y,
+        vp_w,
+        vp_h,
+        MENU_W,
+        SUBMENU_W,
+        est_h,
+        zoom,
+    );
 
     let card_bg = if is_dark {
         mix_hsla(tokens.surface_dialog, rgb_hex(0x0D1014), 0.30)
@@ -621,8 +697,8 @@ pub fn render_pane_context_menu(
                 div()
                     .id("pane-ctx-card")
                     .absolute()
-                    .left(px(menu_x))
-                    .top(px(menu_y - (1.0 - open_t) * 4.0))
+                    .left(gpui_kit::px(menu_x))
+                    .top(gpui_kit::px(menu_y - (1.0 - open_t) * 4.0 * zoom))
                     .w(px(MENU_W))
                     .p(px(5.0))
                     .rounded(px(12.0))
@@ -672,15 +748,24 @@ pub fn render_tab_context_menu(
     let is_solid = settings.window_material == WindowMaterial::Solid;
     let tokens = cx.global::<AppThemeState>().tokens.clone();
 
+    let zoom = app_zoom();
     let vp = window.viewport_size();
     let vp_w = f32::from(vp.width).max(320.0);
     let vp_h = f32::from(vp.height).max(240.0);
     let menu_w = 248.0;
-    let est_h = 204.0;
     let submenu_w = 148.0;
-    let menu_x = f32::from(menu.position.x).clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
-    let menu_y = f32::from(menu.position.y).clamp(8.0, (vp_h - est_h - 8.0).max(8.0));
-    let flip_left = menu_x + menu_w + submenu_w + 12.0 > vp_w;
+    let tab_is_grouped = tab.group.as_deref().is_some_and(|g| !g.trim().is_empty());
+    let est_h = if tab_is_grouped { 296.0 } else { 264.0 };
+    let (menu_x, menu_y, flip_left) = compute_context_menu_placement(
+        f32::from(menu.position.x),
+        f32::from(menu.position.y),
+        vp_w,
+        vp_h,
+        menu_w,
+        submenu_w,
+        est_h,
+        zoom,
+    );
 
     let card_bg = if is_dark {
         mix_hsla(tokens.surface_dialog, rgb_hex(0x0D1014), 0.30)
@@ -1023,8 +1108,8 @@ pub fn render_tab_context_menu(
                 div()
                     .id("tab-ctx-card")
                     .absolute()
-                    .left(px(menu_x))
-                    .top(px(menu_y - (1.0 - open_t) * 4.0))
+                    .left(gpui_kit::px(menu_x))
+                    .top(gpui_kit::px(menu_y - (1.0 - open_t) * 4.0 * zoom))
                     .w(px(menu_w))
                     .p(px(5.0))
                     .rounded(px(12.0))
@@ -1340,4 +1425,30 @@ pub fn render_rename_tab_modal(
             )
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_context_menu_placement;
+
+    #[test]
+    fn context_menu_opens_at_cursor_across_app_zoom_levels() {
+        let (x, y, flip_sub) =
+            compute_context_menu_placement(640.0, 320.0, 1440.0, 900.0, 228.0, 164.0, 360.0, 1.15);
+        assert!((x - 640.0).abs() < 0.01);
+        assert!((y - 320.0).abs() < 0.01);
+        assert!(!flip_sub);
+    }
+
+    #[test]
+    fn context_menu_flips_left_and_up_near_bottom_right_edges() {
+        let zoom = 1.15;
+        let menu_w = 228.0;
+        let menu_h = 360.0;
+        let (x, y, flip_sub) =
+            compute_context_menu_placement(1380.0, 820.0, 1440.0, 900.0, menu_w, 164.0, menu_h, zoom);
+        assert!((x - (1380.0 - menu_w * zoom)).abs() < 0.01);
+        assert!((y - (820.0 - menu_h * zoom)).abs() < 0.01);
+        assert!(flip_sub);
+    }
 }

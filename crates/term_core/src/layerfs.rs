@@ -4,7 +4,8 @@ use serde_json::Value;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const LAYERFS_CALLER: &str = "term-emu";
 
@@ -147,7 +148,34 @@ fn is_docker_running() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+const ISOLATION_INFRA_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn isolation_infra_cache() -> &'static Mutex<Option<(Instant, IsolationInfraStatus)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, IsolationInfraStatus)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+pub fn invalidate_isolation_infra_cache() {
+    if let Ok(mut guard) = isolation_infra_cache().lock() {
+        *guard = None;
+    }
+}
+
 pub fn detect_isolation_infra() -> IsolationInfraStatus {
+    if let Ok(guard) = isolation_infra_cache().lock()
+        && let Some((ts, ref cached)) = *guard
+        && ts.elapsed() < ISOLATION_INFRA_CACHE_TTL
+    {
+        return cached.clone();
+    }
+    let fresh = detect_isolation_infra_uncached();
+    if let Ok(mut guard) = isolation_infra_cache().lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+fn detect_isolation_infra_uncached() -> IsolationInfraStatus {
     let extra = common_extra_dirs();
     let layerfs_binary = find_binary(&["layerfs"], &extra);
     let layerfs_daemon_binary = layerfs_binary
@@ -215,6 +243,7 @@ pub fn ensure_layerfs_home_ready() -> Result<bool> {
     if !out.status.success() {
         bail!("layerfs home init failed: {}", extract_layerfs_error(&out));
     }
+    invalidate_isolation_infra_cache();
     Ok(true)
 }
 
@@ -222,6 +251,14 @@ pub fn ensure_layerfs_home_ready() -> Result<bool> {
 /// Docker Desktop is running, and `127.0.0.1:7878` is not yet listening.
 pub fn ensure_ephemeral_sandbox_gateway() -> Result<bool> {
     if is_sandbox_gateway_listening() {
+        if let Ok(guard) = isolation_infra_cache().lock()
+            && guard
+                .as_ref()
+                .is_some_and(|(_, st)| !st.sandbox_gateway_running)
+        {
+            drop(guard);
+            invalidate_isolation_infra_cache();
+        }
         return Ok(true);
     }
     let infra = detect_isolation_infra();
@@ -246,10 +283,15 @@ pub fn ensure_ephemeral_sandbox_gateway() -> Result<bool> {
     for _ in 0..10 {
         std::thread::sleep(Duration::from_millis(250));
         if is_sandbox_gateway_listening() {
+            invalidate_isolation_infra_cache();
             return Ok(true);
         }
     }
-    Ok(is_sandbox_gateway_listening())
+    let ok = is_sandbox_gateway_listening();
+    if ok {
+        invalidate_isolation_infra_cache();
+    }
+    Ok(ok)
 }
 
 /// Returns environment variables so OMP ACP sessions automatically inherit LayerFS caller

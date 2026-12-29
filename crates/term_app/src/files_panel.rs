@@ -37,31 +37,35 @@ pub struct FilesAndViewerState {
     pub children_cache: HashMap<PathBuf, Vec<FileEntry>>,
     pub git_modified: HashSet<PathBuf>,
     pub selected_path: Option<PathBuf>,
+    pub dirty: bool,
 }
 
 impl FilesAndViewerState {
-    pub fn new(root_dir: PathBuf, show_hidden: bool) -> Self {
-        let mut state = Self {
+    pub fn new(root_dir: PathBuf, _show_hidden: bool) -> Self {
+        Self {
             root_dir,
             expanded_dirs: HashSet::new(),
             children_cache: HashMap::new(),
             git_modified: HashSet::new(),
             selected_path: None,
-        };
-        state.refresh(show_hidden);
-        state
+            dirty: true,
+        }
     }
 
-    pub fn set_root(&mut self, next_root: PathBuf, show_hidden: bool) {
+    pub fn set_root_if_open(&mut self, next_root: PathBuf, show_hidden: bool, open: bool) {
         if self.root_dir != next_root && next_root.is_dir() {
             self.root_dir = next_root;
             self.expanded_dirs.clear();
             self.children_cache.clear();
+            self.dirty = true;
+        }
+        if open && self.dirty {
             self.refresh(show_hidden);
         }
     }
 
     pub fn refresh(&mut self, show_hidden: bool) {
+        self.dirty = false;
         self.git_modified = collect_git_modified_paths(&self.root_dir);
         let root_entries = list_directory(&self.root_dir, show_hidden, &self.git_modified);
         self.children_cache.clear();

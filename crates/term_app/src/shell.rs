@@ -6,7 +6,8 @@ use crate::actions::{
     PopOutPaneToPip, PrevTab, RebalancePanes, RenameTab, ResetZoom, SHORTCUT_DEFS, SaveFile,
     SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7,
     SelectTab8, SelectTab9, SplitDown, SplitRight, ToggleAgentInterface, ToggleAutomations,
-    ToggleCommandPalette, ToggleDoNotDisturb, ToggleFilesPanel, ToggleFind, ToggleGitPanel,
+    ToggleCommandPalette, ToggleDoNotDisturb, ToggleFilesPanel, ToggleFind, ToggleFoldWork,
+    ToggleGitPanel,
     ToggleMaximizePane, ToggleMcpMarketplace, ToggleMemory, ToggleNotifications, ToggleSecretsVault,
     ToggleSettings,
     ToggleSkillsMarketplace, ToggleUsageInsights, ZoomIn, ZoomOut,
@@ -154,7 +155,7 @@ impl Render for DraggedPaneGhost {
             .bg(tokens.surface_dialog)
             .border_1()
             .border_color(tokens.border_strong)
-            .shadow(floating_shadows())
+            .shadow(floating_shadows(tokens.is_dark))
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -189,7 +190,7 @@ impl Render for DraggedTabGhost {
             .bg(tokens.surface_dialog)
             .border_1()
             .border_color(tokens.border_strong)
-            .shadow(floating_shadows())
+            .shadow(floating_shadows(tokens.is_dark))
             .font_family(tokens.ui_sans.clone())
             .text_size(px(12.0))
             .font_weight(FontWeight::MEDIUM)
@@ -323,6 +324,7 @@ pub struct ShellView {
     _automations_bg_task: Task<()>,
     pub files: FilesAndViewerState,
     pub files_open: bool,
+    window_active: bool,
     live_files_width: Option<f32>,
     git_panel: Entity<GitPanelView>,
     _git_panel_sub: Subscription,
@@ -403,6 +405,7 @@ pub struct ShellView {
     last_window_material: term_core::WindowMaterial,
     _toast_task: Option<Task<()>>,
     _title_hydrate_task: Option<Task<()>>,
+    _settings_save_task: Option<Task<()>>,
     sidebar_anim_phase: f32,
     _sidebar_activity_task: Option<Task<()>>,
 }
@@ -444,7 +447,16 @@ impl ShellView {
 
         let focus_handle = cx.focus_handle();
         let window_activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
+            let active = window.is_window_active();
+            this.window_active = active;
+            this.git_panel
+                .update(cx, |g, cx| g.set_window_active(active, cx));
+            for tp in this.panes.values() {
+                tp.update(cx, |t, cx| t.set_window_active(active, cx));
+            }
+            this.notify_active_tab_agents(cx);
+            this.sync_sidebar_activity_clock(cx);
+            if !active {
                 return;
             }
             let focused_is_browser = this
@@ -651,7 +663,7 @@ impl ShellView {
 
         let initial_cwd = workspace.focused_cwd();
         let git_panel = cx.new(|cx| {
-            GitPanelView::new(initial_cwd, Arc::new(settings.clone()), window, cx)
+            GitPanelView::new(initial_cwd, settings.clone(), window, cx)
         });
         let git_panel_sub = cx.subscribe_in(&git_panel, window, |this, _panel, ev, window, cx| {
             match ev {
@@ -763,6 +775,7 @@ impl ShellView {
             _automations_bg_task: automations_bg_task,
             files,
             files_open: false,
+            window_active: true,
             live_files_width: None,
             git_panel,
             _git_panel_sub: git_panel_sub,
@@ -840,7 +853,8 @@ impl ShellView {
             last_window_material: settings.window_material,
             _toast_task: None,
             _title_hydrate_task: None,
-            sidebar_anim_phase: 0.0,
+            _settings_save_task: None,
+            sidebar_anim_phase: 0.4,
             _sidebar_activity_task: None,
         };
 
@@ -1144,47 +1158,10 @@ impl ShellView {
         aggregate_tab_activity(pane_ids.iter().map(|&pid| self.pane_activity(pid, cx)))
     }
 
-    fn any_agent_working(&self, cx: &App) -> bool {
-        self.agent_panes
-            .values()
-            .any(|ap| ap.read(cx).activity_state() == AgentPaneActivity::Working)
-    }
-
-    /// Runs a lightweight ~12.5 Hz spinner clock for sidebar / tab / pane-header
-    /// working rings ONLY while at least one agent pane is actively working, and
-    /// stops immediately when all agents settle (0 FPS when idle).
-    fn sync_sidebar_activity_clock(&mut self, cx: &mut Context<Self>) {
-        let reduce_motion = cx.global::<AppThemeState>().settings.reduce_motion;
-        if reduce_motion || !self.any_agent_working(cx) {
-            self._sidebar_activity_task = None;
-            return;
-        }
-        if self._sidebar_activity_task.is_some() {
-            return;
-        }
-        self._sidebar_activity_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                let keep_going = this
-                    .update(cx, |view, cx| {
-                        let reduce_motion = cx.global::<AppThemeState>().settings.reduce_motion;
-                        if reduce_motion || !view.any_agent_working(cx) {
-                            view._sidebar_activity_task = None;
-                            return false;
-                        }
-                        view.sidebar_anim_phase =
-                            (view.sidebar_anim_phase + 0.115) % (std::f32::consts::TAU * 16.0);
-                        cx.notify();
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        }));
+    /// Keeps sidebar / tab / pane-header working indicators at 0 FPS on `ShellView`
+    /// so active agent turns never trigger 12.5 Hz full-window shell repaints.
+    fn sync_sidebar_activity_clock(&mut self, _cx: &mut Context<Self>) {
+        self._sidebar_activity_task = None;
     }
 
     fn ensure_preview_spawned(
@@ -1434,6 +1411,13 @@ impl ShellView {
                         this.open_file_in_viewer(path.clone(), window, cx);
                     }
                 }
+                AgentPaneEvent::OpenFileAtLine { path, line } => {
+                    if path.is_file() {
+                        this.open_file_at_line_in_viewer(path.clone(), *line, window, cx);
+                    } else if path.is_dir() {
+                        this.open_file_in_viewer(path.clone(), window, cx);
+                    }
+                }
                 AgentPaneEvent::OpenAgentSettings => {
                     this.open_agent_settings(window, cx);
                 }
@@ -1657,7 +1641,7 @@ impl ShellView {
             .or_else(|| self.active_agent_pane_id())
             .and_then(|aid| self.agent_panes.get(&aid))
             .and_then(|ap| ap.read(cx).checkpoint_handle());
-        let settings = Arc::new(cx.global::<AppThemeState>().settings.clone());
+        let settings = cx.global::<AppThemeState>().settings.clone();
         let entity = cx.new(|cx| {
             DiffReviewPaneView::new(
                 pane_id,
@@ -3140,7 +3124,7 @@ impl ShellView {
                 .bg(cx.theme().popover)
                 .border_1()
                 .border_color(tokens.border_strong)
-                .shadow(floating_shadows())
+                .shadow(floating_shadows(tokens.is_dark))
                 .flex()
                 .items_center()
                 .gap(px(7.0))
@@ -3292,7 +3276,7 @@ impl ShellView {
             .bg(cx.theme().popover)
             .border_1()
             .border_color(tokens.border_strong)
-            .shadow(floating_shadows())
+            .shadow(floating_shadows(tokens.is_dark))
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -4357,6 +4341,7 @@ impl ShellView {
             let (cfg, infra) = cx
                 .background_executor()
                 .spawn(async move {
+                    term_core::invalidate_isolation_infra_cache();
                     (
                         load_omp_live_config(omp_override.as_deref()),
                         detect_isolation_infra(),
@@ -5350,7 +5335,8 @@ impl ShellView {
     fn sync_files_root_to_active_pane(&mut self, cx: &mut Context<Self>) {
         let cwd = self.workspace.focused_cwd();
         let show_hidden = cx.global::<AppThemeState>().settings.show_hidden_files;
-        self.files.set_root(cwd.clone(), show_hidden);
+        self.files
+            .set_root_if_open(cwd.clone(), show_hidden, self.files_open);
         self.git_panel.update(cx, |g, cx| g.set_root_dir(cwd, cx));
     }
 
@@ -5386,8 +5372,9 @@ impl ShellView {
     pub fn toggle_files_panel(&mut self, cx: &mut Context<Self>) {
         self.files_open = !self.files_open;
         if self.files_open {
+            // Mark dirty and delegate to sync_files_root_to_active_pane so opening refreshes once.
+            self.files.dirty = true;
             self.sync_files_root_to_active_pane(cx);
-            self.refresh_files_panel(cx);
         }
         cx.notify();
     }
@@ -5596,31 +5583,103 @@ impl ShellView {
         f: impl FnOnce(&mut AppSettings),
         cx: &mut Context<Self>,
     ) {
-        let mut next = cx.global::<AppThemeState>().settings.clone();
+        let prev = cx.global::<AppThemeState>().settings.clone();
+        let mut next = (*prev).clone();
         f(&mut next);
         next.clamp();
-        sync_kit_theme(&next, cx);
-        let tokens = ThemeTokens::from_settings(&next, cx);
-        cx.global_mut::<AppThemeState>().set_state(next.clone(), tokens);
-        for pane in self.panes.values() {
-            pane.read(cx).engine.update_runtime_options(
-                next.cursor_shape,
-                next.cursor_blink,
-                next.scrollback_lines,
-                &next.semantic_escape_chars,
-            );
+        let theme_or_chrome_changed = prev.theme_id != next.theme_id
+            || prev.appearance_mode != next.appearance_mode
+            || prev.accent_preset != next.accent_preset
+            || prev.design_schema_id != next.design_schema_id
+            || prev.color_adjustments != next.color_adjustments
+            || prev.window_material != next.window_material
+            || prev.chrome_contrast != next.chrome_contrast
+            || prev.window_opacity != next.window_opacity
+            || prev.pane_opacity != next.pane_opacity
+            || prev.unfocused_pane_opacity != next.unfocused_pane_opacity
+            || prev.pane_radius != next.pane_radius
+            || prev.pane_padding != next.pane_padding
+            || prev.pane_padding_y != next.pane_padding_y
+            || prev.pane_margin != next.pane_margin
+            || prev.ui_density != next.ui_density
+            || prev.app_zoom != next.app_zoom
+            || prev.reduce_motion != next.reduce_motion
+            || prev.font_family != next.font_family
+            || prev.font_size != next.font_size
+            || prev.line_height_multiplier != next.line_height_multiplier
+            || prev.bold_is_bright != next.bold_is_bright;
+        let pty_opts_changed = prev.cursor_shape != next.cursor_shape
+            || prev.cursor_blink != next.cursor_blink
+            || prev.scrollback_lines != next.scrollback_lines
+            || prev.semantic_escape_chars != next.semantic_escape_chars;
+        if theme_or_chrome_changed {
+            sync_kit_theme(&next, cx);
         }
-        let next_arc = Arc::new(next.clone());
+        let tokens = if theme_or_chrome_changed {
+            ThemeTokens::from_settings(&next, cx)
+        } else {
+            cx.global::<AppThemeState>().tokens.clone()
+        };
+        let next_arc = Arc::new(next);
+        cx.global_mut::<AppThemeState>().set_state_arc(Arc::clone(&next_arc), tokens);
+        if pty_opts_changed {
+            for pane in self.panes.values() {
+                pane.read(cx).engine.update_runtime_options(
+                    next_arc.cursor_shape,
+                    next_arc.cursor_blink,
+                    next_arc.scrollback_lines,
+                    &next_arc.semantic_escape_chars,
+                );
+            }
+        }
         self.git_panel
             .update(cx, |g, cx| g.update_settings(Arc::clone(&next_arc), cx));
         for diff in self.diff_review_panes.values() {
             diff.update(cx, |d, cx| d.update_settings(Arc::clone(&next_arc), cx));
         }
         if persist && let Some(path) = default_settings_path() {
-            let _ = save_settings(&path, &next);
+            let to_save = Arc::clone(&next_arc);
+            self._settings_save_task = Some(cx.spawn(async move |_this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = save_settings(&path, &to_save);
+                    })
+                    .await;
+            }));
         }
         cx.notify();
-        cx.refresh_windows();
+        if theme_or_chrome_changed {
+            cx.refresh_windows();
+        }
+    }
+
+    pub fn toggle_agent_fold_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mutate_settings(|s| s.agent_fold_work = !s.agent_fold_work, cx);
+        let synced = cx.global::<AppThemeState>().settings.clone();
+        self.settings_controls
+            .sync_from_settings(&synced, window, cx);
+        self.show_toast(
+            if synced.agent_fold_work {
+                "Fold work: On".to_string()
+            } else {
+                "Fold work: Off".to_string()
+            },
+            cx,
+        );
+    }
+
+    pub fn open_agent_customize_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pid) = self.active_agent_pane_id()
+            && let Some(ap) = self.agent_panes.get(&pid).cloned()
+        {
+            ap.update(cx, |a, cx| a.toggle_customize_panel_pub(cx));
+            return;
+        }
+        self.settings_category = SettingsCategory::Agent;
+        self.open_settings_pane(window, cx);
     }
 
     pub fn set_appearance_mode(&mut self, mode: AppearanceMode, cx: &mut Context<Self>) {
@@ -6329,13 +6388,18 @@ impl ShellView {
             .map(|t| t.root.pane_ids().into_iter().collect())
             .unwrap_or_default();
         for (&pid, agent) in &self.agent_panes {
-            let visible = active_pids.contains(&pid);
+            let visible = self.window_active && active_pids.contains(&pid);
             agent.update(cx, |v, cx| {
-                v.set_tab_visible(visible);
                 if visible {
+                    // Call on_tab_activated BEFORE set_tab_visible(true) so it clears Done badge.
                     v.on_tab_activated(cx);
                 }
+                v.set_tab_visible(visible);
             });
+        }
+        for (&pid, term) in &self.panes {
+            let visible = active_pids.contains(&pid);
+            term.update(cx, |t, cx| t.set_tab_visible(visible, cx));
         }
     }
 
@@ -6640,6 +6704,8 @@ impl ShellView {
             }
             PaletteAction::OpenAgent => self.open_omp_agent(window, cx),
             PaletteAction::OpenAgentHistory => self.open_agent_history(window, cx),
+            PaletteAction::ToggleFoldWork => self.toggle_agent_fold_work(window, cx),
+            PaletteAction::CustomizeAgentView => self.open_agent_customize_studio(window, cx),
             PaletteAction::ResumeAgentSession { cwd, session_id } => {
                 let target_cwd = if cwd.is_dir() {
                     cwd
@@ -7517,7 +7583,7 @@ impl ShellView {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                            if is_file_preview {
+                            if !is_automations_pane {
                                 this.open_pane_context_menu(pane_id, ev.position, cx);
                                 cx.stop_propagation();
                             }
@@ -8755,6 +8821,7 @@ impl ShellView {
         };
 
         let mut tab_rows: Vec<AnyElement> = Vec::new();
+        if !compact_rail {
         // 1. Ungrouped tabs appear cleanly at top
         for (tab_idx, tab) in self.workspace.tabs.iter().enumerate() {
             if tab.group.is_none() {
@@ -8983,6 +9050,7 @@ impl ShellView {
             }
             tab_rows.push(section.into_any_element());
         }
+        }
 
         let compact_icon_btn = |id: &'static str,
                                 icon: IconName,
@@ -9015,9 +9083,9 @@ impl ShellView {
                 }))
         };
 
-        let compact_tab_icons: Vec<AnyElement> = self
-            .workspace
-            .tabs
+        let compact_tab_icons: Vec<AnyElement> = if compact_rail {
+            self.workspace
+                .tabs
             .iter()
             .map(|tab| {
                 let tid = tab.id;
@@ -9114,7 +9182,10 @@ impl ShellView {
                     })
                     .into_any_element()
             })
-            .collect();
+            .collect()
+        } else {
+            Vec::new()
+        };
 
         let rail_header_btn = |id: &'static str,
                                icon: IconName,
@@ -10515,7 +10586,7 @@ impl ShellView {
             .bg(tokens.pill_bg)
             .border_1()
             .border_color(tokens.pill_border)
-            .shadow(floating_shadows())
+            .shadow(floating_shadows(tokens.is_dark))
             .overflow_hidden()
             .flex()
             .items_center()
@@ -11200,6 +11271,9 @@ impl Render for ShellView {
             .on_action(
                 cx.listener(|this, _: &OpenAgentHistory, w, cx| this.open_agent_history(w, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &ToggleFoldWork, w, cx| this.toggle_agent_fold_work(w, cx)),
+            )
             .on_action(cx.listener(|this, _: &OpenBrowser, w, cx| {
                 this.open_browser_pane(String::new(), BrowserPlacement::Pane, w, cx);
             }))
@@ -11364,7 +11438,7 @@ impl Render for ShellView {
                             .bg(tokens.pill_bg)
                             .border_1()
                             .border_color(accent.opacity(0.60))
-                            .shadow(floating_shadows())
+                            .shadow(floating_shadows(tokens.is_dark))
                             .hover(move |s| s.border_color(accent))
                             .flex()
                             .items_center()
@@ -11407,7 +11481,7 @@ impl Render for ShellView {
                         .bg(tokens.pill_bg)
                         .border_1()
                         .border_color(tokens.pill_border)
-                        .shadow(floating_shadows())
+                        .shadow(floating_shadows(tokens.is_dark))
                         .flex()
                         .items_center()
                         .text_size(px(11.5))

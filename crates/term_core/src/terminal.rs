@@ -300,6 +300,7 @@ pub struct TerminalEngine {
     live_cwd: Arc<Mutex<PathBuf>>,
     exited: Arc<AtomicBool>,
     last_input_ms: Arc<AtomicU64>,
+    grid_revision: Arc<AtomicU64>,
 }
 
 impl TerminalEngine {
@@ -341,6 +342,7 @@ impl TerminalEngine {
             live_cwd,
             exited: Arc::new(AtomicBool::new(false)),
             last_input_ms: Arc::new(AtomicU64::new(0)),
+            grid_revision: Arc::new(AtomicU64::new(1)),
         }
     }
 
@@ -442,6 +444,7 @@ impl TerminalEngine {
         let live_cwd = Arc::new(Mutex::new(spawn_dir));
         let exited = Arc::new(AtomicBool::new(false));
         let last_input_ms = Arc::new(AtomicU64::new(0));
+        let grid_revision = Arc::new(AtomicU64::new(1));
 
         let proxy = TermEventProxy {
             events: Arc::clone(&events),
@@ -484,7 +487,7 @@ impl TerminalEngine {
             let wakeup_pending = Arc::clone(&wakeup_pending);
             let child_arc = Arc::clone(&child_arc);
             let exited = Arc::clone(&exited);
-            let last_input_ms = Arc::clone(&last_input_ms);
+            let grid_revision = Arc::clone(&grid_revision);
 
             thread::Builder::new()
                 .name("pane-pty-reader".to_string())
@@ -496,25 +499,14 @@ impl TerminalEngine {
                             Ok(n) => {
                                 let chunk = &buf[..n];
                                 let osc_events = osc_scanner.lock().advance(chunk);
-                                let term_mode = {
+                                {
                                     let mut proc = processor.lock();
                                     let mut term_guard = term.lock();
                                     proc.advance(&mut *term_guard, chunk);
-                                    *term_guard.mode()
-                                };
-                                let now_ms = now_unix_ms();
-                                let last_in = last_input_ms.load(Ordering::Relaxed);
-                                let ms_since_input = if last_in == 0 {
-                                    u64::MAX
-                                } else {
-                                    now_ms.saturating_sub(last_in)
-                                };
-                                {
+                                }
+                                grid_revision.fetch_add(1, Ordering::Release);
+                                if !osc_events.is_empty() {
                                     let mut ev = events.lock();
-                                    if should_report_output_activity(chunk, term_mode, ms_since_input)
-                                    {
-                                        ev.push(TerminalNotification::OutputActivity);
-                                    }
                                     for oe in osc_events {
                                         match oe {
                                             OscEvent::CwdChanged(path) => {
@@ -578,7 +570,12 @@ impl TerminalEngine {
             live_cwd,
             exited,
             last_input_ms,
+            grid_revision,
         })
+    }
+
+    pub fn grid_revision(&self) -> u64 {
+        self.grid_revision.load(Ordering::Acquire)
     }
 
     pub fn advance_bytes(&self, bytes: &[u8]) {
@@ -588,6 +585,7 @@ impl TerminalEngine {
             let mut term_guard = self.term.lock();
             proc.advance(&mut *term_guard, bytes);
         }
+        self.grid_revision.fetch_add(1, Ordering::Release);
         let mut ev = self.events.lock();
         for oe in osc_events {
             match oe {
@@ -643,6 +641,7 @@ impl TerminalEngine {
             }
             term.resize(dims);
         }
+        self.grid_revision.fetch_add(1, Ordering::Release);
         if let Some(master) = self.pty_master.lock().as_ref() {
             let _ = master.resize(PtySize {
                 rows,
@@ -687,11 +686,13 @@ impl TerminalEngine {
             return;
         }
         self.term.lock().scroll_display(Scroll::Delta(delta));
+        self.grid_revision.fetch_add(1, Ordering::Release);
         (self.wakeup_cb)();
     }
 
     pub fn scroll_to_bottom(&self) {
         self.term.lock().scroll_display(Scroll::Bottom);
+        self.grid_revision.fetch_add(1, Ordering::Release);
         (self.wakeup_cb)();
     }
 
@@ -703,6 +704,7 @@ impl TerminalEngine {
         let delta = clamped - cur;
         if delta != 0 {
             term.scroll_display(Scroll::Delta(delta));
+            self.grid_revision.fetch_add(1, Ordering::Release);
         }
         drop(term);
         (self.wakeup_cb)();
@@ -717,21 +719,25 @@ impl TerminalEngine {
         let delta = target_offset - cur;
         if delta != 0 {
             term.scroll_display(Scroll::Delta(delta));
+            self.grid_revision.fetch_add(1, Ordering::Release);
         }
     }
 
     pub fn start_selection(&self, kind: SelectionType, point: Point, side: Side) {
         let mut term = self.term.lock();
         selection::start_selection(&mut term, kind, point, side);
+        self.grid_revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn update_selection(&self, point: Point, side: Side) {
         let mut term = self.term.lock();
         selection::update_selection(&mut term, point, side);
+        self.grid_revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn clear_selection(&self) {
         self.term.lock().selection = None;
+        self.grid_revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn selected_text(&self) -> Option<String> {
@@ -912,6 +918,7 @@ impl TerminalEngine {
             ..TermConfig::default()
         };
         term.set_options(config);
+        self.grid_revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn snapshot(
@@ -1028,6 +1035,7 @@ impl TerminalEngine {
             ..TermConfig::default()
         };
         term.set_options(cfg);
+        self.grid_revision.fetch_add(1, Ordering::Release);
     }
 
     pub fn default_cwd_fallback(cwd: &Path) -> PathBuf {

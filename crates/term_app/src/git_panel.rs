@@ -27,7 +27,7 @@ use term_core::{
     git_stash_push, git_status_snapshot, git_unstage_all, git_unstage_paths, resolve_omp_binary,
 };
 
-const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const POLL_INTERVAL: Duration = Duration::from_secs(8);
 const COMMIT_LIST_LIMIT: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -97,6 +97,7 @@ pub struct GitPanelView {
     settings: Arc<AppSettings>,
     active_tab: GitPanelTab,
     visible: bool,
+    window_active: bool,
     snapshot: Option<GitRepoSnapshot>,
     commits: Vec<GitCommitSummary>,
     branches: Vec<GitBranchInfo>,
@@ -199,12 +200,13 @@ impl GitPanelView {
             },
         ));
 
-        let mut view = Self {
+        let view = Self {
             cwd,
             repo_root: None,
             settings,
             active_tab: GitPanelTab::Changes,
             visible: false,
+            window_active: true,
             snapshot: None,
             commits: Vec::new(),
             branches: Vec::new(),
@@ -227,7 +229,6 @@ impl GitPanelView {
             _poll_task: None,
             _subscriptions: subs,
         };
-        view.refresh(cx);
         view
     }
 
@@ -238,7 +239,33 @@ impl GitPanelView {
         self.cwd = dir;
         self.pending_discard = None;
         self.status_banner = None;
-        self.refresh(cx);
+        if self.visible && self.window_active {
+            self.refresh(cx);
+        } else {
+            // Cancel any in-flight refresh and clear stale previous-repo counts/snapshot.
+            self.refresh_rev = self.refresh_rev.wrapping_add(1);
+            self._refresh_task = None;
+            self.repo_root = None;
+            self.snapshot = None;
+            self.commits.clear();
+            self.branches.clear();
+            self.worktrees.clear();
+            self.stashes.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.window_active == active {
+            return;
+        }
+        self.window_active = active;
+        if active && self.visible {
+            self.refresh(cx);
+            self.ensure_poll_task(cx);
+        } else if !active {
+            self._poll_task = None;
+        }
     }
 
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -248,30 +275,40 @@ impl GitPanelView {
             if !was_visible {
                 self.refresh(cx);
             }
-            if self._poll_task.is_none() {
-                self._poll_task = Some(cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor().timer(POLL_INTERVAL).await;
-                        let keep_polling = this
-                            .update(cx, |view, cx| {
-                                if !view.visible {
-                                    return false;
-                                }
-                                if !view.busy {
-                                    view.refresh(cx);
-                                }
-                                true
-                            })
-                            .unwrap_or(false);
-                        if !keep_polling {
-                            break;
-                        }
-                    }
-                }));
-            }
+            self.ensure_poll_task(cx);
         } else {
             self._poll_task = None;
         }
+    }
+
+    fn ensure_poll_task(&mut self, cx: &mut Context<Self>) {
+        if !self.visible || !self.window_active {
+            self._poll_task = None;
+            return;
+        }
+        if self._poll_task.is_some() {
+            return;
+        }
+        self._poll_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL_INTERVAL).await;
+                let keep_polling = this
+                    .update(cx, |view, cx| {
+                        if !view.visible || !view.window_active {
+                            view._poll_task = None;
+                            return false;
+                        }
+                        if !view.busy {
+                            view.refresh(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_polling {
+                    break;
+                }
+            }
+        }));
     }
 
     pub fn update_settings(&mut self, settings: Arc<AppSettings>, cx: &mut Context<Self>) {
@@ -346,6 +383,7 @@ impl GitPanelView {
                     return;
                 }
                 let root_changed = view.repo_root != payload.repo_root;
+                let mut changed = root_changed || view.snapshot != payload.snapshot;
                 view.repo_root = payload.repo_root;
                 view.snapshot = payload.snapshot;
                 if root_changed {
@@ -355,19 +393,33 @@ impl GitPanelView {
                     view.stashes.clear();
                     view.pending_discard = None;
                 }
-                if let Some(commits) = payload.commits {
+                if let Some(commits) = payload.commits
+                    && view.commits != commits
+                {
                     view.commits = commits;
+                    changed = true;
                 }
-                if let Some(branches) = payload.branches {
+                if let Some(branches) = payload.branches
+                    && view.branches != branches
+                {
                     view.branches = branches;
+                    changed = true;
                 }
-                if let Some(worktrees) = payload.worktrees {
+                if let Some(worktrees) = payload.worktrees
+                    && view.worktrees != worktrees
+                {
                     view.worktrees = worktrees;
+                    changed = true;
                 }
-                if let Some(stashes) = payload.stashes {
+                if let Some(stashes) = payload.stashes
+                    && view.stashes != stashes
+                {
                     view.stashes = stashes;
+                    changed = true;
                 }
-                cx.notify();
+                if changed {
+                    cx.notify();
+                }
             });
         }));
     }

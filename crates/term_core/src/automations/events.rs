@@ -780,7 +780,6 @@ impl AutomationWebhookServer {
         let listener = TcpListener::bind(("127.0.0.1", port))
             .with_context(|| format!("Could not bind webhook listener on 127.0.0.1:{port}"))?;
         let addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
 
         let stop = Arc::new(AtomicBool::new(false));
         let secrets = Arc::new(RwLock::new(secrets));
@@ -788,20 +787,24 @@ impl AutomationWebhookServer {
         let secrets_bg = Arc::clone(&secrets);
         let callback = Arc::new(on_event);
 
+        // Blocking accept() yields 0 Hz idle CPU; Drop wakes it via loopback connect.
         let handle = thread::Builder::new()
             .name("term-emu-webhooks".to_string())
             .spawn(move || {
-                while !stop_bg.load(Ordering::Relaxed) {
+                while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
                             let cb = Arc::clone(&callback);
                             let sec = Arc::clone(&secrets_bg);
                             let _ = handle_http_connection(stream, &sec, &*cb, addr.port());
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(45));
-                        }
                         Err(_) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
                             thread::sleep(Duration::from_millis(120));
                         }
                     }
@@ -827,8 +830,11 @@ impl AutomationWebhookServer {
 
 impl Drop for AutomationWebhookServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
+        self.stop.store(true, Ordering::Release);
+        let woke = TcpStream::connect_timeout(&self.addr, Duration::from_millis(150)).is_ok()
+            || TcpStream::connect_timeout(&self.addr, Duration::from_millis(150)).is_ok();
+        // Only join if loopback wake succeeded so a firewall/sandbox block cannot deadlock Drop.
+        if woke && let Some(h) = self.handle.take() {
             let _ = h.join();
         }
     }
