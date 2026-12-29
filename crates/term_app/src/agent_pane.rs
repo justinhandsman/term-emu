@@ -18587,7 +18587,7 @@ impl AgentPaneView {
         open_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pop_bg = translucent_theme_surface(tokens, 0.03, 0.86);
+        let pop_bg = tokens.surface_dialog;
         let capped_len = commands.len().min(80);
         let visible_count = capped_len.clamp(1, 9);
         let pop_h = (visible_count as f32 * 30.0 + 14.0).min(284.0);
@@ -18598,13 +18598,13 @@ impl AgentPaneView {
             self.slash_selected_idx.min(capped_len - 1)
         };
         let active_bg = tokens.active_bg;
-        div()
+        let popover = div()
             .id("agent-slash-popover")
             .occlude()
             .absolute()
             .left_0()
-            .when(hero_mode, |d| d.top(px(110.0 + slide)))
-            .when(!hero_mode, |d| d.bottom(px(108.0 - slide)))
+            .when(hero_mode, |d| d.top_full().mt(px(6.0 + slide)))
+            .when(!hero_mode, |d| d.bottom_full().mb(px(8.0 - slide)))
             .opacity(open_t)
             .w(px(440.0))
             .max_w(relative(0.96))
@@ -18738,7 +18738,9 @@ impl AgentPaneView {
                                 )
                             })
                     })),
-            )
+            );
+        gpui_kit::deferred(popover)
+            .with_priority(20)
             .into_any_element()
     }
 

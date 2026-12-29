@@ -2104,6 +2104,11 @@ pub struct AgentTranscriptState {
     pub pending_bash_context: Vec<String>,
     pub checkpoints: crate::checkpoints::SessionCheckpointStore,
     pending_pre_edit_files: HashMap<PathBuf, Option<String>>,
+    /// Tracks the ID of a locally pushed `User` bubble so an immediate ACP `user_message_chunk`
+    /// echo (such as OMP's expanded `skill-prompt` replay) is suppressed instead of duplicated.
+    last_local_user_msg_id: Option<String>,
+    /// Tracks an in-flight echoed ACP `messageId` being suppressed across multi-chunk streams.
+    echo_suppress_msg_id: Option<String>,
     pub revision: u64,
     pub pending_alert: Option<AgentPendingAlert>,
     wakeup: WakeupHook,
@@ -2135,6 +2140,8 @@ impl AgentTranscriptState {
             pending_bash_context: Vec::new(),
             checkpoints,
             pending_pre_edit_files: HashMap::new(),
+            last_local_user_msg_id: None,
+            echo_suppress_msg_id: None,
             revision: 0,
             pending_alert: None,
             wakeup: WakeupHook::default(),
@@ -2414,7 +2421,8 @@ impl AgentTranscriptState {
     }
 
     /// Compacts the trailing `User` item if it holds a completed expanded skill prompt
-    /// (e.g. replayed from OMP `skill-prompt` or `<skill>` wire payloads).
+    /// (e.g. replayed from OMP `skill-prompt` or `<skill>` wire payloads) and drops any
+    /// immediately duplicated consecutive `User` bubble for the exact same prompt/skill.
     pub(crate) fn compact_trailing_expanded_skill_user(&mut self) {
         if let Some(AgentTranscriptItem::User { text, .. }) = self.items.last_mut()
             && let Some(inv) = parse_skill_invocation_message(text)
@@ -2422,6 +2430,21 @@ impl AgentTranscriptState {
             && inv.is_complete
         {
             *text = inv.compact_display();
+        }
+        if self.items.len() >= 2 {
+            let is_dup_trailing_user = matches!(
+                (
+                    &self.items[self.items.len() - 2],
+                    &self.items[self.items.len() - 1]
+                ),
+                (
+                    AgentTranscriptItem::User { text: prev, .. },
+                    AgentTranscriptItem::User { text: cur, .. },
+                ) if user_messages_represent_same_prompt(prev, cur)
+            );
+            if is_dup_trailing_user {
+                self.items.pop();
+            }
         }
     }
 
@@ -2440,6 +2463,8 @@ impl AgentTranscriptState {
     }
 
     pub(crate) fn append_thinking(&mut self, delta: &str) {
+        self.last_local_user_msg_id = None;
+        self.echo_suppress_msg_id = None;
         self.compact_trailing_expanded_skill_user();
         if let Some(AgentTranscriptItem::Thinking { text, .. }) = self.items.last_mut() {
             text.push_str(delta);
@@ -2454,6 +2479,8 @@ impl AgentTranscriptState {
     }
 
     pub(crate) fn append_assistant_text(&mut self, delta: &str) {
+        self.last_local_user_msg_id = None;
+        self.echo_suppress_msg_id = None;
         self.compact_trailing_expanded_skill_user();
         let has_user_turn = self
             .items
@@ -2485,6 +2512,22 @@ impl AgentTranscriptState {
 
     pub(crate) fn append_user_replay_with_id(&mut self, delta: &str, message_id: Option<&str>) {
         let mid = message_id.map(str::trim).filter(|s| !s.is_empty());
+        // Suppress live ACP `user_message_chunk` echoes of the prompt TermEmu just pushed locally
+        // (e.g. OMP echoing an expanded `[IMPORTANT: User invoked the "<skill>" skill...]` payload
+        // under its own messageId right after `session/prompt`).
+        if self.status == AgentRunStatus::Streaming {
+            if mid.is_some() && self.echo_suppress_msg_id.as_deref() == mid {
+                return;
+            }
+            if let Some(local_id) = self.last_local_user_msg_id.as_deref()
+                && let Some(AgentTranscriptItem::User { id, text, .. }) = self.items.last()
+                && id == local_id
+                && is_live_user_echo(text, delta)
+            {
+                self.echo_suppress_msg_id = mid.map(str::to_string);
+                return;
+            }
+        }
         let append_to_last = match (mid, self.items.last()) {
             (Some(target_id), Some(AgentTranscriptItem::User { id, .. })) => id == target_id,
             (None, Some(AgentTranscriptItem::User { .. })) => true,
@@ -2574,6 +2617,8 @@ impl AgentTranscriptState {
             capped.push_str(&incoming.output_text[tail_start..]);
             incoming.output_text = capped;
         }
+        self.last_local_user_msg_id = None;
+        self.echo_suppress_msg_id = None;
         self.compact_trailing_expanded_skill_user();
         let mut edit_capture: Option<(bool, Vec<(String, Option<AgentInlineDiff>)>)> = None;
         if let Some(existing) = self.items.iter_mut().rev().find_map(|item| match item {
@@ -3952,12 +3997,15 @@ impl AgentSession {
                     return;
                 }
             } else {
+                let local_id = Uuid::new_v4().to_string();
                 st.items.push(AgentTranscriptItem::User {
-                    id: Uuid::new_v4().to_string(),
+                    id: local_id.clone(),
                     text: clean_display.clone(),
                     images: images.clone(),
                     timestamp_ms: now_unix_ms(),
                 });
+                st.last_local_user_msg_id = Some(local_id);
+                st.echo_suppress_msg_id = None;
                 st.ensure_session_title_from_prompt(&clean_display);
                 st.status = AgentRunStatus::Streaming;
                 st.usage.turn_started_ms = Some(now_unix_ms());
@@ -5975,12 +6023,15 @@ fn process_acp_line(
         let next_queued = st.take_next_queued_after_turn();
         if let (Some(next), Some(sid)) = (next_queued, st.session_id.clone()) {
             let wire_text = next.wire_payload().to_string();
+            let local_id = next.id;
             st.items.push(AgentTranscriptItem::User {
-                id: next.id,
+                id: local_id.clone(),
                 text: next.text.clone(),
                 images: next.images.clone(),
                 timestamp_ms: now_unix_ms(),
             });
+            st.last_local_user_msg_id = Some(local_id);
+            st.echo_suppress_msg_id = None;
             st.ensure_session_title_from_prompt(&next.text);
             st.status = AgentRunStatus::Streaming;
             st.usage.turn_started_ms = Some(now_unix_ms());
@@ -10554,6 +10605,71 @@ pub fn compute_context_breakdown(
     }
 }
 
+fn extract_skill_name_and_prompt(raw: &str) -> Option<(String, String)> {
+    if let Some(inv) = parse_skill_invocation_message(raw) {
+        return Some((inv.name, inv.user_prompt.trim().to_string()));
+    }
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('/') {
+        let split_idx = rest
+            .char_indices()
+            .find_map(|(i, ch)| ch.is_whitespace().then_some(i))
+            .unwrap_or(rest.len());
+        let token = &rest[..split_idx];
+        let name = token.strip_prefix("skill:").unwrap_or(token);
+        if is_valid_skill_name(name) {
+            let prompt = rest[split_idx..].trim().to_string();
+            return Some((name.to_string(), prompt));
+        }
+    }
+    None
+}
+
+/// Returns true when two user message payloads represent the same user prompt (either
+/// verbatim after trimming, or both representing the same skill invocation + user prompt,
+/// e.g. `/council review X` vs `/skill:council review X` vs an expanded OMP `skill-prompt`).
+fn user_messages_represent_same_prompt(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    if ta == tb {
+        return true;
+    }
+    if let (Some((na, pa)), Some((nb, pb))) = (
+        extract_skill_name_and_prompt(ta),
+        extract_skill_name_and_prompt(tb),
+    ) {
+        return na.eq_ignore_ascii_case(&nb) && pa == pb;
+    }
+    false
+}
+
+/// Returns true when an incoming live `user_message_chunk` during `Streaming` is echoing the
+/// local `User` bubble TermEmu just pushed for the current turn.
+fn is_live_user_echo(local_text: &str, incoming_delta: &str) -> bool {
+    if user_messages_represent_same_prompt(local_text, incoming_delta) {
+        return true;
+    }
+    let inc = incoming_delta.trim_start();
+    if inc.is_empty() {
+        return false;
+    }
+    // OMP expands `/skill:<name>` or `/<name>` into an `[IMPORTANT: User invoked the "<name>" skill...]`
+    // or `<skill name="<name>">` custom_message chunk right after `session/prompt`.
+    if let Some((local_skill_name, _)) = extract_skill_name_and_prompt(local_text) {
+        if inc.starts_with("[IMPORTANT: User invoked the \"") || inc.starts_with("<skill ") {
+            let lower_inc = inc.to_ascii_lowercase();
+            let quoted_name = format!("\"{}\"", local_skill_name.to_ascii_lowercase());
+            if lower_inc.contains(&quoted_name) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12825,6 +12941,47 @@ mod tests {
         match &st.items[0] {
             AgentTranscriptItem::User { text, .. } => {
                 assert_eq!(text, "/skill:ponytail clean up warnings");
+            }
+            other => panic!("expected User item, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_omp_skill_echo_does_not_duplicate_local_user_bubble() {
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), vec![]);
+        let local_id = "local-u-1".to_string();
+        st.items.push(AgentTranscriptItem::User {
+            id: local_id.clone(),
+            text: "/council Can we do a review of: AIR-1647".to_string(),
+            images: vec![],
+            timestamp_ms: 1,
+        });
+        st.last_local_user_msg_id = Some(local_id);
+        st.status = AgentRunStatus::Streaming;
+
+        // OMP echoes expanded skill-prompt across two chunks with its own messageId.
+        st.append_user_replay_with_id(
+            "[IMPORTANT: User invoked the \"council\" skill; follow its instructions. Full skill below.]\n\n# Council\n",
+            Some("omp-55b59ff2"),
+        );
+        st.append_user_replay_with_id(
+            "\n---\n\n[Skill directory: /tmp/skills/council]\nUser: Can we do a review of: AIR-1647",
+            Some("omp-55b59ff2"),
+        );
+        st.append_thinking("**Reviewing Submission Packet Guardrails**");
+
+        let user_count = st
+            .items
+            .iter()
+            .filter(|it| matches!(it, AgentTranscriptItem::User { .. }))
+            .count();
+        assert_eq!(
+            user_count, 1,
+            "echoed OMP skill prompt must not create a second user bubble"
+        );
+        match &st.items[0] {
+            AgentTranscriptItem::User { text, .. } => {
+                assert_eq!(text, "/council Can we do a review of: AIR-1647");
             }
             other => panic!("expected User item, got {other:?}"),
         }
