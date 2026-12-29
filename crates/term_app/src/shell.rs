@@ -13,7 +13,6 @@ use crate::actions::{
     ToggleSkillsMarketplace, ToggleUsageInsights, ZoomIn, ZoomOut,
     format_keystroke_display, keystroke_to_binding_spec, register_keybindings_with_overrides,
 };
-use crate::agent_canvas::render_working_ring;
 use crate::agent_pane::{AgentPaneActivity, AgentPaneEvent, AgentPaneView};
 use crate::automations::{AutomationRuntime, AutomationsPaneEvent, AutomationsPaneView};
 use crate::browser_pane::{BrowserPaneEvent, BrowserPaneView};
@@ -1158,10 +1157,48 @@ impl ShellView {
         aggregate_tab_activity(pane_ids.iter().map(|&pid| self.pane_activity(pid, cx)))
     }
 
-    /// Keeps sidebar / tab / pane-header working indicators at 0 FPS on `ShellView`
-    /// so active agent turns never trigger 12.5 Hz full-window shell repaints.
-    fn sync_sidebar_activity_clock(&mut self, _cx: &mut Context<Self>) {
-        self._sidebar_activity_task = None;
+    fn has_any_working_pane(&self, cx: &App) -> bool {
+        self.agent_panes
+            .values()
+            .any(|ap| ap.read(cx).activity_state() == AgentPaneActivity::Working)
+    }
+
+    /// Drives a lightweight ~18 Hz text-phase clock ONLY while the window is active and at
+    /// least one agent pane is actively working (and `reduce_motion` is off). Automatically
+    /// stops at 0 FPS as soon as all agents settle or the window loses focus.
+    fn sync_sidebar_activity_clock(&mut self, cx: &mut Context<Self>) {
+        if !self.window_active || cx.reduce_motion() || !self.has_any_working_pane(cx) {
+            self._sidebar_activity_task = None;
+            return;
+        }
+        if self._sidebar_activity_task.is_some() {
+            return;
+        }
+        self._sidebar_activity_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(55))
+                    .await;
+                let keep_going = this
+                    .update(cx, |shell, cx| {
+                        if !shell.window_active
+                            || cx.reduce_motion()
+                            || !shell.has_any_working_pane(cx)
+                        {
+                            shell._sidebar_activity_task = None;
+                            return false;
+                        }
+                        shell.sidebar_anim_phase =
+                            (shell.sidebar_anim_phase + 0.175) % std::f32::consts::TAU;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
     }
 
     fn ensure_preview_spawned(
@@ -7087,9 +7124,8 @@ impl ShellView {
             _ => None,
         };
         let hdr_activity = self.pane_activity(pane_id, cx);
-        let hdr_icon_el: AnyElement = if hdr_activity == AgentPaneActivity::Working {
-            render_working_ring(self.sidebar_anim_phase, 12.0, &tokens)
-        } else if let Some(agent) = hdr_agent_kind {
+        let reduce_motion = cx.reduce_motion();
+        let hdr_icon_el: AnyElement = if let Some(agent) = hdr_agent_kind {
             render_provider_svg(agent.brand_icon_key(), 12.0, rgb_hex(agent.accent_hex()))
                 .into_any_element()
         } else {
@@ -7148,34 +7184,24 @@ impl ShellView {
                             .flex_none()
                             .font_family(tokens.ui_mono.clone())
                             .text_size(px(11.0))
-                            .font_weight(if is_focused {
+                            .font_weight(if is_focused || hdr_activity == AgentPaneActivity::Working {
                                 FontWeight::MEDIUM
                             } else {
                                 FontWeight::NORMAL
                             })
-                            .text_color(if is_focused {
+                            .text_color(if hdr_activity == AgentPaneActivity::Working {
+                                working_phase_text_color(
+                                    self.sidebar_anim_phase,
+                                    &tokens,
+                                    reduce_motion,
+                                )
+                            } else if is_focused {
                                 tokens.text
                             } else {
                                 tokens.text_muted
                             })
                             .child(pane_title_lbl),
                     )
-                    .when(hdr_activity == AgentPaneActivity::Working, |d| {
-                        d.child(
-                            div()
-                                .px(px(5.5))
-                                .h(px(15.0))
-                                .flex_none()
-                                .rounded_full()
-                                .bg(tokens.accent.opacity(0.16))
-                                .flex()
-                                .items_center()
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.accent)
-                                .child("Working"),
-                        )
-                    })
                     .when(hdr_activity == AgentPaneActivity::NeedsInput, |d| {
                         d.child(
                             div()
@@ -8357,6 +8383,7 @@ impl ShellView {
             rgb_hex(0x16A34A)
         };
         let sidebar_phase = self.sidebar_anim_phase;
+        let reduce_motion = cx.reduce_motion();
 
 
 
@@ -8482,20 +8509,16 @@ impl ShellView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(if tab_is_working {
-                                        render_working_ring(sidebar_phase, 13.5, &tokens)
-                                    } else {
-                                        Self::tab_icon_element(
-                                            tab,
-                                            14.0,
-                                            if selected {
-                                                tokens.text
-                                            } else {
-                                                tokens.text_muted
-                                            },
-                                            &tokens,
-                                        )
-                                    })
+                                    .child(Self::tab_icon_element(
+                                        tab,
+                                        14.0,
+                                        if selected {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_muted
+                                        },
+                                        &tokens,
+                                    ))
                                     .when(tab_needs_input || tab_is_done, |d| {
                                         d.child(
                                             div()
@@ -8530,17 +8553,17 @@ impl ShellView {
                                             FontWeight::NORMAL
                                         },
                                     )
-                                    .text_color(
-                                        if selected
-                                            || tab_is_working
-                                            || tab_needs_input
-                                            || tab_is_done
-                                        {
-                                            tokens.text
-                                        } else {
-                                            tokens.text_muted
-                                        },
-                                    )
+                                    .text_color(if tab_is_working {
+                                        working_phase_text_color(
+                                            sidebar_phase,
+                                            &tokens,
+                                            reduce_motion,
+                                        )
+                                    } else if selected || tab_needs_input || tab_is_done {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_muted
+                                    })
                                     .child(title),
                             ),
                     )
@@ -8740,9 +8763,6 @@ impl ShellView {
                                 this.focus_active_pane(window, cx);
                                 cx.notify();
                             }))
-                            .when(p_activity == AgentPaneActivity::Working, |d| {
-                                d.child(render_working_ring(sidebar_phase, 10.5, &tokens))
-                            })
                             .when(p_activity == AgentPaneActivity::NeedsInput, |d| {
                                 d.child(
                                     div()
@@ -8768,25 +8788,19 @@ impl ShellView {
                                     .truncate()
                                     .font_family(tokens.ui_mono.clone())
                                     .text_size(px(11.0))
-                                    .text_color(
-                                        if p_focused || p_activity != AgentPaneActivity::Idle {
-                                            tokens.text
-                                        } else {
-                                            tokens.text_faint
-                                        },
-                                    )
+                                    .text_color(if p_activity == AgentPaneActivity::Working {
+                                        working_phase_text_color(
+                                            sidebar_phase,
+                                            &tokens,
+                                            reduce_motion,
+                                        )
+                                    } else if p_focused || p_activity != AgentPaneActivity::Idle {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_faint
+                                    })
                                     .child(p_title),
                             )
-                            .when(p_activity == AgentPaneActivity::Working, |d| {
-                                d.child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(9.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(accent)
-                                        .child("Working"),
-                                )
-                            })
                             .when(p_activity == AgentPaneActivity::NeedsInput, |d| {
                                 d.child(
                                     div()
@@ -8915,22 +8929,31 @@ impl ShellView {
                                     div()
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(tokens.text_muted.opacity(0.85))
+                                        .text_color(if collapsed && group_working_tabs > 0 {
+                                            working_phase_text_color(
+                                                sidebar_phase,
+                                                &tokens,
+                                                reduce_motion,
+                                            )
+                                        } else {
+                                            tokens.text_muted.opacity(0.85)
+                                        })
                                         .truncate()
                                         .child(group_name.clone()),
                                 )
-                                .when(collapsed && group_working_tabs > 0, |d| {
-                                    d.child(render_working_ring(sidebar_phase, 10.5, &tokens))
-                                        .when(group_working_tabs > 1, |d2| {
-                                            d2.child(
-                                                div()
-                                                    .flex_none()
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(accent)
-                                                    .child(format!("{group_working_tabs}")),
-                                            )
-                                        })
+                                .when(collapsed && group_working_tabs > 1, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(working_phase_text_color(
+                                                sidebar_phase,
+                                                &tokens,
+                                                reduce_motion,
+                                            ))
+                                            .child(format!("{group_working_tabs}")),
+                                    )
                                 })
                                 .when(collapsed && group_needs_input, |d| {
                                     d.child(
@@ -9125,20 +9148,18 @@ impl ShellView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(tid, window, cx);
                     }))
-                    .child(if tab_is_working {
-                        render_working_ring(sidebar_phase, 15.0, &tokens)
-                    } else {
-                        Self::tab_icon_element(
-                            tab,
-                            14.5,
-                            if selected {
-                                tokens.text
-                            } else {
-                                tokens.text_muted
-                            },
-                            &tokens,
-                        )
-                    })
+                    .child(Self::tab_icon_element(
+                        tab,
+                        14.5,
+                        if tab_is_working {
+                            working_phase_text_color(sidebar_phase, &tokens, reduce_motion)
+                        } else if selected {
+                            tokens.text
+                        } else {
+                            tokens.text_muted
+                        },
+                        &tokens,
+                    ))
                     .when(tab_needs_input, |d| {
                         d.child(
                             div()
@@ -9575,6 +9596,7 @@ impl ShellView {
 
         let kt = cx.theme().clone();
         let sidebar_phase = self.sidebar_anim_phase;
+        let reduce_motion = cx.reduce_motion();
         let tabs: Vec<AnyElement> = self
             .workspace
             .tabs
@@ -9620,9 +9642,6 @@ impl ShellView {
                                 .bg(tab_color_hsla(tag)),
                         )
                     })
-                    .when(tab_activity == AgentPaneActivity::Working, |d| {
-                        d.child(render_working_ring(sidebar_phase, 12.0, &tokens))
-                    })
                     .when(tab_activity == AgentPaneActivity::NeedsInput, |d| {
                         d.child(
                             div()
@@ -9654,24 +9673,33 @@ impl ShellView {
                                 ),
                         )
                     })
-                    .when(tab_activity != AgentPaneActivity::Working, |d| {
-                        d.when_some(Self::tab_agent_kind(tab), |d2, agent| {
-                            d2.child(render_provider_svg(
-                                agent.brand_icon_key(),
-                                12.0,
-                                rgb_hex(agent.accent_hex()),
-                            ))
-                        })
+                    .when_some(Self::tab_agent_kind(tab), |d2, agent| {
+                        d2.child(render_provider_svg(
+                            agent.brand_icon_key(),
+                            12.0,
+                            rgb_hex(agent.accent_hex()),
+                        ))
                     })
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .font_weight(if selected || tab_activity == AgentPaneActivity::Done {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if selected || tab_activity == AgentPaneActivity::Done {
+                            .font_weight(
+                                if selected
+                                    || tab_activity == AgentPaneActivity::Working
+                                    || tab_activity == AgentPaneActivity::Done
+                                {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                },
+                            )
+                            .text_color(if tab_activity == AgentPaneActivity::Working {
+                                working_phase_text_color(
+                                    sidebar_phase,
+                                    &tokens,
+                                    reduce_motion,
+                                )
+                            } else if selected || tab_activity == AgentPaneActivity::Done {
                                 tokens.text
                             } else {
                                 tokens.text_muted
@@ -9965,22 +9993,19 @@ impl ShellView {
                 let (tab_unread, tab_unread_kind) =
                     self.notifications.unread_for_tab(tid, &pane_ids);
                 let (tab_activity, _) = self.tab_activity(&pane_ids, cx);
-                let dock_tab_icon_el = if tab_activity == AgentPaneActivity::Working {
-                    render_working_ring(self.sidebar_anim_phase, 13.5, &tokens)
-                } else {
-                    Self::tab_icon_element(
-                        tab,
-                        13.5,
-                        if tab_activity == AgentPaneActivity::NeedsInput {
-                            kt.warning
-                        } else if tab_activity == AgentPaneActivity::Done {
-                            done_col
-                        } else {
-                            dock_fallback_color
-                        },
-                        &tokens,
-                    )
-                };
+                let reduce_motion = cx.reduce_motion();
+                let dock_tab_icon_el = Self::tab_icon_element(
+                    tab,
+                    13.5,
+                    if tab_activity == AgentPaneActivity::NeedsInput {
+                        kt.warning
+                    } else if tab_activity == AgentPaneActivity::Done {
+                        done_col
+                    } else {
+                        dock_fallback_color
+                    },
+                    &tokens,
+                );
                 let kt_dock = cx.theme().clone();
                 let close_t = spring_f32(
                     SharedString::from(format!("dock-tab-cls-{}", tid.0)),
@@ -10041,12 +10066,23 @@ impl ShellView {
                             .max_w(px(160.0))
                             .truncate()
                             .text_size(px(12.0))
-                            .font_weight(if selected || tab_activity == AgentPaneActivity::Done {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if selected || tab_activity == AgentPaneActivity::Done {
+                            .font_weight(
+                                if selected
+                                    || tab_activity == AgentPaneActivity::Working
+                                    || tab_activity == AgentPaneActivity::Done
+                                {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                },
+                            )
+                            .text_color(if tab_activity == AgentPaneActivity::Working {
+                                working_phase_text_color(
+                                    self.sidebar_anim_phase,
+                                    &tokens,
+                                    reduce_motion,
+                                )
+                            } else if selected || tab_activity == AgentPaneActivity::Done {
                                 tokens.text
                             } else {
                                 tokens.text_muted
@@ -10421,6 +10457,7 @@ impl ShellView {
 
         let kt = cx.theme().clone();
         let sidebar_phase = self.sidebar_anim_phase;
+        let reduce_motion = cx.reduce_motion();
         let tab_chips: Vec<AnyElement> = self
             .workspace
             .tabs
@@ -10454,35 +10491,42 @@ impl ShellView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(tid, window, cx);
                     }))
-                    .child(if tab_activity == AgentPaneActivity::Working {
-                        render_working_ring(sidebar_phase, 12.5, &tokens)
-                    } else {
-                        Self::tab_icon_element(
-                            tab,
-                            12.5,
-                            if tab_activity == AgentPaneActivity::NeedsInput {
-                                kt.warning
-                            } else if tab_activity == AgentPaneActivity::Done {
-                                done_col
+                    .child(Self::tab_icon_element(
+                        tab,
+                        12.5,
+                        if tab_activity == AgentPaneActivity::NeedsInput {
+                            kt.warning
+                        } else if tab_activity == AgentPaneActivity::Done {
+                            done_col
+                        } else {
+                            tab.color_tag.map(tab_color_hsla).unwrap_or(if selected {
+                                tokens.text
                             } else {
-                                tab.color_tag.map(tab_color_hsla).unwrap_or(if selected {
-                                    tokens.text
-                                } else {
-                                    tokens.text_faint
-                                })
-                            },
-                            &tokens,
-                        )
-                    })
+                                tokens.text_faint
+                            })
+                        },
+                        &tokens,
+                    ))
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .font_weight(if selected || tab_activity == AgentPaneActivity::Done {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if selected || tab_activity == AgentPaneActivity::Done {
+                            .font_weight(
+                                if selected
+                                    || tab_activity == AgentPaneActivity::Working
+                                    || tab_activity == AgentPaneActivity::Done
+                                {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                },
+                            )
+                            .text_color(if tab_activity == AgentPaneActivity::Working {
+                                working_phase_text_color(
+                                    sidebar_phase,
+                                    &tokens,
+                                    reduce_motion,
+                                )
+                            } else if selected || tab_activity == AgentPaneActivity::Done {
                                 tokens.text
                             } else {
                                 tokens.text_muted
@@ -11502,6 +11546,26 @@ impl Render for ShellView {
     }
 }
 
+fn working_phase_alpha(phase: f32, is_dark: bool, reduce_motion: bool) -> f32 {
+    if reduce_motion {
+        return 1.0;
+    }
+    let wave = 0.5 - 0.5 * phase.cos();
+    if is_dark {
+        0.34 + 0.66 * wave
+    } else {
+        0.38 + 0.62 * wave
+    }
+}
+
+/// Computes a smooth breathing text color for actively working sidebar/tab/pane labels
+/// so tabs indicate live work cleanly by phasing the text instead of spinning a circle icon.
+fn working_phase_text_color(phase: f32, tokens: &ThemeTokens, reduce_motion: bool) -> gpui_kit::Hsla {
+    tokens
+        .text
+        .opacity(working_phase_alpha(phase, tokens.is_dark, reduce_motion))
+}
+
 fn aggregate_tab_activity(
     states: impl IntoIterator<Item = AgentPaneActivity>,
 ) -> (AgentPaneActivity, usize) {
@@ -11567,5 +11631,15 @@ mod tests {
             ]),
             (AgentPaneActivity::NeedsInput, 2)
         );
+    }
+
+    #[test]
+    fn working_phase_text_color_oscillates_smoothly_and_respects_reduce_motion() {
+        let trough = working_phase_alpha(0.0, true, false);
+        let crest = working_phase_alpha(std::f32::consts::PI, true, false);
+        assert!(trough < 0.40, "trough should be clearly dimmed: {trough}");
+        assert!(crest > 0.99, "crest should reach full brightness: {crest}");
+        assert!((working_phase_alpha(0.0, true, true) - 1.0).abs() < 0.001);
+        assert!((working_phase_alpha(0.0, false, false) - 0.38).abs() < 0.001);
     }
 }

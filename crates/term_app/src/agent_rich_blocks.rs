@@ -4,7 +4,8 @@
 
 use crate::agent_canvas::render_working_ring;
 use crate::agent_pane::{AgentPaneEvent, AgentPaneView};
-use crate::theme::{AppThemeState, ThemeTokens, mix_hsla, px};
+use crate::provider_assets::render_brand_svg_path;
+use crate::theme::{AppThemeState, ThemeTokens, mix_hsla, px, rgb_hex};
 use gpui_kit::component::chart::{
     AreaChart, BarChart, LineChart, PieChart, RadarChart, SankeyChart,
 };
@@ -12,7 +13,10 @@ use gpui_kit::component::plot::shape::{BarAlignment, SankeyLink};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
+use gpui_kit::component::text::{
+    InlineElement, InlineRenderContext, MarkdownExtensions, MarkdownNode, MarkdownParseContext,
+    MarkdownPlugin, TextView, TextViewState, TextViewStyle, markdown_ast,
+};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon};
 use gpui_kit::{
@@ -197,6 +201,7 @@ pub struct RichBlockUiState {
     pub saved_script_feedback: HashMap<String, (PathBuf, Instant)>,
     parsed_md_cache: RefCell<HashMap<(String, bool), (usize, u64, Arc<Vec<RichMarkdownSegment>>)>>,
     autolink_ctx_cache: RefCell<Option<(PathBuf, Arc<AutolinkContext>)>>,
+    smart_link_ext_cache: RefCell<Option<((PathBuf, bool, u32, SharedString), MarkdownExtensions)>>,
     flowchart_layout_cache: RefCell<HashMap<(String, u8), (usize, Arc<FlowchartLayout>)>>,
     sequence_layout_cache: RefCell<HashMap<String, (usize, Arc<SequenceLayout>)>>,
     tool_chart_cache: RefCell<HashMap<String, (usize, u64, Option<ChartSpec>)>>,
@@ -222,6 +227,44 @@ impl RichBlockUiState {
         let ctx = Arc::new(discover_autolink_context(cwd));
         *self.autolink_ctx_cache.borrow_mut() = Some((cwd.to_path_buf(), Arc::clone(&ctx)));
         ctx
+    }
+
+    /// Returns a frame-stable `MarkdownExtensions` instance carrying `SmartLinkPlugin` so
+    /// `TextViewState::set_markdown_extensions` hits its O(1) revision early-return on every
+    /// scroll/repaint frame without re-parsing Markdown.
+    pub fn cached_smart_link_extensions(
+        &self,
+        cwd: &Path,
+        weak_pane: &WeakEntity<AgentPaneView>,
+        tokens: &ThemeTokens,
+    ) -> MarkdownExtensions {
+        let accent_rgba: gpui_kit::Rgba = tokens.accent.into();
+        let accent_key = ((accent_rgba.r * 255.0).round() as u32) << 16
+            | ((accent_rgba.g * 255.0).round() as u32) << 8
+            | ((accent_rgba.b * 255.0).round() as u32);
+        let key = (
+            cwd.to_path_buf(),
+            tokens.is_dark,
+            accent_key,
+            tokens.ui_mono.clone(),
+        );
+        {
+            let cache = self.smart_link_ext_cache.borrow();
+            if let Some((cached_key, ext)) = cache.as_ref()
+                && *cached_key == key
+            {
+                return ext.clone();
+            }
+        }
+        let ext = MarkdownExtensions::default().plugin(SmartLinkPlugin {
+            weak_pane: weak_pane.clone(),
+            cwd: cwd.to_path_buf(),
+            ui_mono: tokens.ui_mono.clone(),
+            is_dark: tokens.is_dark,
+            accent: tokens.accent,
+        });
+        *self.smart_link_ext_cache.borrow_mut() = Some((key, ext.clone()));
+        ext
     }
 
     pub fn cached_parse_rich_markdown(
@@ -1350,14 +1393,317 @@ fn open_smart_link_target(
     }
 }
 
-/// Renders a clean native Markdown `TextView` with clickable workspace file, Linear,
-/// GitHub, and web links — zero inline chip clutter and single-pass parsing on mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SmartLinkKind {
+    Linear,
+    GitHub,
+    Commit,
+    Figma,
+    Notion,
+    Slack,
+    Google,
+    Localhost,
+    Directory,
+    File,
+    Web,
+}
+
+impl SmartLinkKind {
+    fn classify(url: &str, label: &str) -> Self {
+        let lower_url = url.trim().to_ascii_lowercase();
+        if lower_url.starts_with("termemu-commit://") {
+            return Self::Commit;
+        }
+        if lower_url.starts_with("termemu-dir://") {
+            return Self::Directory;
+        }
+        if lower_url.starts_with("termemu-file://") || lower_url.starts_with("file://") {
+            return if label.trim_end().ends_with('/') {
+                Self::Directory
+            } else {
+                Self::File
+            };
+        }
+        if let Some(rest) = lower_url
+            .strip_prefix("https://")
+            .or_else(|| lower_url.strip_prefix("http://"))
+        {
+            let host = rest
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .split(':')
+                .next()
+                .unwrap_or("");
+            if host == "linear.app" || host.ends_with(".linear.app") {
+                return Self::Linear;
+            }
+            if host == "github.com" || host.ends_with(".github.com") {
+                return Self::GitHub;
+            }
+            if host == "figma.com" || host.ends_with(".figma.com") {
+                return Self::Figma;
+            }
+            if host == "notion.so"
+                || host.ends_with(".notion.so")
+                || host == "notion.site"
+                || host.ends_with(".notion.site")
+            {
+                return Self::Notion;
+            }
+            if host == "slack.com" || host.ends_with(".slack.com") {
+                return Self::Slack;
+            }
+            if host == "google.com" || host.ends_with(".google.com") {
+                return Self::Google;
+            }
+            if host == "localhost" || host == "127.0.0.1" || host == "[::1]" {
+                return Self::Localhost;
+            }
+            return Self::Web;
+        }
+        if label.trim_end().ends_with('/') || lower_url.ends_with('/') {
+            Self::Directory
+        } else {
+            Self::File
+        }
+    }
+
+    fn color(self, is_dark: bool, accent: Hsla) -> Hsla {
+        match (self, is_dark) {
+            (Self::Linear, true) => rgb_hex(0x8B95F9),
+            (Self::Linear, false) => rgb_hex(0x4F46E5),
+            (Self::GitHub, true) => rgb_hex(0x60A5FA),
+            (Self::GitHub, false) => rgb_hex(0x1D4ED8),
+            (Self::Commit, true) => rgb_hex(0x38BDF8),
+            (Self::Commit, false) => rgb_hex(0x0284C7),
+            (Self::Figma, true) => rgb_hex(0xF472B6),
+            (Self::Figma, false) => rgb_hex(0xDB2777),
+            (Self::Notion, true) => rgb_hex(0xE2DDD5),
+            (Self::Notion, false) => rgb_hex(0x57534E),
+            (Self::Slack, true) => rgb_hex(0xE879F9),
+            (Self::Slack, false) => rgb_hex(0xA21CAF),
+            (Self::Google, true) => rgb_hex(0x38BDF8),
+            (Self::Google, false) => rgb_hex(0x0284C7),
+            (Self::Localhost, true) => rgb_hex(0x4ADE80),
+            (Self::Localhost, false) => rgb_hex(0x15803D),
+            (Self::Directory, true) => rgb_hex(0xFBBF24),
+            (Self::Directory, false) => rgb_hex(0xB45309),
+            (Self::File, true) => rgb_hex(0x5EEAD4),
+            (Self::File, false) => rgb_hex(0x0F766E),
+            (Self::Web, true) => mix_hsla(accent, rgb_hex(0x38BDF8), 0.45),
+            (Self::Web, false) => mix_hsla(accent, rgb_hex(0x0369A1), 0.45),
+        }
+    }
+
+    fn uses_mono(self) -> bool {
+        matches!(
+            self,
+            Self::Linear
+                | Self::GitHub
+                | Self::Commit
+                | Self::File
+                | Self::Directory
+                | Self::Localhost
+        )
+    }
+
+    fn render_icon(self, label: &str, size_px: f32, color: Hsla) -> AnyElement {
+        match self {
+            Self::Linear => render_brand_svg_path("icons/link-linear.svg", size_px, color),
+            Self::GitHub => render_brand_svg_path("icons/link-github.svg", size_px, color),
+            Self::Commit => Icon::new(IconName::GitCommitHorizontal)
+                .size(gpui_kit::px(size_px))
+                .text_color(color)
+                .flex_shrink_0()
+                .into_any_element(),
+            Self::Figma => render_brand_svg_path("icons/link-figma.svg", size_px, color),
+            Self::Notion => render_brand_svg_path("icons/link-notion.svg", size_px, color),
+            Self::Slack => render_brand_svg_path("icons/link-slack.svg", size_px, color),
+            Self::Google => render_brand_svg_path("icons/provider-google.svg", size_px, color),
+            Self::Localhost => Icon::new(IconName::Globe)
+                .size(gpui_kit::px(size_px))
+                .text_color(color)
+                .flex_shrink_0()
+                .into_any_element(),
+            Self::Directory => Icon::new(IconName::Folder)
+                .size(gpui_kit::px(size_px))
+                .text_color(color)
+                .flex_shrink_0()
+                .into_any_element(),
+            Self::File => {
+                let lower = label.to_ascii_lowercase();
+                let icon = if lower.ends_with(".md")
+                    || lower.ends_with(".mdx")
+                    || lower.ends_with(".txt")
+                    || lower.ends_with(".pdf")
+                {
+                    IconName::FileText
+                } else {
+                    IconName::FileCode
+                };
+                Icon::new(icon)
+                    .size(gpui_kit::px(size_px))
+                    .text_color(color)
+                    .flex_shrink_0()
+                    .into_any_element()
+            }
+            Self::Web => Icon::new(IconName::ExternalLink)
+                .size(gpui_kit::px(size_px))
+                .text_color(color)
+                .flex_shrink_0()
+                .into_any_element(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SmartLinkData {
+    label: String,
+    url: String,
+    kind: SmartLinkKind,
+}
+
+fn extract_mdast_plain_text(nodes: &[markdown_ast::Node], out: &mut String) {
+    for n in nodes {
+        match n {
+            markdown_ast::Node::Text(t) => out.push_str(&t.value),
+            markdown_ast::Node::InlineCode(c) => out.push_str(&c.value),
+            markdown_ast::Node::Emphasis(e) => extract_mdast_plain_text(&e.children, out),
+            markdown_ast::Node::Strong(s) => extract_mdast_plain_text(&s.children, out),
+            markdown_ast::Node::Delete(d) => extract_mdast_plain_text(&d.children, out),
+            _ => {}
+        }
+    }
+}
+
+struct SmartLinkPlugin {
+    weak_pane: WeakEntity<AgentPaneView>,
+    cwd: PathBuf,
+    ui_mono: SharedString,
+    is_dark: bool,
+    accent: Hsla,
+}
+
+impl MarkdownPlugin for SmartLinkPlugin {
+    fn name(&self) -> &str {
+        "termemu-smart-link"
+    }
+
+    fn parse(
+        &self,
+        node: &markdown_ast::Node,
+        _cx: &MarkdownParseContext<'_>,
+    ) -> Option<MarkdownNode> {
+        let markdown_ast::Node::Link(link) = node else {
+            return None;
+        };
+        let mut label = String::new();
+        extract_mdast_plain_text(&link.children, &mut label);
+        let trimmed = label.trim();
+        let display = if trimmed.is_empty() {
+            link.url
+                .strip_prefix("https://")
+                .or_else(|| link.url.strip_prefix("http://"))
+                .unwrap_or(&link.url)
+                .trim_end_matches('/')
+                .to_string()
+        } else {
+            trimmed.to_string()
+        };
+        // Long prose links wrap better as native multi-line TextView links.
+        if display.is_empty() || display.chars().count() > 64 {
+            return None;
+        }
+        let kind = SmartLinkKind::classify(&link.url, &display);
+        Some(
+            MarkdownNode::new(
+                "termemu-smart-link",
+                SmartLinkData {
+                    label: display.clone(),
+                    url: link.url.clone(),
+                    kind,
+                },
+            )
+            .text(display),
+        )
+    }
+
+    fn render_inline(
+        &self,
+        node: &MarkdownNode,
+        context: &InlineRenderContext,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Option<InlineElement> {
+        let data = node.data::<SmartLinkData>()?;
+        let font_sz = f32::from(context.font_size()).clamp(10.5, 22.0);
+        let text_font_sz = if data.kind.uses_mono() {
+            (font_sz * 0.92).clamp(10.0, 20.0)
+        } else {
+            font_sz
+        };
+        let icon_sz = (font_sz * 0.84).clamp(10.5, 15.0);
+        let inline_h = (font_sz * 1.24).clamp(16.0, 26.0);
+        let base_col = data.kind.color(self.is_dark, self.accent);
+        let text_col = if self.is_dark {
+            mix_hsla(base_col, Hsla::white(), 0.10)
+        } else {
+            base_col
+        };
+        let hover_bg = base_col.opacity(if self.is_dark { 0.12 } else { 0.09 });
+
+        let range = node.source_range();
+        let link_id = SharedString::from(format!(
+            "smart-link-{:x}-{}-{}",
+            fast_str_hash(&data.url),
+            range.as_ref().map_or(0, |r| r.start),
+            range.as_ref().map_or(0, |r| r.end),
+        ));
+        let url_click = data.url.clone();
+        let cwd_click = self.cwd.clone();
+        let weak_click = self.weak_pane.clone();
+        let mono_font = self.ui_mono.clone();
+
+        // Borderless, box-free colored highlight + destination icon (subtle tint & underline on hover).
+        // Deliberately omits `on_mouse_down(stop_propagation)` so drag-highlighting flows right across links.
+        let link_el = div()
+            .id(link_id)
+            .h(gpui_kit::px(inline_h))
+            .px(gpui_kit::px(2.0))
+            .rounded(gpui_kit::px(4.0))
+            .hover(move |s| s.bg(hover_bg).underline())
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(gpui_kit::px(3.0))
+            .whitespace_nowrap()
+            .on_click(move |_, _, cx| {
+                open_smart_link_target(&url_click, &cwd_click, &weak_click, cx);
+            })
+            .child(data.kind.render_icon(&data.label, icon_sz, base_col))
+            .child(
+                div()
+                    .when(data.kind.uses_mono(), |d| d.font_family(mono_font))
+                    .text_size(gpui_kit::px(text_font_sz))
+                    .line_height(gpui_kit::px(inline_h))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(text_col)
+                    .child(data.label.clone()),
+            );
+
+        Some(InlineElement::new(link_el).with_baseline(gpui_kit::px(inline_h * 0.78)))
+    }
+}
+
+/// Renders a Markdown `TextView` with borderless destination-colored highlight links + crisp
+/// icons (Linear, GitHub, Figma, Notion, Slack, Google, workspace files & folders, web URLs).
 pub fn render_smart_markdown_view(
     view: &AgentPaneView,
     id: SharedString,
     markdown: &str,
     use_stream_fade: bool,
-    _tokens: &ThemeTokens,
+    tokens: &ThemeTokens,
     cx: &mut Context<AgentPaneView>,
 ) -> AnyElement {
     let cwd = view.cwd.clone();
@@ -1365,9 +1711,13 @@ pub fn render_smart_markdown_view(
     let state = view
         .rich_ui_ref()
         .cached_text_view(id.as_ref(), markdown, cx);
+    let ext = view
+        .rich_ui_ref()
+        .cached_smart_link_extensions(&cwd, &weak_pane, tokens);
     TextView::new(&state)
         .selectable(true)
         .stream_fade(use_stream_fade)
+        .markdown_extensions(ext)
         .on_link_click(move |url, _ev, _window, cx| {
             open_smart_link_target(url.as_ref(), &cwd, &weak_pane, cx);
         })

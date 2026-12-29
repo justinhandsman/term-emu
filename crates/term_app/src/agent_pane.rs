@@ -23,7 +23,7 @@ use crate::theme::{
     popover_shadows, px, rgb_hex, top_dock_shadows,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{ElementExt as _, SelectableText, TextSelectionScopeId};
+use gpui_kit::base::{ElementExt as _, SelectableText};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::{FollowMode, ListAlignment, ListOffset, ListState, list};
@@ -486,7 +486,6 @@ pub struct AgentPaneView {
     image_cache_scanned_len: usize,
     tool_preview_cache: std::cell::RefCell<HashMap<String, (usize, Option<(PathBuf, bool)>)>>,
     rich_ui: RichBlockUiState,
-    selection_scope_id: TextSelectionScopeId,
     session_wakeup_tx: smol::channel::Sender<()>,
     _anim_clock_task: Option<Task<()>>,
     _poll_task: Task<()>,
@@ -996,7 +995,6 @@ impl AgentPaneView {
             rich_ui_gen: 0,
             fold_clock_gen: 0,
             seen_items_watermark: initial_items_len,
-            selection_scope_id: TextSelectionScopeId::new(),
             seen_running_tools: HashSet::new(),
             tool_grace_deadlines: Vec::new(),
             hovered_grace_tool: None,
@@ -5342,6 +5340,14 @@ impl AgentPaneView {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    // Blur composer on transcript click/drag so `Cmd+C` copies the
+                    // window text selection instead of any stale composer selection.
+                    this.focus_handle.focus(window, cx);
+                }),
+            )
             .child(
                 div()
                     .h_full()
@@ -12667,9 +12673,113 @@ impl AgentPaneView {
                     .into_any_element()
             });
 
-        // Unified 24px upper bar merging live activity ticker (left) + context readout (right)
-        // with a clean integrated 2px progress hairline directly underneath (no double stacking).
-        let unified_top_bar_el = (show_activity_ticker || show_ctx_progress_bar).then(|| {
+        let show_inline_workers_chip = has_workers && !hero_mode;
+        let inline_workers_chip_el: Option<AnyElement> = show_inline_workers_chip.then(|| {
+            let workers = &self.snapshot.subagents;
+            let total_w = workers.len() + bg_jobs_running;
+            let done_w = workers
+                .iter()
+                .filter(|w| w.status == AgentToolStatus::Completed)
+                .count();
+            let failed_w = workers
+                .iter()
+                .filter(|w| w.status == AgentToolStatus::Failed)
+                .count();
+            let running_w = workers
+                .iter()
+                .filter(|w| w.status == AgentToolStatus::Running)
+                .count()
+                + bg_jobs_running;
+            let all_done_clean = running_w == 0 && done_w > 0 && failed_w == 0;
+            let expanded = self.workers_dock_expanded;
+            let pulse_alpha = 0.50 + 0.45 * (self.anim_phase * 1.6).sin().abs();
+            let is_tape = settings.agent_subagent_dock_style == AgentSubagentDockStyle::TapeStrip;
+            let label = if is_tape {
+                format!("{total_w} Tape")
+            } else if running_w > 0 {
+                format!("{running_w} active")
+            } else if all_done_clean {
+                format!("{done_w} Done")
+            } else {
+                format!("{done_w}/{total_w}")
+            };
+            let dot_col = if running_w > 0 {
+                tokens.warning.opacity(pulse_alpha)
+            } else if failed_w > 0 && done_w == 0 {
+                tokens.danger
+            } else {
+                tokens.success
+            };
+            let tip_label = if expanded {
+                "Collapse subagents"
+            } else {
+                "Expand subagents"
+            };
+            div()
+                .id(if is_tape {
+                    "dock-tape-toggle"
+                } else {
+                    "dock-subagent-toggle"
+                })
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px(px(5.0))
+                .py(px(1.5))
+                .rounded(px(5.0))
+                .when(expanded, |d| d.bg(hover_bg))
+                .when(!expanded, |d| d.hover(move |s| s.bg(hover_bg)))
+                .flex()
+                .items_center()
+                .gap(px(4.5))
+                .tooltip(move |win, cx| Tooltip::new(tip_label).build(win, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workers_dock_expanded = !this.workers_dock_expanded;
+                    cx.notify();
+                }))
+                .child(if all_done_clean {
+                    Icon::new(IconName::Check)
+                        .size(px(10.0))
+                        .text_color(tokens.success)
+                        .into_any_element()
+                } else {
+                    div()
+                        .w(px(5.5))
+                        .h(px(5.5))
+                        .rounded_full()
+                        .bg(dot_col)
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if all_done_clean {
+                            tokens.success
+                        } else {
+                            tokens.text_muted
+                        })
+                        .child(label),
+                )
+                .child(
+                    Icon::new(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronUp
+                    })
+                    .size(px(10.0))
+                    .text_color(tokens.text_faint),
+                )
+                .into_any_element()
+        });
+
+        // Single quiet 22px borderless status row above the composer:
+        // live activity ticker (left) + inline subagent toggle & compact ring context readout (right).
+        // Zero full-width horizontal progress tracks stacked on top of the composer border.
+        let unified_top_bar_el =
+            (show_activity_ticker || show_ctx_progress_bar || inline_workers_chip_el.is_some())
+                .then(|| {
             let elapsed_str = self
                 .snapshot
                 .usage
@@ -12692,56 +12802,57 @@ impl AgentPaneView {
             div()
                 .id("composer-unified-status-bar")
                 .w_full()
+                .min_h(px(22.0))
+                .px(px(2.0))
                 .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(if show_activity_ticker {
                     div()
-                        .w_full()
-                        .min_h(px(22.0))
-                        .px(px(2.0))
+                        .id("composer-activity-ticker")
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(if show_activity_ticker {
+                        .gap(px(7.0))
+                        .child(render_working_ring(self.anim_phase, 11.5, tokens))
+                        .child(
                             div()
-                                .id("composer-activity-ticker")
+                                .flex_shrink_0()
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child(elapsed_str),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .w(px(1.0))
+                                .h(px(10.0))
+                                .bg(tokens.border_subtle),
+                        )
+                        .child(
+                            div()
                                 .flex_1()
                                 .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(7.0))
-                                .child(render_working_ring(self.anim_phase, 11.5, tokens))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(tokens.text_muted)
-                                        .child(elapsed_str),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .w(px(1.0))
-                                        .h(px(10.0))
-                                        .bg(tokens.border_subtle),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(11.0))
-                                        .text_color(tokens.text_muted)
-                                        .child(summary),
-                                )
-                                .into_any_element()
-                        } else {
-                            div().flex_1().into_any_element()
-                        })
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(tokens.text_muted)
+                                .child(summary),
+                        )
+                        .into_any_element()
+                } else {
+                    div().flex_1().into_any_element()
+                })
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when_some(inline_workers_chip_el, |row, chip| row.child(chip))
                         .when(show_ctx_progress_bar, |row| {
                             row.child(
                                 div()
@@ -12754,7 +12865,7 @@ impl AgentPaneView {
                                     .hover(move |s| s.bg(hover_bg))
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(4.5))
                                     .font_family(tokens.ui_mono.clone())
                                     .text_size(px(10.5))
                                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
@@ -12770,29 +12881,19 @@ impl AgentPaneView {
                                             };
                                         cx.notify();
                                     }))
+                                    .child(render_progress_ring(
+                                        smooth_ctx_ratio,
+                                        11.0,
+                                        1.8,
+                                        ring_col,
+                                        ctx_track_col,
+                                    ))
                                     .child(div().text_color(pct_col).child(pct_label))
                                     .child(div().text_color(tokens.text_faint).child("·"))
                                     .child(div().text_color(tokens.text_faint).child(win_label)),
                             )
                         }),
                 )
-                .when(show_ctx_progress_bar, |bar| {
-                    bar.child(
-                        div()
-                            .w_full()
-                            .h(px(2.0))
-                            .rounded_full()
-                            .bg(ctx_track_col)
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .w(relative(smooth_ctx_ratio.max(0.004)))
-                                    .bg(ring_col),
-                            ),
-                    )
-                })
                 .into_any_element()
         });
 
@@ -14571,11 +14672,12 @@ impl AgentPaneView {
             (None, footer_strip)
         };
 
-        // 5. OPENING SUBAGENTS / TASKS PANE PERCHED ABOVE THE COMPOSER
-        // Rises smoothly out of the top edge of the chatbar (inset horizontally on floating
-        // shapes so the elevated composer box sits cleanly in front of its bottom edge).
+        // 5. EXPANDED SUBAGENTS / TASKS TRAY ABOVE THE COMPOSER
+        // Only mounts when the user expands the inline `Tape` / subagent chip in the top status
+        // row — keeping the collapsed state completely free of extra horizontal bars.
         let show_tasks_pane = has_workers
             && !hero_mode
+            && self.workers_dock_expanded
             && settings.agent_subagent_dock_style != AgentSubagentDockStyle::Hidden;
         let opening_tasks_pane = show_tasks_pane.then(|| {
             self.render_opening_tasks_pane(
@@ -15663,21 +15765,11 @@ impl AgentPaneView {
         if total == 0 {
             return div().into_any_element();
         }
-        let done_count = workers
-            .iter()
-            .filter(|w| w.status == AgentToolStatus::Completed)
-            .count();
-        let failed_count = workers
-            .iter()
-            .filter(|w| w.status == AgentToolStatus::Failed)
-            .count();
-        let running_count = workers
-            .iter()
-            .filter(|w| w.status == AgentToolStatus::Running)
-            .count()
-            + bg_jobs.len();
 
         let expanded = self.workers_dock_expanded;
+        if !expanded {
+            return div().into_any_element();
+        }
         let hover_bg = tokens.hover_bg;
         let chip_idle_bg = translucent_theme_surface(tokens, 0.04, 0.52);
         let chip_hover_bg = translucent_theme_surface(tokens, 0.10, 0.68);
@@ -15712,16 +15804,7 @@ impl AgentPaneView {
             all_entries.push(EntryItem::Worker(w));
         }
 
-        let status_tint = if running_count > 0 {
-            theme_run_col
-        } else if failed_count > 0 && done_count == 0 {
-            theme_err_col
-        } else {
-            theme_ok_col
-        };
-
         if dock_style == AgentSubagentDockStyle::TapeStrip {
-            let all_done_clean = running_count == 0 && done_count > 0 && failed_count == 0;
             let tape_bg = translucent_theme_surface(tokens, 0.03, 0.76);
             let card_div_border = tokens.border_subtle.opacity(0.65);
             let entry_count = all_entries.len();
@@ -16000,49 +16083,37 @@ impl AgentPaneView {
                 }
             }
 
-            let total_f = total.max(1) as f32;
-            let done_frac = done_count as f32 / total_f;
-            let running_frac = running_count as f32 / total_f;
-            let failed_frac = failed_count as f32 / total_f;
-            let track_bg = if is_dark {
-                Hsla::white().opacity(0.09)
+            let cards_row: AnyElement = if use_equal_cols {
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_stretch()
+                    .children(tape_cards)
+                    .into_any_element()
             } else {
-                Hsla::black().opacity(0.09)
+                div()
+                    .id(("tape-hscroll", pane_key))
+                    .w_full()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.workers_hscroll)
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        let (dx, dy) = match ev.delta {
+                            ScrollDelta::Lines(d) => (d.x * 28.0, d.y * 28.0),
+                            ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y)),
+                        };
+                        if dx.abs() < 0.5 && dy.abs() > 0.5 {
+                            this.scroll_workers_rail_by(dy, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .flex()
+                    .flex_row()
+                    .flex_nowrap()
+                    .items_stretch()
+                    .children(tape_cards)
+                    .into_any_element()
             };
-
-            let cards_row: Option<AnyElement> = expanded.then(|| {
-                if use_equal_cols {
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_row()
-                        .items_stretch()
-                        .children(tape_cards)
-                        .into_any_element()
-                } else {
-                    div()
-                        .id(("tape-hscroll", pane_key))
-                        .w_full()
-                        .overflow_x_scroll()
-                        .track_scroll(&self.workers_hscroll)
-                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                            let (dx, dy) = match ev.delta {
-                                ScrollDelta::Lines(d) => (d.x * 28.0, d.y * 28.0),
-                                ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y)),
-                            };
-                            if dx.abs() < 0.5 && dy.abs() > 0.5 {
-                                this.scroll_workers_rail_by(dy, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .flex()
-                        .flex_row()
-                        .flex_nowrap()
-                        .items_stretch()
-                        .children(tape_cards)
-                        .into_any_element()
-                }
-            });
 
             let tape_container = div()
                 .w_full()
@@ -16054,116 +16125,7 @@ impl AgentPaneView {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .when_some(cards_row, |d, row| d.child(row))
-                // Integrated Tape Progress Bar strip along bottom edge (track hidden once all workers settle)
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(10.0))
-                        .py(px(4.5))
-                        .when(expanded, |d| {
-                            d.border_t_1().border_color(tokens.border_subtle.opacity(0.60))
-                        })
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(if running_count > 0 {
-                            div()
-                                .flex_1()
-                                .h(px(2.5))
-                                .rounded_full()
-                                .bg(track_bg)
-                                .overflow_hidden()
-                                .flex()
-                                .flex_row()
-                                .when(done_count > 0, |bar| {
-                                    bar.child(
-                                        div().h_full().w(relative(done_frac)).bg(theme_ok_col),
-                                    )
-                                })
-                                .when(running_count > 0, |bar| {
-                                    bar.child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(running_frac))
-                                            .bg(amber_run_col.opacity(pulse_alpha)),
-                                    )
-                                })
-                                .when(failed_count > 0, |bar| {
-                                    bar.child(
-                                        div().h_full().w(relative(failed_frac)).bg(theme_err_col),
-                                    )
-                                })
-                                .into_any_element()
-                        } else {
-                            div().flex_1().into_any_element()
-                        })
-                        .child(
-                            div()
-                                .id("dock-tape-toggle")
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(5.0))
-                                .hover(move |s| s.bg(hover_bg))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .tooltip(move |win, cx| {
-                                    Tooltip::new(if expanded {
-                                        "Collapse subagent Tape"
-                                    } else {
-                                        "Expand subagent Tape"
-                                    })
-                                    .build(win, cx)
-                                })
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.workers_dock_expanded = !this.workers_dock_expanded;
-                                    cx.notify();
-                                }))
-                                .child(if all_done_clean {
-                                    Icon::new(IconName::Check)
-                                        .size(px(10.0))
-                                        .text_color(theme_ok_col)
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .w(px(5.5))
-                                        .h(px(5.5))
-                                        .rounded_full()
-                                        .bg(if running_count > 0 {
-                                            amber_run_col.opacity(pulse_alpha)
-                                        } else {
-                                            status_tint
-                                        })
-                                        .into_any_element()
-                                })
-                                .child(
-                                    div()
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if all_done_clean {
-                                            theme_ok_col
-                                        } else {
-                                            tokens.text_muted
-                                        })
-                                        .child(format!("{total}  Tape")),
-                                )
-                                .child(
-                                    Icon::new(if expanded {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronUp
-                                    })
-                                    .size(px(10.0))
-                                    .text_color(tokens.text_faint),
-                                ),
-                        ),
-                );
+                .child(cards_row);
 
             return if full_bleed_dock {
                 div()
@@ -16395,111 +16357,36 @@ impl AgentPaneView {
             }
         }
 
-        let all_done_clean = running_count == 0 && done_count > 0 && failed_count == 0;
-        let summary_label = if running_count > 0 {
-            format!("{running_count} active · {total}")
-        } else if all_done_clean {
-            format!("{done_count} Done")
-        } else {
-            format!("{done_count}/{total} done")
-        };
-
-        let toggle_chip = div()
-            .id("dock-subagent-toggle")
-            .cursor_pointer()
-            .flex_shrink_0()
-            .h(px(24.0))
-            .px(px(8.0))
-            .rounded_full()
-            .hover(move |s| s.bg(hover_bg))
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .tooltip(move |w, cx| {
-                Tooltip::new(if expanded {
-                    "Hide subagents"
-                } else {
-                    "Show subagents"
-                })
-                .build(w, cx)
-            })
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.workers_dock_expanded = !this.workers_dock_expanded;
-                cx.notify();
-            }))
-            .child(if all_done_clean {
-                Icon::new(IconName::Check)
-                    .size(px(10.5))
-                    .text_color(theme_ok_col)
-                    .into_any_element()
-            } else {
-                div()
-                    .w(px(5.5))
-                    .h(px(5.5))
-                    .rounded_full()
-                    .bg(if running_count > 0 {
-                        status_tint.opacity(pulse_alpha)
-                    } else {
-                        status_tint
-                    })
-                    .into_any_element()
-            })
-            .child(
-                div()
-                    .font_family(tokens.ui_mono.clone())
-                    .text_size(px(10.2))
-                    .when(all_done_clean, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .text_color(if all_done_clean {
-                        theme_ok_col
-                    } else {
-                        tokens.text_faint
-                    })
-                    .child(summary_label),
-            )
-            .child(
-                Icon::new(if expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronUp
-                })
-                .size(px(10.0))
-                .text_color(tokens.text_faint),
-            );
-
         let strip_row = div()
             .w_full()
             .pb(px(5.0))
             .flex()
             .items_center()
-            .justify_between()
             .gap(px(6.0))
-            .when(expanded, |row| {
-                row.child(
-                    div()
-                        .id(("dock-hscroll", pane_key))
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_x_scroll()
-                        .track_scroll(&self.workers_hscroll)
-                        .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                            let (dx, dy) = match ev.delta {
-                                ScrollDelta::Lines(d) => (d.x * 28.0, d.y * 28.0),
-                                ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y)),
-                            };
-                            if dx.abs() < 0.5 && dy.abs() > 0.5 {
-                                this.scroll_workers_rail_by(dy, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .flex()
-                        .flex_row()
-                        .flex_nowrap()
-                        .items_center()
-                        .gap(px(5.0))
-                        .children(chips),
-                )
-            })
-            .child(toggle_chip);
+            .child(
+                div()
+                    .id(("dock-hscroll", pane_key))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .track_scroll(&self.workers_hscroll)
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        let (dx, dy) = match ev.delta {
+                            ScrollDelta::Lines(d) => (d.x * 28.0, d.y * 28.0),
+                            ScrollDelta::Pixels(d) => (f32::from(d.x), f32::from(d.y)),
+                        };
+                        if dx.abs() < 0.5 && dy.abs() > 0.5 {
+                            this.scroll_workers_rail_by(dy, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .flex()
+                    .flex_row()
+                    .flex_nowrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .children(chips),
+            );
 
         if full_bleed_dock {
             div()
@@ -21045,7 +20932,7 @@ impl Render for AgentPaneView {
             .when_some(customize_overlay, |el, ov| el.child(ov))
             .when_some(worker_peek_overlay, |el, ov| el.child(ov))
             .when_some(lightbox_overlay, |el, ov| el.child(ov))
-            .text_selection_scope(self.selection_scope_id)
+            .contain_text_selection(("agent-pane-selection", self.pane_id.0.as_u128() as usize))
     }
 }
 
