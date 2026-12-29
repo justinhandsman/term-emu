@@ -929,11 +929,58 @@ fn split_diff_tokens(line: &str) -> Vec<&str> {
     tokens
 }
 
-/// Computes inline word-level highlight spans between a removed and an added line.
+/// Maximum line byte length eligible for word-level diff emphasis (Tern-inspired bound).
+pub const EMPHASIS_MAX_BYTES: usize = 1000;
+
+fn unemphasized_word_diff(old_line: &str, new_line: &str) -> (Vec<WordDiffSpan>, Vec<WordDiffSpan>) {
+    let old_spans = if old_line.is_empty() {
+        Vec::new()
+    } else {
+        vec![WordDiffSpan {
+            text: old_line.to_string(),
+            changed: false,
+        }]
+    };
+    let new_spans = if new_line.is_empty() {
+        Vec::new()
+    } else {
+        vec![WordDiffSpan {
+            text: new_line.to_string(),
+            changed: false,
+        }]
+    };
+    (old_spans, new_spans)
+}
+
+#[inline]
+fn is_whitespace_token(tok: &str) -> bool {
+    tok.bytes().all(|b| b.is_ascii_whitespace()) && !tok.is_empty()
+        || tok.chars().all(char::is_whitespace)
+}
+
+/// Computes bounded inline word-level highlight spans between a removed and an added line.
+///
+/// Bounded optimizations (inspired by Tern's `lib/diff/src/lib.rs`):
+/// - Bails immediately with unemphasized spans if either line exceeds `EMPHASIS_MAX_BYTES` (1000 B)
+///   or is blank.
+/// - Trims exact common token prefix and suffix before running LCS/DP so tiny inline edits on
+///   long lines run in O(edit) instead of O(N×M).
+/// - Suppresses noisy word-level emphasis when `< 1/3` of total non-whitespace word bytes are
+///   preserved (`3 * kept_bytes < total_bytes`).
 pub fn compute_word_diff(old_line: &str, new_line: &str) -> (Vec<WordDiffSpan>, Vec<WordDiffSpan>) {
+    if old_line.len() > EMPHASIS_MAX_BYTES
+        || new_line.len() > EMPHASIS_MAX_BYTES
+        || old_line.trim().is_empty()
+        || new_line.trim().is_empty()
+        || old_line == new_line
+    {
+        return unemphasized_word_diff(old_line, new_line);
+    }
+
     let old_toks = split_diff_tokens(old_line);
     let new_toks = split_diff_tokens(new_line);
 
+    // 1. Trim exact common token prefix and suffix before LCS/DP
     let mut prefix = 0;
     while prefix < old_toks.len()
         && prefix < new_toks.len()
@@ -950,38 +997,103 @@ pub fn compute_word_diff(old_line: &str, new_line: &str) -> (Vec<WordDiffSpan>, 
         suffix += 1;
     }
 
-    let build = |toks: &[&str]| -> Vec<WordDiffSpan> {
-        let mut spans = Vec::new();
-        let pre: String = toks[..prefix].concat();
-        if !pre.is_empty() {
-            spans.push(WordDiffSpan {
-                text: pre,
-                changed: false,
-            });
+    let old_mid_end = old_toks.len() - suffix;
+    let new_mid_end = new_toks.len() - suffix;
+    let old_mid = &old_toks[prefix..old_mid_end];
+    let new_mid = &new_toks[prefix..new_mid_end];
+
+    let mut old_kept = vec![false; old_mid.len()];
+    let mut new_kept = vec![false; new_mid.len()];
+
+    // 2. Run token-level LCS/DP ONLY on the trimmed middle slice when both sides have >= 2 tokens
+    let m = old_mid.len();
+    let n = new_mid.len();
+    if m > 1 && n > 1 {
+        const MAX_DP_CELLS: usize = 65_536;
+        if m.saturating_mul(n) > MAX_DP_CELLS {
+            return unemphasized_word_diff(old_line, new_line);
         }
-        let mid_end = toks.len().saturating_sub(suffix);
-        if prefix < mid_end {
-            let mid: String = toks[prefix..mid_end].concat();
-            if !mid.is_empty() {
-                spans.push(WordDiffSpan {
-                    text: mid,
-                    changed: true,
-                });
+        let cols = n + 1;
+        let mut dp = vec![0u16; (m + 1) * cols];
+        for i in (0..m).rev() {
+            let row = i * cols;
+            let next_row = (i + 1) * cols;
+            for j in (0..n).rev() {
+                dp[row + j] = if old_mid[i] == new_mid[j] {
+                    dp[next_row + j + 1].saturating_add(1)
+                } else {
+                    dp[next_row + j].max(dp[row + j + 1])
+                };
             }
         }
-        if suffix > 0 {
-            let suf: String = toks[mid_end..].concat();
-            if !suf.is_empty() {
+        let mut i = 0;
+        let mut j = 0;
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                old_kept[i] = true;
+                new_kept[j] = true;
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + j + 1] {
+                i += 1;
+            } else {
+                j += 1;
+            }
+        }
+    }
+
+    // 3. Suppress noisy emphasis when < 1/3 of total word bytes are preserved
+    let word_bytes = |tok: &str| -> usize {
+        if is_whitespace_token(tok) {
+            0
+        } else {
+            tok.len()
+        }
+    };
+    let mut kept_bytes = 0usize;
+    let mut total_bytes = 0usize;
+    for (idx, tok) in old_toks.iter().enumerate() {
+        let w = word_bytes(tok);
+        total_bytes += w;
+        if idx < prefix || idx >= old_mid_end || old_kept[idx - prefix] {
+            kept_bytes += w;
+        }
+    }
+    for (idx, tok) in new_toks.iter().enumerate() {
+        let w = word_bytes(tok);
+        total_bytes += w;
+        if idx < prefix || idx >= new_mid_end || new_kept[idx - prefix] {
+            kept_bytes += w;
+        }
+    }
+
+    if total_bytes == 0 || 3 * kept_bytes < total_bytes {
+        return unemphasized_word_diff(old_line, new_line);
+    }
+
+    // 4. Coalesce consecutive tokens sharing the same `changed` flag into compact spans
+    let build = |toks: &[&str], mid_end: usize, mid_kept: &[bool]| -> Vec<WordDiffSpan> {
+        let mut spans: Vec<WordDiffSpan> = Vec::new();
+        for (idx, tok) in toks.iter().enumerate() {
+            let changed = idx >= prefix && idx < mid_end && !mid_kept[idx - prefix];
+            if let Some(last) = spans.last_mut()
+                && last.changed == changed
+            {
+                last.text.push_str(tok);
+            } else {
                 spans.push(WordDiffSpan {
-                    text: suf,
-                    changed: false,
+                    text: (*tok).to_string(),
+                    changed,
                 });
             }
         }
         spans
     };
 
-    (build(&old_toks), build(&new_toks))
+    (
+        build(&old_toks, old_mid_end, &old_kept),
+        build(&new_toks, new_mid_end, &new_kept),
+    )
 }
 
 // ── ACP Transcript, Subagent, Telemetry & Session State ──────────────────────
@@ -10925,6 +11037,49 @@ mod tests {
         assert!(old_s.iter().any(|s| s.changed && s.text == "Cli"));
         assert!(new_s.iter().any(|s| s.changed && s.text == "Acp"));
         assert!(old_s.iter().any(|s| !s.changed && s.text.contains("let mode")));
+
+        // Multi-edit line uses LCS on trimmed middle so shared interior stays unchanged
+        let (old_m, new_m) = compute_word_diff("fn calc(a: i32, b: i32) -> i32", "fn calc(a: u32, b: u64) -> i32");
+        assert!(old_m.iter().any(|s| !s.changed && s.text == ", b: "));
+        assert!(old_m.iter().any(|s| s.changed && s.text == "i32"));
+        assert!(new_m.iter().any(|s| s.changed && s.text == "u32"));
+        assert!(new_m.iter().any(|s| s.changed && s.text == "u64"));
+    }
+
+    #[test]
+    fn computes_word_level_diff_respects_max_bytes_blank_and_noise_cutoff() {
+        // 1. Over 1000-byte cutoff bails immediately with unemphasized spans
+        let long_a = format!("let x = \"{}\";", "a".repeat(EMPHASIS_MAX_BYTES));
+        let long_b = format!("let x = \"{}\";", "b".repeat(EMPHASIS_MAX_BYTES));
+        let (old_l, new_l) = compute_word_diff(&long_a, &long_b);
+        assert!(old_l.iter().all(|s| !s.changed));
+        assert!(new_l.iter().all(|s| !s.changed));
+        assert_eq!(old_l.iter().map(|s| s.text.as_str()).collect::<String>(), long_a);
+        assert_eq!(new_l.iter().map(|s| s.text.as_str()).collect::<String>(), long_b);
+
+        // 2. Blank lines return unemphasized spans
+        let (old_b, new_b) = compute_word_diff("   ", "let x = 1;");
+        assert!(old_b.iter().all(|s| !s.changed));
+        assert!(new_b.iter().all(|s| !s.changed));
+
+        // 3. Noisy rewrite (< 1/3 preserved word bytes) suppresses word emphasis
+        let (old_n, new_n) = compute_word_diff(
+            "        return alpha_one(beta, gamma);",
+            "        let delta = epsilon_two();",
+        );
+        assert!(old_n.iter().all(|s| !s.changed), "expected noisy rewrite suppressed: {old_n:?}");
+        assert!(new_n.iter().all(|s| !s.changed), "expected noisy rewrite suppressed: {new_n:?}");
+
+        // 4. Tiny inline edit on a long (<= 1000 B) line hits prefix/suffix fast path cleanly
+        let pad = "a".repeat(400);
+        let spaced_a = format!("{pad} old {pad}");
+        let spaced_b = format!("{pad} new {pad}");
+        assert!(spaced_a.len() <= EMPHASIS_MAX_BYTES);
+        let (old_f, new_f) = compute_word_diff(&spaced_a, &spaced_b);
+        assert_eq!(old_f.len(), 3);
+        assert_eq!(new_f.len(), 3);
+        assert!(old_f[1].changed && old_f[1].text == "old");
+        assert!(new_f[1].changed && new_f[1].text == "new");
     }
 
     #[test]

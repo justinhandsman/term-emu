@@ -922,11 +922,20 @@ impl ShellView {
             }
             view.focus_active_pane(window, cx);
         }
+        // Defer non-critical background hydration & update checks past Frame 1 so the
+        // initial window paints and becomes interactive with minimal startup latency.
         if !is_driver {
-            view.hydrate_restored_agent_titles(cx);
-        }
-        if settings.auto_check_updates && !is_driver {
-            view.schedule_startup_update_check(cx);
+            let auto_check_updates = settings.auto_check_updates;
+            let weak_view = cx.weak_entity();
+            window.on_next_frame(move |_window, cx| {
+                crate::startup::launch_mark("first_frame");
+                let _ = weak_view.update(cx, |view, cx| {
+                    view.hydrate_restored_agent_titles(cx);
+                    if auto_check_updates {
+                        view.schedule_startup_update_check(cx);
+                    }
+                });
+            });
         }
         if let Some(cmd) = initial_command {
             view.handle_incoming_shell_command(cmd, window, cx);

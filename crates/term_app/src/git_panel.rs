@@ -24,7 +24,7 @@ use term_core::{
     git_delete_branch, git_discard_path, git_fetch, git_list_branches, git_list_commits,
     git_list_stashes, git_list_worktrees, git_prune_worktrees, git_pull, git_push,
     git_remove_worktree, git_repo_root, git_stage_all, git_stage_paths, git_stash_pop,
-    git_stash_push, git_status_snapshot, git_unstage_all, git_unstage_paths, resolve_omp_binary,
+    git_stash_push, git_unstage_all, git_unstage_paths, global_git_service, resolve_omp_binary,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(8);
@@ -298,8 +298,8 @@ impl GitPanelView {
                             view._poll_task = None;
                             return false;
                         }
-                        if !view.busy {
-                            view.refresh(cx);
+                        if !view.busy && !global_git_service().should_skip_poll(&view.cwd) {
+                            view.refresh_with_force(false, cx);
                         }
                         true
                     })
@@ -317,6 +317,10 @@ impl GitPanelView {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.refresh_with_force(true, cx);
+    }
+
+    fn refresh_with_force(&mut self, force: bool, cx: &mut Context<Self>) {
         self.refresh_rev = self.refresh_rev.wrapping_add(1);
         let rev = self.refresh_rev;
         let cwd = self.cwd.clone();
@@ -344,7 +348,15 @@ impl GitPanelView {
                         };
                     };
 
-                    let snapshot = git_status_snapshot(&repo_root).ok();
+                    let svc = global_git_service();
+                    let _ = svc.watch_repo(&repo_root);
+                    if force {
+                        svc.invalidate(&repo_root);
+                    }
+                    let snapshot = svc
+                        .get_or_refresh_snapshot(&repo_root, force)
+                        .ok()
+                        .map(|s| s.snapshot);
                     let commits = if active_tab == GitPanelTab::History {
                         let q = (!history_query.is_empty()).then_some(history_query.as_str());
                         git_list_commits(&repo_root, COMMIT_LIST_LIMIT, q).ok()

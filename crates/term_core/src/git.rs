@@ -110,13 +110,13 @@ fn git_cmd(repo_root: &Path) -> Command {
     cmd
 }
 
-fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+fn run_git_bytes(repo_root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let output = git_cmd(repo_root)
         .args(args)
         .output()
         .map_err(|e| format!("Failed to spawn git: {e}"))?;
     if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        Ok(output.stdout)
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -128,6 +128,10 @@ fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
             Err(format!("git {:?} exited with {}", args, output.status))
         }
     }
+}
+
+fn run_git(repo_root: &Path, args: &[&str]) -> Result<String, String> {
+    run_git_bytes(repo_root, args).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn run_git_with_stdin(repo_root: &Path, args: &[&str], stdin_data: &str) -> Result<String, String> {
@@ -178,38 +182,121 @@ pub fn git_repo_root(dir: &Path) -> Option<PathBuf> {
     }
 }
 
-fn parse_numstat(output: &str) -> HashMap<String, (usize, usize)> {
+/// Resolves the `.git` directory for `repo_root` directly via filesystem metadata
+/// (handling normal repos and linked worktrees) without spawning `git rev-parse --git-dir`
+/// on the hot path. Falls back to `git rev-parse --git-dir` only if `.git` is absent.
+pub(crate) fn resolve_git_dir_fast(repo_root: &Path) -> Option<PathBuf> {
+    let dot_git = repo_root.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file()
+        && let Ok(contents) = fs::read_to_string(&dot_git)
+        && let Some(raw_path) = contents.trim().strip_prefix("gitdir:")
+    {
+        let p = PathBuf::from(raw_path.trim());
+        return Some(if p.is_absolute() { p } else { repo_root.join(p) });
+    }
+    let git_dir_raw = run_git(repo_root, &["rev-parse", "--git-dir"]).ok()?;
+    let git_dir_trimmed = git_dir_raw.trim();
+    if git_dir_trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(git_dir_trimmed);
+    Some(if p.is_absolute() { p } else { repo_root.join(p) })
+}
+
+/// Fast single-pass dirty file count using
+/// `git --no-optional-locks status --porcelain=v1 -z --no-renames --untracked-files=normal`.
+///
+/// Skips expensive O(N^2) rename detection and scans raw NUL-delimited stdout bytes
+/// with `memchr::memchr` (zero UTF-8/String allocations).
+pub fn git_dirty_count_fast(repo_root: &Path) -> Result<usize, String> {
+    let stdout = run_git_bytes(
+        repo_root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=normal",
+        ],
+    )?;
+    Ok(count_porcelain_v1_z_entries(&stdout))
+}
+
+fn count_porcelain_v1_z_entries(stdout: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    while pos < stdout.len() {
+        let end = memchr::memchr(0, &stdout[pos..])
+            .map(|off| pos + off)
+            .unwrap_or(stdout.len());
+        let record = &stdout[pos..end];
+        pos = end.saturating_add(1);
+        if record.len() < 4 {
+            continue;
+        }
+        count += 1;
+        // Defensive guard in case a rename/copy entry ever slips through: skip its orig path token.
+        if matches!(record[0], b'R' | b'C') || matches!(record[1], b'R' | b'C') {
+            if pos < stdout.len() {
+                let next_end = memchr::memchr(0, &stdout[pos..])
+                    .map(|off| pos + off)
+                    .unwrap_or(stdout.len());
+                pos = next_end.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+fn next_nul_slice<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    if *pos >= bytes.len() {
+        return None;
+    }
+    let start = *pos;
+    let end = memchr::memchr(0, &bytes[start..])
+        .map(|off| start + off)
+        .unwrap_or(bytes.len());
+    *pos = (end + 1).min(bytes.len());
+    Some(&bytes[start..end])
+}
+
+/// Parses `git diff --numstat -z` output (both `--no-renames` and rename-enabled formats).
+fn parse_numstat_z(bytes: &[u8]) -> HashMap<String, (usize, usize)> {
     let mut map = HashMap::new();
-    for line in output.lines() {
-        let mut parts = line.splitn(3, '\t');
+    let mut pos = 0usize;
+    while let Some(rec_bytes) = next_nul_slice(bytes, &mut pos) {
+        if rec_bytes.is_empty() {
+            continue;
+        }
+        let rec = String::from_utf8_lossy(rec_bytes);
+        let mut parts = rec.splitn(3, '\t');
         let Some(add_s) = parts.next() else {
             continue;
         };
         let Some(del_s) = parts.next() else {
             continue;
         };
-        let Some(path) = parts.next() else {
+        let Some(path_part) = parts.next() else {
             continue;
         };
         let additions = add_s.parse::<usize>().unwrap_or(0);
         let deletions = del_s.parse::<usize>().unwrap_or(0);
-        let normalized_path = normalize_numstat_rename_path(path);
-        map.insert(normalized_path, (additions, deletions));
+        let path = if path_part.is_empty() {
+            // Rename format under `-z`: "<add>\t<del>\t\0<old_path>\0<new_path>\0"
+            let _old = next_nul_slice(bytes, &mut pos);
+            let Some(new_bytes) = next_nul_slice(bytes, &mut pos) else {
+                continue;
+            };
+            String::from_utf8_lossy(new_bytes).into_owned()
+        } else {
+            path_part.to_string()
+        };
+        map.insert(path, (additions, deletions));
     }
     map
-}
-
-fn normalize_numstat_rename_path(raw: &str) -> String {
-    if let Some((prefix, rest)) = raw.split_once('{')
-        && let Some((inside, suffix)) = rest.split_once('}')
-        && let Some((_old, new_part)) = inside.split_once(" => ")
-    {
-        return format!("{prefix}{new_part}{suffix}");
-    }
-    if let Some((_old, new_part)) = raw.split_once(" => ") {
-        return new_part.to_string();
-    }
-    raw.to_string()
 }
 
 fn status_from_porcelain_char(ch: char) -> GitFileStatus {
@@ -233,21 +320,50 @@ fn split_n_spaces<'a>(line: &'a str, n: usize) -> Option<(Vec<&'a str>, &'a str)
     Some((fields, rest))
 }
 
+/// Fast single-pass git status snapshot with `--no-optional-locks`, `-z` NUL-safe parsing,
+/// `--no-renames` (skipping O(N^2) rename detection), lazy `--numstat` (skipped completely when
+/// clean or when staged/unstaged side is empty), and direct `.git` dir resolution.
 pub fn git_status_snapshot(repo_root: &Path) -> Result<GitRepoSnapshot, String> {
-    let porcelain = run_git(repo_root, &["status", "--porcelain=v2", "--branch", "-uall"])?;
-    let unstaged_stats = run_git(repo_root, &["diff", "--numstat"])
-        .map(|s| parse_numstat(&s))
-        .unwrap_or_default();
-    let staged_stats = run_git(repo_root, &["diff", "--cached", "--numstat"])
-        .map(|s| parse_numstat(&s))
-        .unwrap_or_default();
+    git_status_snapshot_with_options(repo_root, false)
+}
+
+/// Like [`git_status_snapshot`], allowing callers to explicitly opt into git rename detection.
+pub fn git_status_snapshot_with_options(
+    repo_root: &Path,
+    detect_renames: bool,
+) -> Result<GitRepoSnapshot, String> {
+    let porcelain_bytes = if detect_renames {
+        run_git_bytes(
+            repo_root,
+            &["status", "--porcelain=v2", "--branch", "-z", "-uall"],
+        )?
+    } else {
+        run_git_bytes(
+            repo_root,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "-z",
+                "--no-renames",
+                "-uall",
+            ],
+        )?
+    };
 
     let mut snapshot = GitRepoSnapshot {
         repo_root: repo_root.to_path_buf(),
         ..Default::default()
     };
+    let mut has_staged_tracked = false;
+    let mut has_unstaged_tracked = false;
 
-    for line in porcelain.lines() {
+    let mut pos = 0usize;
+    while let Some(rec_bytes) = next_nul_slice(&porcelain_bytes, &mut pos) {
+        if rec_bytes.is_empty() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(rec_bytes);
         if let Some(head) = line.strip_prefix("# branch.head ") {
             let trimmed = head.trim();
             if trimmed != "(detached)" && !trimmed.is_empty() {
@@ -267,7 +383,7 @@ pub fn git_status_snapshot(repo_root: &Path) -> Result<GitRepoSnapshot, String> 
                 }
             }
         } else if line.starts_with("1 ") {
-            if let Some((fields, path)) = split_n_spaces(line, 8) {
+            if let Some((fields, path)) = split_n_spaces(&line, 8) {
                 let xy = fields[1];
                 let mut chars = xy.chars();
                 let x = chars.next().unwrap_or('.');
@@ -275,68 +391,64 @@ pub fn git_status_snapshot(repo_root: &Path) -> Result<GitRepoSnapshot, String> 
                 let path_str = path.to_string();
 
                 if x != '.' {
-                    let (additions, deletions) =
-                        staged_stats.get(&path_str).copied().unwrap_or((0, 0));
+                    has_staged_tracked = true;
                     snapshot.changes.push(GitChangeEntry {
                         path: path_str.clone(),
                         orig_path: None,
                         group: GitChangeGroup::Staged,
                         status: status_from_porcelain_char(x),
-                        additions,
-                        deletions,
+                        additions: 0,
+                        deletions: 0,
                     });
                 }
                 if y != '.' {
-                    let (additions, deletions) =
-                        unstaged_stats.get(&path_str).copied().unwrap_or((0, 0));
+                    has_unstaged_tracked = true;
                     snapshot.changes.push(GitChangeEntry {
                         path: path_str,
                         orig_path: None,
                         group: GitChangeGroup::Unstaged,
                         status: status_from_porcelain_char(y),
-                        additions,
-                        deletions,
+                        additions: 0,
+                        deletions: 0,
                     });
                 }
             }
         } else if line.starts_with("2 ") {
-            if let Some((fields, path_pair)) = split_n_spaces(line, 9) {
+            // Under `-z`, porcelain v2 emits `<path>\0<origPath>\0`. Always consume `<origPath>`.
+            let orig_path = next_nul_slice(&porcelain_bytes, &mut pos)
+                .map(|b| String::from_utf8_lossy(b).into_owned());
+            if let Some((fields, path)) = split_n_spaces(&line, 9) {
                 let xy = fields[1];
                 let mut chars = xy.chars();
                 let x = chars.next().unwrap_or('.');
                 let y = chars.next().unwrap_or('.');
-                let (path_str, orig_path) = match path_pair.split_once('\t') {
-                    Some((new_p, old_p)) => (new_p.to_string(), Some(old_p.to_string())),
-                    None => (path_pair.to_string(), None),
-                };
+                let path_str = path.to_string();
 
                 if x != '.' {
-                    let (additions, deletions) =
-                        staged_stats.get(&path_str).copied().unwrap_or((0, 0));
+                    has_staged_tracked = true;
                     snapshot.changes.push(GitChangeEntry {
                         path: path_str.clone(),
                         orig_path,
                         group: GitChangeGroup::Staged,
                         status: status_from_porcelain_char(x),
-                        additions,
-                        deletions,
+                        additions: 0,
+                        deletions: 0,
                     });
                 }
                 if y != '.' {
-                    let (additions, deletions) =
-                        unstaged_stats.get(&path_str).copied().unwrap_or((0, 0));
+                    has_unstaged_tracked = true;
                     snapshot.changes.push(GitChangeEntry {
                         path: path_str,
                         orig_path: None,
                         group: GitChangeGroup::Unstaged,
                         status: status_from_porcelain_char(y),
-                        additions,
-                        deletions,
+                        additions: 0,
+                        deletions: 0,
                     });
                 }
             }
         } else if line.starts_with("u ") {
-            if let Some((_fields, path)) = split_n_spaces(line, 10) {
+            if let Some((_fields, path)) = split_n_spaces(&line, 10) {
                 snapshot.changes.push(GitChangeEntry {
                     path: path.to_string(),
                     orig_path: None,
@@ -358,19 +470,57 @@ pub fn git_status_snapshot(repo_root: &Path) -> Result<GitRepoSnapshot, String> 
         }
     }
 
-    if let Ok(git_dir_raw) = run_git(repo_root, &["rev-parse", "--git-dir"]) {
-        let git_dir_trimmed = git_dir_raw.trim();
-        if !git_dir_trimmed.is_empty() {
-            let p = PathBuf::from(git_dir_trimmed);
-            let git_dir = if p.is_absolute() {
-                p
-            } else {
-                repo_root.join(p)
-            };
-            snapshot.is_merging = git_dir.join("MERGE_HEAD").exists();
-            snapshot.is_rebasing =
-                git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists();
+    // Only spawn `git diff --numstat` for the side(s) that actually have tracked changes.
+    let staged_stats = if has_staged_tracked {
+        let args: &[&str] = if detect_renames {
+            &["diff", "--cached", "--numstat", "-z"]
+        } else {
+            &["diff", "--cached", "--numstat", "-z", "--no-renames"]
+        };
+        run_git_bytes(repo_root, args)
+            .map(|b| parse_numstat_z(&b))
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let unstaged_stats = if has_unstaged_tracked {
+        let args: &[&str] = if detect_renames {
+            &["diff", "--numstat", "-z"]
+        } else {
+            &["diff", "--numstat", "-z", "--no-renames"]
+        };
+        run_git_bytes(repo_root, args)
+            .map(|b| parse_numstat_z(&b))
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    if !staged_stats.is_empty() || !unstaged_stats.is_empty() {
+        for entry in &mut snapshot.changes {
+            match entry.group {
+                GitChangeGroup::Staged => {
+                    if let Some(&(additions, deletions)) = staged_stats.get(&entry.path) {
+                        entry.additions = additions;
+                        entry.deletions = deletions;
+                    }
+                }
+                GitChangeGroup::Unstaged => {
+                    if let Some(&(additions, deletions)) = unstaged_stats.get(&entry.path) {
+                        entry.additions = additions;
+                        entry.deletions = deletions;
+                    }
+                }
+                GitChangeGroup::Conflicted | GitChangeGroup::Untracked => {}
+            }
         }
+    }
+
+    if let Some(git_dir) = resolve_git_dir_fast(repo_root) {
+        snapshot.is_merging = git_dir.join("MERGE_HEAD").exists();
+        snapshot.is_rebasing =
+            git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists();
     }
 
     Ok(snapshot)
@@ -1273,5 +1423,87 @@ mod tests {
                 .any(|w| w.branch.as_deref() == Some("feature/wt-test"))
         );
         let _ = fs::remove_dir_all(&wt_dir);
+    }
+
+    #[test]
+    fn dirty_count_fast_and_nul_safe_status_snapshot() {
+        let repo = TempGitRepo::new();
+        repo.write_file("hello world.txt", "line1\nline2\n");
+        git_stage_all(&repo.path).expect("stage initial");
+        git_commit(&repo.path, "init", false).expect("commit initial");
+
+        assert_eq!(git_dirty_count_fast(&repo.path).expect("clean count"), 0);
+
+        // Modify file with spaces (staged + unstaged) and add an untracked file with spaces.
+        repo.write_file("hello world.txt", "line1\nline2-staged\n");
+        git_stage_paths(&repo.path, &["hello world.txt".to_string()]).expect("stage");
+        repo.write_file("hello world.txt", "line1\nline2-staged\nline3-unstaged\n");
+        repo.write_file("sub dir/new file.txt", "brand new\n");
+
+        // `hello world.txt` (MM) + `sub dir/` (untracked normal collapses untracked dir to 1 entry) = 2.
+        assert_eq!(git_dirty_count_fast(&repo.path).expect("dirty count"), 2);
+
+        let snap = git_status_snapshot(&repo.path).expect("snapshot");
+        assert!(
+            snap.changes
+                .iter()
+                .any(|c| c.path == "hello world.txt"
+                    && c.group == GitChangeGroup::Staged
+                    && c.additions == 1
+                    && c.deletions == 1)
+        );
+        assert!(
+            snap.changes
+                .iter()
+                .any(|c| c.path == "hello world.txt"
+                    && c.group == GitChangeGroup::Unstaged
+                    && c.additions == 1
+                    && c.deletions == 0)
+        );
+        assert!(
+            snap.changes
+                .iter()
+                .any(|c| c.path == "sub dir/new file.txt" && c.group == GitChangeGroup::Untracked)
+        );
+    }
+
+    #[test]
+    fn status_snapshot_optional_rename_detection_and_numstat_z() {
+        let repo = TempGitRepo::new();
+        repo.write_file("old_name.txt", "alpha\nbeta\ngamma\ndelta\n");
+        git_stage_all(&repo.path).expect("stage");
+        git_commit(&repo.path, "init", false).expect("commit");
+
+        run_git(&repo.path, &["mv", "old_name.txt", "new_name.txt"]).expect("git mv");
+
+        // Default fast path (`--no-renames`) reports delete + add without O(N^2) rename scan.
+        let fast = git_status_snapshot(&repo.path).expect("fast snapshot");
+        assert!(
+            fast.changes
+                .iter()
+                .any(|c| c.path == "new_name.txt" && c.status == GitFileStatus::Added)
+        );
+        assert!(
+            fast.changes
+                .iter()
+                .any(|c| c.path == "old_name.txt" && c.status == GitFileStatus::Deleted)
+        );
+
+        // Explicit rename detection reports `Renamed` with `orig_path`.
+        let with_renames =
+            git_status_snapshot_with_options(&repo.path, true).expect("rename snapshot");
+        let renamed = with_renames
+            .changes
+            .iter()
+            .find(|c| c.path == "new_name.txt" && c.group == GitChangeGroup::Staged)
+            .expect("renamed entry");
+        assert_eq!(renamed.status, GitFileStatus::Renamed);
+        assert_eq!(renamed.orig_path.as_deref(), Some("old_name.txt"));
+
+        // Verify NUL-delimited numstat parser handles both normal and rename forms.
+        let raw = b"3\t1\tsrc/a b.rs\02\t0\t\0old/file.rs\0new/file.rs\0";
+        let stats = parse_numstat_z(raw);
+        assert_eq!(stats.get("src/a b.rs"), Some(&(3, 1)));
+        assert_eq!(stats.get("new/file.rs"), Some(&(2, 0)));
     }
 }

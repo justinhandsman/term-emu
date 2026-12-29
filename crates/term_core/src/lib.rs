@@ -3,8 +3,11 @@ pub mod agent_backends;
 pub mod automations;
 pub mod browser_ipc;
 pub mod checkpoints;
+pub mod daemon;
+pub mod daemon_protocol;
 pub mod files;
 pub mod git;
+pub mod git_service;
 pub mod input;
 pub mod layerfs;
 pub mod mcp_marketplace;
@@ -16,8 +19,10 @@ pub mod omp_usage;
 pub mod osc;
 pub mod prompt_render;
 pub mod provider_settings;
+pub mod pty_poller;
 pub mod rich_content;
 pub mod sandbox;
+pub mod scrollback_archive;
 pub mod secrets;
 pub mod selection;
 pub mod settings;
@@ -81,8 +86,9 @@ pub use browser_ipc::{
 };
 pub use files::{
     FileEntry, FileViewerContent, GitDiffLine, GitDiffLineKind, GitFileDiff, GitFileStatus,
-    collect_git_modified_paths, collect_git_working_diffs, language_for_extension, list_directory,
-    load_directory_for_viewer, load_file_for_viewer, parse_unified_git_diff,
+    IncrementalPathFilter, PathIndex, collect_git_modified_paths,
+    collect_git_modified_paths_cached, collect_git_working_diffs, language_for_extension,
+    list_directory, load_directory_for_viewer, load_file_for_viewer, parse_unified_git_diff,
 };
 pub use input::{
     KeyInput, KeyModifiers, MouseAction, MouseButton, encode_key, encode_mouse, encode_paste,
@@ -149,9 +155,14 @@ pub use omp_usage::{
 };
 pub use osc::{OscEvent, OscScanner, OscUrgency, SessionKind, classify_session, detect_agent_name};
 pub use prompt_render::{
-    PromptRenderContext, collect_prompt_render_context, native_prompt_config_path,
-    read_native_prompt_config, render_ansi_prompt, run_render_prompt_cli, should_use_native_prompt,
-    write_native_prompt_config,
+    PromptRenderContext, collect_prompt_render_context, generate_zero_fork_zsh_prompt_script,
+    native_prompt_config_path, native_prompt_zsh_script_path, read_native_prompt_config,
+    render_ansi_prompt, run_render_prompt_cli, should_use_native_prompt, write_native_prompt_config,
+    write_zero_fork_zsh_prompt_script,
+};
+pub use pty_poller::{
+    IdlePtyPoller, PTY_BATCH_BUDGET, PTY_BATCH_BYTES, PTY_READER_IDLE, PTY_SATURATED_BYTES,
+    PtyBatchReader, REFILL_RETRIES, drain_pty_nonblocking,
 };
 pub use rich_content::{
     AutolinkContext, ChartBlock, ChartKind, ChartSankeyLink, ChartSankeyNode, ChartSeries,
@@ -162,7 +173,12 @@ pub use rich_content::{
     SequenceParticipant, autolink_agent_markdown, discover_autolink_context, display_language_name,
     extract_chart_from_output, format_compact_number, language_file_extension, layout_flowchart,
     layout_sequence, normalize_code_language, parse_chart_spec, parse_diagram_spec,
-    parse_rich_markdown,
+    parse_rich_markdown, parse_rich_markdown_streaming, settle_streaming_reveal_cut,
+    split_streaming_markdown_chunks,
+};
+pub use scrollback_archive::{
+    ArchivedCell, ArchivedRow, DEFAULT_MAX_ARCHIVED_LINES, OPEN_PAGES, PAGE_LINES,
+    ScrollbackArchive,
 };
 pub use sandbox::{
     AgentSandboxPolicy, MACOS_SANDBOX_EXEC_PATH, build_macos_seatbelt_profile,
@@ -243,11 +259,28 @@ pub use git::{
     GitBranchInfo, GitChangeEntry, GitChangeGroup, GitCommitSummary, GitDiffScope,
     GitRepoSnapshot, GitStashEntry, GitWorktreeInfo, UnifiedPatchHunk, build_ai_commit_prompt,
     build_single_hunk_patch, extract_patch_hunks, git_add_worktree, git_checkout_branch,
-    git_commit, git_create_branch, git_delete_branch, git_discard_hunk, git_discard_path,
-    git_fetch, git_list_branches, git_list_commits, git_list_stashes, git_list_worktrees,
-    git_prune_worktrees, git_pull, git_push, git_remove_worktree, git_repo_root, git_stage_all,
-    git_stage_hunk, git_stage_paths, git_stash_pop, git_stash_push, git_status_snapshot,
-    git_unified_patch, git_unstage_all, git_unstage_hunk, git_unstage_paths,
+    git_commit, git_create_branch, git_delete_branch, git_dirty_count_fast, git_discard_hunk,
+    git_discard_path, git_fetch, git_list_branches, git_list_commits, git_list_stashes,
+    git_list_worktrees, git_prune_worktrees, git_pull, git_push, git_remove_worktree,
+    git_repo_root, git_stage_all, git_stage_hunk, git_stage_paths, git_stash_pop, git_stash_push,
+    git_status_snapshot, git_status_snapshot_with_options, git_unified_patch, git_unstage_all,
+    git_unstage_hunk, git_unstage_paths,
+};
+pub use git_service::{
+    BASE_POLL as GIT_SERVICE_BASE_POLL, GitServiceSnapshot, GitServiceStats, GitStatusService,
+    KEEP as GIT_SERVICE_KEEP, POLL_SHARE as GIT_SERVICE_POLL_SHARE,
+    WATCH_DEBOUNCE as GIT_SERVICE_WATCH_DEBOUNCE, global_git_service, is_git_state_path,
+    poll_interval_for,
+};
+pub use daemon_protocol::{
+    CHEAP_REPLAY_BYTES, DaemonPaneMeta, DaemonRequest, DaemonResponse, HibernationSnapshot,
+    MAX_FRAME_BYTES, REPLAY_CAP_BYTES, ReplayRing, read_frame, read_hibernation_history_page,
+    read_hibernation_snapshot, try_read_frame, write_frame, write_hibernation_snapshot,
+};
+pub use daemon::{
+    DaemonClient, SessionDaemonConfig, SessionDaemonServer, SessionDaemonState,
+    default_daemon_socket_path, default_hibernation_dir, ensure_daemon_running,
+    format_macos_launch_agent_plist, macos_launch_agent_path, run_session_daemon,
 };
 pub use workspace_ipc::{
     CreateTabSpec, WORKSPACE_MCP_SERVER_NAME, WorkspaceCommand, WorkspaceIpcGuard,

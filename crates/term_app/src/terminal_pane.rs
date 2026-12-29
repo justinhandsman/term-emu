@@ -1,4 +1,7 @@
 use crate::actions::{CopySelection, PasteClipboard, TerminalBackTab, TerminalTab};
+use crate::frame_pace::{
+    CADENCE_BACKGROUND, FramePacer, PROMPT_HOLD_MS, ScrollResampler, is_macos_window_occluded,
+};
 use crate::terminal_element::{
     PaneMetrics, TerminalElement, TerminalOverlayProps, TerminalPrepaintCache,
 };
@@ -20,7 +23,8 @@ use parking_lot::Mutex;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use term_core::{
     AgentInterfaceMode, AgentKind, BellBehavior, KeyInput, KeyModifiers, MouseAction,
     MouseButton as CoreMouseButton, OscUrgency, PaneId, SearchMatch, SearchOptions, TabId,
@@ -122,9 +126,19 @@ pub struct TerminalPaneView {
     search_matches: Arc<Vec<SearchMatch>>,
     search_rev: u64,
     active_match_idx: usize,
+    search_cancel: Arc<AtomicBool>,
+    search_generation: u64,
+    last_live_search_at: Option<Instant>,
+    frame_pacer: FramePacer,
+    scroll_resampler: ScrollResampler,
+    scroll_line_remainder: f32,
+    last_scroll_pos: Point<Pixels>,
     _wakeup_task: Task<()>,
     _blink_task: Option<Task<()>>,
     _bell_task: Option<Task<()>>,
+    _search_task: Option<Task<()>>,
+    _live_search_throttle_task: Option<Task<()>>,
+    _prompt_resize_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -171,11 +185,8 @@ impl TerminalPaneView {
         let wakeup_task = cx.spawn_in(window, async move |this, cx| {
             while rx.recv().await.is_ok() {
                 let notes = engine_for_task.drain_notifications();
-                let mut tab_visible = true;
-                let mut full_rate = true;
-                let res = this.update_in(cx, |view, _window, cx| {
-                    tab_visible = view.is_tab_visible;
-                    full_rate = view.is_tab_visible && view.window_active;
+                let mut cadence: Option<Duration> = None;
+                let res = this.update_in(cx, |view, window, cx| {
                     for note in notes {
                         match note {
                             TerminalNotification::Title(title) => {
@@ -229,11 +240,19 @@ impl TerminalPaneView {
                             TerminalNotification::OutputActivity => {}
                         }
                     }
-                    // Keep visible unfocused windows updating at the throttled 4Hz cadence
-                    // (side-by-side / second-monitor logs), while skipping hidden tabs entirely.
-                    if tab_visible {
+
+                    // Input-hold 120->60/30Hz pacing; skip wakeup repaints completely when
+                    // the tab is hidden or the host macOS window is occluded.
+                    let occluded = is_macos_window_occluded(window);
+                    cadence = view.frame_pacer.coalesce_interval(
+                        view.is_tab_visible,
+                        view.window_active,
+                        view.is_focused,
+                        occluded,
+                    );
+                    if cadence.is_some() {
                         if view.find_open && !view.find_query.is_empty() {
-                            view.run_search();
+                            view.schedule_throttled_live_search(cx);
                         }
                         cx.notify();
                     }
@@ -241,16 +260,15 @@ impl TerminalPaneView {
                 if res.is_err() {
                     break;
                 }
-                let coalesce_ms = if full_rate { 8 } else { 250 };
-                cx.background_executor()
-                    .timer(Duration::from_millis(coalesce_ms))
-                    .await;
+                let sleep_dur = cadence.unwrap_or(CADENCE_BACKGROUND);
+                cx.background_executor().timer(sleep_dur).await;
             }
         });
 
         let focus_sub = cx.on_focus_in(&focus_handle, window, |this, _, cx| {
             this.is_focused = true;
             this.cursor_blink_on = true;
+            this.frame_pacer.note_focus();
             let blink = cx.global::<AppThemeState>().settings.cursor_blink;
             this.sync_cursor_blink_task(blink, cx);
             cx.emit(TerminalPaneEvent::Focused(this.pane_id));
@@ -301,9 +319,19 @@ impl TerminalPaneView {
             search_matches: Arc::new(Vec::new()),
             search_rev: 0,
             active_match_idx: 0,
+            search_cancel: Arc::new(AtomicBool::new(false)),
+            search_generation: 0,
+            last_live_search_at: None,
+            frame_pacer: FramePacer::new(),
+            scroll_resampler: ScrollResampler::new(),
+            scroll_line_remainder: 0.0,
+            last_scroll_pos: gpui_kit::point(px(0.0), px(0.0)),
             _wakeup_task: wakeup_task,
             _blink_task: None,
             _bell_task: None,
+            _search_task: None,
+            _live_search_throttle_task: None,
+            _prompt_resize_task: None,
             _subscriptions: vec![focus_sub, blur_sub, theme_sub],
         };
         view.sync_cursor_blink_task(settings.cursor_blink, cx);
@@ -315,11 +343,14 @@ impl TerminalPaneView {
             return;
         }
         self.is_tab_visible = visible;
+        if visible {
+            self.frame_pacer.note_focus();
+        }
         let blink = cx.global::<AppThemeState>().settings.cursor_blink;
         self.sync_cursor_blink_task(blink, cx);
         if visible {
             if self.find_open && !self.find_query.is_empty() {
-                self.run_search();
+                self.schedule_throttled_live_search(cx);
             }
             cx.notify();
         }
@@ -330,18 +361,50 @@ impl TerminalPaneView {
             return;
         }
         self.window_active = active;
+        if active {
+            self.frame_pacer.note_focus();
+        }
         let blink = cx.global::<AppThemeState>().settings.cursor_blink;
         self.sync_cursor_blink_task(blink, cx);
         if active && self.is_tab_visible {
             if self.find_open && !self.find_query.is_empty() {
-                self.run_search();
+                self.schedule_throttled_live_search(cx);
             }
             cx.notify();
         }
     }
 
+    pub(crate) fn schedule_debounced_pty_resize(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cell_width: u16,
+        cell_height: u16,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = Arc::clone(&self.engine);
+        self._prompt_resize_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(PROMPT_HOLD_MS))
+                .await;
+            engine.flush_pty_resize(cols, rows, cell_width, cell_height);
+            let _ = this.update(cx, |v, _| {
+                v._prompt_resize_task = None;
+            });
+        }));
+    }
+
+    pub(crate) fn cancel_debounced_pty_resize(&mut self) {
+        self._prompt_resize_task = None;
+    }
+
     fn sync_cursor_blink_task(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if !enabled || !self.is_focused || !self.is_tab_visible || !self.window_active {
+        if !enabled
+            || !self.is_focused
+            || !self.is_tab_visible
+            || !self.window_active
+            || !self.frame_pacer.should_blink()
+        {
             self._blink_task = None;
             self.cursor_blink_on = true;
             return;
@@ -354,11 +417,19 @@ impl TerminalPaneView {
                 cx.background_executor()
                     .timer(Duration::from_millis(530))
                     .await;
+                let mut keep_running = true;
                 let ok = this.update(cx, |v, cx| {
+                    if !v.frame_pacer.should_blink() {
+                        v.cursor_blink_on = true;
+                        v._blink_task = None;
+                        keep_running = false;
+                        cx.notify();
+                        return;
+                    }
                     v.cursor_blink_on = !v.cursor_blink_on;
                     cx.notify();
                 });
-                if ok.is_err() {
+                if ok.is_err() || !keep_running {
                     break;
                 }
             }
@@ -366,6 +437,7 @@ impl TerminalPaneView {
     }
 
     fn reset_blink_solid(&mut self, cx: &mut Context<Self>) {
+        self.frame_pacer.note_input();
         self.cursor_blink_on = true;
         if cx.global::<AppThemeState>().settings.cursor_blink {
             self._blink_task = None;
@@ -387,31 +459,102 @@ impl TerminalPaneView {
         }));
     }
 
-    fn run_search(&mut self) {
+    fn start_search(&mut self, scroll_to_first: bool, cx: &mut Context<Self>) {
+        self.search_cancel.store(true, Ordering::Relaxed);
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search_cancel = Arc::clone(&cancel);
+
+        if self.find_query.is_empty() {
+            self._search_task = None;
+            self._live_search_throttle_task = None;
+            self.search_matches = Arc::new(Vec::new());
+            self.find_error = None;
+            self.active_match_idx = 0;
+            self.search_rev = self.search_rev.wrapping_add(1);
+            cx.notify();
+            return;
+        }
+
+        let generation = self.search_generation;
+        let query = self.find_query.clone();
         let opts = SearchOptions {
             case_sensitive: self.find_case_sensitive,
             regex: self.find_regex,
         };
-        match self.engine.search_with_options(&self.find_query, opts) {
-            Ok(hits) => {
-                self.search_matches = Arc::new(hits);
-                self.find_error = None;
-                if self.active_match_idx >= self.search_matches.len() {
-                    self.active_match_idx = 0;
+        let engine = Arc::clone(&self.engine);
+        self.last_live_search_at = Some(Instant::now());
+
+        self._search_task = Some(cx.spawn(async move |this, cx| {
+            let cancel_bg = Arc::clone(&cancel);
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    engine.search_with_options_cancellable(&query, opts, &cancel_bg)
+                })
+                .await;
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = this.update(cx, |view, cx| {
+                if view.search_generation != generation || !view.find_open {
+                    return;
                 }
-            }
-            Err(err) => {
-                self.search_matches = Arc::new(Vec::new());
-                self.active_match_idx = 0;
-                self.find_error = Some(err);
-            }
+                match result {
+                    Ok(hits) => {
+                        view.search_matches = Arc::new(hits);
+                        view.find_error = None;
+                        if view.active_match_idx >= view.search_matches.len() {
+                            view.active_match_idx = 0;
+                        }
+                        if scroll_to_first
+                            && let Some(first) = view.search_matches.first()
+                        {
+                            view.engine.scroll_to_line(first.line);
+                        }
+                    }
+                    Err(err) => {
+                        view.search_matches = Arc::new(Vec::new());
+                        view.active_match_idx = 0;
+                        view.find_error = Some(err);
+                    }
+                }
+                view.search_rev = view.search_rev.wrapping_add(1);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn schedule_throttled_live_search(&mut self, cx: &mut Context<Self>) {
+        const LIVE_SEARCH_MIN_INTERVAL: Duration = Duration::from_millis(250);
+        if !self.find_open || self.find_query.is_empty() {
+            return;
         }
-        self.search_rev = self.search_rev.wrapping_add(1);
+        let elapsed = self.last_live_search_at.map(|t| t.elapsed());
+        if elapsed.is_none_or(|e| e >= LIVE_SEARCH_MIN_INTERVAL) {
+            self._live_search_throttle_task = None;
+            self.start_search(false, cx);
+        } else if self._live_search_throttle_task.is_none() {
+            let remaining = LIVE_SEARCH_MIN_INTERVAL.saturating_sub(elapsed.unwrap());
+            self._live_search_throttle_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(remaining).await;
+                let _ = this.update(cx, |view, cx| {
+                    view._live_search_throttle_task = None;
+                    if view.find_open && !view.find_query.is_empty() {
+                        view.start_search(false, cx);
+                    }
+                });
+            }));
+        }
     }
 
     pub fn toggle_find(&mut self, cx: &mut Context<Self>) {
         self.find_open = !self.find_open;
         if !self.find_open {
+            self.search_cancel.store(true, Ordering::Relaxed);
+            self.search_generation = self.search_generation.wrapping_add(1);
+            self._search_task = None;
+            self._live_search_throttle_task = None;
             self.find_query.clear();
             self.find_error = None;
             self.search_matches = Arc::new(Vec::new());
@@ -457,6 +600,8 @@ impl TerminalPaneView {
     }
 
     pub fn paste_clipboard(&mut self, cx: &mut Context<Self>) {
+        self.flush_pending_scroll();
+        self.frame_pacer.note_input();
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
@@ -549,6 +694,8 @@ impl TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_pending_scroll();
+        self.frame_pacer.note_input();
         let ks = &event.keystroke;
 
         if self.pending_paste.is_some() {
@@ -577,7 +724,7 @@ impl TerminalPaneView {
             }
             if ks.key == "backspace" {
                 self.find_query.pop();
-                self.run_search();
+                self.start_search(false, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -586,10 +733,7 @@ impl TerminalPaneView {
                 && let Some(ch) = ks.key_char.as_deref()
             {
                 self.find_query.push_str(ch);
-                self.run_search();
-                if let Some(first) = self.search_matches.first() {
-                    self.engine.scroll_to_line(first.line);
-                }
+                self.start_search(true, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -700,6 +844,8 @@ impl TerminalPaneView {
         if self.pending_paste.is_some() || self.find_open {
             return;
         }
+        self.flush_pending_scroll();
+        self.frame_pacer.note_input();
         self.command_buf.clear();
         let mods = KeyModifiers {
             shift,
@@ -725,6 +871,10 @@ impl TerminalPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_pending_scroll();
+        self.frame_pacer.note_input();
+        let blink = cx.global::<AppThemeState>().settings.cursor_blink;
+        self.sync_cursor_blink_task(blink, cx);
         crate::browser_pane::ensure_gpui_first_responder(window, true);
         window.focus(&self.focus_handle, cx);
         cx.emit(TerminalPaneEvent::Focused(self.pane_id));
@@ -822,11 +972,13 @@ impl TerminalPaneView {
         cx: &mut Context<Self>,
     ) {
         if self.dragging_scrollbar {
+            self.frame_pacer.note_input();
             self.scroll_from_scrollbar_y(event.position.y);
             cx.notify();
             return;
         }
         if self.selecting {
+            self.frame_pacer.note_input();
             let (pt, side) = self.grid_point_from_window(event.position);
             self.engine.update_selection(pt, side);
             cx.notify();
@@ -898,46 +1050,102 @@ impl TerminalPaneView {
         }
     }
 
-    fn handle_scroll(
-        &mut self,
-        event: &ScrollEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let m = *self.metrics.lock();
-        let speed = (cx.global::<AppThemeState>().settings.scroll_speed_percent as f32 / 100.0)
-            .clamp(0.5, 2.5);
-        let dy = match event.delta {
-            ScrollDelta::Lines(p) => p.y * 3.0 * speed,
-            ScrollDelta::Pixels(p) => (f32::from(p.y) / f32::from(m.line_height).max(12.0)) * speed,
-        };
-        let lines = dy.round() as i32;
+    fn apply_scroll_lines(&self, lines: i32, pos: Point<Pixels>) {
         if lines == 0 {
             return;
         }
         let mode = self.engine.mode();
         let mods = KeyModifiers::default();
         if should_report_mouse(mode, mods) {
-            let (pt, _) = self.grid_point_from_window(event.position);
+            let (pt, _) = self.grid_point_from_window(pos);
             let btn = if lines > 0 {
                 CoreMouseButton::WheelUp
             } else {
                 CoreMouseButton::WheelDown
             };
-            if let Some(bytes) = encode_mouse(
-                MouseAction::Press,
-                btn,
-                pt.column.0,
-                pt.line.0.max(0) as usize,
-                mods,
-                mode,
-            ) {
-                self.engine.write_bytes(&bytes);
+            let steps = lines.unsigned_abs().min(5);
+            for _ in 0..steps {
+                if let Some(bytes) = encode_mouse(
+                    MouseAction::Press,
+                    btn,
+                    pt.column.0,
+                    pt.line.0.max(0) as usize,
+                    mods,
+                    mode,
+                ) {
+                    self.engine.write_bytes(&bytes);
+                }
             }
         } else {
             self.engine.scroll_display(lines);
         }
-        cx.notify();
+    }
+
+    fn apply_resampled_pixels(&mut self, delta_px: f32) -> bool {
+        let line_h = f32::from(self.metrics.lock().line_height);
+        let lines = accumulate_scroll_lines(&mut self.scroll_line_remainder, delta_px, line_h);
+        if lines != 0 {
+            self.apply_scroll_lines(lines, self.last_scroll_pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sample_resampled_scroll(&mut self, now: Instant) -> bool {
+        let sampled_px = self.scroll_resampler.sample(now);
+        self.apply_resampled_pixels(sampled_px)
+    }
+
+    /// Drains all queued trackpad scroll delta immediately before clicks/keystrokes so
+    /// non-scroll input never overtakes pending scroll motion.
+    fn flush_pending_scroll(&mut self) -> bool {
+        let remaining_px = self.scroll_resampler.flush();
+        let line_h = f32::from(self.metrics.lock().line_height).max(12.0);
+        let total_lines = self.scroll_line_remainder + remaining_px / line_h;
+        self.scroll_line_remainder = 0.0;
+        let lines = total_lines.round() as i32;
+        if lines != 0 {
+            self.apply_scroll_lines(lines, self.last_scroll_pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.frame_pacer.note_input();
+        self.last_scroll_pos = event.position;
+        let speed = (cx.global::<AppThemeState>().settings.scroll_speed_percent as f32 / 100.0)
+            .clamp(0.5, 2.5);
+        match event.delta {
+            ScrollDelta::Lines(p) => {
+                self.flush_pending_scroll();
+                let lines = (p.y * 3.0 * speed).round() as i32;
+                if lines != 0 {
+                    self.apply_scroll_lines(lines, event.position);
+                    cx.notify();
+                }
+            }
+            ScrollDelta::Pixels(p) => {
+                let now = Instant::now();
+                let delta_px = f32::from(p.y) * speed;
+                self.scroll_resampler.push(now, delta_px);
+                let moved = self.sample_resampled_scroll(now);
+                let pending = self.scroll_resampler.has_pending();
+                if pending {
+                    window.request_animation_frame();
+                }
+                if moved || pending {
+                    cx.notify();
+                }
+            }
+        }
     }
 }
 
@@ -984,10 +1192,12 @@ impl EntityInputHandler for TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_pending_scroll();
+        self.frame_pacer.note_input();
         self.marked_text = None;
         if self.find_open {
             self.find_query.push_str(text);
-            self.run_search();
+            self.start_search(true, cx);
             cx.notify();
             return;
         }
@@ -1015,6 +1225,8 @@ impl EntityInputHandler for TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.flush_pending_scroll();
+        self.frame_pacer.note_input();
         self.marked_text = if new_text.is_empty() {
             None
         } else {
@@ -1045,6 +1257,14 @@ impl EntityInputHandler for TerminalPaneView {
 
 impl Render for TerminalPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.scroll_resampler.has_pending() {
+            let now = Instant::now();
+            self.sample_resampled_scroll(now);
+            if self.scroll_resampler.has_pending() {
+                window.request_animation_frame();
+            }
+        }
+
         let settings = cx.global::<AppThemeState>().settings.clone();
         let tokens = cx.global::<AppThemeState>().tokens.clone();
         let kt = cx.theme().clone();
@@ -1348,7 +1568,7 @@ impl Render for TerminalPaneView {
                                 .text_color(if cs { accent } else { tokens.text_muted })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.find_case_sensitive = !this.find_case_sensitive;
-                                    this.run_search();
+                                    this.start_search(false, cx);
                                     cx.notify();
                                     cx.stop_propagation();
                                 }))
@@ -1371,7 +1591,7 @@ impl Render for TerminalPaneView {
                                 .text_color(if rx { accent } else { tokens.text_muted })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.find_regex = !this.find_regex;
-                                    this.run_search();
+                                    this.start_search(false, cx);
                                     cx.notify();
                                     cx.stop_propagation();
                                 }))
@@ -1439,5 +1659,45 @@ impl Render for TerminalPaneView {
                         ),
                 )
             })
+    }
+}
+
+/// Accumulates fractional pixel scroll deltas into integer terminal rows without
+/// dropping sub-line trackpad increments across 120 Hz resampled frames.
+#[inline]
+pub(crate) fn accumulate_scroll_lines(remainder: &mut f32, delta_px: f32, line_height: f32) -> i32 {
+    if delta_px == 0.0 || !delta_px.is_finite() {
+        return 0;
+    }
+    let lh = line_height.max(12.0);
+    *remainder += delta_px / lh;
+    let lines = remainder.trunc() as i32;
+    *remainder -= lines as f32;
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_preview_normalizes_newlines_and_truncates() {
+        assert_eq!(paste_preview("echo hi\r\nnext"), "echo hi ↵ next");
+        let long = "a".repeat(200);
+        let p = paste_preview(&long);
+        assert!(p.ends_with('…'));
+        assert!(p.chars().count() <= 151);
+    }
+
+    #[test]
+    fn accumulate_scroll_lines_conserves_fractional_120hz_deltas() {
+        let mut rem = 0.0f32;
+        let mut total_lines = 0i32;
+        // 17 frames of +6px each = 102px = exactly 6 lines at line_height=17px.
+        for _ in 0..17 {
+            total_lines += accumulate_scroll_lines(&mut rem, 6.0, 17.0);
+        }
+        assert_eq!(total_lines, 6);
+        assert!(rem.abs() < 1e-4);
     }
 }

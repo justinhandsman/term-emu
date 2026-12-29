@@ -25,8 +25,15 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 smol.workspace = true
 raw-window-handle.workspace = true
+libc.workspace = true
+memchr.workspace = true
+foldhash.workspace = true
+mimalloc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+libmimalloc-sys.workspace = true
+core-text = "21"
+core-foundation = "0.10"
 block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSView", "NSWindow", "NSResponder"] }

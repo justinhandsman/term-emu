@@ -284,6 +284,58 @@ pub fn native_prompt_config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("term-emu").join("native-prompt.json"))
 }
 
+/// Canonical path to the compiled zero-fork pure-zsh native prompt script.
+pub fn native_prompt_zsh_script_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("term-emu").join("native-prompt.zsh"))
+}
+
+/// Atomically writes the compiled zero-fork pure-zsh prompt script to
+/// `~/.config/term-emu/native-prompt.zsh`.
+pub fn write_zero_fork_zsh_prompt_script(prompt: &TerminalPromptSettings) -> Result<()> {
+    let Some(path) = native_prompt_zsh_script_path() else {
+        return Ok(());
+    };
+    write_zero_fork_zsh_prompt_script_to(&path, prompt)
+}
+
+fn write_zero_fork_zsh_prompt_script_to(
+    path: &Path,
+    prompt: &TerminalPromptSettings,
+) -> Result<()> {
+    let content = generate_zero_fork_zsh_prompt_script(prompt);
+    if let Ok(existing) = std::fs::read_to_string(path)
+        && existing == content
+    {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("native-prompt.zsh"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, &content).with_context(|| {
+        format!(
+            "failed to write temp native prompt script {}",
+            tmp_path.display()
+        )
+    })?;
+    std::fs::rename(&tmp_path, path).with_context(|| {
+        format!(
+            "failed to rename {} -> {}",
+            tmp_path.display(),
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
 /// Atomically writes `TerminalPromptSettings` JSON to `native_prompt_config_path()`.
 pub fn write_native_prompt_config(prompt: &TerminalPromptSettings) -> Result<()> {
     let Some(path) = native_prompt_config_path() else {
@@ -1701,6 +1753,810 @@ fn utc_hms_fallback() -> (u32, u32, u32) {
     (h, m, s)
 }
 
+// ── Zero-Fork Pure-Zsh Native Prompt Compiler ─────────────────────────────────
+
+fn zsh_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn zsh_fg_ansi_literal(rgb: Rgb) -> String {
+    format!("$'%{{{}%}}'", format!("\\033[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2))
+}
+
+fn zsh_bg_fg_ansi_literal(bg: Rgb, fg: Rgb) -> String {
+    format!(
+        "$'%{{{}%}}'",
+        format!(
+            "\\033[48;2;{};{};{}m\\033[38;2;{};{};{}m",
+            bg.0, bg.1, bg.2, fg.0, fg.1, fg.2
+        )
+    )
+}
+
+fn zsh_segment_style_vars(seg: PromptSegment, is_blocks: bool) -> (&'static str, bool) {
+    let style_var = match (seg, is_blocks) {
+        (PromptSegment::OsIcon, true) => "$_TE_B_DIR",
+        (PromptSegment::OsIcon, false) => "$_TE_T_OS",
+        (PromptSegment::Directory, true) => "$_TE_B_DIR",
+        (PromptSegment::Directory, false) => "$_TE_T_DIR",
+        (PromptSegment::Git, true) => "$_TE_B_GIT",
+        (PromptSegment::Git, false) => "$_TE_T_GIT",
+        (PromptSegment::CommandDuration, true) => "$_TE_B_DUR",
+        (PromptSegment::CommandDuration, false) => "$_TE_T_DUR",
+        (PromptSegment::ExitStatus, true) => "$_TE_B_ERR",
+        (PromptSegment::ExitStatus, false) => "$_TE_T_ERR",
+        (_, true) => "$_TE_B_META",
+        (_, false) => "$_TE_T_META",
+    };
+    let bold = matches!(seg, PromptSegment::Directory | PromptSegment::ExitStatus);
+    (style_var, bold)
+}
+
+fn emit_zsh_segment_collector(
+    out: &mut String,
+    seg: PromptSegment,
+    prompt: &TerminalPromptSettings,
+    side_prefix: &str,
+    is_right: bool,
+) {
+    let is_blocks = prompt.fill == PromptFill::Blocks;
+    let (style_var, bold) = zsh_segment_style_vars(seg, is_blocks);
+    let bold_str = if bold { "${_TE_BOLD}" } else { "" };
+    let word_sep = word_separator_for(seg, is_right);
+
+    out.push_str("  _te_seg_txt=\"\"\n");
+    out.push_str(&format!("  _te_seg_style=\"{style_var}{bold_str}\"\n"));
+
+    match seg {
+        PromptSegment::OsIcon => {
+            let icon = if prompt.icons {
+                if cfg!(target_os = "macos") {
+                    "\u{f8ff}"
+                } else {
+                    "●"
+                }
+            } else if cfg!(target_os = "macos") {
+                "mac"
+            } else if cfg!(target_os = "linux") {
+                "linux"
+            } else {
+                "os"
+            };
+            out.push_str(&format!("  _te_seg_txt={}\n", zsh_single_quote(icon)));
+        }
+        PromptSegment::Directory => {
+            out.push_str("  _te_seg_txt=\"$_te_dir_txt\"\n");
+        }
+        PromptSegment::Git => {
+            out.push_str("  _te_seg_txt=\"$_te_git_txt\"\n");
+        }
+        PromptSegment::CommandDuration => {
+            out.push_str("  if (( _dur_ms > 0 )); then\n");
+            out.push_str("    if (( _dur_ms < 1000 )); then\n");
+            out.push_str("      _te_seg_txt=\"${_dur_ms}ms\"\n");
+            out.push_str("    elif (( _dur_ms < 60000 )); then\n");
+            out.push_str("      local _tenths=$(( (_dur_ms + 50) / 100 ))\n");
+            out.push_str("      _te_seg_txt=\"$(( _tenths / 10 )).$(( _tenths % 10 ))s\"\n");
+            out.push_str("    elif (( _dur_ms < 3600000 )); then\n");
+            out.push_str("      local _ts=$(( _dur_ms / 1000 ))\n");
+            out.push_str("      builtin printf -v _te_seg_txt '%dm%02ds' $(( _ts / 60 )) $(( _ts % 60 ))\n");
+            out.push_str("    else\n");
+            out.push_str("      local _ts=$(( _dur_ms / 1000 ))\n");
+            out.push_str("      builtin printf -v _te_seg_txt '%dh%02dm' $(( _ts / 3600 )) $(( (_ts % 3600) / 60 ))\n");
+            out.push_str("    fi\n");
+            out.push_str("  fi\n");
+        }
+        PromptSegment::ExitStatus => {
+            let sym = if prompt.icons { "✗" } else { "×" };
+            out.push_str("  if (( _ec != 0 )); then\n");
+            out.push_str(&format!("    _te_seg_txt=\"{sym} $_ec\"\n"));
+            out.push_str("  fi\n");
+        }
+        PromptSegment::Clock => {
+            out.push_str("  if (( $+builtins[strftime] )) || (( $+functions[strftime] )); then\n");
+            match prompt.clock_style {
+                PromptClockStyle::Hour24 => {
+                    out.push_str("    strftime -s _te_seg_txt '%H:%M' \"${EPOCHSECONDS:-0}\"\n");
+                }
+                PromptClockStyle::Hour24WithSeconds => {
+                    out.push_str("    strftime -s _te_seg_txt '%H:%M:%S' \"${EPOCHSECONDS:-0}\"\n");
+                }
+                PromptClockStyle::Hour12 => {
+                    out.push_str("    strftime -s _te_seg_txt '%l:%M %p' \"${EPOCHSECONDS:-0}\"\n");
+                    out.push_str("    _te_seg_txt=\"${_te_seg_txt# }\"\n");
+                }
+            }
+            out.push_str("  fi\n");
+        }
+        PromptSegment::Context => {
+            out.push_str("  local _aws_p=\"${AWS_PROFILE:-${AWS_DEFAULT_PROFILE:-}}\"\n");
+            out.push_str("  local _aws_r=\"${AWS_REGION:-${AWS_DEFAULT_REGION:-}}\"\n");
+            out.push_str("  local _gcp=\"${CLOUDSDK_CORE_PROJECT:-${GOOGLE_CLOUD_PROJECT:-}}\"\n");
+            out.push_str("  if [[ -n \"$_aws_p\" ]]; then\n");
+            out.push_str("    if [[ -n \"$_aws_r\" ]]; then\n");
+            out.push_str("      _te_seg_txt=\"aws ${_aws_p} (${_aws_r})\"\n");
+            out.push_str("    else\n");
+            out.push_str("      _te_seg_txt=\"aws ${_aws_p}\"\n");
+            out.push_str("    fi\n");
+            if !is_blocks {
+                out.push_str("    _te_seg_style=\"$_TE_T_DUR\"\n");
+            }
+            out.push_str("  elif [[ -n \"$_gcp\" ]]; then\n");
+            out.push_str("    _te_seg_txt=\"gcp ${_gcp}\"\n");
+            if !is_blocks {
+                out.push_str("    _te_seg_style=\"$_TE_T_DUR\"\n");
+            }
+            out.push_str("  elif [[ -n \"${USER:-}\" && -n \"${HOST:-}\" ]]; then\n");
+            out.push_str("    _te_seg_txt=\"${USER}@${HOST%%.*}\"\n");
+            out.push_str("  fi\n");
+        }
+        PromptSegment::PythonVenv => {
+            out.push_str("  if [[ -n \"${VIRTUAL_ENV:-}\" ]]; then\n");
+            out.push_str("    _te_seg_txt=\"(${VIRTUAL_ENV:t})\"\n");
+            out.push_str("  elif [[ -n \"${CONDA_DEFAULT_ENV:-}\" ]]; then\n");
+            out.push_str("    _te_seg_txt=\"(${CONDA_DEFAULT_ENV})\"\n");
+            out.push_str("  fi\n");
+        }
+        PromptSegment::NodeVersion => {
+            out.push_str("  local _nv=\"\" _nf=\"\"\n");
+            out.push_str("  for _nf in \"$PWD/.nvmrc\" \"$PWD/.node-version\" \"${_te_repo_root:+$_te_repo_root/.nvmrc}\" \"${_te_repo_root:+$_te_repo_root/.node-version}\"; do\n");
+            out.push_str("    if [[ -n \"$_nf\" && -r \"$_nf\" ]]; then\n");
+            out.push_str("      IFS= read -r _nv < \"$_nf\" 2>/dev/null\n");
+            out.push_str("      _nv=\"${_nv##[[:space:]]##}\"\n");
+            out.push_str("      _nv=\"${_nv%%[[:space:]]##}\"\n");
+            out.push_str("      [[ -n \"$_nv\" ]] && break\n");
+            out.push_str("    fi\n");
+            out.push_str("  done\n");
+            out.push_str("  if [[ -z \"$_nv\" && -n \"${NVM_BIN:-}\" ]] && [[ -f \"$PWD/package.json\" || ( -n \"$_te_repo_root\" && -f \"$_te_repo_root/package.json\" ) ]]; then\n");
+            out.push_str("    _nv=\"${NVM_BIN:h:t}\"\n");
+            out.push_str("  fi\n");
+            out.push_str("  if [[ -n \"$_nv\" ]]; then\n");
+            out.push_str("    _te_seg_txt=\"node ${_nv#v}\"\n");
+            out.push_str("  fi\n");
+        }
+        PromptSegment::RustVersion => {
+            out.push_str("  local _rv=\"\" _rf=\"\" _rl=\"\"\n");
+            out.push_str("  for _rf in \"$PWD/rust-toolchain.toml\" \"${_te_repo_root:+$_te_repo_root/rust-toolchain.toml}\"; do\n");
+            out.push_str("    if [[ -n \"$_rf\" && -r \"$_rf\" ]]; then\n");
+            out.push_str("      while IFS= read -r _rl; do\n");
+            out.push_str("        if [[ \"$_rl\" == *channel*=* ]]; then\n");
+            out.push_str("          _rv=\"${_rl#*=}\"\n");
+            out.push_str("          _rv=\"${_rv//[\\\"\\\'[:space:]]/}\"\n");
+            out.push_str("          [[ -n \"$_rv\" ]] && break\n");
+            out.push_str("        fi\n");
+            out.push_str("      done < \"$_rf\"\n");
+            out.push_str("      [[ -n \"$_rv\" ]] && break\n");
+            out.push_str("    fi\n");
+            out.push_str("  done\n");
+            out.push_str("  if [[ -z \"$_rv\" ]]; then\n");
+            out.push_str("    for _rf in \"$PWD/rust-toolchain\" \"${_te_repo_root:+$_te_repo_root/rust-toolchain}\"; do\n");
+            out.push_str("      if [[ -n \"$_rf\" && -r \"$_rf\" ]]; then\n");
+            out.push_str("        IFS= read -r _rv < \"$_rf\" 2>/dev/null\n");
+            out.push_str("        _rv=\"${_rv//[[:space:]]/}\"\n");
+            out.push_str("        [[ -n \"$_rv\" ]] && break\n");
+            out.push_str("      fi\n");
+            out.push_str("    done\n");
+            out.push_str("  fi\n");
+            out.push_str("  if [[ -z \"$_rv\" ]] && [[ -f \"$PWD/Cargo.toml\" || ( -n \"$_te_repo_root\" && -f \"$_te_repo_root/Cargo.toml\" ) ]]; then\n");
+            out.push_str("    _rv=\"${RUSTUP_TOOLCHAIN:-rust}\"\n");
+            out.push_str("  fi\n");
+            out.push_str("  if [[ -n \"$_rv\" ]]; then\n");
+            out.push_str("    if [[ \"$_rv\" == 'rust' ]]; then\n");
+            out.push_str("      _te_seg_txt='rust'\n");
+            out.push_str("    else\n");
+            out.push_str("      _te_seg_txt=\"rs ${_rv}\"\n");
+            out.push_str("    fi\n");
+            out.push_str("  fi\n");
+        }
+        PromptSegment::Host => {
+            out.push_str("  if [[ -n \"${HOST:-}\" ]]; then\n");
+            out.push_str("    _te_seg_txt=\"${HOST%%.*}\"\n");
+            out.push_str("  fi\n");
+        }
+        PromptSegment::Shell => {
+            out.push_str("  _te_seg_txt='zsh'\n");
+        }
+    }
+
+    let kind_name = format!("{seg:?}");
+    out.push_str("  if [[ -n \"$_te_seg_txt\" ]]; then\n");
+    out.push_str(&format!("    {side_prefix}_kinds+=('{kind_name}')\n"));
+    out.push_str(&format!("    {side_prefix}_txts+=(\"$_te_seg_txt\")\n"));
+    out.push_str(&format!("    {side_prefix}_styles+=(\"$_te_seg_style\")\n"));
+    out.push_str(&format!("    {side_prefix}_words+=('{word_sep}')\n"));
+    out.push_str("  fi\n");
+}
+
+/// Compiles `TerminalPromptSettings` into a pure zero-fork zsh prompt script.
+///
+/// The generated script uses ONLY zsh builtins (`zsh/datetime`, `zsh/stat`, `read -r`,
+/// `builtin printf`, parameter expansion) on `precmd` and `TRAPWINCH` — zero `$TERM_EMU_BIN`
+/// forks on every prompt or terminal resize.
+///
+/// When `PromptGitStyle` needs dirty counts (`!= BranchOnly`), git dirty status is cached by
+/// `(repo_root, .git/index mtime, .git/HEAD mtime)` via `zstat` (zero forks on idle Enter or
+/// `TRAPWINCH`) and refreshed asynchronously via `zle -F` after the prompt is painted so
+/// `precmd` never blocks.
+pub fn generate_zero_fork_zsh_prompt_script(prompt: &TerminalPromptSettings) -> String {
+    let pal = ansi_palette(prompt.colors);
+    let glyph = sanitize_prompt_glyph(&prompt.custom_prompt_glyph);
+    let is_blocks = prompt.fill == PromptFill::Blocks;
+    let is_p10k_preset = prompt.preset == PromptPreset::P10kConfig;
+
+    let has_seg = |seg: PromptSegment| {
+        prompt.left_segments.contains(&seg) || prompt.right_segments.contains(&seg)
+    };
+    let needs_dir = has_seg(PromptSegment::Directory);
+    let needs_git = has_seg(PromptSegment::Git)
+        || (needs_dir && prompt.directory_style == PromptDirectoryStyle::FromRepo)
+        || has_seg(PromptSegment::NodeVersion)
+        || has_seg(PromptSegment::RustVersion);
+    let needs_git_dirty = has_seg(PromptSegment::Git) && prompt.git_style != PromptGitStyle::BranchOnly;
+
+    let (top_left, top_right, bottom_left) = match prompt.frame {
+        PromptFrame::None => ("", "", ""),
+        PromptFrame::Rounded => ("╭─ ", " ─╮", "╰─ "),
+        PromptFrame::Square => ("┌─ ", " ─┐", "└─ "),
+    };
+    let frame_overhead = display_width(top_left) + display_width(top_right);
+    let has_top_right = !top_right.is_empty();
+
+    let mut out = String::with_capacity(8192);
+    out.push_str("# Generated by TermEmu — zero-fork pure-zsh native prompt\n");
+    out.push_str(&format!(
+        "# preset={:?} colors={:?} fill={:?} frame={:?} sep={:?} dir={:?} git={:?} clock={:?}\n",
+        prompt.preset,
+        prompt.colors,
+        prompt.fill,
+        prompt.frame,
+        prompt.separators,
+        prompt.directory_style,
+        prompt.git_style,
+        prompt.clock_style,
+    ));
+    out.push_str("zmodload zsh/datetime 2>/dev/null\n");
+    out.push_str("zmodload -F zsh/stat b:zstat 2>/dev/null\n\n");
+
+    out.push_str("typeset -g _TERM_EMU_ORIG_PROMPT=\"${_TERM_EMU_ORIG_PROMPT:-${PROMPT:-%n@%m %1~ %# }}\"\n");
+    out.push_str("typeset -g _TERM_EMU_ORIG_RPROMPT=\"${_TERM_EMU_ORIG_RPROMPT:-${RPROMPT:-}}\"\n");
+    out.push_str("typeset -g _TERM_EMU_HAD_CMD=0\n");
+    out.push_str("typeset -g _TERM_EMU_LAST_EC=0\n");
+    out.push_str("typeset -g _TERM_EMU_CMD_START_MS=0\n");
+    out.push_str("typeset -g _TERM_EMU_LAST_DUR_MS=0\n");
+    out.push_str("typeset -g _TERM_EMU_LAST_WINCH_MS=0\n");
+    out.push_str(&format!(
+        "typeset -g _TERM_EMU_PROMPT_ENABLED={}\n",
+        if prompt.enabled { 1 } else { 0 }
+    ));
+    out.push_str(&format!(
+        "typeset -g _TERM_EMU_PROMPT_P10K_DEFER={}\n",
+        if is_p10k_preset { 1 } else { 0 }
+    ));
+    out.push_str(&format!(
+        "typeset -g _TERM_EMU_PROMPT_BLANK_LINE={}\n",
+        if prompt.blank_line { 1 } else { 0 }
+    ));
+    out.push_str(&format!(
+        "typeset -g _TERM_EMU_PROMPT_GLYPH={}\n",
+        zsh_single_quote(&glyph)
+    ));
+
+    // Compiled TrueColor palette constants (zero runtime computation)
+    out.push_str(&format!("typeset -g _TE_T_DIR={}\n", zsh_fg_ansi_literal(pal.dir_text)));
+    out.push_str(&format!("typeset -g _TE_B_DIR={}\n", zsh_bg_fg_ansi_literal(pal.dir_bg, pal.dir_fg)));
+    out.push_str(&format!("typeset -g _TE_T_GIT={}\n", zsh_fg_ansi_literal(pal.git_text)));
+    out.push_str(&format!("typeset -g _TE_B_GIT={}\n", zsh_bg_fg_ansi_literal(pal.git_bg, pal.git_fg)));
+    out.push_str(&format!("typeset -g _TE_T_DUR={}\n", zsh_fg_ansi_literal(pal.dur_text)));
+    out.push_str(&format!("typeset -g _TE_B_DUR={}\n", zsh_bg_fg_ansi_literal(pal.dur_bg, pal.dur_fg)));
+    out.push_str(&format!("typeset -g _TE_T_META={}\n", zsh_fg_ansi_literal(pal.meta_text)));
+    out.push_str(&format!("typeset -g _TE_B_META={}\n", zsh_bg_fg_ansi_literal(pal.meta_bg, pal.meta_fg)));
+    out.push_str(&format!("typeset -g _TE_T_OS={}\n", zsh_fg_ansi_literal(OS_TEXT_RGB)));
+    out.push_str(&format!("typeset -g _TE_T_ACCENT={}\n", zsh_fg_ansi_literal(pal.accent)));
+    out.push_str(&format!("typeset -g _TE_T_MUTED={}\n", zsh_fg_ansi_literal(pal.muted)));
+    out.push_str(&format!("typeset -g _TE_T_ERR={}\n", zsh_fg_ansi_literal(pal.error)));
+    out.push_str(&format!("typeset -g _TE_B_ERR={}\n", zsh_bg_fg_ansi_literal(pal.error, Rgb(0xFF, 0xFF, 0xFF))));
+    out.push_str(&format!("typeset -g _TE_T_GLYPH_ERR={}\n", zsh_fg_ansi_literal(ERROR_CORAL_RGB)));
+    out.push_str(&format!("typeset -g _TE_FG_LEADER={}\n", zsh_fg_ansi_literal(LEADER_DOT_RGB)));
+    out.push_str("typeset -g _TE_BOLD=$'%{\\033[1m%}'\n");
+    out.push_str("typeset -g _TE_RST=$'%{\\033[0m%}'\n");
+    out.push_str("typeset -g _TE_OSC133A=$'%{\\033]133;A\\007%}'\n");
+    out.push_str("typeset -g _TE_OSC133B=$'%{\\033]133;B\\007%}'\n\n");
+
+    if needs_git_dirty {
+        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_ROOT=\"\"\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_KEY=\"\"\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_AHEAD=0\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_MOD=0\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_UNTRACKED=0\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_ASYNC_FD=\"\"\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_ASYNC_ROOT=\"\"\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_ASYNC_KEY=\"\"\n\n");
+    }
+
+    // Pure-zsh millisecond timestamp helper via EPOCHREALTIME
+    out.push_str(
+        r#"_term_emu_now_ms() {
+  if [[ -n "${EPOCHREALTIME:-}" ]]; then
+    local _s="${EPOCHREALTIME%.*}"
+    local _f="${EPOCHREALTIME#*.}"
+    _f="${_f:0:3}"
+    while (( ${#_f} < 3 )); do _f="${_f}0"; done
+    REPLY=$(( _s * 1000 + 10#${_f} ))
+  else
+    REPLY=0
+  fi
+}
+
+_term_emu_should_render_native() {
+  (( _TERM_EMU_PROMPT_ENABLED )) || return 1
+  if (( _TERM_EMU_PROMPT_P10K_DEFER )) && [[ -f "${HOME}/.p10k.zsh" ]]; then
+    return 1
+  fi
+  return 0
+}
+"#,
+    );
+
+    if needs_git {
+        out.push_str(
+            r#"
+_term_emu_git_detect() {
+  _te_repo_root=""
+  _te_git_dir=""
+  _te_git_branch=""
+  local _d="$PWD"
+  while true; do
+    if [[ -d "$_d/.git" ]]; then
+      _te_repo_root="$_d"
+      _te_git_dir="$_d/.git"
+      break
+    elif [[ -f "$_d/.git" ]]; then
+      local _gd_line=""
+      IFS= read -r _gd_line < "$_d/.git" 2>/dev/null
+      if [[ "$_gd_line" == 'gitdir: '* ]]; then
+        local _gd="${_gd_line#gitdir: }"
+        if [[ "$_gd" == /* ]]; then
+          _te_git_dir="$_gd"
+        else
+          _te_git_dir="$_d/$_gd"
+        fi
+        _te_repo_root="$_d"
+        break
+      fi
+    fi
+    [[ "$_d" == '/' || -z "$_d" ]] && break
+    _d="${_d:h}"
+  done
+  if [[ -n "$_te_git_dir" && -r "$_te_git_dir/HEAD" ]]; then
+    local _head=""
+    IFS= read -r _head < "$_te_git_dir/HEAD" 2>/dev/null
+    if [[ "$_head" == 'ref: refs/heads/'* ]]; then
+      _te_git_branch="${_head#ref: refs/heads/}"
+    elif [[ "$_head" == 'ref: '* ]]; then
+      _te_git_branch="${_head#ref: }"
+    elif [[ -n "$_head" ]]; then
+      _te_git_branch="${_head[1,7]}"
+    fi
+  fi
+}
+"#,
+        );
+    }
+
+    if needs_git_dirty {
+        out.push_str(
+            r#"
+_term_emu_git_async_cb() {
+  local _fd=$1
+  zle -F "$_fd" 2>/dev/null
+  local _line="" _ahead=0 _mod=0 _untracked=0
+  while IFS= read -r -u "$_fd" _line; do
+    if [[ "$_line" == '## '* ]]; then
+      if [[ "$_line" == *'[ahead '* ]]; then
+        local _a="${_line#*\[ahead }"
+        _a="${_a%%[,\] ]*}"
+        [[ "$_a" == <-> ]] && _ahead=$_a
+      fi
+    elif [[ "${_line[1,2]}" == '??' ]]; then
+      (( _untracked++ ))
+    elif (( ${#_line} >= 2 )) && [[ "${_line[1,2]}" != '  ' ]]; then
+      (( _mod++ ))
+    fi
+  done
+  exec {_fd}<&-
+  _TERM_EMU_GIT_ASYNC_FD=""
+  if [[ "$_TERM_EMU_GIT_ASYNC_ROOT" == "$_TERM_EMU_GIT_CACHE_ROOT" || -z "$_TERM_EMU_GIT_CACHE_ROOT" ]]; then
+    _TERM_EMU_GIT_CACHE_ROOT="$_TERM_EMU_GIT_ASYNC_ROOT"
+    _TERM_EMU_GIT_CACHE_KEY="$_TERM_EMU_GIT_ASYNC_KEY"
+    _TERM_EMU_GIT_CACHE_AHEAD=$_ahead
+    _TERM_EMU_GIT_CACHE_MOD=$_mod
+    _TERM_EMU_GIT_CACHE_UNTRACKED=$_untracked
+    _term_emu_build_prompt "${_TERM_EMU_LAST_EC:-0}" "${_TERM_EMU_LAST_DUR_MS:-0}" 0
+    zle && zle reset-prompt 2>/dev/null
+  fi
+}
+
+_term_emu_git_refresh_async() {
+  local _root="$1" _key="$2"
+  [[ -o interactive ]] || return 0
+  (( $+builtins[zle] )) || return 0
+  if [[ -n "$_TERM_EMU_GIT_ASYNC_FD" ]]; then
+    zle -F "$_TERM_EMU_GIT_ASYNC_FD" 2>/dev/null
+    exec {_TERM_EMU_GIT_ASYNC_FD}<&- 2>/dev/null
+    _TERM_EMU_GIT_ASYNC_FD=""
+  fi
+  _TERM_EMU_GIT_ASYNC_ROOT="$_root"
+  _TERM_EMU_GIT_ASYNC_KEY="$_key"
+  local _fd=""
+  exec {_fd}< <(git --no-optional-locks -C "$_root" status --porcelain=v1 --branch --no-renames --untracked-files=normal 2>/dev/null)
+  _TERM_EMU_GIT_ASYNC_FD="$_fd"
+  zle -F "$_fd" _term_emu_git_async_cb 2>/dev/null
+}
+"#,
+        );
+    }
+
+    // Pure-zsh prompt builder
+    out.push_str("\n_term_emu_build_prompt() {\n");
+    out.push_str("  emulate -L zsh\n");
+    out.push_str("  setopt extended_glob\n");
+    out.push_str("  local _ec=\"${1:-0}\" _dur_ms=\"${2:-0}\" _allow_async=\"${3:-0}\"\n");
+    out.push_str("  local _cols=\"${COLUMNS:-80}\"\n");
+    out.push_str("  (( _cols < 1 )) && _cols=80\n");
+
+    out.push_str("  local _te_repo_root=\"\" _te_git_dir=\"\" _te_git_branch=\"\"\n");
+    if needs_git {
+        out.push_str("  _term_emu_git_detect\n");
+    }
+
+    if needs_dir {
+        out.push_str("  local _te_full_pwd=\"$PWD\"\n");
+        out.push_str("  if [[ -n \"${HOME:-}\" ]]; then\n");
+        out.push_str("    if [[ \"$PWD\" == \"$HOME\" ]]; then\n");
+        out.push_str("      _te_full_pwd='~'\n");
+        out.push_str("    elif [[ \"$PWD\" == \"$HOME\"/* ]]; then\n");
+        out.push_str("      _te_full_pwd=\"~/${PWD#$HOME/}\"\n");
+        out.push_str("    fi\n");
+        out.push_str("  fi\n");
+        out.push_str("  local _te_dir_txt=\"$_te_full_pwd\"\n");
+        match prompt.directory_style {
+            PromptDirectoryStyle::FullPath => {}
+            PromptDirectoryStyle::FromRepo => {
+                out.push_str("  if [[ -n \"$_te_repo_root\" ]]; then\n");
+                out.push_str("    if [[ \"$PWD\" == \"$_te_repo_root\" ]]; then\n");
+                out.push_str("      _te_dir_txt=\"${_te_repo_root:t}\"\n");
+                out.push_str("    elif [[ \"$PWD\" == \"$_te_repo_root\"/* ]]; then\n");
+                out.push_str("      _te_dir_txt=\"${_te_repo_root:t}/${PWD#$_te_repo_root/}\"\n");
+                out.push_str("    fi\n");
+                out.push_str("  fi\n");
+            }
+            PromptDirectoryStyle::LastThree => {
+                out.push_str("  if [[ \"$_te_full_pwd\" != '/' && \"$_te_full_pwd\" != '~' ]]; then\n");
+                out.push_str("    local -a _te_dp=(${(s:/:)_te_full_pwd})\n");
+                out.push_str("    if (( ${#_te_dp} > 3 )); then\n");
+                out.push_str("      _te_dir_txt=\"…/${(j:/:)_te_dp[-3,-1]}\"\n");
+                out.push_str("    fi\n");
+                out.push_str("  fi\n");
+            }
+            PromptDirectoryStyle::LastOnly => {
+                out.push_str("  if [[ -n \"${HOME:-}\" && \"$PWD\" == \"$HOME\" ]]; then\n");
+                out.push_str("    _te_dir_txt='~'\n");
+                out.push_str("  else\n");
+                out.push_str("    _te_dir_txt=\"${PWD:t}\"\n");
+                out.push_str("    [[ -z \"$_te_dir_txt\" ]] && _te_dir_txt='/'\n");
+                out.push_str("  fi\n");
+            }
+        }
+    }
+
+    if has_seg(PromptSegment::Git) {
+        out.push_str("  local _te_git_txt=\"\"\n");
+        out.push_str("  if [[ -n \"$_te_git_branch\" ]]; then\n");
+        if needs_git_dirty {
+            out.push_str("    local _ga=0 _gm=0 _gu=0\n");
+            out.push_str("    local -A _te_idx_st _te_head_st\n");
+            out.push_str("    local _idx_m=\"0\" _head_m=\"0\"\n");
+            out.push_str("    if (( $+builtins[zstat] )); then\n");
+            out.push_str("      zstat -H _te_idx_st \"$_te_git_dir/index\" 2>/dev/null && _idx_m=\"${_te_idx_st[mtime]:-0}\"\n");
+            out.push_str("      zstat -H _te_head_st \"$_te_git_dir/HEAD\" 2>/dev/null && _head_m=\"${_te_head_st[mtime]:-0}\"\n");
+            out.push_str("    fi\n");
+            out.push_str("    local _cur_gkey=\"${_te_repo_root}|${_idx_m}|${_head_m}\"\n");
+            out.push_str("    if [[ \"$_TERM_EMU_GIT_CACHE_ROOT\" == \"$_te_repo_root\" ]]; then\n");
+            out.push_str("      _ga=$_TERM_EMU_GIT_CACHE_AHEAD\n");
+            out.push_str("      _gm=$_TERM_EMU_GIT_CACHE_MOD\n");
+            out.push_str("      _gu=$_TERM_EMU_GIT_CACHE_UNTRACKED\n");
+            out.push_str("    else\n");
+            out.push_str("      _TERM_EMU_GIT_CACHE_ROOT=\"$_te_repo_root\"\n");
+            out.push_str("      _TERM_EMU_GIT_CACHE_KEY=\"\"\n");
+            out.push_str("      _TERM_EMU_GIT_CACHE_AHEAD=0\n");
+            out.push_str("      _TERM_EMU_GIT_CACHE_MOD=0\n");
+            out.push_str("      _TERM_EMU_GIT_CACHE_UNTRACKED=0\n");
+            out.push_str("    fi\n");
+            out.push_str("    if (( _allow_async )) && [[ \"$_TERM_EMU_GIT_CACHE_KEY\" != \"$_cur_gkey\" ]]; then\n");
+            out.push_str("      _term_emu_git_refresh_async \"$_te_repo_root\" \"$_cur_gkey\"\n");
+            out.push_str("    fi\n");
+            match prompt.git_style {
+                PromptGitStyle::Counts => {
+                    out.push_str("    _te_git_txt=\"$_te_git_branch\"\n");
+                    out.push_str("    (( _ga > 0 )) && _te_git_txt+=\" ↑${_ga}\"\n");
+                    out.push_str("    (( _gm > 0 )) && _te_git_txt+=\" !${_gm}\"\n");
+                    out.push_str("    (( _gu > 0 )) && _te_git_txt+=\" ?${_gu}\"\n");
+                }
+                PromptGitStyle::Symbols => {
+                    out.push_str("    local _gs=\"\"\n");
+                    out.push_str("    (( _gm > 0 )) && _gs+='!'\n");
+                    out.push_str("    (( _ga > 0 )) && _gs+='↑'\n");
+                    out.push_str("    (( _gu > 0 )) && _gs+='?'\n");
+                    out.push_str("    if [[ -n \"$_gs\" ]]; then _te_git_txt=\"${_te_git_branch} [${_gs}]\"; else _te_git_txt=\"$_te_git_branch\"; fi\n");
+                }
+                PromptGitStyle::Compact => {
+                    out.push_str("    if (( _ga > 0 || _gm > 0 || _gu > 0 )); then _te_git_txt=\"${_te_git_branch} *\"; else _te_git_txt=\"$_te_git_branch\"; fi\n");
+                }
+                PromptGitStyle::GitParen => {
+                    out.push_str("    if (( _ga > 0 || _gm > 0 || _gu > 0 )); then _te_git_txt=\"git:(${_te_git_branch})*\"; else _te_git_txt=\"git:(${_te_git_branch})\"; fi\n");
+                }
+                PromptGitStyle::BranchOnly => {
+                    out.push_str("    _te_git_txt=\"$_te_git_branch\"\n");
+                }
+            }
+        } else {
+            out.push_str("    _te_git_txt=\"$_te_git_branch\"\n");
+        }
+        out.push_str("  fi\n");
+    }
+
+    // Collect configured left & right segments
+    out.push_str("  local -a _te_l_kinds _te_l_txts _te_l_styles _te_l_words\n");
+    out.push_str("  local -a _te_r_kinds _te_r_txts _te_r_styles _te_r_words\n");
+    out.push_str("  local _te_seg_txt=\"\" _te_seg_style=\"\"\n");
+
+    for &seg in &prompt.left_segments {
+        emit_zsh_segment_collector(&mut out, seg, prompt, "_te_l", false);
+    }
+    for &seg in &prompt.right_segments {
+        emit_zsh_segment_collector(&mut out, seg, prompt, "_te_r", true);
+    }
+
+    // Width calculation & overflow fitting purely in zsh
+    let block_pad = if is_blocks { 2 } else { 0 };
+    let sep_kind = match (is_blocks, prompt.separators) {
+        (true, _) | (false, PromptSeparator::Space) => "space",
+        (false, PromptSeparator::Dot) => "dot",
+        (false, PromptSeparator::Bar) => "bar",
+        (false, PromptSeparator::Words) => "words",
+    };
+
+    out.push_str(&format!(
+        r#"
+  local _te_frame_w={frame_overhead}
+  local _te_has_tr={has_tr}
+  local _te_pad={block_pad}
+  local _te_sep_kind='{sep_kind}'
+  local _te_lw=0 _te_rw=0 _te_i=0 _te_n=0 _te_need=0
+
+  _te_calc_widths() {{
+    _te_lw=0
+    _te_rw=0
+    local _k=1 _w=0 _sw=0
+    for (( _k=1; _k<=${{#_te_l_txts}}; _k++ )); do
+      if (( _k > 1 )); then
+        case "$_te_sep_kind" in
+          space) _sw=1 ;;
+          dot|bar) _sw=3 ;;
+          words) _sw=$(( ${{(m)#_te_l_words[_k]}} + 2 )) ;;
+        esac
+        (( _te_lw += _sw ))
+      fi
+      _w=${{(m)#_te_l_txts[_k]}}
+      (( _te_lw += _w + _te_pad ))
+    done
+    for (( _k=1; _k<=${{#_te_r_txts}}; _k++ )); do
+      if (( _k > 1 )); then
+        case "$_te_sep_kind" in
+          space) _sw=1 ;;
+          dot|bar) _sw=3 ;;
+          words) _sw=$(( ${{(m)#_te_r_words[_k]}} + 2 )) ;;
+        esac
+        (( _te_rw += _sw ))
+      fi
+      _w=${{(m)#_te_r_txts[_k]}}
+      (( _te_rw += _w + _te_pad ))
+    done
+    _te_need=$(( _te_lw + _te_rw + _te_frame_w ))
+    if (( ${{#_te_l_txts}} > 0 && (${{#_te_r_txts}} > 0 || _te_has_tr) )); then
+      (( _te_need += 1 ))
+    fi
+  }}
+
+  _te_calc_widths
+  # 1. Shorten directory to leaf if overflowing
+  if (( _te_need > _cols )); then
+    for (( _te_i=1; _te_i<=${{#_te_l_kinds}}; _te_i++ )); do
+      if [[ "${{_te_l_kinds[_te_i]}}" == 'Directory' && "${{_te_l_txts[_te_i]}}" == */* ]]; then
+        _te_l_txts[_te_i]="…/${{_te_l_txts[_te_i]:t}}"
+        break
+      fi
+    done
+    _te_calc_widths
+  fi
+  # 2. Drop right segments until line fits
+  while (( ${{#_te_r_txts}} > 0 && _te_need > _cols )); do
+    _te_r_kinds[-1]=()
+    _te_r_txts[-1]=()
+    _te_r_styles[-1]=()
+    _te_r_words[-1]=()
+    _te_calc_widths
+  done
+  # 3. Clamp remaining left segments if ultra-narrow split
+  while (( ${{#_te_l_txts}} > 1 && _te_need > _cols )); do
+    _te_l_kinds[-1]=()
+    _te_l_txts[-1]=()
+    _te_l_styles[-1]=()
+    _te_l_words[-1]=()
+    _te_calc_widths
+  done
+
+  local _te_left_ansi="" _te_right_ansi="" _te_esc="" _te_sep_ansi=""
+  for (( _te_i=1; _te_i<=${{#_te_l_txts}}; _te_i++ )); do
+    if (( _te_i > 1 )); then
+      case "$_te_sep_kind" in
+        space) _te_left_ansi+=' ' ;;
+        dot) _te_left_ansi+="${{_TE_T_MUTED}} · ${{_TE_RST}}" ;;
+        bar) _te_left_ansi+="${{_TE_T_MUTED}} │ ${{_TE_RST}}" ;;
+        words) _te_left_ansi+="${{_TE_T_MUTED}} ${{_te_l_words[_te_i]}} ${{_TE_RST}}" ;;
+      esac
+    fi
+    _te_esc="${{_te_l_txts[_te_i]//\%/%%}}"
+    if (( _te_pad > 0 )); then
+      _te_left_ansi+="${{_te_l_styles[_te_i]}} ${{_te_esc}} ${{_TE_RST}}"
+    else
+      _te_left_ansi+="${{_te_l_styles[_te_i]}}${{_te_esc}}${{_TE_RST}}"
+    fi
+  done
+
+  for (( _te_i=1; _te_i<=${{#_te_r_txts}}; _te_i++ )); do
+    if (( _te_i > 1 )); then
+      case "$_te_sep_kind" in
+        space) _te_right_ansi+=' ' ;;
+        dot) _te_right_ansi+="${{_TE_T_MUTED}} · ${{_TE_RST}}" ;;
+        bar) _te_right_ansi+="${{_TE_T_MUTED}} │ ${{_TE_RST}}" ;;
+        words) _te_right_ansi+="${{_TE_T_MUTED}} ${{_te_r_words[_te_i]}} ${{_TE_RST}}" ;;
+      esac
+    fi
+    _te_esc="${{_te_r_txts[_te_i]//\%/%%}}"
+    if (( _te_pad > 0 )); then
+      _te_right_ansi+="${{_te_r_styles[_te_i]}} ${{_te_esc}} ${{_TE_RST}}"
+    else
+      _te_right_ansi+="${{_te_r_styles[_te_i]}}${{_te_esc}}${{_TE_RST}}"
+    fi
+  done
+
+  local _te_out=""
+  if (( ${{#_te_l_txts}} > 0 || ${{#_te_r_txts}} > 0 )); then
+"#,
+        has_tr = if has_top_right { 1 } else { 0 },
+    ));
+
+    if !top_left.is_empty() {
+        out.push_str(&format!(
+            "    _te_out+=\"${{_TE_T_MUTED}}{}${{_TE_RST}}\"\n",
+            top_left
+        ));
+    }
+    out.push_str("    _te_out+=\"$_te_left_ansi\"\n");
+    out.push_str("    if (( ${#_te_r_txts} > 0 || _te_has_tr )); then\n");
+    out.push_str("      local _te_fill=$(( _cols - _te_lw - _te_rw - _te_frame_w ))\n");
+    out.push_str("      if (( _te_fill >= 3 )); then\n");
+    out.push_str("        local _te_sp=\"\"\n");
+    out.push_str("        builtin printf -v _te_sp '%*s' $(( _te_fill - 2 )) ''\n");
+    out.push_str("        _te_out+=\" ${_TE_FG_LEADER}${_te_sp// /·}${_TE_RST} \"\n");
+    out.push_str("      elif (( _te_fill == 2 )); then\n");
+    out.push_str("        _te_out+='  '\n");
+    out.push_str("      elif (( _te_fill == 1 )); then\n");
+    out.push_str("        _te_out+=' '\n");
+    out.push_str("      fi\n");
+    out.push_str("    fi\n");
+    out.push_str("    _te_out+=\"$_te_right_ansi\"\n");
+    if !top_right.is_empty() {
+        out.push_str(&format!(
+            "    _te_out+=\"${{_TE_T_MUTED}}{}${{_TE_RST}}\"\n",
+            top_right
+        ));
+    }
+    out.push_str("    _te_out+=$'\\n'\n");
+    out.push_str("  fi\n\n");
+
+    // Line 2: optional frame bottom + OSC 133;A + colored glyph + space + OSC 133;B
+    if !bottom_left.is_empty() {
+        out.push_str(&format!(
+            "  _te_out+=\"${{_TE_T_MUTED}}{}${{_TE_RST}}\"\n",
+            bottom_left
+        ));
+    }
+    out.push_str("  local _te_g=\"${_TERM_EMU_PROMPT_GLYPH//\\%/%%}\"\n");
+    out.push_str("  if (( _ec == 0 )); then\n");
+    out.push_str("    _te_out+=\"${_TE_OSC133A}${_TE_T_ACCENT}${_te_g}${_TE_RST} ${_TE_OSC133B}\"\n");
+    out.push_str("  else\n");
+    out.push_str("    _te_out+=\"${_TE_OSC133A}${_TE_T_GLYPH_ERR}${_te_g}${_TE_RST} ${_TE_OSC133B}\"\n");
+    out.push_str("  fi\n");
+    out.push_str("  PROMPT=\"$_te_out\"\n");
+    out.push_str("  RPROMPT=\"\"\n");
+    out.push_str("}\n\n");
+
+    // preexec, precmd, TRAPWINCH (debounced via EPOCHREALTIME, zero-fork!)
+    out.push_str(
+        r#"_term_emu_preexec() {
+  _TERM_EMU_HAD_CMD=1
+  _term_emu_now_ms
+  _TERM_EMU_CMD_START_MS=$REPLY
+  builtin printf '\033]133;C\007'
+}
+
+_term_emu_precmd() {
+  local _ec=$?
+  _TERM_EMU_LAST_EC=$_ec
+  local _dur_ms=0
+  if (( _TERM_EMU_HAD_CMD )); then
+    builtin printf '\033]133;D;%d\007' "$_ec"
+    if (( _TERM_EMU_CMD_START_MS > 0 )); then
+      _term_emu_now_ms
+      if (( REPLY > _TERM_EMU_CMD_START_MS )); then
+        local _elapsed=$(( REPLY - _TERM_EMU_CMD_START_MS ))
+        if (( _elapsed >= 100 )); then
+          _dur_ms=$_elapsed
+        fi
+      fi
+    fi
+  fi
+  _TERM_EMU_LAST_DUR_MS=$_dur_ms
+  builtin printf '\033]7;file://%s%s\007' "${HOST:-localhost}" "$PWD"
+  if _term_emu_should_render_native; then
+    if (( _TERM_EMU_HAD_CMD && _TERM_EMU_PROMPT_BLANK_LINE )); then
+      builtin printf '\n'
+    fi
+    _term_emu_build_prompt "$_ec" "$_dur_ms" 1
+  else
+    PROMPT="$_TERM_EMU_ORIG_PROMPT"
+    RPROMPT="$_TERM_EMU_ORIG_RPROMPT"
+  fi
+  _TERM_EMU_HAD_CMD=0
+  _TERM_EMU_CMD_START_MS=0
+}
+
+autoload -Uz add-zsh-hook 2>/dev/null
+if (( $+functions[add-zsh-hook] )); then
+  add-zsh-hook -d precmd _term_emu_precmd 2>/dev/null
+  add-zsh-hook -d preexec _term_emu_preexec 2>/dev/null
+  add-zsh-hook precmd _term_emu_precmd
+  add-zsh-hook preexec _term_emu_preexec
+fi
+
+TRAPWINCH() {
+  _term_emu_should_render_native || return 0
+  _term_emu_now_ms
+  if (( REPLY > 0 && _TERM_EMU_LAST_WINCH_MS > 0 && (REPLY - _TERM_EMU_LAST_WINCH_MS) < 100 )); then
+    return 0
+  fi
+  _TERM_EMU_LAST_WINCH_MS=$REPLY
+  _term_emu_build_prompt "${_TERM_EMU_LAST_EC:-0}" "${_TERM_EMU_LAST_DUR_MS:-0}" 0
+  zle && zle reset-prompt 2>/dev/null
+}
+"#,
+    );
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2114,6 +2970,138 @@ mod tests {
                 w <= cols,
                 "prompt line 1 width {w} exceeded cols {cols}: {plain:?}"
             );
+        }
+    }
+
+    #[test]
+    fn zero_fork_zsh_prompt_script_has_no_binary_forks_emits_osc133_and_passes_zsh_syntax() {
+        let mut prompt = TerminalPromptSettings::default();
+        prompt.apply_preset(PromptPreset::Tern);
+        prompt.left_segments = vec![
+            PromptSegment::OsIcon,
+            PromptSegment::Directory,
+            PromptSegment::Git,
+            PromptSegment::CommandDuration,
+        ];
+        prompt.right_segments = vec![
+            PromptSegment::ExitStatus,
+            PromptSegment::NodeVersion,
+            PromptSegment::RustVersion,
+            PromptSegment::PythonVenv,
+            PromptSegment::Context,
+            PromptSegment::Host,
+            PromptSegment::Shell,
+            PromptSegment::Clock,
+        ];
+        prompt.custom_prompt_glyph = "❯".to_string();
+
+        let script = generate_zero_fork_zsh_prompt_script(&prompt);
+        // Must NEVER fork $TERM_EMU_BIN or invoke --render-prompt
+        assert!(!script.contains("TERM_EMU_BIN"));
+        assert!(!script.contains("--render-prompt"));
+        // Uses pure-zsh builtins
+        assert!(script.contains("zmodload zsh/datetime"));
+        assert!(script.contains("zmodload -F zsh/stat b:zstat"));
+        assert!(script.contains("EPOCHREALTIME"));
+        assert!(script.contains("_term_emu_git_detect"));
+        // Emits full OSC 133 + OSC 7 protocol
+        assert!(script.contains("\\033]133;A\\007"));
+        assert!(script.contains("\\033]133;B\\007"));
+        assert!(script.contains("\\033]133;C\\007"));
+        assert!(script.contains("\\033]133;D;%d\\007"));
+        assert!(script.contains("\\033]7;file://%s%s\\007"));
+        // Debounces TRAPWINCH cleanly
+        assert!(script.contains("TRAPWINCH()"));
+        assert!(script.contains("_TERM_EMU_LAST_WINCH_MS"));
+
+        // Verify syntax with real /bin/zsh -n if present
+        let zsh_path = Path::new("/bin/zsh");
+        if zsh_path.exists() {
+            let dir = tempfile::tempdir().unwrap();
+            let script_path = dir.path().join("native-prompt.zsh");
+            write_zero_fork_zsh_prompt_script_to(&script_path, &prompt).unwrap();
+            let out = Command::new(zsh_path)
+                .args(["-n", script_path.to_str().unwrap()])
+                .output()
+                .expect("run zsh -n");
+            assert!(
+                out.status.success(),
+                "zsh -n failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn zero_fork_zsh_script_handles_all_presets_glyphs_and_branch_only_mode() {
+        let zsh_path = Path::new("/bin/zsh");
+        let dir = tempfile::tempdir().unwrap();
+
+        for preset in PromptPreset::ALL {
+            let mut prompt = TerminalPromptSettings::default();
+            prompt.apply_preset(*preset);
+            prompt.custom_prompt_glyph = "»".to_string();
+            let script = generate_zero_fork_zsh_prompt_script(&prompt);
+            assert!(!script.contains("TERM_EMU_BIN"));
+            assert!(!script.contains("--render-prompt"));
+            assert!(script.contains("»"));
+
+            if zsh_path.exists() {
+                let path = dir.path().join(format!("preset-{preset:?}.zsh"));
+                write_zero_fork_zsh_prompt_script_to(&path, &prompt).unwrap();
+                let out = Command::new(zsh_path)
+                    .args(["-n", path.to_str().unwrap()])
+                    .output()
+                    .expect("run zsh -n");
+                assert!(
+                    out.status.success(),
+                    "zsh -n failed for preset {preset:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+
+        // BranchOnly mode must not even emit async git status helper
+        let branch_only = TerminalPromptSettings {
+            git_style: PromptGitStyle::BranchOnly,
+            directory_style: PromptDirectoryStyle::LastThree,
+            clock_style: PromptClockStyle::Hour12,
+            separators: PromptSeparator::Words,
+            frame: PromptFrame::Rounded,
+            fill: PromptFill::Blocks,
+            custom_prompt_glyph: "λ".to_string(),
+            ..TerminalPromptSettings::default()
+        };
+        let branch_script = generate_zero_fork_zsh_prompt_script(&branch_only);
+        assert!(!branch_script.contains("git --no-optional-locks"));
+        assert!(branch_script.contains("λ"));
+
+        // Execute generated script in zsh to verify zero-fork prompt rendering works end-to-end!
+        if zsh_path.exists() {
+            let path = dir.path().join("branch-only.zsh");
+            write_zero_fork_zsh_prompt_script_to(&path, &branch_only).unwrap();
+            let out = Command::new(zsh_path)
+                .env("LANG", "en_US.UTF-8")
+                .args([
+                    "-c",
+                    &format!(
+                        "source {} && COLUMNS=90 _term_emu_build_prompt 0 1250 0 && print -r -- \"$PROMPT\"",
+                        path.display()
+                    ),
+                ])
+                .output()
+                .expect("execute compiled zsh prompt");
+            assert!(
+                out.status.success(),
+                "executing compiled prompt failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let rendered = String::from_utf8_lossy(&out.stdout);
+            assert!(rendered.contains("\x1b]133;A\x07"), "missing OSC 133;A: {rendered:?}");
+            assert!(rendered.contains("\x1b]133;B\x07"), "missing OSC 133;B: {rendered:?}");
+            assert!(rendered.contains("λ"), "missing glyph: {rendered:?}");
+            assert!(rendered.contains("1.3s") || rendered.contains("1.2s"), "missing duration: {rendered:?}");
         }
     }
 }

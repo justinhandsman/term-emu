@@ -9,6 +9,7 @@ use crate::theme::{AppThemeState, ThemeTokens, mix_hsla, px, rgb_hex};
 use gpui_kit::component::chart::{
     AreaChart, BarChart, LineChart, PieChart, RadarChart, SankeyChart,
 };
+use gpui_kit::component::input::HighlightStyleResolver as _;
 use gpui_kit::component::plot::shape::{BarAlignment, SankeyLink};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::SelectableText;
@@ -43,14 +44,641 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static NEXT_INLINE_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 use std::thread;
 use std::time::Instant;
+use term_core::rich_content::{parse_rich_markdown_streaming, split_streaming_markdown_chunks};
 use term_core::{
     AgentToolCall, AgentToolStatus, AgentToolVisualStyle, AutolinkContext, ChartBlock, ChartKind,
     ChartSpec, CodeBlockSpec, DiagramBlock, DiagramDirection, DiagramEdgeStyle, DiagramKind,
     DiagramNodeShape, DiagramSpec, FlowchartLayout, RichMarkdownSegment, ScriptRunner,
-    SequenceLayout, autolink_agent_markdown, discover_autolink_context, display_language_name,
+    SequenceLayout, discover_autolink_context, display_language_name,
     extract_chart_from_output, format_compact_number, layout_flowchart, layout_sequence,
-    normalize_code_language, parse_rich_markdown,
+    normalize_code_language,
 };
+
+// ── Bounded Syntax Highlighting & Chunk-Cache Constants ───────────────────────
+
+/// Maximum byte length per line passed to `syntect` or `StyledText` / `SelectableText`.
+/// Ultra-long lines (e.g. minified JSON) are elided with `… (+N B)` to prevent UI stalls.
+pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 4096;
+
+/// Initial line window syntax-highlighted eagerly for large code/read blocks.
+/// Lines beyond this window render as plain capped text without running `syntect` off-screen.
+pub const INITIAL_HIGHLIGHT_LINES: usize = 512;
+
+/// Maximum number of highlighted lines retained in the cross-view thread-local LRU memo.
+pub const MEMO_MAX_LINES: usize = 65_536;
+
+/// Truncates/elides lines longer than `MAX_HIGHLIGHT_LINE_BYTES` (4096 B) at a safe UTF-8
+/// boundary with `… (+N B)`. Returns `Cow::Borrowed` with zero allocation when within cap.
+pub fn cap_highlight_line(line: &str) -> Cow<'_, str> {
+    if line.len() <= MAX_HIGHLIGHT_LINE_BYTES {
+        return Cow::Borrowed(line);
+    }
+    let mut cut = MAX_HIGHLIGHT_LINE_BYTES;
+    while cut > 0 && !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let omitted = line.len().saturating_sub(cut);
+    Cow::Owned(format!("{}… (+{} B)", &line[..cut], omitted))
+}
+
+/// Applies the 4096 B line cap across a multi-line text buffer (zero allocation fast path
+/// when no line exceeds `MAX_HIGHLIGHT_LINE_BYTES` and `max_lines` is not exceeded).
+fn cap_code_block_lines(code: &str, max_lines: Option<usize>) -> Cow<'_, str> {
+    let bytes = code.as_bytes();
+    let mut needs_rewrite = false;
+    let mut line_start = 0usize;
+    let mut line_count = 0usize;
+    for nl in memchr::memchr_iter(b'\n', bytes) {
+        line_count += 1;
+        let line_end = if nl > line_start && bytes[nl - 1] == b'\r' {
+            nl - 1
+        } else {
+            nl
+        };
+        if line_end - line_start > MAX_HIGHLIGHT_LINE_BYTES {
+            needs_rewrite = true;
+            break;
+        }
+        if max_lines.is_some_and(|cap| line_count >= cap) && nl + 1 < bytes.len() {
+            needs_rewrite = true;
+            break;
+        }
+        line_start = nl + 1;
+    }
+    if !needs_rewrite && line_start < bytes.len() {
+        line_count += 1;
+        if bytes.len() - line_start > MAX_HIGHLIGHT_LINE_BYTES {
+            needs_rewrite = true;
+        }
+        if max_lines.is_some_and(|cap| line_count > cap) {
+            needs_rewrite = true;
+        }
+    }
+    if !needs_rewrite {
+        return Cow::Borrowed(code);
+    }
+
+    let mut out = String::with_capacity(code.len().min(64 * 1024));
+    let mut emitted = 0usize;
+    for raw_line in code.split('\n') {
+        if let Some(cap) = max_lines
+            && emitted >= cap
+        {
+            break;
+        }
+        if emitted > 0 {
+            out.push('\n');
+        }
+        let clean = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        out.push_str(cap_highlight_line(clean).as_ref());
+        emitted += 1;
+    }
+    Cow::Owned(out)
+}
+
+/// Splits a code block into an initial syntax-highlightable window (up to `max_highlight_lines`,
+/// every line capped at `MAX_HIGHLIGHT_LINE_BYTES`) and an optional plain capped tail so
+/// `syntect` never lexes thousands of off-screen lines.
+fn split_highlight_window(code: &str, max_highlight_lines: usize) -> (Cow<'_, str>, Option<String>) {
+    let bytes = code.as_bytes();
+    let mut split_at: Option<usize> = None;
+    let mut seen_lines = 0usize;
+    for nl in memchr::memchr_iter(b'\n', bytes) {
+        seen_lines += 1;
+        if seen_lines == max_highlight_lines {
+            if nl + 1 < bytes.len() {
+                split_at = Some(nl);
+            }
+            break;
+        }
+    }
+
+    if let Some(nl_pos) = split_at {
+        let head = cap_code_block_lines(&code[..nl_pos], None);
+        let tail_raw = &code[nl_pos + 1..];
+        let tail_capped = cap_code_block_lines(tail_raw, None).into_owned();
+        (head, Some(tail_capped))
+    } else {
+        (cap_code_block_lines(code, None), None)
+    }
+}
+
+/// Bounded 2-generation cache (O(1) lookup, O(1) insert, hot-entry promotion, bounded memory)
+/// used for streaming-stable chunk-level markdown parsing.
+struct TwoGenCache<K, V> {
+    current: foldhash::HashMap<K, V>,
+    previous: foldhash::HashMap<K, V>,
+    max_gen_entries: usize,
+    hits: usize,
+    misses: usize,
+}
+
+impl<K: Eq + Hash, V> TwoGenCache<K, V> {
+    fn new(max_gen_entries: usize) -> Self {
+        Self {
+            current: foldhash::HashMap::default(),
+            previous: foldhash::HashMap::default(),
+            max_gen_entries: max_gen_entries.max(1),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<&V> {
+        if self.current.contains_key(key) {
+            self.hits += 1;
+            return self.current.get(key);
+        }
+        if let Some((k, v)) = self.previous.remove_entry(key) {
+            self.hits += 1;
+            if self.current.len() >= self.max_gen_entries {
+                self.previous = std::mem::take(&mut self.current);
+            }
+            self.current.insert(k, v);
+            return self.current.get(key);
+        }
+        self.misses += 1;
+        None
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if self.current.len() >= self.max_gen_entries {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(key, value);
+    }
+
+    fn clear(&mut self) {
+        self.current.clear();
+        self.previous.clear();
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (usize, usize) {
+        (self.hits, self.misses)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ChunkParseCacheKey {
+    chunk_hash: u64,
+    chunk_len: usize,
+    cwd: PathBuf,
+    show_heading_hashes: bool,
+    is_tail_streaming: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HighlightLineKey {
+    lang: String,
+    content_hash: u64,
+    line_len: usize,
+}
+
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Cross-view O(1) bounded LRU memo caching syntax-highlighted line spans keyed by
+/// `(lang, content_hash)` so virtualized scrolling and remounts avoid re-lexing.
+struct HighlightLineMemo {
+    entries: Vec<LruNode<HighlightLineKey, Arc<[(Range<usize>, &'static str)]>>>,
+    index: foldhash::HashMap<HighlightLineKey, usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    capacity: usize,
+    hits: usize,
+    misses: usize,
+    evictions: usize,
+}
+
+impl HighlightLineMemo {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            index: foldhash::HashMap::default(),
+            head: None,
+            tail: None,
+            capacity: capacity.max(1),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == Some(idx) {
+            return;
+        }
+        let prev = self.entries[idx].prev;
+        let next = self.entries[idx].next;
+        if let Some(p) = prev {
+            self.entries[p].next = next;
+        }
+        if let Some(n) = next {
+            self.entries[n].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.entries[idx].prev = None;
+        self.entries[idx].next = self.head;
+        if let Some(old_head) = self.head {
+            self.entries[old_head].prev = Some(idx);
+        }
+        self.head = Some(idx);
+        if self.tail.is_none() {
+            self.tail = Some(idx);
+        }
+    }
+
+    fn get_or_highlight(
+        &mut self,
+        lang: &str,
+        capped_line: &str,
+    ) -> Arc<[(Range<usize>, &'static str)]> {
+        let key = HighlightLineKey {
+            lang: lang.to_string(),
+            content_hash: fast_str_hash(capped_line),
+            line_len: capped_line.len(),
+        };
+        if let Some(&idx) = self.index.get(&key) {
+            self.hits += 1;
+            self.move_to_front(idx);
+            return Arc::clone(&self.entries[idx].value);
+        }
+        self.misses += 1;
+        let spans: Arc<[(Range<usize>, &'static str)]> =
+            Arc::from(tokenize_single_code_line(lang, capped_line));
+
+        if self.entries.len() < self.capacity {
+            let idx = self.entries.len();
+            self.entries.push(LruNode {
+                key: key.clone(),
+                value: Arc::clone(&spans),
+                prev: None,
+                next: self.head,
+            });
+            if let Some(old_head) = self.head {
+                self.entries[old_head].prev = Some(idx);
+            }
+            self.head = Some(idx);
+            if self.tail.is_none() {
+                self.tail = Some(idx);
+            }
+            self.index.insert(key, idx);
+        } else if let Some(evict_idx) = self.tail {
+            let old_key = std::mem::replace(&mut self.entries[evict_idx].key, key.clone());
+            self.index.remove(&old_key);
+            self.entries[evict_idx].value = Arc::clone(&spans);
+            self.index.insert(key, evict_idx);
+            self.evictions += 1;
+            self.move_to_front(evict_idx);
+        }
+
+        spans
+    }
+}
+
+thread_local! {
+    static HIGHLIGHT_LINE_MEMO: RefCell<HighlightLineMemo> =
+        RefCell::new(HighlightLineMemo::new(MEMO_MAX_LINES));
+}
+
+fn highlight_line_memoized<'a>(
+    lang: &str,
+    line: &'a str,
+) -> (Cow<'a, str>, Arc<[(Range<usize>, &'static str)]>) {
+    let capped = cap_highlight_line(line);
+    if lang.is_empty() || lang == "text" || capped.is_empty() {
+        return (capped, Arc::from([]));
+    }
+    let spans = HIGHLIGHT_LINE_MEMO.with(|memo| memo.borrow_mut().get_or_highlight(lang, &capped));
+    (capped, spans)
+}
+
+fn resolve_line_highlight_styles(
+    spans: &[(Range<usize>, &'static str)],
+    text_len: usize,
+    theme: &gpui_kit::component::highlighter::HighlightTheme,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let mut out = Vec::with_capacity(spans.len());
+    for (range, name) in spans {
+        if range.start < range.end
+            && range.end <= text_len
+            && let Some(style) = theme.style(name)
+        {
+            out.push((range.clone(), style));
+        }
+    }
+    out
+}
+
+fn infer_lang_from_filename(file_name: &str) -> &'static str {
+    let lower = file_name.to_ascii_lowercase();
+    if lower == "dockerfile" {
+        return "bash";
+    }
+    if lower == "makefile" || lower == "justfile" {
+        return "bash";
+    }
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    match ext {
+        "rs" => "rust",
+        "ts" | "mts" | "cts" | "tsx" => "typescript",
+        "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "py" | "pyi" => "python",
+        "sh" | "bash" | "zsh" => "bash",
+        "json" | "jsonc" | "jsonl" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "go" => "go",
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" => "cpp",
+        "java" | "kt" | "kts" => "java",
+        "swift" => "swift",
+        "rb" => "ruby",
+        "sql" => "sql",
+        "md" | "mdx" => "markdown",
+        "css" | "scss" | "sass" | "less" => "css",
+        "html" | "htm" | "xml" | "svg" => "html",
+        "diff" | "patch" => "diff",
+        _ => "text",
+    }
+}
+
+fn is_syntax_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "fn" | "let"
+            | "mut"
+            | "pub"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "type"
+            | "where"
+            | "use"
+            | "mod"
+            | "const"
+            | "static"
+            | "async"
+            | "await"
+            | "move"
+            | "ref"
+            | "if"
+            | "else"
+            | "match"
+            | "for"
+            | "in"
+            | "while"
+            | "loop"
+            | "break"
+            | "continue"
+            | "return"
+            | "as"
+            | "unsafe"
+            | "extern"
+            | "crate"
+            | "super"
+            | "self"
+            | "Self"
+            | "function"
+            | "var"
+            | "export"
+            | "import"
+            | "from"
+            | "default"
+            | "class"
+            | "extends"
+            | "interface"
+            | "implements"
+            | "new"
+            | "try"
+            | "catch"
+            | "finally"
+            | "throw"
+            | "switch"
+            | "case"
+            | "def"
+            | "elif"
+            | "except"
+            | "with"
+            | "lambda"
+            | "yield"
+            | "pass"
+            | "raise"
+            | "and"
+            | "or"
+            | "not"
+            | "is"
+            | "package"
+            | "func"
+            | "defer"
+            | "go"
+            | "chan"
+            | "select"
+            | "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "JOIN"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "CREATE"
+            | "TABLE"
+            | "then"
+            | "fi"
+            | "do"
+            | "done"
+            | "esac"
+            | "local"
+    )
+}
+
+/// Fast single-line syntax tokenizer emitting standard theme capture names
+/// (`comment`, `string`, `keyword`, `type`, `function`, `number`, `attribute`,
+/// `property`, `boolean`, `title`) for bounded LRU memoization.
+fn tokenize_single_code_line(lang: &str, line: &str) -> Vec<(Range<usize>, &'static str)> {
+    let mut out = Vec::new();
+    if line.is_empty() || lang == "text" {
+        return out;
+    }
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+
+    if lang == "diff" {
+        match bytes[0] {
+            b'+' => out.push((0..len, "string")),
+            b'-' => out.push((0..len, "keyword")),
+            b'@' => out.push((0..len, "function")),
+            _ => {}
+        }
+        return out;
+    }
+    if lang == "markdown" && line.trim_start().starts_with('#') {
+        out.push((0..len, "title"));
+        return out;
+    }
+
+    let hash_comments = matches!(lang, "python" | "toml" | "bash" | "yaml" | "ruby");
+    let slash_comments = !matches!(lang, "python" | "toml" | "bash" | "yaml" | "markdown" | "sql");
+    let dash_comments = lang == "sql";
+
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+
+        if slash_comments && b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            out.push((i..len, "comment"));
+            break;
+        }
+        if dash_comments && b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            out.push((i..len, "comment"));
+            break;
+        }
+        if hash_comments && b == b'#' {
+            out.push((i..len, "comment"));
+            break;
+        }
+        if lang == "rust" && b == b'#' && i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'!') {
+            out.push((i..len, "attribute"));
+            break;
+        }
+        if slash_comments && b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            if let Some(rel) = line[i + 2..].find("*/") {
+                let end = i + 2 + rel + 2;
+                out.push((i..end, "comment"));
+                i = end;
+                continue;
+            } else {
+                out.push((i..len, "comment"));
+                break;
+            }
+        }
+        if b == b'@' && i + 1 < len && bytes[i + 1].is_ascii_alphabetic() {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
+                i += 1;
+            }
+            out.push((start..i, "attribute"));
+            continue;
+        }
+        if b == b'"' || b == b'\'' || b == b'`' {
+            if b == b'\'' && lang == "rust" {
+                let next_is_char = i + 2 < len && bytes[i + 2] == b'\'';
+                let next_is_esc = i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'';
+                if !next_is_char && !next_is_esc {
+                    let start = i;
+                    i += 1;
+                    while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    if i > start + 1 {
+                        out.push((start..i, "type"));
+                    }
+                    continue;
+                }
+            }
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let rest = line[i..].trim_start();
+            let capture = if matches!(lang, "json" | "toml" | "yaml") && rest.starts_with(':') {
+                "property"
+            } else {
+                "string"
+            };
+            out.push((start..i, capture));
+            continue;
+        }
+        if b.is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_hexdigit()
+                    || matches!(bytes[i], b'.' | b'_' | b'x' | b'X'))
+            {
+                i += 1;
+            }
+            out.push((start..i, "number"));
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            let next_byte = bytes.get(i).copied();
+            let capture = if matches!(word, "true" | "false" | "True" | "False" | "null" | "None" | "nil") {
+                Some("boolean")
+            } else if !matches!(lang, "toml" | "yaml" | "json") && is_syntax_keyword(word) {
+                Some("keyword")
+            } else if next_byte == Some(b'!') && lang == "rust" {
+                i += 1;
+                Some("attribute")
+            } else if next_byte == Some(b'(') {
+                Some("function")
+            } else if matches!(lang, "toml" | "yaml")
+                && line[i..].trim_start().starts_with(['=', ':'])
+            {
+                Some("property")
+            } else if word.as_bytes()[0].is_ascii_uppercase()
+                && word.len() > 1
+                && word.bytes().any(|c| c.is_ascii_lowercase())
+            {
+                Some("type")
+            } else {
+                None
+            };
+            if let Some(cap) = capture {
+                out.push((start..i, cap));
+            }
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[inline]
+fn fast_count_lines(s: &str) -> usize {
+    if s.is_empty() {
+        return 0;
+    }
+    let bytes = s.as_bytes();
+    let nl = memchr::memchr_iter(b'\n', bytes).count();
+    if bytes.last() == Some(&b'\n') {
+        nl
+    } else {
+        nl + 1
+    }
+}
 
 // ── Retained UI State for Rich Chat Blocks ────────────────────────────────────
 
@@ -184,7 +812,6 @@ struct CachedTextView {
     _sub: Subscription,
 }
 
-#[derive(Default)]
 pub struct RichBlockUiState {
     pub code_collapsed: HashMap<String, bool>,
     pub output_collapsed: HashMap<String, bool>,
@@ -199,7 +826,9 @@ pub struct RichBlockUiState {
     pub diagram_show_source: HashMap<String, bool>,
     pub diagram_collapsed: HashMap<String, bool>,
     pub saved_script_feedback: HashMap<String, (PathBuf, Instant)>,
-    parsed_md_cache: RefCell<HashMap<(String, bool), (usize, u64, Arc<Vec<RichMarkdownSegment>>)>>,
+    parsed_md_cache:
+        RefCell<HashMap<(String, bool, bool), (usize, u64, Arc<Vec<RichMarkdownSegment>>)>>,
+    chunk_md_cache: RefCell<TwoGenCache<ChunkParseCacheKey, Arc<Vec<RichMarkdownSegment>>>>,
     autolink_ctx_cache: RefCell<Option<(PathBuf, Arc<AutolinkContext>)>>,
     smart_link_ext_cache: RefCell<Option<((PathBuf, bool, u32, SharedString), MarkdownExtensions)>>,
     flowchart_layout_cache: RefCell<HashMap<(String, u8), (usize, Arc<FlowchartLayout>)>>,
@@ -212,6 +841,40 @@ pub struct RichBlockUiState {
     active_render_row: Cell<Option<usize>>,
     text_view_row_index: RefCell<HashMap<String, usize>>,
     pending_remeasure_keys: Rc<RefCell<HashSet<String>>>,
+}
+
+impl Default for RichBlockUiState {
+    fn default() -> Self {
+        Self {
+            code_collapsed: HashMap::new(),
+            output_collapsed: HashMap::new(),
+            output_full: HashSet::new(),
+            code_runs: HashMap::new(),
+            chart_view_override: HashMap::new(),
+            chart_hidden_series: HashMap::new(),
+            chart_collapsed: HashMap::new(),
+            diagram_direction_override: HashMap::new(),
+            diagram_zoom: HashMap::new(),
+            diagram_selected_node: HashMap::new(),
+            diagram_show_source: HashMap::new(),
+            diagram_collapsed: HashMap::new(),
+            saved_script_feedback: HashMap::new(),
+            parsed_md_cache: RefCell::new(HashMap::new()),
+            chunk_md_cache: RefCell::new(TwoGenCache::new(512)),
+            autolink_ctx_cache: RefCell::new(None),
+            smart_link_ext_cache: RefCell::new(None),
+            flowchart_layout_cache: RefCell::new(HashMap::new()),
+            sequence_layout_cache: RefCell::new(HashMap::new()),
+            tool_chart_cache: RefCell::new(HashMap::new()),
+            grep_card_cache: RefCell::new(HashMap::new()),
+            read_card_cache: RefCell::new(HashMap::new()),
+            text_view_cache: RefCell::new(HashMap::new()),
+            row_text_views: Rc::new(RefCell::new(HashMap::new())),
+            active_render_row: Cell::new(None),
+            text_view_row_index: RefCell::new(HashMap::new()),
+            pending_remeasure_keys: Rc::new(RefCell::new(HashSet::new())),
+        }
+    }
 }
 
 impl RichBlockUiState {
@@ -267,6 +930,7 @@ impl RichBlockUiState {
         ext
     }
 
+    #[allow(dead_code)]
     pub fn cached_parse_rich_markdown(
         &self,
         msg_id: &str,
@@ -274,9 +938,27 @@ impl RichBlockUiState {
         cwd: &Path,
         show_heading_hashes: bool,
     ) -> Arc<Vec<RichMarkdownSegment>> {
+        self.cached_parse_rich_markdown_streaming(msg_id, text, cwd, show_heading_hashes, false)
+    }
+
+    /// Chunk-cached streaming rich markdown parser.
+    ///
+    /// Splits `text` with `split_streaming_markdown_chunks` and caches each chunk's parsed
+    /// `Vec<RichMarkdownSegment>` in a bounded 2-generation cache keyed by
+    /// `(chunk_hash, chunk_len, cwd, show_heading_hashes, is_tail_streaming)`. During live
+    /// streaming, closed earlier paragraphs/fences hit cache in O(1) and only the open tail
+    /// chunk reparses; unclosed Mermaid/chart fences stay plain code until closed.
+    pub fn cached_parse_rich_markdown_streaming(
+        &self,
+        msg_id: &str,
+        text: &str,
+        cwd: &Path,
+        show_heading_hashes: bool,
+        is_streaming: bool,
+    ) -> Arc<Vec<RichMarkdownSegment>> {
         let len = text.len();
         let hash = fast_str_hash(text);
-        let cache_key = (msg_id.to_string(), show_heading_hashes);
+        let cache_key = (msg_id.to_string(), show_heading_hashes, is_streaming);
         {
             let cache = self.parsed_md_cache.borrow();
             if let Some((c_len, c_hash, segs)) = cache.get(&cache_key)
@@ -286,27 +968,56 @@ impl RichBlockUiState {
                 return Arc::clone(segs);
             }
         }
-        let ctx = self.cached_autolink_context(cwd);
-        let parsed: Vec<RichMarkdownSegment> = parse_rich_markdown(text)
-            .into_iter()
-            .map(|seg| match seg {
-                RichMarkdownSegment::Markdown(md) => {
-                    let linked = autolink_agent_markdown(&md, &ctx);
-                    let final_md = if show_heading_hashes {
-                        inject_visible_heading_hashes(&linked)
-                    } else {
-                        linked
-                    };
-                    RichMarkdownSegment::Markdown(final_md)
+
+        let chunks = split_streaming_markdown_chunks(text);
+        let last_idx = chunks.len().saturating_sub(1);
+        let mut combined: Vec<RichMarkdownSegment> = Vec::with_capacity(chunks.len());
+
+        for (idx, (_offset, chunk)) in chunks.into_iter().enumerate() {
+            let is_tail_streaming = is_streaming && idx == last_idx;
+            let chunk_key = ChunkParseCacheKey {
+                chunk_hash: fast_str_hash(chunk),
+                chunk_len: chunk.len(),
+                cwd: cwd.to_path_buf(),
+                show_heading_hashes,
+                is_tail_streaming,
+            };
+
+            let chunk_segs = {
+                let mut chunk_cache = self.chunk_md_cache.borrow_mut();
+                if let Some(cached) = chunk_cache.get(&chunk_key) {
+                    Arc::clone(cached)
+                } else {
+                    let parsed_chunk = Arc::new(parse_rich_markdown_streaming(
+                        chunk,
+                        cwd,
+                        show_heading_hashes,
+                        is_tail_streaming,
+                    ));
+                    chunk_cache.insert(chunk_key, Arc::clone(&parsed_chunk));
+                    parsed_chunk
                 }
-                other => other,
-            })
-            .collect();
-        let parsed = Arc::new(parsed);
+            };
+
+            for seg in chunk_segs.iter() {
+                match (combined.last_mut(), seg) {
+                    (
+                        Some(RichMarkdownSegment::Markdown(prev)),
+                        RichMarkdownSegment::Markdown(next),
+                    ) => {
+                        prev.push_str("\n\n");
+                        prev.push_str(next);
+                    }
+                    (_, other) => combined.push(other.clone()),
+                }
+            }
+        }
+
+        let parsed = Arc::new(combined);
         let mut cache = self.parsed_md_cache.borrow_mut();
         if cache.len() >= 96 {
             let keep_target = 48;
-            let drop_keys: Vec<(String, bool)> = cache
+            let drop_keys: Vec<(String, bool, bool)> = cache
                 .keys()
                 .take(cache.len().saturating_sub(keep_target))
                 .cloned()
@@ -317,6 +1028,11 @@ impl RichBlockUiState {
         }
         cache.insert(cache_key, (len, hash, Arc::clone(&parsed)));
         parsed
+    }
+
+    #[cfg(test)]
+    fn chunk_md_cache_stats(&self) -> (usize, usize) {
+        self.chunk_md_cache.borrow().stats()
     }
 
     /// Keeps `row_text_views` and `text_view_row_index` synchronized with every
@@ -881,6 +1597,7 @@ impl RichBlockUiState {
 
     pub fn clear_render_caches(&self) {
         self.parsed_md_cache.borrow_mut().clear();
+        self.chunk_md_cache.borrow_mut().clear();
         self.flowchart_layout_cache.borrow_mut().clear();
         self.sequence_layout_cache.borrow_mut().clear();
         self.tool_chart_cache.borrow_mut().clear();
@@ -1286,9 +2003,16 @@ fn seamless_code_text_view(
     tokens: &ThemeTokens,
     cx: &mut Context<AgentPaneView>,
 ) -> AnyElement {
+    // Cap lines at 4096 B and only syntax-highlight the initial 512-line window so `syntect`
+    // never stalls on minified JSON or thousands of off-screen lines.
+    let (head_code, tail_plain) = split_highlight_window(code, INITIAL_HIGHLIGHT_LINES);
     // Use 4 backticks if the code itself contains triple backticks so syntect parses cleanly
-    let fence = if code.contains("```") { "````" } else { "```" };
-    let md = format!("{fence}{lang}\n{code}\n{fence}");
+    let fence = if head_code.contains("```") {
+        "````"
+    } else {
+        "```"
+    };
+    let md = format!("{fence}{lang}\n{head_code}\n{fence}");
     let id_str: SharedString = id.into();
     let tv_state = view.rich_ui_ref().cached_text_view(id_str.as_ref(), &md, cx);
     let mut cb_style = StyleRefinement::default();
@@ -1319,6 +2043,16 @@ fn seamless_code_text_view(
                 .selectable(true)
                 .code_block_actions(|_, _, _| div()),
         )
+        .when_some(tail_plain, |d, tail| {
+            let tail_id = SharedString::from(format!("{}-tail", id_str.as_ref()));
+            d.child(
+                div()
+                    .w_full()
+                    .pt(px(2.0))
+                    .text_color(tokens.text_muted)
+                    .child(SelectableText::new(tail_id, tail).in_paint_order()),
+            )
+        })
         .into_any_element()
 }
 
@@ -1726,6 +2460,7 @@ pub fn render_smart_markdown_view(
 
 /// Rewrites ATX headings outside fenced code blocks so CommonMark renders visible `#`
 /// prefixes (e.g. `## Title` -> `## \#\# Title`), matching Console View typography.
+#[cfg(test)]
 fn inject_visible_heading_hashes(md: &str) -> String {
     let mut out = String::with_capacity(md.len() + 64);
     let mut active_fence: Option<(char, usize)> = None;
@@ -1818,11 +2553,12 @@ pub fn render_rich_markdown_body(
             settings.agent_show_heading_hashes,
         )
     };
-    let segments = view.rich_ui_ref().cached_parse_rich_markdown(
+    let segments = view.rich_ui_ref().cached_parse_rich_markdown_streaming(
         msg_id,
         visible_text,
         &view.cwd,
         show_heading_hashes,
+        use_stream_fade,
     );
     if segments.is_empty() {
         return div().into_any_element();
@@ -3723,11 +4459,12 @@ fn slice_preview_lines(text: &str, max_lines: usize, from_tail: bool) -> String 
     slice
         .iter()
         .map(|l| {
-            if l.chars().count() > 140 {
-                let head: String = l.chars().take(139).collect();
+            let bounded = cap_highlight_line(l);
+            if bounded.chars().count() > 140 {
+                let head: String = bounded.chars().take(139).collect();
                 format!("{head}…")
             } else {
-                (*l).to_string()
+                bounded.into_owned()
             }
         })
         .collect::<Vec<_>>()
@@ -3860,7 +4597,25 @@ pub fn render_tool_script_card(
         is_streaming: false,
     };
 
-    let combined_out = if !tc.terminal_output.is_empty() {
+    let block_id = format!("tool-script-{}", tc.call_id);
+    let (tool_visual_style, show_timings) = {
+        let settings = &cx.global::<AppThemeState>().settings;
+        (
+            settings.agent_tool_visual_style,
+            settings.agent_show_tool_timings,
+        )
+    };
+    let rich = view.rich_ui_ref();
+    let is_local_run = rich.code_runs.contains_key(&block_id);
+    let is_running = tc.status == AgentToolStatus::Running;
+    // Skip ANSI stripping & output cloning completely when a framed tool card is collapsed!
+    let skip_output_parse = tool_visual_style == AgentToolVisualStyle::FramedCards
+        && !is_running
+        && !is_local_run
+        && rich.is_code_collapsed(&block_id, true);
+    let combined_out = if skip_output_parse {
+        String::new()
+    } else if !tc.terminal_output.is_empty() {
         strip_ansi(&tc.terminal_output).into_owned()
     } else {
         strip_ansi(&tc.output_text).into_owned()
@@ -3870,14 +4625,6 @@ pub fn render_tool_script_card(
         output: combined_out,
         exit_code: tc.exit_code,
         duration_ms: tc.duration_ms,
-    };
-    let block_id = format!("tool-script-{}", tc.call_id);
-    let (tool_visual_style, show_timings) = {
-        let settings = &cx.global::<AppThemeState>().settings;
-        (
-            settings.agent_tool_visual_style,
-            settings.agent_show_tool_timings,
-        )
     };
     if tool_visual_style != AgentToolVisualStyle::FramedCards {
         return render_inline_bash_block(
@@ -4355,7 +5102,7 @@ fn render_inline_bash_block(
                             } else if out_collapsed {
                                 slice_preview_lines(&out_text, 4, from_tail)
                             } else if show_all_out {
-                                out_text.clone()
+                                cap_code_block_lines(&out_text, None).into_owned()
                             } else {
                                 slice_preview_lines(&out_text, 120, false)
                             };
@@ -4675,29 +5422,21 @@ pub fn render_code_script_card(
     let hide_tool_body = is_tool_card && code_collapsed && !is_running;
     let show_output_panel =
         !hide_tool_body && (is_running || !out_text.trim().is_empty() || is_local_run);
-    let out_line_count = out_text.lines().count();
-    let default_out_collapsed = !is_local_run && out_line_count > 4;
-    let out_collapsed = rich.is_output_collapsed(block_id, default_out_collapsed);
 
     let copy_key = format!("code-copy-{block_id}");
     let copied = view.is_copied_key(&copy_key);
-    let out_copy_key = format!("code-out-copy-{block_id}");
-    let out_copied = view.is_copied_key(&out_copy_key);
     let recently_saved = rich.is_recently_saved(block_id).cloned();
 
     let bid_toggle = block_id.to_string();
     let bid_run = block_id.to_string();
     let bid_stop = block_id.to_string();
     let bid_save = block_id.to_string();
-    let bid_out_toggle = block_id.to_string();
-    let bid_out_clear = block_id.to_string();
 
     let code_for_copy = spec.code.clone();
     let code_for_run = spec.code.clone();
     let code_for_save = spec.code.clone();
     let code_for_term = spec.code.clone();
     let suggested_file = spec.suggested_filename();
-    let out_for_copy = out_text.clone();
 
     let effective_border = if run_status == Some(ScriptRunStatus::Failed) {
         pal[5].opacity(0.50)
@@ -4723,12 +5462,7 @@ pub fn render_code_script_card(
             }
         });
 
-    // Bonus: if script stdout emitted a valid chart spec, render it interactively below output!
-    let auto_chart = (!hide_tool_body && !is_running && !out_text.trim().is_empty())
-        .then(|| rich.cached_tool_chart(block_id, &out_text))
-        .flatten();
-
-    div()
+    let header_card = div()
         .id(SharedString::from(format!("code-card-{block_id}")))
         .w_full()
         .rounded(px(11.0))
@@ -5029,7 +5763,29 @@ pub fn render_code_script_card(
                             })),
                         ),
                 ),
-        )
+        );
+
+    // Collapsed framed tool cards return immediately after the compact header row —
+    // zero output scanning, zero chart extraction, zero body div construction!
+    if hide_tool_body {
+        return header_card.into_any_element();
+    }
+
+    let out_line_count = fast_count_lines(&out_text);
+    let default_out_collapsed = !is_local_run && out_line_count > 4;
+    let out_collapsed = rich.is_output_collapsed(block_id, default_out_collapsed);
+    let out_copy_key = format!("code-out-copy-{block_id}");
+    let out_copied = view.is_copied_key(&out_copy_key);
+    let bid_out_toggle = block_id.to_string();
+    let bid_out_clear = block_id.to_string();
+    let out_for_copy = out_text.clone();
+
+    // Bonus: if script stdout emitted a valid chart spec, render it interactively below output!
+    let auto_chart = (!is_running && !out_text.trim().is_empty())
+        .then(|| rich.cached_tool_chart(block_id, &out_text))
+        .flatten();
+
+    header_card
         // Collapsible Code Box Body — visual 3-line preview for collapsed markdown blocks;
         // framed tool cards collapse completely to their header row.
         .when(code_collapsed && !hide_tool_body, |el| {
@@ -5473,7 +6229,7 @@ pub fn render_code_script_card(
                                 "(no output)".to_string()
                             }
                         } else if show_all_out {
-                            out_text.clone()
+                            cap_code_block_lines(&out_text, None).into_owned()
                         } else {
                             slice_preview_lines(&out_text, 100, false)
                         };
@@ -5896,7 +6652,8 @@ fn split_highlight_matches<'a>(line: &'a str, query: &str) -> Vec<(&'a str, bool
 }
 
 fn clip_code_line_for_display(line: &str, max_chars: usize) -> String {
-    let normalized = line.replace('\t', "    ");
+    let bounded = cap_highlight_line(line);
+    let normalized = bounded.replace('\t', "    ");
     if normalized.chars().count() <= max_chars {
         return normalized;
     }
@@ -6069,33 +6826,8 @@ pub fn render_rich_grep_card(
     cx: &mut Context<AgentPaneView>,
 ) -> AnyElement {
     let show_timings = cx.global::<AppThemeState>().settings.agent_show_tool_timings;
-    let parsed = view.rich_ui_ref().cached_parsed_grep(tc, &view.cwd);
-    let pattern = &parsed.pattern;
-    let rel_scope = parsed.rel_scope.as_deref();
-    let groups = &parsed.groups;
-    let total_matches = parsed.total_matches;
-    let file_count = groups.len();
     let is_running = tc.status == AgentToolStatus::Running;
     let is_failed = tc.status == AgentToolStatus::Failed;
-
-    let summary_text = if is_running {
-        "Searching…".to_string()
-    } else if file_count > 0 {
-        format!(
-            "{} match{} · {} file{}",
-            total_matches,
-            if total_matches == 1 { "" } else { "es" },
-            file_count,
-            if file_count == 1 { "" } else { "s" },
-        )
-    } else if let Some(mc) = tc.match_count {
-        format!("{} match{}", mc, if mc == 1 { "" } else { "es" })
-    } else if !parsed.raw_lines.is_empty() {
-        let lines = parsed.raw_lines.len();
-        format!("{} line{}", lines, if lines == 1 { "" } else { "s" })
-    } else {
-        "No matches".to_string()
-    };
 
     // Completed Grep defaults to a crisp 1-line clickable row outside spotlight grace & FramedCards.
     let show_body = is_running || tc.expanded || in_grace || force_framed;
@@ -6103,6 +6835,75 @@ pub fn render_rich_grep_card(
     let call_id_toggle = tc.call_id.clone();
 
     if !show_body {
+        // Skip parsing grep output groups / stripping ANSI completely when collapsed!
+        let cached = {
+            let sig_len = tc.input_json.len().wrapping_add(tc.output_text.len());
+            let sig_hash = deterministic_hash(&(
+                tc.input_json.as_str(),
+                tc.output_text.as_str(),
+                tc.title.as_str(),
+                tc.file_path.as_deref(),
+            ));
+            let cache = view.rich_ui_ref().grep_card_cache.borrow();
+            cache
+                .get(&tc.call_id)
+                .filter(|(c_len, c_hash, _)| *c_len == sig_len && *c_hash == sig_hash)
+                .map(|(_, _, card)| Arc::clone(card))
+        };
+
+        let (pattern, rel_scope, summary_text) = if let Some(parsed) = cached {
+            let file_count = parsed.groups.len();
+            let total_matches = parsed.total_matches;
+            let summary = if file_count > 0 {
+                format!(
+                    "{} match{} · {} file{}",
+                    total_matches,
+                    if total_matches == 1 { "" } else { "es" },
+                    file_count,
+                    if file_count == 1 { "" } else { "s" },
+                )
+            } else if let Some(mc) = tc.match_count {
+                format!("{} match{}", mc, if mc == 1 { "" } else { "es" })
+            } else if !parsed.raw_lines.is_empty() {
+                let lines = parsed.raw_lines.len();
+                format!("{} line{}", lines, if lines == 1 { "" } else { "s" })
+            } else {
+                "No matches".to_string()
+            };
+            (parsed.pattern.clone(), parsed.rel_scope.clone(), summary)
+        } else {
+            let parsed_input = serde_json::from_str::<serde_json::Value>(&tc.input_json).ok();
+            let pattern = parsed_input
+                .as_ref()
+                .and_then(|v| {
+                    extract_json_string_field(v, &["pattern", "query", "regex", "search", "text"])
+                })
+                .or_else(|| {
+                    let t = tc.title.trim();
+                    (!t.is_empty() && !t.eq_ignore_ascii_case(&tc.name)).then(|| t.to_string())
+                })
+                .unwrap_or_default();
+            let raw_scope = parsed_input
+                .as_ref()
+                .and_then(|v| {
+                    extract_json_string_field(v, &["path", "dir", "directory", "glob", "include"])
+                })
+                .or_else(|| tc.file_path.clone());
+            let rel_scope = raw_scope
+                .as_deref()
+                .map(|s| display_relative_path(&view.cwd, s))
+                .filter(|s| !s.is_empty() && s != ".");
+            let summary = if let Some(mc) = tc.match_count {
+                format!("{} match{}", mc, if mc == 1 { "" } else { "es" })
+            } else if !tc.output_text.trim().is_empty() {
+                let lines = fast_count_lines(tc.output_text.trim());
+                format!("{} line{}", lines, if lines == 1 { "" } else { "s" })
+            } else {
+                "No matches".to_string()
+            };
+            (pattern, rel_scope, summary)
+        };
+
         return div()
             .id(SharedString::from(format!("grep-row-{}", tc.call_id)))
             .cursor_pointer()
@@ -6152,7 +6953,7 @@ pub fn render_rich_grep_card(
                                 .font_family(tokens.ui_mono.clone())
                                 .text_size(px(11.0))
                                 .text_color(tokens.text)
-                                .child(pattern.clone()),
+                                .child(pattern),
                         )
                     })
                     .when_some(rel_scope, |d, scope| {
@@ -6198,6 +6999,32 @@ pub fn render_rich_grep_card(
             )
             .into_any_element();
     }
+
+    let parsed = view.rich_ui_ref().cached_parsed_grep(tc, &view.cwd);
+    let pattern = &parsed.pattern;
+    let rel_scope = parsed.rel_scope.as_deref();
+    let groups = &parsed.groups;
+    let total_matches = parsed.total_matches;
+    let file_count = groups.len();
+
+    let summary_text = if is_running {
+        "Searching…".to_string()
+    } else if file_count > 0 {
+        format!(
+            "{} match{} · {} file{}",
+            total_matches,
+            if total_matches == 1 { "" } else { "es" },
+            file_count,
+            if file_count == 1 { "" } else { "s" },
+        )
+    } else if let Some(mc) = tc.match_count {
+        format!("{} match{}", mc, if mc == 1 { "" } else { "es" })
+    } else if !parsed.raw_lines.is_empty() {
+        let lines = parsed.raw_lines.len();
+        format!("{} line{}", lines, if lines == 1 { "" } else { "s" })
+    } else {
+        "No matches".to_string()
+    };
 
     let grep_key = format!("{}-grep", tc.call_id);
     let expanded_all = !view.rich_ui_ref().is_output_collapsed(&grep_key, true);
@@ -6754,52 +7581,119 @@ pub fn render_rich_read_card(
     cx: &mut Context<AgentPaneView>,
 ) -> AnyElement {
     let show_timings = cx.global::<AppThemeState>().settings.agent_show_tool_timings;
-    let parsed = view.rich_ui_ref().cached_parsed_read(tc, &view.cwd);
-    let raw_path = &parsed.raw_path;
-    let rel_path = &parsed.rel_path;
-    let dir_owned = parsed.dir_prefix.clone();
-    let file_owned = parsed.file_name.clone();
-    let lines = &parsed.lines;
-    let total_lines = lines.len();
     let is_running = tc.status == AgentToolStatus::Running;
     let is_failed = tc.status == AgentToolStatus::Failed;
-
-    let meta_label = if is_running {
-        "Reading…".to_string()
-    } else if total_lines > 0 {
-        let lines_str = format!(
-            "{total_lines} line{}",
-            if total_lines == 1 { "" } else { "s" }
-        );
-        if let Some(rng) = parsed.range_label.as_deref() {
-            format!("{rng} · {lines_str}")
-        } else {
-            lines_str
-        }
-    } else {
-        parsed.range_label.clone().unwrap_or_default()
-    };
-
-    let lower_name = file_owned.to_ascii_lowercase();
-    let file_icon = if lower_name.ends_with(".md")
-        || lower_name.ends_with(".mdx")
-        || lower_name.ends_with(".txt")
-        || lower_name.ends_with(".pdf")
-    {
-        IconName::FileText
-    } else {
-        IconName::FileCode
-    };
 
     let row_hover_bg = tokens.hover_bg;
     let path_hover_bg = tokens.hover_bg;
     let call_id_toggle = tc.call_id.clone();
-    let raw_path_click = raw_path.clone();
-    let first_line_num = parsed.first_line_num;
 
     // Completed Read defaults to a crisp 1-line row outside spotlight grace & FramedCards.
     let show_body = tc.expanded || in_grace || force_framed;
     if !show_body {
+        // Skip parsing numbered read lines / stripping ANSI completely when collapsed!
+        let cached = {
+            let sig_len = tc.input_json.len().wrapping_add(tc.output_text.len());
+            let sig_hash = deterministic_hash(&(
+                tc.input_json.as_str(),
+                tc.output_text.as_str(),
+                tc.title.as_str(),
+                tc.file_path.as_deref(),
+            ));
+            let cache = view.rich_ui_ref().read_card_cache.borrow();
+            cache
+                .get(&tc.call_id)
+                .filter(|(c_len, c_hash, _)| *c_len == sig_len && *c_hash == sig_hash)
+                .map(|(_, _, card)| Arc::clone(card))
+        };
+
+        let (raw_path_click, rel_path, dir_owned, file_owned, first_line_num, meta_label) =
+            if let Some(parsed) = cached {
+                let total_lines = parsed.lines.len();
+                let meta = if is_running {
+                    "Reading…".to_string()
+                } else if total_lines > 0 {
+                    let lines_str = format!(
+                        "{total_lines} line{}",
+                        if total_lines == 1 { "" } else { "s" }
+                    );
+                    if let Some(rng) = parsed.range_label.as_deref() {
+                        format!("{rng} · {lines_str}")
+                    } else {
+                        lines_str
+                    }
+                } else {
+                    parsed.range_label.clone().unwrap_or_default()
+                };
+                (
+                    parsed.raw_path.clone(),
+                    parsed.rel_path.clone(),
+                    parsed.dir_prefix.clone(),
+                    parsed.file_name.clone(),
+                    parsed.first_line_num,
+                    meta,
+                )
+            } else {
+                let parsed_input = serde_json::from_str::<serde_json::Value>(&tc.input_json).ok();
+                let raw_path = tc
+                    .file_path
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        parsed_input.as_ref().and_then(|v| {
+                            extract_json_string_field(v, &["path", "file_path", "file", "target"])
+                        })
+                    })
+                    .or_else(|| {
+                        let t = tc.title.trim();
+                        (!t.is_empty() && !t.eq_ignore_ascii_case(&tc.name)).then(|| t.to_string())
+                    })
+                    .unwrap_or_default();
+                let range_from_input = extract_path_line_range_suffix(&raw_path);
+                let rel_path = display_relative_path(&view.cwd, &raw_path);
+                let (dir_s, file_s) = split_dir_and_filename(&rel_path);
+                let first_line_num = tc
+                    .output_text
+                    .lines()
+                    .next()
+                    .and_then(|l| parse_explicit_read_line(l).map(|(n, _, _)| n));
+                let total_lines = fast_count_lines(tc.output_text.trim());
+                let meta = if is_running {
+                    "Reading…".to_string()
+                } else if total_lines > 0 {
+                    let lines_str = format!(
+                        "{total_lines} line{}",
+                        if total_lines == 1 { "" } else { "s" }
+                    );
+                    if let Some(rng) = range_from_input.as_deref() {
+                        format!("{rng} · {lines_str}")
+                    } else {
+                        lines_str
+                    }
+                } else {
+                    range_from_input.unwrap_or_default()
+                };
+                (
+                    raw_path,
+                    rel_path.clone(),
+                    dir_s.to_string(),
+                    file_s.to_string(),
+                    first_line_num,
+                    meta,
+                )
+            };
+
+        let lower_name = file_owned.to_ascii_lowercase();
+        let file_icon = if lower_name.ends_with(".md")
+            || lower_name.ends_with(".mdx")
+            || lower_name.ends_with(".txt")
+            || lower_name.ends_with(".pdf")
+        {
+            IconName::FileText
+        } else {
+            IconName::FileCode
+        };
+
         return div()
             .id(SharedString::from(format!("read-row-{}", tc.call_id)))
             .cursor_pointer()
@@ -6923,6 +7817,44 @@ pub fn render_rich_read_card(
             )
             .into_any_element();
     }
+
+    let parsed = view.rich_ui_ref().cached_parsed_read(tc, &view.cwd);
+    let raw_path = &parsed.raw_path;
+    let rel_path = &parsed.rel_path;
+    let dir_owned = parsed.dir_prefix.clone();
+    let file_owned = parsed.file_name.clone();
+    let lines = &parsed.lines;
+    let total_lines = lines.len();
+
+    let meta_label = if is_running {
+        "Reading…".to_string()
+    } else if total_lines > 0 {
+        let lines_str = format!(
+            "{total_lines} line{}",
+            if total_lines == 1 { "" } else { "s" }
+        );
+        if let Some(rng) = parsed.range_label.as_deref() {
+            format!("{rng} · {lines_str}")
+        } else {
+            lines_str
+        }
+    } else {
+        parsed.range_label.clone().unwrap_or_default()
+    };
+
+    let lower_name = file_owned.to_ascii_lowercase();
+    let file_icon = if lower_name.ends_with(".md")
+        || lower_name.ends_with(".mdx")
+        || lower_name.ends_with(".txt")
+        || lower_name.ends_with(".pdf")
+    {
+        IconName::FileText
+    } else {
+        IconName::FileCode
+    };
+    let read_lang = infer_lang_from_filename(&file_owned);
+    let raw_path_click = raw_path.clone();
+    let first_line_num = parsed.first_line_num;
 
     let read_key = format!("{}-read", tc.call_id);
     let expanded_all = !view.rich_ui_ref().is_output_collapsed(&read_key, true);
@@ -7090,6 +8022,7 @@ pub fn render_rich_read_card(
         let can_toggle = hidden_lines > 0 || expanded_all;
         let toggle_key = read_key.clone();
         let call_id_pin = tc.call_id.clone();
+        let hl_theme = cx.theme().highlight_theme.clone();
 
         root = root.child(
             div()
@@ -7115,6 +8048,20 @@ pub fn render_rich_read_card(
                                 .children(lines.iter().take(shown).enumerate().map(
                                     |(li, (num, text))| {
                                         let clipped = clip_code_line_for_display(text, 160);
+                                        let highlights = if li < INITIAL_HIGHLIGHT_LINES
+                                            && num.is_some()
+                                            && read_lang != "text"
+                                        {
+                                            let (capped, spans) =
+                                                highlight_line_memoized(read_lang, &clipped);
+                                            resolve_line_highlight_styles(
+                                                &spans,
+                                                capped.len(),
+                                                &hl_theme,
+                                            )
+                                        } else {
+                                            Vec::new()
+                                        };
                                         div()
                                             .w_full()
                                             .px(px(6.0))
@@ -7156,6 +8103,7 @@ pub fn render_rich_read_card(
                                                             )),
                                                             clipped,
                                                         )
+                                                        .highlights(highlights)
                                                         .in_paint_order(),
                                                     ),
                                             )
@@ -7790,5 +8738,113 @@ Some prose with #hashtag untouched.
             utf8_spans,
             vec![("émoji 🚀 ", false), ("fooBar", true), (" baz", false)]
         );
+    }
+
+    #[test]
+    fn chunk_cache_reuses_closed_chunks_on_streaming_append_and_holds_unclosed_mermaid() {
+        let ui = RichBlockUiState::default();
+        let cwd = Path::new("");
+
+        let base = "First closed paragraph.\n\n```rust\nfn stable() -> usize { 42 }\n```\n\n";
+        let frame1 = format!("{base}Tail token 1");
+        let segs1 = ui.cached_parse_rich_markdown_streaming("msg-s", &frame1, cwd, false, true);
+        assert_eq!(segs1.len(), 3);
+        let (hits1, misses1) = ui.chunk_md_cache_stats();
+        assert_eq!(hits1, 0);
+        assert_eq!(misses1, 3);
+
+        // Appending more tokens to the tail hits cache on BOTH closed earlier chunks and ONLY
+        // reparses the 1 open tail chunk!
+        let frame2 = format!("{base}Tail token 1 and token 2");
+        let segs2 = ui.cached_parse_rich_markdown_streaming("msg-s", &frame2, cwd, false, true);
+        assert_eq!(segs2.len(), 3);
+        let (hits2, misses2) = ui.chunk_md_cache_stats();
+        assert_eq!(hits2, 2, "both closed chunks must hit cache in O(1)");
+        assert_eq!(misses2, 4, "only the 1 open tail chunk may miss");
+
+        // Unclosed mermaid fence at tail stays plain Code while streaming, then promotes on close
+        let frame3 = format!("{base}```mermaid\nflowchart LR\n  A --> B");
+        let segs3 = ui.cached_parse_rich_markdown_streaming("msg-s", &frame3, cwd, false, true);
+        assert!(matches!(segs3.last(), Some(RichMarkdownSegment::Code(_))));
+        let (hits3, misses3) = ui.chunk_md_cache_stats();
+        assert_eq!(hits3, 4);
+        assert_eq!(misses3, 5);
+
+        let frame4 = format!("{frame3}\n```");
+        let segs4 = ui.cached_parse_rich_markdown_streaming("msg-s", &frame4, cwd, false, true);
+        assert!(matches!(
+            segs4.last(),
+            Some(RichMarkdownSegment::Diagram(DiagramBlock::Ready { .. }))
+        ));
+    }
+
+    #[test]
+    fn cap_highlight_line_and_512_line_window_prevent_oversized_lexing() {
+        // Short line borrows without allocation
+        let short = "let answer = 42;";
+        assert!(matches!(cap_highlight_line(short), Cow::Borrowed(_)));
+
+        // > 4096 B line elides cleanly with `… (+N B)` at a UTF-8 char boundary
+        // 4095 'x' + 4-byte '🚀' + 4-byte "tail" = 4103 B -> cuts at 4095 B, omitting 8 B
+        let boundary_line = format!("{}{}", "x".repeat(MAX_HIGHLIGHT_LINE_BYTES - 1), "🚀tail");
+        let boundary_capped = cap_highlight_line(&boundary_line);
+        assert!(
+            boundary_capped.ends_with("… (+8 B)"),
+            "unexpected suffix: {boundary_capped:?}"
+        );
+
+        // Truly huge minified line shrinks dramatically below original length
+        let minified = format!("{}{}", "x".repeat(MAX_HIGHLIGHT_LINE_BYTES), "y".repeat(2048));
+        let capped = cap_highlight_line(&minified);
+        assert!(capped.ends_with("… (+2048 B)"), "unexpected suffix: {capped:?}");
+        assert!(capped.len() < minified.len());
+
+        // 700-line code block splits into 512-line highlighted head + plain capped tail
+        let big = (0..700)
+            .map(|i| format!("let line_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (head, tail) = split_highlight_window(&big, INITIAL_HIGHLIGHT_LINES);
+        assert_eq!(fast_count_lines(&head), INITIAL_HIGHLIGHT_LINES);
+        let tail_str = tail.expect("tail beyond 512 lines");
+        assert_eq!(fast_count_lines(&tail_str), 700 - INITIAL_HIGHLIGHT_LINES);
+    }
+
+    #[test]
+    fn highlight_line_memo_hits_and_evicts_lru_at_capacity() {
+        let mut memo = HighlightLineMemo::new(3);
+        let s1 = memo.get_or_highlight("rust", "pub fn alpha() -> usize { 1 }");
+        assert!(!s1.is_empty());
+        assert_eq!(memo.hits, 0);
+        assert_eq!(memo.misses, 1);
+
+        // Second lookup of identical line hits in O(1) without re-lexing
+        let s1_again = memo.get_or_highlight("rust", "pub fn alpha() -> usize { 1 }");
+        assert_eq!(s1, s1_again);
+        assert_eq!(memo.hits, 1);
+        assert_eq!(memo.misses, 1);
+
+        // Fill capacity (3), refresh `alpha`, then insert 4th line -> evicts LRU (`beta`), keeping `alpha`
+        let _ = memo.get_or_highlight("rust", "let beta = 2;");
+        let _ = memo.get_or_highlight("rust", "let gamma = 3;");
+        assert_eq!(memo.len(), 3);
+
+        // Touch `alpha` so `beta` becomes LRU
+        let _ = memo.get_or_highlight("rust", "pub fn alpha() -> usize { 1 }");
+        assert_eq!(memo.hits, 2);
+
+        // Inserting `delta` evicts `beta`
+        let _ = memo.get_or_highlight("rust", "let delta = 4;");
+        assert_eq!(memo.len(), 3);
+        assert_eq!(memo.evictions, 1);
+
+        // `alpha` is still a cache hit; `beta` was evicted so it misses
+        let hits_before = memo.hits;
+        let _ = memo.get_or_highlight("rust", "pub fn alpha() -> usize { 1 }");
+        assert_eq!(memo.hits, hits_before + 1);
+
+        let misses_before = memo.misses;
+        let _ = memo.get_or_highlight("rust", "let beta = 2;");
+        assert_eq!(memo.misses, misses_before + 1);
     }
 }

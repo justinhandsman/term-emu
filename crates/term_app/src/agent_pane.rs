@@ -62,20 +62,21 @@ use term_core::{
     ContextSliceRole, CustomMcpServer, EPHEMERAL_SANDBOX_INSTALL_CMD, GitDiffScope,
     InstalledSkill, IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo,
     MAX_AGENT_FONT_SIZE, MIN_AGENT_FONT_SIZE, McpServerEntry, OmpSessionSummary, PaneId,
-    SessionCheckpointStore, agent_api_key_status, build_builtin_browser_mcp_server,
+    PathIndex, SessionCheckpointStore, agent_api_key_status, build_builtin_browser_mcp_server,
     build_builtin_memory_mcp_server, build_builtin_workspace_mcp_server,
     build_isolation_mcp_servers, clear_agent_api_key, collect_git_modified_paths,
-    compute_context_breakdown, compute_word_diff, default_notify_socket_path,
-    default_plan_save_path, detect_git_context, detect_isolation_infra,
-    discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
+    collect_git_modified_paths_cached, compute_context_breakdown, compute_word_diff,
+    default_notify_socket_path, default_plan_save_path, detect_git_context,
+    detect_isolation_infra, discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
     ensure_layerfs_home_ready, format_relative_time, git_list_commits, git_repo_root,
-    git_unified_patch, image_attachment_from_bytes, invalidate_isolation_infra_cache,
-    is_os_sandbox_supported, isolation_env_vars, layerfs_mount_isolated_workspace,
-    layerfs_publish_and_export, layerfs_workspace_cleanup, layerfs_workspace_commit,
-    layerfs_workspace_status, list_omp_sessions, load_image_attachment_from_path,
-    load_omp_live_config, now_unix_ms, parse_skill_invocation_message, resolve_agent_binary,
-    resolve_plan_disk_path, sanitize_user_message_for_display, save_agent_api_key,
-    save_plan_markdown, scan_installed_omp_skills,
+    git_unified_patch, global_git_service, image_attachment_from_bytes,
+    invalidate_isolation_infra_cache, is_os_sandbox_supported, isolation_env_vars,
+    layerfs_mount_isolated_workspace, layerfs_publish_and_export, layerfs_workspace_cleanup,
+    layerfs_workspace_commit, layerfs_workspace_status, list_omp_sessions,
+    load_image_attachment_from_path, load_omp_live_config, now_unix_ms,
+    parse_skill_invocation_message, resolve_agent_binary, resolve_plan_disk_path,
+    sanitize_user_message_for_display, save_agent_api_key, save_plan_markdown,
+    scan_installed_omp_skills, settle_streaming_reveal_cut,
 };
 
 #[derive(Clone)]
@@ -770,7 +771,9 @@ impl AgentPaneView {
                 let (infra_after, mounted_ws, feedback, omp_comp, dirty_cnt) = cx
                     .background_executor()
                     .spawn(async move {
-                        let dirty_cnt = collect_git_modified_paths(&auto_cwd).len();
+                        let dirty_cnt = global_git_service()
+                            .cached_dirty_count(&auto_cwd)
+                            .unwrap_or_else(|| collect_git_modified_paths_cached(&auto_cwd).len());
                         let omp_cfg = load_omp_live_config(omp_override_bg.as_deref());
                         let omp_comp = (
                             omp_cfg.compaction_enabled,
@@ -22390,41 +22393,17 @@ fn extract_active_mention_query(text: &str) -> Option<(usize, String)> {
 }
 
 fn collect_workspace_file_candidates(root: &std::path::Path, limit: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if out.len() >= limit {
-            break;
-        }
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            let name = entry.file_name();
-            let name_s = name.to_string_lossy();
-            if name_s.starts_with('.')
-                || matches!(
-                    name_s.as_ref(),
-                    "target" | "node_modules" | "dist" | "build" | ".git" | "__pycache__"
-                )
-            {
-                continue;
-            }
-            if p.is_dir() {
-                if stack.len() < 256 {
-                    stack.push(p);
-                }
-            } else if p.is_file()
-                && let Ok(rel) = p.strip_prefix(root)
-            {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-                if out.len() >= limit {
-                    break;
-                }
-            }
-        }
-    }
+    // Use the 4-thread APFS-tuned parallel `d_type` PathIndex instead of a serial read_dir walk.
+    let index = PathIndex::build(root);
+    let mut out: Vec<String> = index
+        .iter()
+        .filter(|rel| {
+            !rel.starts_with('.')
+                && !rel.split('/').any(|seg| matches!(seg, "dist" | "build"))
+        })
+        .take(limit)
+        .map(str::to_string)
+        .collect();
     out.sort();
     out
 }
@@ -24048,17 +24027,9 @@ fn smooth_stream_prefix(text: &str, target_bytes: usize) -> &str {
             scan -= 1;
         }
     }
-    // Avoid exposing an unclosed markdown link destination like `[shell.rs](file:///...`
-    if let Some(open_link) = text[..end].rfind("](") {
-        let after = &text[open_link + 2..end];
-        if !after.contains(')')
-            && !after.contains('\n')
-            && let Some(bracket) = text[..open_link].rfind('[')
-        {
-            end = bracket;
-        }
-    }
-    &text[..end]
+    // Snap safely past incomplete markdown links, math spans, and GFM table delimiter rows.
+    let settled = settle_streaming_reveal_cut(text, end);
+    &text[..settled]
 }
 
 /// Strips markdown headings, list prefixes, emphasis markers, and collapses whitespace into a

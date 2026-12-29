@@ -3,10 +3,12 @@
 //! - Flexible JSON chart specification parser (`bar`, `horizontal-bar`, `line`, `area`, `pie`, `donut`, `radar`, `sankey`)
 //! - Mermaid & JSON diagram parser + cycle-safe layered flowchart & sequence layout engines.
 
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 // ── Markdown Segmentation ─────────────────────────────────────────────────────
 
@@ -1260,9 +1262,490 @@ pub fn autolink_agent_markdown(md: &str, ctx: &AutolinkContext) -> String {
     out
 }
 
-/// Splits assistant markdown into prose (`Markdown`), interactive `Chart`, interactive `Diagram`,
-/// and special collapsible `Code` blocks. Handles nested fences and live streaming open fences.
-pub fn parse_rich_markdown(markdown: &str) -> Vec<RichMarkdownSegment> {
+fn cached_autolink_context_for_cwd(cwd: &Path) -> Arc<AutolinkContext> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<AutolinkContext>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock();
+    if let Some(ctx) = guard.get(cwd) {
+        return Arc::clone(ctx);
+    }
+    if guard.len() >= 16 {
+        guard.clear();
+    }
+    let ctx = Arc::new(discover_autolink_context(cwd));
+    guard.insert(cwd.to_path_buf(), Arc::clone(&ctx));
+    ctx
+}
+
+fn inject_visible_heading_hashes_core(md: &str) -> String {
+    if !md.contains('#') {
+        return md.to_string();
+    }
+    let mut out = String::with_capacity(md.len() + 32);
+    let mut in_fence = false;
+    let mut fence_char = b'`';
+    let mut fence_len = 0usize;
+
+    for raw_line in md.split_inclusive('\n') {
+        let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
+        let trimmed = line_no_nl.trim_start();
+        let leading = line_no_nl.len().saturating_sub(trimmed.len());
+
+        if !in_fence {
+            if leading <= 3
+                && let Some(&fc) = trimmed.as_bytes().first()
+                && matches!(fc, b'`' | b'~')
+            {
+                let count = trimmed.bytes().take_while(|&b| b == fc).count();
+                if count >= 3 {
+                    in_fence = true;
+                    fence_char = fc;
+                    fence_len = count;
+                    out.push_str(raw_line);
+                    continue;
+                }
+            }
+        } else {
+            if leading <= 3 {
+                let count = trimmed.bytes().take_while(|&b| b == fence_char).count();
+                if count >= fence_len && trimmed[count..].trim().is_empty() {
+                    in_fence = false;
+                }
+            }
+            out.push_str(raw_line);
+            continue;
+        }
+
+        if leading <= 3 && trimmed.starts_with('#') {
+            let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+            if (1..=6).contains(&hashes) {
+                let after = &trimmed[hashes..];
+                if after.starts_with(' ') || after.starts_with('\t') {
+                    out.push_str(&raw_line[..leading + hashes]);
+                    out.push(' ');
+                    for _ in 0..hashes {
+                        out.push_str("\\#");
+                    }
+                    out.push_str(after);
+                    continue;
+                }
+            }
+        }
+
+        out.push_str(raw_line);
+    }
+
+    out
+}
+
+/// Fast `memchr`-based splitter that partitions markdown into top-level chunks on blank lines
+/// outside fenced code blocks (`` ``` `` / `~~~`).
+///
+/// Closed earlier chunks remain byte-identical as new text appends to the tail, enabling
+/// O(1) chunk-level parse caching during token-by-token streaming.
+pub fn split_streaming_markdown_chunks(src: &str) -> Vec<(usize, &str)> {
+    if src.is_empty() {
+        return Vec::new();
+    }
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut chunks: Vec<(usize, &str)> = Vec::new();
+
+    let mut pos = 0usize;
+    let mut chunk_start: Option<usize> = None;
+    let mut chunk_end = 0usize;
+    let mut in_fence = false;
+    let mut fence_char = b'`';
+    let mut fence_len = 0usize;
+
+    while pos < len {
+        let line_end = match memchr::memchr(b'\n', &bytes[pos..]) {
+            Some(rel) => pos + rel + 1,
+            None => len,
+        };
+        let mut content_end = line_end;
+        if content_end > pos && bytes[content_end - 1] == b'\n' {
+            content_end -= 1;
+        }
+        if content_end > pos && bytes[content_end - 1] == b'\r' {
+            content_end -= 1;
+        }
+        let line_no_nl = &src[pos..content_end];
+
+        if !in_fence {
+            let is_blank = line_no_nl.bytes().all(|b| b == b' ' || b == b'\t');
+            if is_blank {
+                if let Some(start) = chunk_start.take() {
+                    chunks.push((start, &src[start..chunk_end]));
+                }
+                pos = line_end;
+                continue;
+            }
+
+            let trimmed = line_no_nl.trim_start();
+            let leading = line_no_nl.len().saturating_sub(trimmed.len());
+            if leading <= 3
+                && let Some(&fc) = trimmed.as_bytes().first()
+                && matches!(fc, b'`' | b'~')
+            {
+                let count = trimmed.bytes().take_while(|&b| b == fc).count();
+                let rest = &trimmed[count..];
+                if count >= 3 && (fc == b'~' || !rest.contains('`')) {
+                    in_fence = true;
+                    fence_char = fc;
+                    fence_len = count;
+                }
+            }
+            if chunk_start.is_none() {
+                chunk_start = Some(pos);
+            }
+            chunk_end = line_end;
+        } else {
+            let trimmed = line_no_nl.trim_start();
+            let leading = line_no_nl.len().saturating_sub(trimmed.len());
+            if leading <= 3 {
+                let count = trimmed.bytes().take_while(|&b| b == fence_char).count();
+                if count >= fence_len && trimmed[count..].trim().is_empty() {
+                    in_fence = false;
+                }
+            }
+            if chunk_start.is_none() {
+                chunk_start = Some(pos);
+            }
+            chunk_end = line_end;
+        }
+
+        pos = line_end;
+    }
+
+    if let Some(start) = chunk_start {
+        chunks.push((start, &src[start..chunk_end]));
+    }
+
+    chunks
+}
+
+/// Adjusts a streaming character-reveal byte boundary backwards so it never exposes:
+/// - Mid-codepoint UTF-8 boundaries
+/// - Half-typed markdown link/image destinations (`[text](http...`, `![alt](http...`)
+/// - Incomplete block math (`$$...`) or inline math (`$...$`)
+/// - Partial GFM table delimiter rows (`| ---`, `|:---|`)
+///
+/// Prevents layout flicker while smoothly revealing streamed assistant markdown.
+pub fn settle_streaming_reveal_cut(full_text: &str, raw_cut_bytes: usize) -> usize {
+    if full_text.is_empty() || raw_cut_bytes == 0 {
+        return 0;
+    }
+    let bytes = full_text.as_bytes();
+    let mut cut = raw_cut_bytes.min(full_text.len());
+    while cut > 0 && !full_text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if cut == 0 {
+        return 0;
+    }
+
+    for _ in 0..4 {
+        let prev_cut = cut;
+
+        // 1. Track fenced code blocks & block/inline math up to `cut`
+        let mut pos = 0usize;
+        let mut in_fence = false;
+        let mut fence_char = b'`';
+        let mut fence_len = 0usize;
+        let mut open_block_math: Option<usize> = None;
+        let mut line_start = 0usize;
+        let mut prev_line_has_pipe = false;
+
+        while pos < cut {
+            let nl = memchr::memchr(b'\n', &bytes[pos..cut]);
+            let line_end = match nl {
+                Some(rel) => pos + rel + 1,
+                None => cut,
+            };
+            let is_complete_line = nl.is_some();
+            let mut content_end = line_end;
+            if content_end > pos && bytes[content_end - 1] == b'\n' {
+                content_end -= 1;
+            }
+            if content_end > pos && bytes[content_end - 1] == b'\r' {
+                content_end -= 1;
+            }
+            let line_no_nl = &full_text[pos..content_end];
+
+            if !in_fence {
+                let trimmed = line_no_nl.trim_start();
+                let leading = line_no_nl.len().saturating_sub(trimmed.len());
+                if leading <= 3
+                    && let Some(&fc) = trimmed.as_bytes().first()
+                    && matches!(fc, b'`' | b'~')
+                {
+                    let count = trimmed.bytes().take_while(|&b| b == fc).count();
+                    let rest = &trimmed[count..];
+                    if count >= 3 && (fc == b'~' || !rest.contains('`')) {
+                        in_fence = true;
+                        fence_char = fc;
+                        fence_len = count;
+                        line_start = if is_complete_line { line_end } else { pos };
+                        prev_line_has_pipe = false;
+                        pos = line_end;
+                        continue;
+                    }
+                }
+
+                // Scan for `$$` block math outside inline code spans
+                let lb = line_no_nl.as_bytes();
+                let mut i = 0usize;
+                let mut in_code_ticks = 0usize;
+                while i < lb.len() {
+                    if lb[i] == b'\\' && in_code_ticks == 0 && i + 1 < lb.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if lb[i] == b'`' {
+                        let ticks = lb[i..].iter().take_while(|&&b| b == b'`').count();
+                        if in_code_ticks == 0 {
+                            in_code_ticks = ticks;
+                        } else if ticks == in_code_ticks {
+                            in_code_ticks = 0;
+                        }
+                        i += ticks;
+                        continue;
+                    }
+                    if in_code_ticks == 0 && lb[i] == b'$' && lb.get(i + 1) == Some(&b'$') {
+                        if open_block_math.is_some() {
+                            open_block_math = None;
+                        } else {
+                            open_block_math = Some(pos + i);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+
+                if is_complete_line {
+                    prev_line_has_pipe = memchr::memchr(b'|', line_no_nl.as_bytes()).is_some();
+                    line_start = line_end;
+                } else {
+                    line_start = pos;
+                }
+            } else {
+                let trimmed = line_no_nl.trim_start();
+                let leading = line_no_nl.len().saturating_sub(trimmed.len());
+                if leading <= 3 {
+                    let count = trimmed.bytes().take_while(|&b| b == fence_char).count();
+                    if count >= fence_len && trimmed[count..].trim().is_empty() {
+                        in_fence = false;
+                    }
+                }
+                if is_complete_line {
+                    prev_line_has_pipe = false;
+                    line_start = line_end;
+                } else {
+                    line_start = pos;
+                }
+            }
+
+            pos = line_end;
+        }
+
+        // Inside a fenced code block, syntax constructs are literal code — do not snap.
+        if in_fence {
+            break;
+        }
+
+        // 2. Unclosed block math `$$...`
+        if let Some(math_start) = open_block_math {
+            let has_later_close = full_text
+                .get(math_start + 2..)
+                .is_some_and(|rest| rest.contains("$$"));
+            if has_later_close || cut.saturating_sub(math_start) <= 2048 {
+                cut = math_start;
+                continue;
+            }
+        }
+        // Cut split right between the two `$` of `$$`
+        if cut >= 1 && bytes[cut - 1] == b'$' && bytes.get(cut) == Some(&b'$') {
+            cut -= 1;
+            continue;
+        }
+
+        // Remaining checks operate on the current incomplete line (`line_start..cut`)
+        if line_start < cut {
+            let cur_line = &full_text[line_start..cut];
+            let lb = cur_line.as_bytes();
+
+            // 3. Partial GFM table delimiter row (e.g., `| ---`, `|:---|`, `--- | ---`)
+            let only_delim_chars = lb
+                .iter()
+                .all(|&b| matches!(b, b'|' | b'-' | b':' | b' ' | b'\t'));
+            if only_delim_chars {
+                let has_pipe = lb.contains(&b'|');
+                let has_dash_or_colon = lb.contains(&b'-') || lb.contains(&b':');
+                if has_pipe || (prev_line_has_pipe && has_dash_or_colon) {
+                    cut = line_start;
+                    continue;
+                }
+            }
+
+            // 4. Half-typed markdown links `[text](http...` / `![alt](http...` and inline math `$...$`
+            let mut i = 0usize;
+            let mut in_code_ticks = 0usize;
+            let mut open_inline_math: Option<usize> = None;
+            let mut snap_target: Option<usize> = None;
+
+            while i < lb.len() {
+                if lb[i] == b'\\' && in_code_ticks == 0 && i + 1 < lb.len() {
+                    i += 2;
+                    continue;
+                }
+                if lb[i] == b'`' {
+                    let ticks = lb[i..].iter().take_while(|&&b| b == b'`').count();
+                    if in_code_ticks == 0 {
+                        in_code_ticks = ticks;
+                    } else if ticks == in_code_ticks {
+                        in_code_ticks = 0;
+                    }
+                    i += ticks;
+                    continue;
+                }
+                if in_code_ticks != 0 {
+                    i += 1;
+                    continue;
+                }
+
+                // Inline math `$ ... $` (skip `$$` handled above)
+                if lb[i] == b'$' && lb.get(i + 1) != Some(&b'$') {
+                    if open_inline_math.is_some() {
+                        open_inline_math = None;
+                    } else {
+                        let next_b = lb.get(i + 1).copied();
+                        let next_full = bytes.get(line_start + i + 1).copied();
+                        let not_space = !matches!(next_b.or(next_full), Some(b' ' | b'\t'));
+                        let has_closing_on_line = full_text[line_start + i + 1..]
+                            .split('\n')
+                            .next()
+                            .is_some_and(|rest| {
+                                let rb = rest.as_bytes();
+                                let mut k = 0;
+                                while k < rb.len() {
+                                    if rb[k] == b'\\' && k + 1 < rb.len() {
+                                        k += 2;
+                                        continue;
+                                    }
+                                    if rb[k] == b'$' && rb.get(k + 1) != Some(&b'$') {
+                                        return k > 0 && !matches!(rb[k - 1], b' ' | b'\t');
+                                    }
+                                    k += 1;
+                                }
+                                false
+                            });
+                        let looks_like_math_start = matches!(
+                            next_b,
+                            Some(b'\\') | Some(b'a'..=b'z') | Some(b'A'..=b'Z') | Some(b'(') | Some(b'{')
+                        );
+                        if not_space && (has_closing_on_line || looks_like_math_start) {
+                            open_inline_math = Some(line_start + i);
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+
+                // Markdown link / image `[label](dest...`
+                if lb[i] == b'[' || (lb[i] == b'!' && lb.get(i + 1) == Some(&b'[')) {
+                    let link_start = line_start + i;
+                    let open_bracket = if lb[i] == b'!' { i + 1 } else { i };
+                    let mut j = open_bracket + 1;
+                    let mut b_depth = 1usize;
+                    while j < lb.len() && b_depth > 0 {
+                        match lb[j] {
+                            b'\\' if j + 1 < lb.len() => j += 2,
+                            b'[' => {
+                                b_depth += 1;
+                                j += 1;
+                            }
+                            b']' => {
+                                b_depth -= 1;
+                                j += 1;
+                            }
+                            _ => j += 1,
+                        }
+                    }
+                    if b_depth == 0 {
+                        if j < lb.len() && lb[j] == b'(' {
+                            let mut k = j + 1;
+                            let mut p_depth = 1usize;
+                            while k < lb.len() && p_depth > 0 {
+                                match lb[k] {
+                                    b'\\' if k + 1 < lb.len() => k += 2,
+                                    b'(' => {
+                                        p_depth += 1;
+                                        k += 1;
+                                    }
+                                    b')' => {
+                                        p_depth -= 1;
+                                        k += 1;
+                                    }
+                                    _ => k += 1,
+                                }
+                            }
+                            if p_depth == 0 {
+                                // Complete `[label](dest)` — advance past it
+                                i = k;
+                                continue;
+                            } else {
+                                // Unclosed `[label](partial_dest`!
+                                snap_target = Some(link_start);
+                                break;
+                            }
+                        } else if j == lb.len() && bytes.get(cut) == Some(&b'(') {
+                            // Cut landed right between `]` and `(` of a markdown link!
+                            snap_target = Some(link_start);
+                            break;
+                        }
+                    }
+                }
+
+                i += 1;
+            }
+
+            if let Some(target) = snap_target {
+                cut = target;
+                continue;
+            }
+            if let Some(inline_math_pos) = open_inline_math {
+                cut = inline_math_pos;
+                continue;
+            }
+        }
+
+        if cut == prev_cut {
+            break;
+        }
+    }
+
+    while cut > 0 && !full_text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+/// Streaming-aware rich markdown parser.
+///
+/// - When `is_streaming == true`, any **unclosed** `` ```mermaid `` / `` ```diagram `` /
+///   `` ```chart `` fence at the tail is held as a plain `RichMarkdownSegment::Code` (never
+///   re-running diagram/chart layout on half-written fences per token!), promoting automatically
+///   to `Diagram`/`Chart` as soon as the closing fence arrives or streaming ends.
+/// - When `cwd` is non-empty, prose segments are autolinked using a cached `AutolinkContext`.
+/// - When `show_heading_hashes == true`, visible ATX heading `#` markers are preserved.
+pub fn parse_rich_markdown_streaming(
+    md: &str,
+    cwd: &Path,
+    show_heading_hashes: bool,
+    is_streaming: bool,
+) -> Vec<RichMarkdownSegment> {
     let mut segments: Vec<RichMarkdownSegment> = Vec::new();
     let mut prose_buf = String::new();
 
@@ -1272,14 +1755,31 @@ pub fn parse_rich_markdown(markdown: &str) -> Vec<RichMarkdownSegment> {
     let mut fence_info = String::new();
     let mut fence_body = String::new();
 
+    let autolink_ctx = if cwd.as_os_str().is_empty() {
+        None
+    } else {
+        Some(cached_autolink_context_for_cwd(cwd))
+    };
+
     let flush_prose = |prose: &mut String, out: &mut Vec<RichMarkdownSegment>| {
         if !prose.trim().is_empty() {
-            out.push(RichMarkdownSegment::Markdown(prose.trim_matches('\n').to_string()));
+            let trimmed = prose.trim_matches('\n');
+            let linked = if let Some(ctx) = autolink_ctx.as_deref() {
+                autolink_agent_markdown(trimmed, ctx)
+            } else {
+                trimmed.to_string()
+            };
+            let final_md = if show_heading_hashes {
+                inject_visible_heading_hashes_core(&linked)
+            } else {
+                linked
+            };
+            out.push(RichMarkdownSegment::Markdown(final_md));
         }
         prose.clear();
     };
 
-    for raw_line in markdown.split_inclusive('\n') {
+    for raw_line in md.split_inclusive('\n') {
         let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
         let trimmed_start = line_no_nl.trim_start();
         let leading_spaces = line_no_nl.len().saturating_sub(trimmed_start.len());
@@ -1315,7 +1815,7 @@ pub fn parse_rich_markdown(markdown: &str) -> Vec<RichMarkdownSegment> {
             };
             if is_close {
                 let body_clean = fence_body.trim_end_matches(['\r', '\n']);
-                segments.push(classify_fenced_block(&fence_info, body_clean, false));
+                segments.push(classify_fenced_block(&fence_info, body_clean, false, false));
                 in_fence = false;
                 fence_info.clear();
                 fence_body.clear();
@@ -1327,7 +1827,12 @@ pub fn parse_rich_markdown(markdown: &str) -> Vec<RichMarkdownSegment> {
 
     if in_fence {
         let body_clean = fence_body.trim_end_matches(['\r', '\n']);
-        segments.push(classify_fenced_block(&fence_info, body_clean, true));
+        segments.push(classify_fenced_block(
+            &fence_info,
+            body_clean,
+            true,
+            is_streaming,
+        ));
     } else {
         flush_prose(&mut prose_buf, &mut segments);
     }
@@ -1335,7 +1840,18 @@ pub fn parse_rich_markdown(markdown: &str) -> Vec<RichMarkdownSegment> {
     segments
 }
 
-fn classify_fenced_block(info: &str, body: &str, is_streaming: bool) -> RichMarkdownSegment {
+/// Splits assistant markdown into prose (`Markdown`), interactive `Chart`, interactive `Diagram`,
+/// and special collapsible `Code` blocks. Handles nested fences and live streaming open fences.
+pub fn parse_rich_markdown(markdown: &str) -> Vec<RichMarkdownSegment> {
+    parse_rich_markdown_streaming(markdown, Path::new(""), false, false)
+}
+
+fn classify_fenced_block(
+    info: &str,
+    body: &str,
+    is_unclosed: bool,
+    hold_unclosed_as_code: bool,
+) -> RichMarkdownSegment {
     let lang_token = info
         .split(|c: char| c.is_whitespace() || c == '{' || c == ':')
         .next()
@@ -1348,7 +1864,10 @@ fn classify_fenced_block(info: &str, body: &str, is_streaming: bool) -> RichMark
         lang_token.as_str(),
         "chart" | "termemu-chart" | "plot" | "chartjs" | "vega" | "vega-lite"
     ) {
-        if is_streaming {
+        if is_unclosed {
+            if hold_unclosed_as_code {
+                return RichMarkdownSegment::Code(CodeBlockSpec::from_fence(info, body, true));
+            }
             return RichMarkdownSegment::Chart(ChartBlock::Streaming {
                 title_hint: peek_json_string_field(body, "title"),
                 kind_hint: peek_json_string_field(body, "type")
@@ -1373,7 +1892,10 @@ fn classify_fenced_block(info: &str, body: &str, is_streaming: bool) -> RichMark
         lang_token.as_str(),
         "mermaid" | "diagram" | "flowchart" | "sequence" | "sequencediagram" | "graph"
     ) {
-        if is_streaming {
+        if is_unclosed {
+            if hold_unclosed_as_code {
+                return RichMarkdownSegment::Code(CodeBlockSpec::from_fence(info, body, true));
+            }
             let hint = if body.to_ascii_lowercase().contains("sequencediagram")
                 || lang_token == "sequence"
                 || lang_token == "sequencediagram"
@@ -1412,7 +1934,7 @@ fn classify_fenced_block(info: &str, body: &str, is_streaming: bool) -> RichMark
     }
 
     // 3. Auto-detect JSON blocks that are explicitly formatted as a ChartSpec
-    if lang_token == "json" && !is_streaming && looks_like_chart_json(body) {
+    if lang_token == "json" && !is_unclosed && looks_like_chart_json(body) {
         if let Ok(spec) = parse_chart_spec(body) {
             return RichMarkdownSegment::Chart(ChartBlock::Ready {
                 spec,
@@ -1422,7 +1944,7 @@ fn classify_fenced_block(info: &str, body: &str, is_streaming: bool) -> RichMark
     }
 
     // 4. All other fenced code blocks render as special collapsible code/script cards
-    RichMarkdownSegment::Code(CodeBlockSpec::from_fence(info, body, is_streaming))
+    RichMarkdownSegment::Code(CodeBlockSpec::from_fence(info, body, is_unclosed))
 }
 
 fn looks_like_chart_json(raw: &str) -> bool {
@@ -3842,5 +4364,130 @@ for p in pathlib.Path("crates").rglob("*.rs"):
         assert!(git_out.contains("`deadbeef`"), "all-alpha hex word should not link:\n{git_out}");
         assert!(git_out.contains("`12345678`"), "all-digit string should not link:\n{git_out}");
         assert!(git_out.contains("`a1b2c3`"), "6-char hex should not link:\n{git_out}");
+    }
+
+    #[test]
+    fn split_streaming_markdown_chunks_keeps_closed_chunks_byte_identical_on_append() {
+        let base = "First paragraph.\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n~~~bash\necho 1\n\necho 2\n~~~\n\n";
+        let chunks_base = split_streaming_markdown_chunks(base);
+        assert_eq!(chunks_base.len(), 3);
+        assert_eq!(chunks_base[0], (0, "First paragraph.\n"));
+        assert!(chunks_base[1].1.contains("fn a() {}\n\nfn b() {}"));
+        assert!(chunks_base[2].1.contains("echo 1\n\necho 2"));
+
+        // Appending progressive streaming tokens to the tail must NEVER mutate earlier chunks!
+        let mut streamed = base.to_string();
+        for token in ["Tail", " para", " line 1\n", "line 2", "\n\nNext chunk"] {
+            streamed.push_str(token);
+            let chunks_now = split_streaming_markdown_chunks(&streamed);
+            assert!(chunks_now.len() >= 4);
+            assert_eq!(chunks_now[0], chunks_base[0], "chunk 0 shifted on token {token:?}");
+            assert_eq!(chunks_now[1], chunks_base[1], "chunk 1 shifted on token {token:?}");
+            assert_eq!(chunks_now[2], chunks_base[2], "chunk 2 shifted on token {token:?}");
+        }
+    }
+
+    #[test]
+    fn parse_rich_markdown_streaming_holds_unclosed_mermaid_and_chart_as_code_until_close() {
+        let unclosed_mermaid = "Diagram:\n\n```mermaid\nflowchart LR\n  A[Start] --> B[End]";
+        let streaming_segs =
+            parse_rich_markdown_streaming(unclosed_mermaid, Path::new(""), false, true);
+        assert_eq!(streaming_segs.len(), 2);
+        match &streaming_segs[1] {
+            RichMarkdownSegment::Code(cb) => {
+                assert_eq!(cb.language, "mermaid");
+                assert!(cb.is_streaming);
+                assert!(cb.code.contains("A[Start] --> B[End]"));
+            }
+            other => panic!("expected unclosed mermaid held as plain Code while streaming, got {other:?}"),
+        }
+
+        // As soon as closing fence arrives (even while still streaming!), promotes to Diagram::Ready
+        let closed_mermaid = format!("{unclosed_mermaid}\n```\n\nMore prose");
+        let closed_segs =
+            parse_rich_markdown_streaming(&closed_mermaid, Path::new(""), false, true);
+        assert_eq!(closed_segs.len(), 3);
+        assert!(matches!(
+            closed_segs[1],
+            RichMarkdownSegment::Diagram(DiagramBlock::Ready { .. })
+        ));
+
+        // Same for unclosed chart fence while streaming vs closed
+        let unclosed_chart = "Chart:\n\n```chart\n{\"type\": \"bar\", \"data\": [{\"label\": \"A\", \"value\": 10}]}";
+        let streaming_chart =
+            parse_rich_markdown_streaming(unclosed_chart, Path::new(""), false, true);
+        assert!(matches!(streaming_chart[1], RichMarkdownSegment::Code(_)));
+
+        let closed_chart = format!("{unclosed_chart}\n```");
+        let promoted_chart =
+            parse_rich_markdown_streaming(&closed_chart, Path::new(""), false, true);
+        assert!(matches!(
+            promoted_chart[1],
+            RichMarkdownSegment::Chart(ChartBlock::Ready { .. })
+        ));
+
+        // When streaming ends (is_streaming = false), unclosed chart promotes back to Chart::Streaming
+        let ended_chart =
+            parse_rich_markdown_streaming(unclosed_chart, Path::new(""), false, false);
+        assert!(matches!(
+            ended_chart[1],
+            RichMarkdownSegment::Chart(ChartBlock::Streaming { .. })
+        ));
+    }
+
+    #[test]
+    fn settle_streaming_reveal_cut_snaps_links_math_tables_and_utf8_boundaries() {
+        // 1. UTF-8 multi-byte boundary safety
+        let emoji = "Hello 🚀 world";
+        // 🚀 starts at byte 6 and spans bytes 6..10
+        assert_eq!(settle_streaming_reveal_cut(emoji, 8), 6);
+        assert_eq!(settle_streaming_reveal_cut(emoji, 10), 10);
+
+        // 2. Half-typed markdown link destination `[text](http...`
+        let link = "Read [the docs](https://example.com/guide) now";
+        let half_dest = link.find("example").unwrap();
+        let link_start = link.find('[').unwrap();
+        assert_eq!(settle_streaming_reveal_cut(link, half_dest), link_start);
+        // Right between `]` and `(` also holds before `[`
+        let after_bracket = link.find("](").unwrap() + 1;
+        assert_eq!(settle_streaming_reveal_cut(link, after_bracket), link_start);
+        // Once closing `)` is included, reveals cleanly!
+        let after_link = link.find(')').unwrap() + 1;
+        assert_eq!(settle_streaming_reveal_cut(link, after_link), after_link);
+
+        // 3. Incomplete block math `$$...`
+        let block_math = "Formula:\n$$\nx^2 + y^2\n$$\nDone";
+        let mid_math = block_math.find("y^2").unwrap();
+        let math_open = block_math.find("$$").unwrap();
+        assert_eq!(settle_streaming_reveal_cut(block_math, mid_math), math_open);
+        // Cut right between the two `$` of `$$`
+        assert_eq!(settle_streaming_reveal_cut(block_math, math_open + 1), math_open);
+        // Once closing `$$` is included, reveals cleanly!
+        let after_math = block_math.rfind("$$").unwrap() + 2;
+        assert_eq!(settle_streaming_reveal_cut(block_math, after_math), after_math);
+
+        // 4. Incomplete inline math `$...$` vs currency `$50`
+        let inline_math = "Energy $E = mc^2$ holds";
+        let mid_inline = inline_math.find("mc").unwrap();
+        let inline_open = inline_math.find('$').unwrap();
+        assert_eq!(settle_streaming_reveal_cut(inline_math, mid_inline), inline_open);
+        let after_inline = inline_math.rfind('$').unwrap() + 1;
+        assert_eq!(settle_streaming_reveal_cut(inline_math, after_inline), after_inline);
+
+        let currency = "Total cost is $50 today";
+        assert_eq!(settle_streaming_reveal_cut(currency, currency.len()), currency.len());
+
+        // 5. Partial GFM table delimiter row `| ---`
+        let table = "| Name | Score |\n| --- | --- |\n| Alice | 10 |\n";
+        let partial_delim = table.find("| ---").unwrap() + "| ---".len();
+        let delim_line_start = table.find("| ---").unwrap();
+        assert_eq!(settle_streaming_reveal_cut(table, partial_delim), delim_line_start);
+        // Once delimiter row's trailing newline arrives, reveals cleanly!
+        let after_delim_nl = table.find("| Alice").unwrap();
+        assert_eq!(settle_streaming_reveal_cut(table, after_delim_nl), after_delim_nl);
+
+        // 6. Inside fenced code block, literal `[a](http` is NOT snapped
+        let fenced = "```md\nSee [a](http";
+        assert_eq!(settle_streaming_reveal_cut(fenced, fenced.len()), fenced.len());
     }
 }

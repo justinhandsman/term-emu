@@ -3,7 +3,7 @@ members = ["crates/term_core", "crates/term_app"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.99"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 
@@ -23,12 +23,36 @@ smol = "2"
 regex = "1"
 tempfile = "3"
 raw-window-handle = "0.6"
+libc = "0.2"
+memchr = "2.8"
+foldhash = "0.2"
+flate2 = "1.1"
+notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
+mimalloc = { version = "0.1", default-features = false }
+libmimalloc-sys = { version = "0.1", default-features = false, features = ["extended"] }
 
 # Optimize dependencies (GPUI, Bezel, Alacritty) even in dev builds for smooth 120Hz frames.
 [profile.dev.package."*"]
 opt-level = 2
 
+[profile.dev.package.alacritty_terminal]
+opt-level = 3
+
+[profile.dev.package.syntect]
+opt-level = 3
+
+[profile.dev.package.regex]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
 [profile.release]
+opt-level = 3
 lto = "thin"
-codegen-units = 1
-strip = "debuginfo"
+codegen-units = 16
+strip = "symbols"
+split-debuginfo = "packed"

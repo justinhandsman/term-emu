@@ -9,6 +9,7 @@ mod companion_panel;
 mod diff_review_pane;
 mod file_preview_pane;
 mod files_panel;
+mod frame_pace;
 mod git_panel;
 mod macos_notifications;
 mod mcp_marketplace;
@@ -21,10 +22,32 @@ mod secrets_pane;
 mod settings_view;
 mod shell;
 mod skills_marketplace;
+mod startup;
 mod terminal_element;
 mod terminal_pane;
+mod terminal_sprites;
 mod theme;
 mod usage_insights_view;
+
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+// Tag mimalloc arenas with VM_MEMORY_APPLICATION_SPECIFIC_1 (240) before main()
+// so macOS vmmap / Activity Monitor / Instruments do not misattribute the Rust heap
+// as GPU memory (mimalloc's default tag 100 collides with VM_MEMORY_IOACCELERATOR).
+#[cfg(target_os = "macos")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static TAG_MIMALLOC_MEMORY: extern "C" fn() = {
+    extern "C" fn init() {
+        // SAFETY: Runs once as a Mach-O static initializer before main() and before
+        // Rust allocates any heap memory; mi_option_set is thread-safe during init.
+        unsafe {
+            libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_os_tag, 240);
+        }
+    }
+    init
+};
 
 use actions::Quit;
 use gpui_kit::{
@@ -38,15 +61,17 @@ use term_core::{
     AppSettings, BrowserCommand, BrowserPlacement, CURRENT_VERSION, CreateTabSpec, EventSource,
     IncomingHookPayload, NotificationKind, OscUrgency, ShellCommand, WorkspaceCommand,
     classify_notification_kind, default_automations_path, default_browser_socket_path,
-    default_notify_socket_path, default_settings_path, default_workspace_socket_path,
-    load_automations_store, load_settings, normalize_agent_label, parse_agent_hook_payload,
-    post_event_to_local_webhook, run_browser_mcp_stdio, run_memory_mcp_stdio,
-    run_render_prompt_cli, run_workspace_mcp_stdio, sample_webhook_payload, send_browser_command,
-    send_hook_notification, send_shell_command, send_workspace_command, truncate_chars,
+    default_daemon_socket_path, default_notify_socket_path, default_settings_path,
+    default_workspace_socket_path, load_automations_store, load_settings, normalize_agent_label,
+    parse_agent_hook_payload, post_event_to_local_webhook, run_browser_mcp_stdio,
+    run_memory_mcp_stdio, run_render_prompt_cli, run_session_daemon, run_workspace_mcp_stdio,
+    sample_webhook_payload, send_browser_command, send_hook_notification, send_shell_command,
+    send_workspace_command, truncate_chars,
 };
 use theme::AppThemeState;
 
 fn main() {
+    startup::launch_mark("main");
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("-h" | "--help" | "help") => {
@@ -55,6 +80,25 @@ fn main() {
         }
         Some("-V" | "--version") => {
             println!("TermEmu {CURRENT_VERSION}");
+            return;
+        }
+        Some("daemon") => {
+            let mut sock = default_daemon_socket_path()
+                .unwrap_or_else(|| PathBuf::from("/tmp/termemu-daemon.sock"));
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--socket"
+                    && let Some(p) = args.get(i + 1)
+                {
+                    sock = PathBuf::from(p);
+                    i += 1;
+                }
+                i += 1;
+            }
+            if let Err(err) = run_session_daemon(sock) {
+                eprintln!("TermEmu session daemon exited with error: {err:#}");
+                std::process::exit(1);
+            }
             return;
         }
         Some("ctl") => {
@@ -126,6 +170,9 @@ fn main() {
         )
         .init();
 
+    // Overlap CoreText family/glyph warmup and login-shell PATH probe with GPUI app boot.
+    startup::spawn_background_warmups();
+
     let app = gpui_kit::application().with_assets(provider_assets::TermEmuAssets);
 
     app.on_reopen(|cx: &mut App| {
@@ -136,9 +183,11 @@ fn main() {
     });
 
     app.run(move |cx: &mut App| {
+        startup::launch_mark("app_run");
         gpui_kit::init(cx);
         actions::snapshot_base_keybindings(cx);
         let settings = load_initial_settings();
+        startup::launch_mark("settings");
         theme::sync_kit_theme(&settings, cx);
         let overrides = settings.keybinding_overrides.clone();
         cx.set_global(AppThemeState::new(settings, cx));
@@ -146,6 +195,7 @@ fn main() {
         actions::register_menus(cx);
         cx.on_action::<Quit>(|_, cx| cx.quit());
         open_main_window(initial_command, cx);
+        startup::launch_mark("window_opened");
         cx.activate(true);
     });
 }
@@ -156,6 +206,7 @@ fn print_cli_help() {
 \n\
 Usage:\n\
   term-emu                              Launch TermEmu GUI\n\
+  term-emu daemon [--socket PATH]       Run detached per-user session daemon (PTY persistence & hibernation)\n\
   term-emu ctl <subcommand> [options]   Live-control tabs, agent threads, and groups in running TermEmu\n\
   term-emu browser <subcommand>         Control TermEmu built-in browser panes\n\
   term-emu skills [query]               Open Skills Marketplace\n\
@@ -819,7 +870,12 @@ fn open_main_window(initial_command: Option<ShellCommand>, cx: &mut App) {
         .or_else(dirs::home_dir)
         .unwrap_or_else(|| PathBuf::from("/"));
 
-    let material = cx.global::<AppThemeState>().settings.window_material;
+    let settings_ref = &cx.global::<AppThemeState>().settings;
+    let window_background = if startup::prefers_opaque_backdrop(settings_ref) {
+        gpui_kit::WindowBackgroundAppearance::Opaque
+    } else {
+        theme::window_background_for_material(settings_ref.window_material)
+    };
     let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -828,7 +884,7 @@ fn open_main_window(initial_command: Option<ShellCommand>, cx: &mut App) {
             appears_transparent: true,
             traffic_light_position: Some(point(px(14.0), px(13.0))),
         }),
-        window_background: theme::window_background_for_material(material),
+        window_background,
         app_owns_titlebar_drag: true,
         window_min_size: Some(size(px(620.0), px(400.0))),
         app_id: Some("term-emu".to_string()),
