@@ -4961,6 +4961,7 @@ pub fn spawn_local_bash_into_state(
         let mut cmd = Command::new(&shell);
         cmd.arg(flag)
             .arg(&command)
+            .env("PATH", crate::sandbox::enriched_agent_path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -5390,6 +5391,7 @@ fn spawn_antigravity_acp_session(
         cmd.arg("--sandbox");
     }
     cmd.current_dir(&cwd)
+        .env("PATH", crate::sandbox::enriched_agent_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -11289,8 +11291,11 @@ mod tests {
         assert_eq!(st.pending_queued_count(), 2);
         assert!(st.queued_messages.iter().any(|q| q.id == id2 && q.is_steering));
 
-        // Cannot remove an already-sent steering item, can remove a pending item.
-        assert_eq!(st.remove_pending_message(&id2), None);
+        // Both pending and already-sent steering items can be removed cleanly by ID.
+        assert_eq!(
+            st.remove_pending_message(&id2),
+            Some("urgent double-enter".to_string())
+        );
         assert_eq!(st.remove_pending_message(&id3), Some("second follow-up".to_string()));
         assert_eq!(st.pending_queued_count(), 1);
 

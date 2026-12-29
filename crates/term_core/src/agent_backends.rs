@@ -649,6 +649,7 @@ pub(crate) fn spawn_claude_process(
     }
 
     cmd.current_dir(cwd)
+        .env("PATH", crate::sandbox::enriched_agent_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2102,6 +2103,7 @@ pub(crate) fn spawn_codex_process(
     let mut cmd = Command::new(bin);
     cmd.arg("app-server")
         .current_dir(cwd)
+        .env("PATH", crate::sandbox::enriched_agent_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -3480,6 +3482,7 @@ pub(crate) fn spawn_pi_process(
     };
 
     cmd.current_dir(cwd)
+        .env("PATH", crate::sandbox::enriched_agent_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

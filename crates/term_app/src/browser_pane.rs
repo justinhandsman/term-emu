@@ -43,7 +43,7 @@ mod native_webview {
     use objc2_app_kit::NSView;
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{NSError, NSNumber, NSObjectNSKeyValueCoding, NSString, NSURL, NSURLRequest};
-    use objc2_web_kit::{WKWebView, WKWebViewConfiguration};
+    use objc2_web_kit::{WKContentWorld, WKWebView, WKWebViewConfiguration};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::sync::Mutex;
 
@@ -159,13 +159,17 @@ mod native_webview {
                 prefs.setValue_forKey(Some(&yes), &key);
             }
 
-            let init_frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(320.0, 240.0));
+            // Use a real desktop default size and start hidden until GPUI layout assigns
+            // actual viewport bounds so eager creation never flashes an unpositioned view,
+            // while background snapshots still observe realistic layout dimensions.
+            let init_frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1024.0, 768.0));
             let webview = unsafe {
                 WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), init_frame, &config)
             };
             unsafe {
                 webview.setAllowsBackForwardNavigationGestures(true);
             }
+            webview.setHidden(true);
             parent.addSubview(&webview);
 
             let me = Self { webview, parent };
@@ -261,7 +265,7 @@ mod native_webview {
 
         pub fn eval_json(
             &self,
-            js: &str,
+            js_async_body: &str,
             on_done: impl FnOnce(Result<String, String>) + Send + 'static,
         ) {
             let cb_slot = Mutex::new(Some(on_done));
@@ -270,7 +274,25 @@ mod native_webview {
                     return;
                 };
                 if !err.is_null() {
-                    let msg = unsafe { (*err).localizedDescription().to_string() };
+                    let msg = unsafe {
+                        let base = (*err).localizedDescription().to_string();
+                        let info = (*err).userInfo();
+                        let js_msg_key = NSString::from_str("WKJavaScriptExceptionMessage");
+                        let js_line_key = NSString::from_str("WKJavaScriptExceptionLineNumber");
+                        let js_msg = info.objectForKey(&js_msg_key).map(|obj| {
+                            let desc: Retained<NSString> = msg_send![&*obj, description];
+                            desc.to_string()
+                        });
+                        let js_line = info.objectForKey(&js_line_key).map(|obj| {
+                            let desc: Retained<NSString> = msg_send![&*obj, description];
+                            desc.to_string()
+                        });
+                        match (js_msg, js_line) {
+                            (Some(m), Some(l)) if !m.is_empty() => format!("{m} (line {l})"),
+                            (Some(m), _) if !m.is_empty() => m,
+                            _ => base,
+                        }
+                    };
                     cb(Err(msg));
                     return;
                 }
@@ -284,10 +306,18 @@ mod native_webview {
                 };
                 cb(Ok(text));
             });
-            let ns_js = NSString::from_str(js);
+            let ns_js = NSString::from_str(js_async_body);
             unsafe {
+                let mtm = MainThreadMarker::new_unchecked();
+                let world = WKContentWorld::pageWorld(mtm);
                 self.webview
-                    .evaluateJavaScript_completionHandler(&ns_js, Some(&block));
+                    .callAsyncJavaScript_arguments_inFrame_inContentWorld_completionHandler(
+                        &ns_js,
+                        None,
+                        None,
+                        &world,
+                        Some(&block),
+                    );
             }
         }
     }
@@ -345,6 +375,7 @@ pub struct BrowserPaneView {
     pub url: String,
     pub title: String,
     pub loading: bool,
+    navigated_at: Instant,
     zoom: f64,
     address_input: Entity<InputState>,
     address_focused: bool,
@@ -453,13 +484,14 @@ impl BrowserPaneView {
             }
         });
 
-        Self {
+        let mut view = Self {
             pane_id,
             webview: None,
             webview_error: None,
             url: normalized,
             title: initial_title,
             loading: true,
+            navigated_at: Instant::now(),
             zoom: 1.0,
             address_input,
             address_focused: false,
@@ -472,7 +504,12 @@ impl BrowserPaneView {
             poll_wake_tx,
             _poll_task: poll_task,
             _subs: subs,
-        }
+        };
+        // Mount the native WKWebView eagerly so immediate MCP calls (`browser_open` followed
+        // by `browser_snapshot`/`browser_eval`, even on background tabs) never fail with
+        // "WebView is still initializing".
+        view.ensure_webview(window);
+        view
     }
 
     pub fn set_pip_mode(&mut self, is_pip: bool, cx: &mut Context<Self>) {
@@ -507,7 +544,8 @@ impl BrowserPaneView {
         if self.native_visible.get() != visible {
             self.native_visible.set(visible);
             if let Some(wv) = &self.webview {
-                wv.set_visible(visible);
+                // Keep the view hidden until GPUI layout has assigned real viewport bounds.
+                wv.set_visible(visible && self.last_applied_bounds.get().is_some());
             }
             if visible {
                 let _ = self.poll_wake_tx.try_send(());
@@ -521,7 +559,7 @@ impl BrowserPaneView {
         }
         match NativeWebView::new(window, &self.url) {
             Ok(wv) => {
-                wv.set_visible(self.native_visible.get());
+                wv.set_visible(self.native_visible.get() && self.last_applied_bounds.get().is_some());
                 self.webview = Some(wv);
             }
             Err(err) => {
@@ -596,16 +634,22 @@ impl BrowserPaneView {
             return;
         }
         let next = (x.round(), y.round(), w.round(), h.round());
-        if self.last_applied_bounds.get() != Some(next) {
+        let prev = self.last_applied_bounds.get();
+        if prev != Some(next) {
             self.last_applied_bounds.set(Some(next));
             wv.set_bounds(next.0, next.1, next.2, next.3);
+            if prev.is_none() {
+                wv.set_visible(true);
+            }
         }
     }
 
     pub fn navigate(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_webview(window);
         let normalized = normalize_browser_url(raw_url);
         self.url = normalized.clone();
         self.loading = true;
+        self.navigated_at = Instant::now();
         self.address_input
             .update(cx, |st, cx| st.set_value(normalized.clone(), window, cx));
         if let Some(wv) = &self.webview {
@@ -641,6 +685,7 @@ impl BrowserPaneView {
             wv.reload();
         }
         self.loading = true;
+        self.navigated_at = Instant::now();
         let _ = self.poll_wake_tx.try_send(());
         cx.notify();
     }
@@ -685,7 +730,7 @@ impl BrowserPaneView {
         };
 
         let wrapped = format!(
-            "(function(){{try{{const __v=(function(){{{js_body}}})();return JSON.stringify({{ok:true,value:__v===undefined?null:__v}});}}catch(e){{return JSON.stringify({{ok:false,error:String(e&&e.message?e.message:e)}});}}}})()"
+            "try {{\n  const __fn = async function() {{\n{js_body}\n  }};\n  const __v = await __fn();\n  const __val = __v === undefined ? null : __v;\n  try {{\n    return JSON.stringify({{ ok: true, value: __val }});\n  }} catch (_) {{\n    return JSON.stringify({{ ok: true, value: String(__val) }});\n  }}\n}} catch (e) {{\n  return JSON.stringify({{ ok: false, error: String((e && (e.message || e.stack)) ? (e.message || e.stack) : e) }});\n}}"
         );
         wv.eval_json(&wrapped, move |res| {
             let resp = match res {
@@ -766,6 +811,32 @@ impl BrowserPaneView {
             }};
             "#
         );
+        let should_wait_for_load = self.webview.as_ref().is_some_and(|w| w.is_loading())
+            && self.navigated_at.elapsed() < Duration::from_secs(3);
+        if should_wait_for_load {
+            self.mark_agent_action("Waiting for page", cx);
+            cx.spawn(async move |this, cx| {
+                let deadline = Instant::now() + Duration::from_millis(2500);
+                while Instant::now() < deadline {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let still_loading = this
+                        .read_with(cx, |view, _| {
+                            view.webview.as_ref().is_some_and(|w| w.is_loading())
+                        })
+                        .unwrap_or(false);
+                    if !still_loading {
+                        break;
+                    }
+                }
+                let _ = this.update(cx, |view, cx| {
+                    view.run_js_rpc("Reading page", &js, reply_tx, cx);
+                });
+            })
+            .detach();
+            return;
+        }
         self.run_js_rpc("Reading page", &js, reply_tx, cx);
     }
 
@@ -872,12 +943,7 @@ impl BrowserPaneView {
         reply_tx: mpsc::Sender<BrowserResponse>,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = script.trim();
-        let body = if trimmed.starts_with("return ") || trimmed.contains('\n') {
-            trimmed.to_string()
-        } else {
-            format!("return ({trimmed});")
-        };
+        let body = build_browser_eval_body(script);
         self.run_js_rpc("Running JS", &body, reply_tx, cx);
     }
 
@@ -1168,5 +1234,168 @@ impl Render for BrowserPaneView {
                         )
                     }),
             )
+    }
+}
+
+/// Returns true when `expr` is a single parenthesized IIFE expression such as
+/// `(async () => { ... })()`, `(() => { ... })()`, or `(function() { ... }())`.
+fn is_single_iife_expression(expr: &str) -> bool {
+    let bytes = expr.as_bytes();
+    if bytes.first() != Some(&b'(') || bytes.last() != Some(&b')') {
+        return false;
+    }
+    let mut depth: i32 = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut first_close_idx: Option<usize> = None;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => in_quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    first_close_idx = Some(i);
+                    break;
+                }
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(close_idx) = first_close_idx else {
+        return false;
+    };
+    if close_idx == bytes.len() - 1 {
+        // Entire script is one balanced `(...)` expression (e.g. `(function(){...}())`).
+        return true;
+    }
+    // Otherwise allow a single trailing call `(...)` (e.g. `(async () => { ... })()`).
+    let tail = expr[close_idx + 1..].trim_start();
+    if !tail.starts_with('(') || !tail.ends_with(')') {
+        return false;
+    }
+    let mut tail_depth: i32 = 0;
+    let mut tail_quote: Option<u8> = None;
+    let mut tail_escaped = false;
+    let mut tail_close: Option<usize> = None;
+    for (i, &b) in tail.as_bytes().iter().enumerate() {
+        if let Some(q) = tail_quote {
+            if tail_escaped {
+                tail_escaped = false;
+            } else if b == b'\\' {
+                tail_escaped = true;
+            } else if b == q {
+                tail_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => tail_quote = Some(b),
+            b'(' => tail_depth += 1,
+            b')' => {
+                tail_depth -= 1;
+                if tail_depth == 0 {
+                    tail_close = Some(i);
+                    break;
+                }
+                if tail_depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    tail_close == Some(tail.len() - 1)
+}
+
+/// Converts a user/agent `browser_eval` script into an async function body that
+/// returns (and awaits) expressions and multi-line IIFEs while preserving statement blocks.
+fn build_browser_eval_body(script: &str) -> String {
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return "return null;".to_string();
+    }
+    let stmt_prefixes = [
+        "return ",
+        "return;",
+        "const ",
+        "let ",
+        "var ",
+        "if ",
+        "if(",
+        "for ",
+        "for(",
+        "while ",
+        "while(",
+        "try ",
+        "try{",
+        "throw ",
+        "switch ",
+        "switch(",
+        "function ",
+        "async function ",
+        "class ",
+    ];
+    if stmt_prefixes.iter().any(|p| trimmed.starts_with(p)) {
+        return trimmed.to_string();
+    }
+    let no_semi = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
+    if !trimmed.contains('\n') {
+        if no_semi.contains(';') {
+            return trimmed.to_string();
+        }
+        return format!("return await ({no_semi});");
+    }
+    if is_single_iife_expression(no_semi) {
+        return format!("return await ({no_semi});");
+    }
+    trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_browser_eval_body_handles_expressions_iifes_and_statements() {
+        assert_eq!(
+            build_browser_eval_body("document.title"),
+            "return await (document.title);"
+        );
+        assert_eq!(
+            build_browser_eval_body("fetch('/api').then(r => r.json());"),
+            "return await (fetch('/api').then(r => r.json()));"
+        );
+        let async_iife = "(async () => {\n  const r = await fetch('/x');\n  return r.status;\n})();";
+        assert_eq!(
+            build_browser_eval_body(async_iife),
+            "return await ((async () => {\n  const r = await fetch('/x');\n  return r.status;\n})());"
+        );
+        let sync_iife = "(function() {\n  return 42;\n}())";
+        assert_eq!(
+            build_browser_eval_body(sync_iife),
+            "return await ((function() {\n  return 42;\n}()));"
+        );
+        let stmts = "const els = document.querySelectorAll('a');\nreturn els.length;";
+        assert_eq!(build_browser_eval_body(stmts), stmts);
+        let two_calls = "(a());\n(b());";
+        assert_eq!(build_browser_eval_body(two_calls), two_calls);
+        assert_eq!(build_browser_eval_body("return 1 + 2;"), "return 1 + 2;");
+        assert_eq!(build_browser_eval_body("   "), "return null;");
     }
 }

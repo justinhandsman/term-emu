@@ -1,8 +1,9 @@
 use crate::settings::{AgentPermissionMode, AgentSandboxMode, AppSettings};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 pub const MACOS_SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
 
@@ -194,6 +195,119 @@ fn escape_sbpl_string(raw: &str) -> String {
     out
 }
 
+/// Builds a deduplicated, macOS-GUI-safe `PATH` string for spawned agents and local bash.
+///
+/// macOS apps launched from Finder/Dock/Spotlight inherit only `/usr/bin:/bin:/usr/sbin:/sbin`,
+/// which breaks `gh`, `ego-browser`, `aws`, `node`, `npm`, `docker`, `cargo`, etc. inside
+/// OMP/agent bash calls. We enrich the inherited `PATH` with Homebrew, `/usr/local`, `/etc/paths*`,
+/// and standard user dev-tool directories once per process with zero shell-startup latency.
+pub fn enriched_agent_path() -> &'static str {
+    static ENRICHED: OnceLock<String> = OnceLock::new();
+    ENRICHED.get_or_init(|| build_enriched_path(std::env::var_os("PATH").as_deref()))
+}
+
+fn build_enriched_path(inherited: Option<&std::ffi::OsStr>) -> String {
+    let mut ordered: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut push_dir = |dir: PathBuf, require_exists: bool| {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        if require_exists && !dir.is_dir() {
+            return;
+        }
+        if seen.insert(dir.clone()) {
+            ordered.push(dir);
+        }
+    };
+
+    // High-priority user & package-manager bins first so Homebrew/user tools shadow Apple stubs.
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            ".local/bin",
+            ".omp/bin",
+            ".cargo/bin",
+            ".bun/bin",
+            ".volta/bin",
+            ".mise/shims",
+            ".asdf/shims",
+            ".pyenv/shims",
+            ".rbenv/shims",
+            "go/bin",
+        ] {
+            push_dir(home.join(rel), true);
+        }
+        // Pick the newest installed nvm Node version if present.
+        let nvm_versions = home.join(".nvm/versions/node");
+        if let Ok(entries) = fs::read_dir(&nvm_versions) {
+            let mut dirs: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            if let Some(latest) = dirs.pop() {
+                push_dir(latest, true);
+            }
+        }
+    }
+
+    for sys_dir in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/Applications/Docker.app/Contents/Resources/bin",
+    ] {
+        push_dir(PathBuf::from(sys_dir), true);
+    }
+
+    // Preserve everything already in the inherited PATH in order.
+    if let Some(raw) = inherited {
+        for p in std::env::split_paths(raw) {
+            push_dir(p, false);
+        }
+    }
+
+    // Include entries from /etc/paths and /etc/paths.d/* (e.g. TeX, Postgres, Xcode, etc.).
+    if let Ok(text) = fs::read_to_string("/etc/paths") {
+        for line in text.lines() {
+            let t = line.trim();
+            if !t.is_empty() && !t.starts_with('#') {
+                push_dir(PathBuf::from(t), true);
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir("/etc/paths.d") {
+        let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for file in files {
+            if let Ok(text) = fs::read_to_string(&file) {
+                for line in text.lines() {
+                    let t = line.trim();
+                    if !t.is_empty() && !t.starts_with('#') {
+                        push_dir(PathBuf::from(t), true);
+                    }
+                }
+            }
+        }
+    }
+
+    for fallback in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        push_dir(PathBuf::from(fallback), false);
+    }
+
+    std::env::join_paths(&ordered)
+        .map(|os| os.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            ordered
+                .iter()
+                .map(|p| p.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+}
+
 /// Builds a macOS Seatbelt (`sandbox-exec -p`) SBPL profile enforcing the selected
 /// filesystem write boundary while keeping OMP's own runtime state and stdio/PTY functional.
 pub fn build_macos_seatbelt_profile(cwd: &Path, policy: &AgentSandboxPolicy) -> Option<String> {
@@ -228,11 +342,30 @@ pub fn build_macos_seatbelt_profile(cwd: &Path, policy: &AgentSandboxPolicy) -> 
         push_with_canonical(&mut writable_subpaths, extra);
     }
 
-    // Workspace + git worktree directories are writable only in WorkspaceWrite mode.
+    // Workspace + git worktree directories and standard dev-tool/auth cache dirs are writable
+    // in WorkspaceWrite mode (never in ReadOnly mode). Keeps repos outside cwd, ~/.ssh,
+    // ~/.gnupg, ~/.aws/credentials, ~/Desktop, ~/Documents, and /Applications write-protected.
     if policy.sandbox_mode == AgentSandboxMode::WorkspaceWrite {
         push_with_canonical(&mut writable_subpaths, cwd);
         for git_dir in resolve_git_worktree_dirs(cwd) {
             push_with_canonical(&mut writable_subpaths, &git_dir);
+        }
+        if let Some(home) = dirs::home_dir() {
+            for rel_cache in [
+                ".cache",
+                ".cargo",
+                ".npm",
+                ".pnpm-store",
+                ".yarn",
+                ".bun/install/cache",
+                ".aws/cli/cache",
+                ".aws/sso/cache",
+                ".config/gcloud",
+                "Library/Caches",
+                "Library/Application Support/Tern",
+            ] {
+                push_with_canonical(&mut writable_subpaths, &home.join(rel_cache));
+            }
         }
     }
 
@@ -244,6 +377,7 @@ pub fn build_macos_seatbelt_profile(cwd: &Path, policy: &AgentSandboxPolicy) -> 
            (literal \"/dev/null\")\n\
            (literal \"/dev/zero\")\n\
            (literal \"/dev/tty\")\n\
+           (literal \"/dev/ptmx\")\n\
            (literal \"/dev/dtracehelper\")\n\
            (regex #\"^/dev/fd/.*\")\n\
            (regex #\"^/dev/pty.*\")\n\
@@ -336,6 +470,7 @@ pub fn build_omp_launch_command(
 
     cmd.args(&omp_args)
         .current_dir(cwd)
+        .env("PATH", enriched_agent_path())
         .env("TERMEMU_PERMISSION_MODE", policy.permission_mode.wire_str())
         .env("TERMEMU_SANDBOX_MODE", policy.sandbox_mode.wire_str())
         .env(
@@ -371,6 +506,7 @@ mod tests {
         };
         let ws_prof = build_macos_seatbelt_profile(&cwd, &ws).unwrap();
         assert!(ws_prof.contains("(deny file-write*)"));
+        assert!(ws_prof.contains("(literal \"/dev/ptmx\")"));
         assert!(ws_prof.contains(r#"(subpath "/tmp/term-emu \"quoted\"\\proj")"#));
         assert!(ws_prof.contains("(subpath \"/tmp\")"));
 
@@ -380,6 +516,7 @@ mod tests {
             ..Default::default()
         };
         let ro_prof = build_macos_seatbelt_profile(&cwd, &ro).unwrap();
+        assert!(ro_prof.contains("(literal \"/dev/ptmx\")"));
         assert!(!ro_prof.contains(r#"(subpath "/tmp/term-emu \"quoted\"\\proj")"#));
         assert!(ro_prof.contains("(subpath \"/var/tmp/custom-out\")"));
 
@@ -390,6 +527,62 @@ mod tests {
             assert!(ws_prof.contains(&format!("(subpath \"{layerfs}\")")));
             assert!(ro_prof.contains(&format!("(subpath \"{gemini}\")")));
             assert!(ro_prof.contains(&format!("(subpath \"{layerfs}\")")));
+
+            // Dev-tool/auth caches are writable in WorkspaceWrite ONLY (never ReadOnly).
+            for rel_cache in [
+                ".cache",
+                ".cargo",
+                ".aws/cli/cache",
+                ".aws/sso/cache",
+                "Library/Application Support/Tern",
+            ] {
+                let p = escape_sbpl_string(&home.join(rel_cache).to_string_lossy());
+                assert!(
+                    ws_prof.contains(&format!("(subpath \"{p}\")")),
+                    "WorkspaceWrite should allow {rel_cache}"
+                );
+                assert!(
+                    !ro_prof.contains(&format!("(subpath \"{p}\")")),
+                    "ReadOnly must NOT allow {rel_cache}"
+                );
+            }
+
+            // Sensitive credential dirs stay write-protected in both modes.
+            for sensitive in [".ssh", ".gnupg", ".aws/credentials"] {
+                let p = escape_sbpl_string(&home.join(sensitive).to_string_lossy());
+                assert!(!ws_prof.contains(&format!("(subpath \"{p}\")")));
+                assert!(!ro_prof.contains(&format!("(subpath \"{p}\")")));
+            }
+        }
+    }
+
+    #[test]
+    fn enriched_path_deduplicates_preserves_inherited_and_includes_fallbacks() {
+        let joined = build_enriched_path(Some(std::ffi::OsStr::new(
+            "/custom/tool/bin:/usr/bin:/custom/tool/bin",
+        )));
+        let parts: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        let mut seen = HashSet::new();
+        for p in &parts {
+            assert!(seen.insert(p.clone()), "duplicate PATH entry: {}", p.display());
+        }
+        assert!(parts.contains(&PathBuf::from("/custom/tool/bin")));
+        for fallback in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            assert!(
+                parts.contains(&PathBuf::from(fallback)),
+                "missing fallback {fallback} in {joined}"
+            );
+        }
+        if Path::new("/opt/homebrew/bin").is_dir() {
+            let brew_idx = parts
+                .iter()
+                .position(|p| p == Path::new("/opt/homebrew/bin"))
+                .expect("homebrew bin present");
+            let usr_idx = parts
+                .iter()
+                .position(|p| p == Path::new("/usr/bin"))
+                .expect("/usr/bin present");
+            assert!(brew_idx < usr_idx, "homebrew should precede /usr/bin");
         }
     }
 

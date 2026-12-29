@@ -441,6 +441,7 @@ pub struct AgentPaneView {
     worker_prompt_expanded: bool,
     queue_expanded: bool,
     last_queued_msg: Option<(String, Instant)>,
+    last_composer_submit_at: Option<Instant>,
     pending_forked_context: Option<(String, usize)>,
     inspecting_worker_id: Option<String>,
     inspecting_bg_job_id: Option<String>,
@@ -1056,6 +1057,7 @@ impl AgentPaneView {
             worker_prompt_expanded: false,
             queue_expanded: false,
             last_queued_msg: None,
+            last_composer_submit_at: None,
             pending_forked_context: None,
             inspecting_worker_id: None,
             inspecting_bg_job_id: None,
@@ -2670,6 +2672,14 @@ impl AgentPaneView {
         //   and immediately move that message into the session as the active user turn.
         // - Otherwise, if there are queued messages, promote the queued message into steering.
         if text.is_empty() && !has_images {
+            // Guard against duplicate key events / key-bounce firing right after a non-empty
+            // submission cleared the composer (which previously promoted or cancelled the turn).
+            if self
+                .last_composer_submit_at
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(120))
+            {
+                return;
+            }
             if is_busy && !self.snapshot.queued_messages.is_empty() {
                 let has_steering = self.snapshot.queued_messages.iter().any(|q| q.is_steering);
                 if let Some(sess) = &self.session {
@@ -2688,6 +2698,8 @@ impl AgentPaneView {
             }
             return;
         }
+
+        self.last_composer_submit_at = Some(Instant::now());
 
         if !text.is_empty()
             && self.prompt_history.last().map(String::as_str) != Some(text.as_str())
@@ -3918,11 +3930,14 @@ impl AgentPaneView {
             && !ev.keystroke.modifiers.shift
             && !ev.keystroke.modifiers.control
         {
-            // Plain Enter queues while busy (second Enter promotes immediately);
-            // Cmd+Enter / Opt+Enter sends straight away as mid-turn steering.
-            let send_immediately =
-                ev.keystroke.modifiers.platform || ev.keystroke.modifiers.alt;
-            self.submit_composer(send_immediately, window, cx);
+            // `Textarea` (`submit_on_enter`) already emits `InputEvent::PressEnter` for plain
+            // Enter and Cmd+Enter — and calls `cx.propagate()` — so calling `submit_composer`
+            // again here caused every Enter to fire twice (1-2ms apart), breaking busy queuing
+            // and interrupting active turns with duplicate user messages.
+            // Only handle Opt+Enter here (not emitted by `Textarea`), and swallow Enter/Cmd+Enter.
+            if ev.keystroke.modifiers.alt && !ev.keystroke.modifiers.platform {
+                self.submit_composer(true, window, cx);
+            }
             cx.stop_propagation();
         }
     }
@@ -23122,6 +23137,18 @@ fn extract_suggested_terminal_command(text: &str) -> Option<String> {
     if lower.contains("aws sso login") {
         return Some("aws sso login".to_string());
     }
+    if lower.contains("invalid_rapt")
+        || lower.contains("google oauth token exchange failed")
+        || (lower.contains("reauth related error") && lower.contains("invalid_grant"))
+    {
+        return Some("gcloud auth application-default login".to_string());
+    }
+    if lower.contains("gh auth login")
+        || lower.contains("not logged into any github hosts")
+        || (lower.contains("github") && lower.contains("token") && lower.contains("expired"))
+    {
+        return Some("gh auth login".to_string());
+    }
     None
 }
 
@@ -24313,6 +24340,18 @@ mod tests {
         assert_eq!(
             extract_suggested_terminal_command("Network timeout while contacting provider."),
             None
+        );
+        assert_eq!(
+            extract_suggested_terminal_command(
+                "Google OAuth token exchange failed (400): {\"error\":\"invalid_grant\",\"error_description\":\"reauth related error (invalid_rapt)\"}"
+            ),
+            Some("gcloud auth application-default login".to_string())
+        );
+        assert_eq!(
+            extract_suggested_terminal_command(
+                "You are not logged into any GitHub hosts. To log in, run: gh auth login"
+            ),
+            Some("gh auth login".to_string())
         );
     }
 
