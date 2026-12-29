@@ -19,7 +19,7 @@ mod notifications_view;
 mod pane_context_menu;
 mod provider_assets;
 mod secrets_pane;
-mod settings_view;
+mod settings;
 mod shell;
 mod skills_marketplace;
 mod startup;

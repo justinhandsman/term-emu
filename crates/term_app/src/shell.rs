@@ -44,8 +44,8 @@ use crate::pane_context_menu::{
     render_rename_tab_modal, render_tab_context_menu, tab_color_hsla,
 };
 use crate::provider_assets::render_provider_svg;
-use crate::settings_view::{
-    AgentSettingsTab, SettingsCategory, SettingsControls, ThemeFilter, render_settings_pane,
+use crate::settings::{
+    SettingsCategory, SettingsControls, SettingsUiState, ThemeFilter, render_settings_pane,
 };
 use crate::mcp_marketplace::{McpMarketplaceState, render_mcp_marketplace};
 use crate::skills_marketplace::{SkillsMarketplaceState, render_skills_marketplace};
@@ -359,7 +359,7 @@ pub struct ShellView {
     pub rename_tab: RenameTabState,
     pub recently_closed: Vec<RecentlyClosedItem>,
     pub settings_category: SettingsCategory,
-    pub agent_settings_tab: AgentSettingsTab,
+    pub settings_ui: SettingsUiState,
     pub settings_theme_filter: ThemeFilter,
     pub settings_search_query: String,
     pub settings_controls: SettingsControls,
@@ -809,7 +809,7 @@ impl ShellView {
             rename_tab,
             recently_closed: Vec::new(),
             settings_category: SettingsCategory::Appearance,
-            agent_settings_tab: AgentSettingsTab::Chat,
+            settings_ui: SettingsUiState::default(),
             settings_theme_filter: ThemeFilter::All,
             settings_search_query: String::new(),
             settings_controls,
@@ -4367,7 +4367,7 @@ impl ShellView {
     }
 
     pub fn open_agent_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_category = SettingsCategory::Agent;
+        self.settings_category = SettingsCategory::AgentsAndChat;
         self.refresh_agent_config_async(window, cx);
         self.open_settings_pane(window, cx);
     }
@@ -5726,7 +5726,7 @@ impl ShellView {
             ap.update(cx, |a, cx| a.toggle_customize_panel_pub(cx));
             return;
         }
-        self.settings_category = SettingsCategory::Agent;
+        self.settings_category = SettingsCategory::AgentsAndChat;
         self.open_settings_pane(window, cx);
     }
 
@@ -5952,8 +5952,14 @@ impl ShellView {
         self.tab_menu = None;
         self.overlay = ActiveOverlay::None;
         self.agent_hook_statuses = detect_all_agent_hooks();
-        if !self.omp_live_config.loaded || self.settings_category == SettingsCategory::Agent {
+        if !self.omp_live_config.loaded || self.settings_category.is_agent_category() {
             self.refresh_agent_config_async(window, cx);
+        }
+        if self.settings_category == SettingsCategory::ProvidersAndKeys {
+            self.refresh_provider_snapshot_async(cx);
+        }
+        if self.settings_category == SettingsCategory::SessionsAndPerf {
+            self.probe_session_daemon_async(cx);
         }
 
         if let Some((tab_id, existing_id)) = self.workspace.find_settings_pane() {
@@ -6509,10 +6515,148 @@ impl ShellView {
         self.settings_controls
             .content_scroll
             .set_offset(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(0.0)));
-        if cat == SettingsCategory::Agent {
+        if cat.is_agent_category() {
             self.refresh_agent_config_async(window, cx);
         }
+        if cat == SettingsCategory::ProvidersAndKeys {
+            self.refresh_provider_snapshot_async(cx);
+        }
+        if cat == SettingsCategory::SessionsAndPerf {
+            self.probe_session_daemon_async(cx);
+        }
         cx.notify();
+    }
+
+    pub fn probe_session_daemon_async(&mut self, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let (running, msg) = bg
+                .spawn(async move {
+                    let Some(sock) = term_core::default_daemon_socket_path() else {
+                        return (false, "Socket path unavailable".to_string());
+                    };
+                    match term_core::DaemonClient::connect(&sock) {
+                        Ok(mut client) => match client.ping() {
+                            Ok(pong) => {
+                                let pane_cnt = client.list_panes().map(|p| p.len()).unwrap_or(0);
+                                (
+                                    true,
+                                    format!(
+                                        "Running · PID {} · {} pane{} · up {}s",
+                                        pong.pid,
+                                        pane_cnt,
+                                        if pane_cnt == 1 { "" } else { "s" },
+                                        pong.uptime_secs
+                                    ),
+                                )
+                            }
+                            Err(_) => (false, "Not responding".to_string()),
+                        },
+                        Err(_) => (false, "Stopped (start on demand)".to_string()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.settings_ui.daemon_running = running;
+                view.settings_ui.daemon_status_text = Some(msg);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn start_session_daemon_async(&mut self, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res: Result<String, String> = bg
+                .spawn(async move {
+                    let sock = term_core::default_daemon_socket_path()
+                        .ok_or_else(|| "Could not resolve daemon socket path".to_string())?;
+                    let bin = std::env::current_exe()
+                        .map_err(|e| format!("Could not resolve TermEmu binary: {e}"))?;
+                    let mut client = term_core::ensure_daemon_running(&sock, &bin)
+                        .map_err(|e| format!("Failed to start session daemon: {e}"))?;
+                    let pong = client
+                        .ping()
+                        .map_err(|e| format!("Daemon started but ping failed: {e}"))?;
+                    Ok(format!("Running · PID {} · up {}s", pong.pid, pong.uptime_secs))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(msg) => {
+                        view.settings_ui.daemon_running = true;
+                        view.settings_ui.daemon_status_text = Some(msg);
+                        view.show_toast("Session daemon started".to_string(), cx);
+                    }
+                    Err(err) => {
+                        view.settings_ui.daemon_running = false;
+                        view.settings_ui.daemon_status_text = Some(err.clone());
+                        view.show_toast(err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn stop_session_daemon_async(&mut self, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let res: Result<(), String> = bg
+                .spawn(async move {
+                    let sock = term_core::default_daemon_socket_path()
+                        .ok_or_else(|| "Could not resolve daemon socket path".to_string())?;
+                    let mut client = term_core::DaemonClient::connect(&sock)
+                        .map_err(|e| format!("Daemon not running: {e}"))?;
+                    client
+                        .shutdown()
+                        .map_err(|e| format!("Failed to stop daemon: {e}"))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(()) => {
+                        view.settings_ui.daemon_running = false;
+                        view.settings_ui.daemon_status_text =
+                            Some("Stopped (start on demand)".to_string());
+                        view.show_toast("Session daemon stopped".to_string(), cx);
+                    }
+                    Err(err) => {
+                        view.show_toast(err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn install_daemon_launch_agent(&mut self, cx: &mut Context<Self>) {
+        let Some(plist_path) = term_core::macos_launch_agent_path() else {
+            self.show_toast("LaunchAgent path unavailable".to_string(), cx);
+            return;
+        };
+        let Some(sock) = term_core::default_daemon_socket_path() else {
+            self.show_toast("Daemon socket path unavailable".to_string(), cx);
+            return;
+        };
+        let Ok(bin) = std::env::current_exe() else {
+            self.show_toast("Could not locate TermEmu binary".to_string(), cx);
+            return;
+        };
+        let plist = term_core::format_macos_launch_agent_plist(&bin, &sock);
+        if let Some(parent) = plist_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(&plist_path, plist) {
+            Ok(()) => self.show_toast(
+                format!("Installed LaunchAgent at {}", plist_path.display()),
+                cx,
+            ),
+            Err(err) => self.show_toast(format!("Failed to write LaunchAgent: {err}"), cx),
+        }
     }
 
     fn select_tab_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -6834,7 +6978,7 @@ impl ShellView {
             PaletteAction::SendTestNotification => self.send_test_agent_notification(window, cx),
             PaletteAction::OpenSettings => self.toggle_settings(window, cx),
             PaletteAction::CheckForUpdates => {
-                self.settings_category = SettingsCategory::Sessions;
+                self.settings_category = SettingsCategory::SessionsAndPerf;
                 self.open_settings_pane(window, cx);
                 self.check_for_updates(true, cx);
             }
@@ -7008,11 +7152,13 @@ impl ShellView {
                 let target_cat = match ks.key.as_str() {
                     "1" => Some(SettingsCategory::Appearance),
                     "2" => Some(SettingsCategory::Terminal),
-                    "3" => Some(SettingsCategory::Agent),
-                    "4" => Some(SettingsCategory::FilesAndViewer),
-                    "5" => Some(SettingsCategory::Notifications),
-                    "6" => Some(SettingsCategory::Keyboard),
-                    "7" => Some(SettingsCategory::Sessions),
+                    "3" => Some(SettingsCategory::Prompt),
+                    "4" => Some(SettingsCategory::FilesAndEditor),
+                    "5" => Some(SettingsCategory::AgentsAndChat),
+                    "6" => Some(SettingsCategory::ProvidersAndKeys),
+                    "7" => Some(SettingsCategory::IsolationAndTools),
+                    "8" => Some(SettingsCategory::OmpConfig),
+                    "9" => Some(SettingsCategory::Notifications),
                     _ => None,
                 };
                 if let Some(cat) = target_cat {
@@ -11425,7 +11571,7 @@ impl Render for ShellView {
             }))
             .on_action(cx.listener(|this, _: &ToggleSettings, w, cx| this.toggle_settings(w, cx)))
             .on_action(cx.listener(|this, _: &CheckForUpdates, w, cx| {
-                this.settings_category = SettingsCategory::Sessions;
+                this.settings_category = SettingsCategory::SessionsAndPerf;
                 this.open_settings_pane(w, cx);
                 this.check_for_updates(true, cx);
             }))
