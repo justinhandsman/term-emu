@@ -3256,6 +3256,7 @@ fn parse_node_token(raw: &str) -> Option<ParsedNodeToken> {
         .trim()
         .trim_matches('"')
         .replace("<br/>", "\n")
+        .replace("<br />", "\n")
         .replace("<br>", "\n")
         .replace("\\n", "\n");
     let label = if label.is_empty() { id.clone() } else { label };
@@ -3754,7 +3755,7 @@ pub fn layout_flowchart(
         layers.reverse();
     }
 
-    // 4. Measure each node cleanly based on label length & lines
+    // 4. Measure each node cleanly based on label length, explicit `<br/>` lines, and wrapped lines
     let mut node_sizes: Vec<(f32, f32)> = Vec::with_capacity(n);
     for node in nodes {
         let max_chars = node
@@ -3763,13 +3764,26 @@ pub fn layout_flowchart(
             .map(|l| l.chars().count())
             .max()
             .unwrap_or(4);
-        let line_count = node.label.lines().count().max(1);
-        let base_w = (max_chars as f32 * 7.4 + 28.0).clamp(96.0, 220.0);
-        let base_h = (line_count as f32 * 16.0 + 20.0).clamp(38.0, 88.0);
+        let base_w = (max_chars as f32 * 6.9 + 30.0).clamp(104.0, 310.0);
+        let chars_per_line = ((base_w - 22.0) / 6.7).floor().max(12.0) as usize;
+        let wrapped_lines: usize = node
+            .label
+            .lines()
+            .map(|l| {
+                let len = l.chars().count();
+                if len == 0 {
+                    1
+                } else {
+                    len.div_ceil(chars_per_line)
+                }
+            })
+            .sum::<usize>()
+            .max(1);
+        let base_h = (wrapped_lines as f32 * 16.5 + 20.0).clamp(38.0, 124.0);
         let (w, h) = match node.shape {
-            DiagramNodeShape::Diamond => ((base_w + 18.0).min(220.0), (base_h + 10.0).min(88.0)),
+            DiagramNodeShape::Diamond => ((base_w + 18.0).min(310.0), (base_h + 10.0).min(124.0)),
             DiagramNodeShape::Circle => {
-                let side = base_w.min(92.0).max(52.0);
+                let side = base_w.min(96.0).max(52.0);
                 (side, side)
             }
             _ => (base_w, base_h),
@@ -3796,12 +3810,12 @@ pub fn layout_flowchart(
     let pad_x = 28.0_f32;
     let pad_y = if groups.is_empty() { 26.0 } else { 42.0 };
     let rank_gap = match (horizontal, has_edge_labels) {
-        (true, true) => 98.0,
-        (true, false) => 68.0,
-        (false, true) => 66.0,
-        (false, false) => 52.0,
+        (true, true) => 112.0,
+        (true, false) => 76.0,
+        (false, true) => 68.0,
+        (false, false) => 54.0,
     };
-    let item_gap = if horizontal { 26.0 } else { 30.0 };
+    let item_gap = if horizontal { 24.0 } else { 28.0 };
 
     // Compute per-layer extents
     let layer_main_extents: Vec<f32> = layers
@@ -3928,26 +3942,26 @@ pub fn layout_flowchart(
             vec![(x0, y0), (x0 + 26.0, y0 - 10.0), (x0 + 26.0, y1 + 10.0), (x0, y1)]
         } else if horizontal {
             if bx >= ax {
-                let p0 = (a.x + a.width, ay);
-                let p3 = (b.x, by);
-                let mx = (p0.0 + p3.0) * 0.5;
-                vec![p0, (mx, p0.1), (mx, p3.1), p3]
+                let p0 = (a.x + a.width + 1.0, ay);
+                let p3 = (b.x - 1.5, by);
+                let pull = ((p3.0 - p0.0).abs() * 0.48).clamp(22.0, 96.0);
+                vec![p0, (p0.0 + pull, p0.1), (p3.0 - pull, p3.1), p3]
             } else {
                 // Back-edge curves cleanly underneath
-                let p0 = (ax, a.y + a.height);
-                let p3 = (bx, b.y + b.height);
-                let low_y = (a.y + a.height).max(b.y + b.height) + 24.0;
+                let p0 = (ax, a.y + a.height + 1.0);
+                let p3 = (bx, b.y + b.height + 1.5);
+                let low_y = (a.y + a.height).max(b.y + b.height) + 26.0;
                 vec![p0, (p0.0, low_y), (p3.0, low_y), p3]
             }
         } else if by >= ay {
-            let p0 = (ax, a.y + a.height);
-            let p3 = (bx, b.y);
-            let my = (p0.1 + p3.1) * 0.5;
-            vec![p0, (p0.0, my), (p3.0, my), p3]
+            let p0 = (ax, a.y + a.height + 1.0);
+            let p3 = (bx, b.y - 1.5);
+            let pull = ((p3.1 - p0.1).abs() * 0.48).clamp(18.0, 72.0);
+            vec![p0, (p0.0, p0.1 + pull), (p3.0, p3.1 - pull), p3]
         } else {
             // Back-edge curves cleanly to the right
-            let p0 = (a.x + a.width, ay);
-            let p3 = (b.x + b.width, by);
+            let p0 = (a.x + a.width + 1.0, ay);
+            let p3 = (b.x + b.width + 1.5, by);
             let right_x = (a.x + a.width).max(b.x + b.width) + 26.0;
             vec![p0, (right_x, p0.1), (right_x, p3.1), p3]
         };
@@ -4489,5 +4503,51 @@ for p in pathlib.Path("crates").rglob("*.rs"):
         // 6. Inside fenced code block, literal `[a](http` is NOT snapped
         let fenced = "```md\nSee [a](http";
         assert_eq!(settle_streaming_reveal_cut(fenced, fenced.len()), fenced.len());
+    }
+
+    #[test]
+    fn flowchart_lr_multiline_br_nodes_size_cleanly_and_route_forward() {
+        let src = r#"flowchart LR
+  C["Chart: 188 documents"] --> T["4 calls, each reads a quarter of the text<br/>write timeline and exam findings"]
+  C --> I["3 calls, each reads a third of the text<br/>write imaging and test results"]
+  C --> D["2 calls, each reads the whole chart<br/>one writes diagnoses, one treatments"]
+  T --> J["Code joins the answers"]
+  I --> J
+  D --> J"#;
+        let spec = parse_diagram_spec(src).expect("should parse LR flowchart");
+        let DiagramSpec::Flowchart {
+            nodes,
+            edges,
+            groups,
+            direction,
+            ..
+        } = spec
+        else {
+            panic!("expected Flowchart");
+        };
+        assert_eq!(direction, DiagramDirection::LeftRight);
+        assert_eq!(nodes.len(), 5);
+        assert_eq!(edges.len(), 6);
+
+        let layout = layout_flowchart(&nodes, &edges, &groups, direction);
+        let node = |id: &str| layout.nodes.iter().find(|n| n.id == id).unwrap();
+        let c = node("C");
+        let t = node("T");
+        let j = node("J");
+
+        assert!(t.label.contains('\n'), "T must preserve <br/> newline");
+        assert!(t.width >= 290.0, "T width {} should fit 41-char line without clipping", t.width);
+        assert!(t.height >= 50.0, "T height {} should fit 2 lines cleanly", t.height);
+        assert!(c.x + c.width < t.x && t.x + t.width < j.x);
+
+        for edge in &layout.edges {
+            assert_eq!(edge.points.len(), 4);
+            assert!(
+                edge.points[0].0 < edge.points[3].0,
+                "edge {}->{} must route strictly left-to-right",
+                edge.from,
+                edge.to
+            );
+        }
     }
 }

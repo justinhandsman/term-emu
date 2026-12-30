@@ -829,11 +829,11 @@ impl AgentSubagentDockStyle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentContextBarStyle {
-    /// Full-width thin colored progress bar above the composer (`14%` … `1M`).
+    /// Compact horizontal context gauge + percentage on the status row (`14% · 1M`).
     #[default]
     #[serde(alias = "both")]
     ProgressBar,
-    /// Compact circular ring chip with percentage.
+    /// Compact circular ring chip with percentage inside the composer toolbar.
     RingChip,
     /// Hide context usage indicators.
     Hidden,
@@ -844,7 +844,7 @@ impl AgentContextBarStyle {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::ProgressBar => "Progress Bar",
+            Self::ProgressBar => "Mini Gauge",
             Self::RingChip => "Ring",
             Self::Hidden => "Hidden",
         }

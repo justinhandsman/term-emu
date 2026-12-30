@@ -2531,14 +2531,14 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
     ),
     seg_desc!(
         "agent_context_bar_style",
-        "Context bar style",
-        "Display context window usage as a top hairline progress bar, ring chip, or hidden.",
-        "context bar progress hairline ring usage tokens window agent",
+        "Context meter style",
+        "Display context window usage as a compact mini gauge in the status row, circular ring chip, or hidden.",
+        "context bar meter gauge progress ring usage tokens window agent",
         SettingsCategory::AgentsAndChat,
         |s: &AppSettings| s.agent_context_bar_style,
         |s: &mut AppSettings, v| s.agent_context_bar_style = v,
         [
-            ("Top hairline", AgentContextBarStyle::ProgressBar),
+            ("Mini Gauge", AgentContextBarStyle::ProgressBar),
             ("Ring", AgentContextBarStyle::RingChip),
             ("Hidden", AgentContextBarStyle::Hidden),
         ]

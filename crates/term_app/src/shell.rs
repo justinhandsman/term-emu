@@ -9794,10 +9794,7 @@ impl ShellView {
                 }
                 section = section.child(
                     div()
-                        .ml(px(6.0))
                         .pl(px(6.0))
-                        .border_l_1()
-                        .border_color(tokens.border_subtle.opacity(0.65))
                         .flex()
                         .flex_col()
                         .gap(px(2.0))

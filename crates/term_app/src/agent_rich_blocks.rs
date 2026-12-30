@@ -3822,27 +3822,35 @@ fn render_interactive_flowchart(
     let canvas_el = canvas(
         move |_bounds, _window, _cx| (),
         move |bounds: Bounds<Pixels>, (), window, _cx| {
+            // `bounds.origin` is already in raw window pixels; apply `app_zoom` ONLY to
+            // local diagram coordinates (`scale = zoom * app_zoom`), never to `ox`/`oy`.
+            let app_z = crate::theme::app_zoom();
+            let scale = zoom * app_z;
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
 
             // 1. Subgraph containers
             for grp in &groups_paint {
                 let c = pal[grp.color_index % pal.len()];
-                let gx = ox + grp.x * zoom;
-                let gy = oy + grp.y * zoom;
-                let gw = grp.width * zoom;
-                let gh = grp.height * zoom;
+                let gx = ox + grp.x * scale;
+                let gy = oy + grp.y * scale;
+                let gw = grp.width * scale;
+                let gh = grp.height * scale;
                 window.paint_quad(quad(
-                    Bounds::new(point(px(gx), px(gy)), size(px(gw), px(gh))),
-                    Corners::all(px(10.0 * zoom)),
+                    Bounds::new(
+                        point(gpui_kit::px(gx), gpui_kit::px(gy)),
+                        size(gpui_kit::px(gw), gpui_kit::px(gh)),
+                    ),
+                    Corners::all(gpui_kit::px(10.0 * scale)),
                     c.opacity(if is_dark { 0.065 } else { 0.055 }),
-                    Edges::all(px(1.0)),
+                    Edges::all(gpui_kit::px(1.0 * app_z)),
                     c.opacity(0.32),
                     BorderStyle::Dashed,
                 ));
             }
 
             // 2. Edges & Arrowheads
+            let arrow_sz = 7.0 * scale;
             for e in &edges_paint {
                 if e.points.len() < 2 {
                     continue;
@@ -3867,23 +3875,33 @@ fn render_interactive_flowchart(
                             1.5
                         }
                     }
-                };
+                } * app_z;
 
                 let pts: Vec<Point<Pixels>> = e
                     .points
                     .iter()
-                    .map(|&(x, y)| point(px(ox + x * zoom), px(oy + y * zoom)))
+                    .map(|&(x, y)| canvas_window_point(ox, oy, x, y, scale))
                     .collect();
 
+                // Pull stroke endpoint back into the arrowhead base so the tip stays crisp.
+                let mut stroke_pts = pts.clone();
+                let n = stroke_pts.len();
+                stroke_pts[n - 1] =
+                    retract_point_along(stroke_pts[n - 2], stroke_pts[n - 1], arrow_sz * 0.72);
+                if e.bidirectional {
+                    stroke_pts[0] =
+                        retract_point_along(stroke_pts[1], stroke_pts[0], arrow_sz * 0.72);
+                }
+
                 if e.style == DiagramEdgeStyle::Dashed {
-                    paint_dashed_curve(&pts, stroke_w, stroke_c, window);
+                    paint_dashed_curve(&stroke_pts, stroke_w, stroke_c, window);
                 } else {
-                    let mut pb = PathBuilder::stroke(px(stroke_w));
-                    pb.move_to(pts[0]);
-                    if pts.len() == 4 {
-                        pb.cubic_bezier_to(pts[3], pts[1], pts[2]);
+                    let mut pb = PathBuilder::stroke(gpui_kit::px(stroke_w));
+                    pb.move_to(stroke_pts[0]);
+                    if stroke_pts.len() == 4 {
+                        pb.cubic_bezier_to(stroke_pts[3], stroke_pts[1], stroke_pts[2]);
                     } else {
-                        for p in &pts[1..] {
+                        for p in &stroke_pts[1..] {
                             pb.line_to(*p);
                         }
                     }
@@ -3893,10 +3911,9 @@ fn render_interactive_flowchart(
                 }
 
                 // Arrowhead at target
-                let n = pts.len();
-                paint_arrowhead(pts[n - 2], pts[n - 1], 7.0 * zoom, stroke_c, window);
+                paint_arrowhead(pts[n - 2], pts[n - 1], arrow_sz, stroke_c, window);
                 if e.bidirectional {
-                    paint_arrowhead(pts[1], pts[0], 7.0 * zoom, stroke_c, window);
+                    paint_arrowhead(pts[1], pts[0], arrow_sz, stroke_c, window);
                 }
             }
         },
@@ -4059,7 +4076,23 @@ fn render_interactive_flowchart(
                                     }
                                     cx.notify();
                                 }))
-                                .child(div().min_w_0().truncate().child(node.label.clone()))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(1.5 * zoom))
+                                        .children(node.label.lines().map(|line| {
+                                            div()
+                                                .w_full()
+                                                .text_center()
+                                                .line_height(px(15.0 * zoom))
+                                                .child(line.to_string())
+                                        })),
+                                )
                         })),
                 ),
         )
@@ -4178,55 +4211,56 @@ fn render_interactive_sequence(
     let canvas_el = canvas(
         move |_bounds, _window, _cx| (),
         move |bounds: Bounds<Pixels>, (), window, _cx| {
+            let app_z = crate::theme::app_zoom();
+            let scale = zoom * app_z;
             let ox: f32 = bounds.origin.x.into();
             let oy: f32 = bounds.origin.y.into();
 
             // Dashed lifelines
             for col in &cols_paint {
-                let x = ox + col.center_x * zoom;
-                let y0 = oy + lifeline_top * zoom;
-                let y1 = oy + lifeline_bottom * zoom;
-                paint_dashed_segment(point(px(x), px(y0)), point(px(x), px(y1)), 1.2, line_c, window);
+                let p0 = canvas_window_point(ox, oy, col.center_x, lifeline_top, scale);
+                let p1 = canvas_window_point(ox, oy, col.center_x, lifeline_bottom, scale);
+                paint_dashed_segment(p0, p1, 1.2 * app_z, line_c, window);
             }
 
             // Messages
+            let arrow_sz = 6.5 * scale;
             for m in &msgs_paint {
                 let c = pal[m.from_idx % pal.len()];
-                let y = oy + m.y * zoom;
-                let x0 = ox + m.from_x * zoom;
-                let x1 = ox + m.to_x * zoom;
                 if m.is_self {
-                    let loop_x = x0 + 36.0 * zoom;
-                    let y2 = y + 18.0 * zoom;
+                    let loop_x = m.from_x + 36.0;
+                    let y2 = m.y + 18.0;
                     let pts = [
-                        point(px(x0), px(y)),
-                        point(px(loop_x), px(y)),
-                        point(px(loop_x), px(y2)),
-                        point(px(x0), px(y2)),
+                        canvas_window_point(ox, oy, m.from_x, m.y, scale),
+                        canvas_window_point(ox, oy, loop_x, m.y, scale),
+                        canvas_window_point(ox, oy, loop_x, y2, scale),
+                        canvas_window_point(ox, oy, m.from_x, y2, scale),
                     ];
-                    let mut pb = PathBuilder::stroke(px(1.5));
+                    let end = retract_point_along(pts[2], pts[3], arrow_sz * 0.72);
+                    let mut pb = PathBuilder::stroke(gpui_kit::px(1.5 * app_z));
                     pb.move_to(pts[0]);
-                    for p in &pts[1..] {
-                        pb.line_to(*p);
-                    }
+                    pb.line_to(pts[1]);
+                    pb.line_to(pts[2]);
+                    pb.line_to(end);
                     if let Ok(path) = pb.build() {
                         window.paint_path(path, c);
                     }
-                    paint_arrowhead(pts[2], pts[3], 6.5 * zoom, c, window);
+                    paint_arrowhead(pts[2], pts[3], arrow_sz, c, window);
                 } else {
-                    let p0 = point(px(x0), px(y));
-                    let p1 = point(px(x1), px(y));
+                    let p0 = canvas_window_point(ox, oy, m.from_x, m.y, scale);
+                    let p1 = canvas_window_point(ox, oy, m.to_x, m.y, scale);
+                    let end = retract_point_along(p0, p1, arrow_sz * 0.72);
                     if m.dashed {
-                        paint_dashed_segment(p0, p1, 1.5, arrow_c.opacity(0.85), window);
-                        paint_arrowhead(p0, p1, 6.5 * zoom, arrow_c.opacity(0.85), window);
+                        paint_dashed_segment(p0, end, 1.5 * app_z, arrow_c.opacity(0.85), window);
+                        paint_arrowhead(p0, p1, arrow_sz, arrow_c.opacity(0.85), window);
                     } else {
-                        let mut pb = PathBuilder::stroke(px(1.6));
+                        let mut pb = PathBuilder::stroke(gpui_kit::px(1.6 * app_z));
                         pb.move_to(p0);
-                        pb.line_to(p1);
+                        pb.line_to(end);
                         if let Ok(path) = pb.build() {
                             window.paint_path(path, c);
                         }
-                        paint_arrowhead(p0, p1, 6.5 * zoom, c, window);
+                        paint_arrowhead(p0, p1, arrow_sz, c, window);
                     }
                 }
             }
@@ -4304,11 +4338,33 @@ fn render_interactive_sequence(
         .into_any_element()
 }
 
+#[inline]
+fn canvas_window_point(ox: f32, oy: f32, local_x: f32, local_y: f32, scale: f32) -> Point<Pixels> {
+    point(
+        gpui_kit::px(ox + local_x * scale),
+        gpui_kit::px(oy + local_y * scale),
+    )
+}
+
+#[inline]
+fn retract_point_along(from: Point<Pixels>, to: Point<Pixels>, dist_px: f32) -> Point<Pixels> {
+    let (fx, fy): (f32, f32) = (from.x.into(), from.y.into());
+    let (tx, ty): (f32, f32) = (to.x.into(), to.y.into());
+    let dx = tx - fx;
+    let dy = ty - fy;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= dist_px + 0.5 {
+        return to;
+    }
+    let scale = (len - dist_px) / len;
+    point(gpui_kit::px(fx + dx * scale), gpui_kit::px(fy + dy * scale))
+}
+
 fn paint_dashed_curve(pts: &[Point<Pixels>], width: f32, color: Hsla, window: &mut Window) {
     if pts.len() < 2 {
         return;
     }
-    let mut pb = PathBuilder::stroke(px(width));
+    let mut pb = PathBuilder::stroke(gpui_kit::px(width));
     let mut has_segments = false;
     if pts.len() == 4 {
         let p0 = (f32::from(pts[0].x), f32::from(pts[0].y));
@@ -4321,8 +4377,8 @@ fn paint_dashed_curve(pts: &[Point<Pixels>], width: f32, color: Hsla, window: &m
             let t1 = (i + 1).min(steps) as f32 / steps as f32;
             let a = cubic_pt(p0, c1, c2, p3, t0);
             let b = cubic_pt(p0, c1, c2, p3, t1);
-            pb.move_to(point(px(a.0), px(a.1)));
-            pb.line_to(point(px(b.0), px(b.1)));
+            pb.move_to(point(gpui_kit::px(a.0), gpui_kit::px(a.1)));
+            pb.line_to(point(gpui_kit::px(b.0), gpui_kit::px(b.1)));
             has_segments = true;
         }
     } else {
@@ -4377,8 +4433,8 @@ fn append_dashed_segment(
         let d_end = (d + dash).min(dist);
         let t0 = d / dist;
         let t1 = d_end / dist;
-        pb.move_to(point(px(ax + dx * t0), px(ay + dy * t0)));
-        pb.line_to(point(px(ax + dx * t1), px(ay + dy * t1)));
+        pb.move_to(point(gpui_kit::px(ax + dx * t0), gpui_kit::px(ay + dy * t0)));
+        pb.line_to(point(gpui_kit::px(ax + dx * t1), gpui_kit::px(ay + dy * t1)));
         d += step;
     }
     true
@@ -4391,7 +4447,7 @@ fn paint_dashed_segment(
     color: Hsla,
     window: &mut Window,
 ) {
-    let mut pb = PathBuilder::stroke(px(width));
+    let mut pb = PathBuilder::stroke(gpui_kit::px(width));
     if append_dashed_segment(&mut pb, a, b)
         && let Ok(path) = pb.build()
     {
@@ -4423,9 +4479,15 @@ fn paint_arrowhead(
     let half_w = size_px * 0.45;
 
     let mut pb = PathBuilder::fill();
-    pb.move_to(point(px(tx), px(ty)));
-    pb.line_to(point(px(base_x + px_v * half_w), px(base_y + py_v * half_w)));
-    pb.line_to(point(px(base_x - px_v * half_w), px(base_y - py_v * half_w)));
+    pb.move_to(point(gpui_kit::px(tx), gpui_kit::px(ty)));
+    pb.line_to(point(
+        gpui_kit::px(base_x + px_v * half_w),
+        gpui_kit::px(base_y + py_v * half_w),
+    ));
+    pb.line_to(point(
+        gpui_kit::px(base_x - px_v * half_w),
+        gpui_kit::px(base_y - py_v * half_w),
+    ));
     pb.close();
     if let Ok(path) = pb.build() {
         window.paint_path(path, color);
@@ -8867,5 +8929,22 @@ Some prose with #hashtag untouched.
         let misses_before = memo.misses;
         let _ = memo.get_or_highlight("rust", "let beta = 2;");
         assert_eq!(memo.misses, misses_before + 1);
+    }
+
+    #[test]
+    fn canvas_window_point_never_double_zooms_bounds_origin() {
+        // Even at non-1.0 app_zoom, `ox`/`oy` must remain exact raw window pixels while
+        // local coordinates scale cleanly by `zoom * app_zoom`.
+        let p = canvas_window_point(250.0, 180.0, 40.0, 20.0, 1.25);
+        assert!((f32::from(p.x) - 300.0).abs() < 0.01);
+        assert!((f32::from(p.y) - 205.0).abs() < 0.01);
+
+        let r = retract_point_along(
+            point(gpui_kit::px(100.0), gpui_kit::px(50.0)),
+            point(gpui_kit::px(200.0), gpui_kit::px(50.0)),
+            6.0,
+        );
+        assert!((f32::from(r.x) - 194.0).abs() < 0.01);
+        assert!((f32::from(r.y) - 50.0).abs() < 0.01);
     }
 }

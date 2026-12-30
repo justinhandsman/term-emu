@@ -741,9 +741,7 @@ fn render_omp_provider_onboarding_section(
                         d.child(
                             div()
                                 .ml(px(34.0))
-                                .pl(px(10.0))
-                                .border_l_2()
-                                .border_color(tokens.border_strong)
+                                .pl(px(6.0))
                                 .flex()
                                 .flex_col()
                                 .gap(px(6.0))

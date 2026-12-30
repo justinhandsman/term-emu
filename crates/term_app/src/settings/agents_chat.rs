@@ -1321,9 +1321,6 @@ fn render_preset_mini_wireframe(style: AgentChatStyle, tokens: &ThemeTokens) -> 
             .gap(px(6.0))
             .child(
                 div()
-                    .pl(px(5.0))
-                    .border_l_1()
-                    .border_color(accent.opacity(0.60))
                     .child(bar(0.72, 2.5, hi.opacity(0.8))),
             )
             .child(
@@ -1556,8 +1553,8 @@ fn render_context_bar_row(
     let modified = settings.agent_context_bar_style != defaults.agent_context_bar_style;
     let default_val = defaults.agent_context_bar_style;
     setting_row_ex(
-        "Context bar style",
-        Some("Display context window usage as a top hairline progress bar, compact ring chip, or hidden."),
+        "Context meter style",
+        Some("Display context window usage as a compact mini gauge in the status row, circular ring chip, or hidden."),
         modified,
         modified.then(|| {
             inline_reset_button(
@@ -1573,7 +1570,7 @@ fn render_context_bar_row(
             "agent-context-bar-style",
             [
                 (
-                    "Top hairline",
+                    AgentContextBarStyle::ProgressBar.label(),
                     settings.agent_context_bar_style == AgentContextBarStyle::ProgressBar,
                 ),
                 (

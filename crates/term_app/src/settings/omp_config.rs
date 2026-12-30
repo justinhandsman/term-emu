@@ -620,8 +620,6 @@ fn render_omp_dynamic_entry_row(
                 .w_full()
                 .pt(px(2.0))
                 .pl(px(10.0))
-                .border_l_2()
-                .border_color(tokens.border_strong)
                 .flex()
                 .flex_col()
                 .gap(px(6.0))

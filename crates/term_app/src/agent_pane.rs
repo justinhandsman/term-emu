@@ -2494,17 +2494,13 @@ impl AgentPaneView {
                 return;
             }
             if is_busy && !self.snapshot.queued_messages.is_empty() {
-                let has_steering = self.snapshot.queued_messages.iter().any(|q| q.is_steering);
                 if let Some(sess) = &self.session {
-                    if has_steering || send_immediately {
-                        self.last_queued_msg = None;
-                        sess.interrupt_and_send_queued(None);
-                    } else if self.snapshot.pending_queued_count() > 0 {
-                        let target_id = self.last_queued_msg.take().and_then(|(id, at)| {
-                            (at.elapsed() <= Duration::from_millis(1500)).then_some(id)
-                        });
-                        sess.promote_queued_message(target_id.as_deref());
-                    }
+                    let target_id = self.last_queued_msg.take().and_then(|(id, at)| {
+                        (at.elapsed() <= Duration::from_millis(1500)).then_some(id)
+                    });
+                    // 2-step queue flow: Enter 1 queues, Enter 2 immediately interrupts & sends
+                    // (no 3-click "Queued -> Steer/Sent -> Send again" cascade).
+                    sess.interrupt_and_send_queued(target_id.as_deref());
                     self.poll_session(cx);
                     cx.notify();
                 }
@@ -4744,25 +4740,16 @@ impl AgentPaneView {
                 }
                 AgentChatStyle::Spine => div()
                     .relative()
-                    .pl(px(22.0))
+                    .pl(px(16.0))
                     .when(use_mono, |d| d.font_family(style_mono.clone()))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(6.5))
-                            .top_0()
-                            .bottom(px(-row_pb))
-                            .w(px(1.5))
-                            .bg(style_border.opacity(0.85)),
-                    )
                     .when(show_spine_dot, |d| {
                         d.child(
                             div()
                                 .absolute()
-                                .left(px(3.0))
+                                .left(px(2.0))
                                 .top(px(if is_user { 12.0 } else { 7.0 }))
-                                .w(px(8.5))
-                                .h(px(8.5))
+                                .w(px(7.0))
+                                .h(px(7.0))
                                 .rounded_full()
                                 .bg(dot_color)
                                 .border_1()
@@ -4924,8 +4911,6 @@ impl AgentPaneView {
                             .flex_shrink_0()
                             .pt(px(if is_user { 8.0 } else { 3.0 }))
                             .pr(px(10.0))
-                            .border_r_1()
-                            .border_color(style_border.opacity(0.7))
                             .flex()
                             .flex_col()
                             .items_end()
@@ -4987,37 +4972,15 @@ impl AgentPaneView {
                                 })
                                 .border_1()
                                 .border_color(style_border)
-                                .flex()
-                                .items_stretch()
-                                .child(
-                                    div()
-                                        .w(px(3.0))
-                                        .flex_shrink_0()
-                                        .rounded_l(px(4.0))
-                                        .bg(dot_color.opacity(0.85)),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .px(px(12.0))
-                                        .py(px(8.0))
-                                        .child(el),
-                                ),
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .child(el),
                         )
                         .into_any_element()
                 }
                 AgentChatStyle::Zen => div()
                     .w_full()
                     .py(px(if is_user { 6.0 } else { 4.0 }))
-                    .when(
-                        is_user && user_bubble_style == AgentUserBubbleStyle::EditorialLeft,
-                        |d| {
-                            d.pl(px(12.0))
-                                .border_l_2()
-                                .border_color(style_accent.opacity(0.45))
-                        },
-                    )
                     .child(el)
                     .into_any_element(),
             }
@@ -5047,6 +5010,7 @@ impl AgentPaneView {
                     working,
                     all_open,
                     held_count,
+                    !next_same_run,
                     tokens,
                     cx,
                 );
@@ -5571,6 +5535,7 @@ impl AgentPaneView {
         working: bool,
         all_open: bool,
         held_count: usize,
+        is_sole_row: bool,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -5626,7 +5591,7 @@ impl AgentPaneView {
             .id(SharedString::from(format!("work-run-head-{run_key}")))
             .w_full()
             .px(px(4.0))
-            .py(px(3.0))
+            .py(px(1.5))
             .rounded(px(6.0))
             .tooltip(move |w, cx| Tooltip::new(summary_tip.clone()).build(w, cx))
             .when(can_toggle, |d| {
@@ -5706,6 +5671,48 @@ impl AgentPaneView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(tokens.danger)
                                 .child(format!("× {failed_count} failed")),
+                        )
+                    })
+                    .when(is_sole_row && held_count > 0 && !all_open, |row| {
+                        let mut icons: Vec<(IconName, Hsla)> = Vec::new();
+                        if let Some(run) = self.snapshot.items.get(start_idx..end_idx) {
+                            for it in run {
+                                if icons.len() >= 4 {
+                                    break;
+                                }
+                                match it {
+                                    AgentTranscriptItem::Thinking { .. } => {
+                                        if !icons.iter().any(|(ic, _)| *ic == IconName::Brain) {
+                                            icons.push((IconName::Brain, tokens.warning));
+                                        }
+                                    }
+                                    AgentTranscriptItem::Tool(tc) => {
+                                        let vis = tool_category_visual(tc.category, tokens);
+                                        if !icons.iter().any(|(ic, _)| *ic == vis.0) {
+                                            icons.push(vis);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .pl(px(2.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.5))
+                                .children(icons.into_iter().map(|(ic, col)| {
+                                    Icon::new(ic).size(px(10.5)).text_color(col.opacity(0.72))
+                                }))
+                                .child(
+                                    div()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.2))
+                                        .text_color(tokens.text_faint)
+                                        .child(format!("+{held_count}")),
+                                ),
                         )
                     })
                     .when(has_diff_stats, |row| {
@@ -5805,21 +5812,17 @@ impl AgentPaneView {
         }
         let key_click = run_key.to_string();
         let hover_bg = tokens.hover_bg;
-        let rail_col = tokens.border_subtle.opacity(0.68);
 
         div()
-            .pl(px(12.0))
-            .ml(px(9.0))
-            .border_l_1()
-            .border_color(rail_col)
-            .when(is_last_row, |d| d.pb(px(2.0)))
+            .pl(px(16.0))
+            .when(is_last_row, |d| d.pb(px(1.0)))
             .child(
                 div()
                     .id(SharedString::from(format!("work-run-more-{run_key}")))
                     .cursor_pointer()
                     .w_full()
-                    .px(px(6.0))
-                    .py(px(2.5))
+                    .px(px(5.0))
+                    .py(px(1.5))
                     .rounded(px(5.5))
                     .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
                     .flex()
@@ -5877,7 +5880,6 @@ impl AgentPaneView {
         let settings = cx.global::<AppThemeState>().settings.clone();
         let show_timings = settings.agent_show_tool_timings;
         let hover_bg = tokens.hover_bg;
-        let rail_col = tokens.border_subtle.opacity(0.68);
         let reduce_motion = cx.reduce_motion();
         let shimmer_cycle = (self.anim_phase / (1.4 * 2.4)).rem_euclid(1.0);
 
@@ -6393,13 +6395,10 @@ impl AgentPaneView {
                 .child(b)
         });
 
-        // Plain outer container: ZERO on_click / ZERO on_mouse_down!
+        // Plain outer container: ZERO on_click / ZERO on_mouse_down and no left vertical line.
         div()
-            .pl(px(12.0))
-            .ml(px(9.0))
-            .border_l_1()
-            .border_color(rail_col)
-            .when(is_last_in_run, |d| d.pb(px(2.0)))
+            .pl(px(16.0))
+            .when(is_last_in_run, |d| d.pb(px(1.0)))
             .flex()
             .flex_col()
             .child(header_el)
@@ -6635,7 +6634,6 @@ impl AgentPaneView {
                 return None;
             }
             let total_steps = milestones.len();
-            let spine_col = tokens.border_subtle.opacity(0.68);
             let mut step_els: Vec<AnyElement> = Vec::with_capacity(total_steps);
             for (idx, (title, body)) in milestones.into_iter().enumerate() {
                 let is_last = idx + 1 == total_steps;
@@ -6704,17 +6702,6 @@ impl AgentPaneView {
                     .flex_col()
                     .gap(px(6.0))
                     .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
-                    .when(total_steps > 1, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left(px(2.5))
-                                .top(px(7.0))
-                                .bottom(px(7.0))
-                                .w(px(1.0))
-                                .bg(spine_col),
-                        )
-                    })
                     .children(step_els)
                     .into_any_element(),
             );
@@ -7704,10 +7691,7 @@ impl AgentPaneView {
                     }
                     Some(
                         div()
-                            .pl(px(15.0))
-                            .ml(px(3.5))
-                            .border_l_1()
-                            .border_color(tokens.border_subtle.opacity(0.65))
+                            .pl(px(14.0))
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -7742,7 +7726,6 @@ impl AgentPaneView {
                     )
                 } else {
                     let total_steps = milestones.len();
-                    let spine_col = tokens.border_subtle.opacity(0.68);
                     let mut step_els: Vec<AnyElement> = Vec::with_capacity(total_steps);
                     for (idx, (title, body)) in milestones.into_iter().enumerate() {
                         let is_last = idx + 1 == total_steps;
@@ -7807,22 +7790,10 @@ impl AgentPaneView {
                         div()
                             .relative()
                             .pl(px(16.0))
-                            .ml(px(3.0))
                             .flex()
                             .flex_col()
                             .gap(px(8.0))
                             .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
-                            .when(total_steps > 1, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(3.0))
-                                        .top(px(7.0))
-                                        .bottom(px(7.0))
-                                        .w(px(1.0))
-                                        .bg(spine_col),
-                                )
-                            })
                             .children(step_els)
                             .into_any_element(),
                     )
@@ -8050,11 +8021,11 @@ impl AgentPaneView {
 
         div()
             .id(SharedString::from(format!("asst-{id}")))
+            .relative()
             .group(asst_grp.clone())
-            .py(px(2.0))
+            .py(px(1.0))
             .flex()
             .flex_col()
-            .gap(px(5.0))
             .child(render_rich_markdown_body(
                 self,
                 id,
@@ -8067,9 +8038,18 @@ impl AgentPaneView {
             .when(!use_stream_fade && text.trim().len() >= 12, |el| {
                 el.child(
                     div()
+                        .absolute()
+                        .right_0()
+                        .top(px(-2.0))
+                        .px(px(3.0))
+                        .py(px(1.5))
+                        .rounded(px(6.0))
+                        .bg(tokens.surface_dialog.opacity(0.92))
+                        .border_1()
+                        .border_color(tokens.border_subtle)
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(2.0))
                         .when(!copied, |d| {
                             d.opacity(0.0).group_hover(asst_grp, |s| s.opacity(1.0))
                         })
@@ -11032,57 +11012,53 @@ impl AgentPaneView {
             return self.render_plan_review_card(e, meta, tokens, cx);
         }
 
-        // Resolved Q&A in transcript: crisp 1-line summary pill
+        // Resolved Q&A in transcript: compact borderless inline Q&A showing the real question
+        // and human-readable answer text (no bulky dark bar, no raw option index like "1").
         if let Some(resolved_lbl) = &e.resolved {
-            let short_q: String = e
-                .message
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("Question answered")
-                .trim()
-                .chars()
-                .take(72)
-                .collect();
+            let question_text = resolve_elicitation_question_text(e);
+            let answer_text = resolve_elicitation_answer_text(e, resolved_lbl);
             return div()
                 .id(SharedString::from(format!("elicit-done-{}", e.id)))
                 .w_full()
-                .py(px(4.0))
-                .px(px(10.0))
-                .rounded(px(8.0))
-                .bg(translucent_theme_surface(tokens, 0.03, 0.55))
-                .border_1()
-                .border_color(tokens.border_subtle)
+                .py(px(2.5))
+                .px(px(4.0))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
+                .flex_col()
+                .gap(px(2.0))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
+                        .w_full()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap(px(6.0))
                         .child(
                             Icon::new(IconName::Check)
-                                .size(px(12.0))
+                                .size(px(11.5))
+                                .mt(px(2.5))
+                                .flex_shrink_0()
                                 .text_color(tokens.success),
                         )
                         .child(
                             div()
-                                .truncate()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(11.5))
+                                .line_height(px(16.0))
                                 .text_color(tokens.text_muted)
-                                .child(short_q),
+                                .child(question_text),
                         ),
                 )
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .text_size(px(11.0))
+                        .pl(px(17.5))
+                        .text_size(px(12.0))
+                        .line_height(px(17.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.success)
-                        .child(resolved_lbl.clone()),
+                        .text_color(tokens.text)
+                        .child(SelectableText::new(
+                            SharedString::from(format!("elicit-ans-{}", e.id)),
+                            answer_text,
+                        )),
                 )
                 .into_any_element();
         }
@@ -11090,21 +11066,18 @@ impl AgentPaneView {
         let prompt_id = e.id.clone();
         let answers_map = self.elicitation_answers.get(&e.id);
         let is_dark = tokens.is_dark;
-        let card_surface = if is_dark {
-            Hsla::white().opacity(0.035)
+        let opt_bg = if is_dark {
+            Hsla::white().opacity(0.03)
         } else {
             Hsla::black().opacity(0.025)
-        };
-        let opt_bg = if is_dark {
-            Hsla::white().opacity(0.04)
-        } else {
-            Hsla::black().opacity(0.03)
         };
         let opt_hover = tokens.hover_bg;
         let accent = tokens.accent;
         let total_fields = e.fields.len();
         let answered_fields = self.count_answered_fields(&e.id, &e.fields, cx);
         let validation_err = self.elicitation_validation_error.get(&e.id).cloned();
+        let show_preamble = !e.message.trim().is_empty()
+            && (e.fields.is_empty() || !is_generic_elicitation_message(&e.message));
 
         let mut field_cards: Vec<AnyElement> = Vec::with_capacity(e.fields.len());
         for (idx, field) in e.fields.iter().enumerate() {
@@ -11121,18 +11094,16 @@ impl AgentPaneView {
             let mut card = div()
                 .id(SharedString::from(format!("elicit-field-{}-{}", e.id, field.key)))
                 .w_full()
-                .p(px(10.0))
-                .rounded(px(9.0))
-                .bg(card_surface)
-                .border_1()
-                .border_color(tokens.border_subtle)
+                .when(idx > 0, |d| {
+                    d.pt(px(8.0)).border_t_1().border_color(tokens.border_subtle)
+                })
                 .flex()
                 .flex_col()
-                .gap(px(7.0))
+                .gap(px(5.0))
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .items_baseline()
                         .justify_between()
                         .gap(px(6.0))
                         .child(
@@ -11140,51 +11111,36 @@ impl AgentPaneView {
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .w(px(18.0))
-                                        .h(px(18.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(accent.opacity(0.16))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(accent)
-                                        .child(format!("{}", idx + 1)),
-                                )
+                                .items_baseline()
+                                .gap(px(5.0))
+                                .when(total_fields > 1, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(accent)
+                                            .child(format!("{}.", idx + 1)),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(12.2))
+                                        .text_size(px(12.4))
+                                        .line_height(px(17.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(tokens.text)
                                         .child(field.title.clone()),
                                 ),
-                        )
-                        .when(field.required, |row| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(tokens.warning)
-                                    .child("Required"),
-                            )
-                        }),
+                        ),
                 )
                 .when_some(field.description.clone(), |c, desc| {
                     c.child(
                         div()
-                            .pl(px(24.0))
                             .text_size(px(11.2))
-                            .line_height(px(16.0))
+                            .line_height(px(15.5))
                             .text_color(tokens.text_muted)
                             .child(desc),
                     )
@@ -11192,7 +11148,7 @@ impl AgentPaneView {
 
             match field.kind {
                 AgentElicitationFieldKind::SingleSelect => {
-                    let mut opts_col = div().pl(px(24.0)).flex().flex_col().gap(px(5.0));
+                    let mut opts_col = div().flex().flex_col().gap(px(3.5));
                     for opt in &field.options {
                         let is_sel = !other_enabled && selected_vals.contains(&opt.value);
                         let pid = e.id.clone();
@@ -11205,20 +11161,20 @@ impl AgentPaneView {
                                     e.id, field.key, opt.value
                                 )))
                                 .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(7.5))
-                                .bg(if is_sel { accent.opacity(0.16) } else { opt_bg })
+                                .px(px(9.0))
+                                .py(px(5.5))
+                                .rounded(px(6.5))
+                                .bg(if is_sel { accent.opacity(0.14) } else { opt_bg })
                                 .border_1()
                                 .border_color(if is_sel {
-                                    accent.opacity(0.65)
+                                    accent.opacity(0.60)
                                 } else {
-                                    tokens.border_subtle
+                                    tokens.border_subtle.opacity(0.75)
                                 })
-                                .hover(move |s| s.bg(if is_sel { accent.opacity(0.20) } else { opt_hover }))
+                                .hover(move |s| s.bg(if is_sel { accent.opacity(0.18) } else { opt_hover }))
                                 .flex()
                                 .items_start()
-                                .gap(px(8.0))
+                                .gap(px(7.5))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let st = this
                                         .elicitation_answers
@@ -11362,7 +11318,7 @@ impl AgentPaneView {
                     card = card.child(opts_col);
                 }
                 AgentElicitationFieldKind::MultiSelect => {
-                    let mut opts_col = div().pl(px(24.0)).flex().flex_col().gap(px(5.0));
+                    let mut opts_col = div().flex().flex_col().gap(px(3.5));
                     for opt in &field.options {
                         let is_checked = selected_vals.contains(&opt.value);
                         let pid = e.id.clone();
@@ -11376,13 +11332,13 @@ impl AgentPaneView {
                                     e.id, field.key, opt.value
                                 )))
                                 .cursor_pointer()
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(7.5))
-                                .bg(if is_checked { accent.opacity(0.16) } else { opt_bg })
+                                .px(px(9.0))
+                                .py(px(5.5))
+                                .rounded(px(6.5))
+                                .bg(if is_checked { accent.opacity(0.14) } else { opt_bg })
                                 .border_1()
                                 .border_color(if is_checked {
-                                    accent.opacity(0.65)
+                                    accent.opacity(0.60)
                                 } else {
                                     tokens.border_subtle
                                 })
@@ -11559,10 +11515,9 @@ impl AgentPaneView {
                 AgentElicitationFieldKind::Boolean => {
                     let cur_bool = selected_vals.first().map(String::as_str);
                     let row = div()
-                        .pl(px(24.0))
                         .flex()
                         .items_center()
-                        .gap(px(7.0))
+                        .gap(px(6.0))
                         .children([("true", "Yes"), ("false", "No")].into_iter().map(|(v, lbl)| {
                             let is_sel = cur_bool == Some(v);
                             let pid = e.id.clone();
@@ -11607,7 +11562,7 @@ impl AgentPaneView {
                 }
                 AgentElicitationFieldKind::Text | AgentElicitationFieldKind::Number => {
                     if let Some(inp) = input_entity {
-                        card = card.child(div().pl(px(24.0)).child(Input::new(&inp).small()));
+                        card = card.child(Input::new(&inp).small());
                     }
                 }
             }
@@ -11626,91 +11581,63 @@ impl AgentPaneView {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(10.0))
-            // Pinned Form Header
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .pb(px(8.0))
-                    .border_b_1()
-                    .border_color(tokens.border_subtle)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(
-                                Icon::new(IconName::Sparkles)
-                                    .size(px(13.5))
-                                    .text_color(accent),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(tokens.text)
-                                    .child("Needs your input"),
-                            ),
-                    )
-                    .when(total_fields > 0, |hdr| {
-                        hdr.child(
+            .gap(px(8.0))
+            // Compact header shown only when there are multiple questions
+            .when(total_fields > 1, |form| {
+                form.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
                             div()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(accent.opacity(0.14))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child(format!("{total_fields} questions")),
+                        )
+                        .child(
+                            div()
                                 .font_family(tokens.ui_mono.clone())
                                 .text_size(px(10.2))
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(accent)
                                 .child(format!("{answered_fields}/{total_fields} answered")),
-                        )
-                    }),
-            )
-            // Scrollable Form Body (Markdown Preamble + Numbered Question Cards)
+                        ),
+                )
+            })
+            // Scrollable Form Body (flat, single-surface — zero nested box-in-box clutter)
             .child(
                 div()
                     .id(SharedString::from(format!("elicit-body-{}", e.id)))
                     .flex_1()
                     .min_h_0()
-                    .max_h(px(370.0))
+                    .max_h(px(340.0))
                     .overflow_y_scrollbar()
-                    .pr(px(4.0))
+                    .pr(px(2.0))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    .when(!e.message.trim().is_empty(), |body| {
-                        body.child(
-                            div()
-                                .w_full()
-                                .p(px(10.0))
-                                .rounded(px(8.0))
-                                .bg(card_surface)
-                                .border_1()
-                                .border_color(tokens.border_subtle.opacity(0.75))
-                                .child(render_smart_markdown_view(
-                                    self,
-                                    SharedString::from(format!("elicit-md-{}", e.id)),
-                                    &e.message,
-                                    false,
-                                    tokens,
-                                    cx,
-                                )),
-                        )
+                    .gap(px(8.0))
+                    .when(show_preamble, |body| {
+                        body.child(render_smart_markdown_view(
+                            self,
+                            SharedString::from(format!("elicit-md-{}", e.id)),
+                            &e.message,
+                            false,
+                            tokens,
+                            cx,
+                        ))
                     })
                     .children(field_cards),
             )
-            // Pinned Form Footer (Validation Error + Decline + Submit)
+            // Compact Form Footer (Validation Error + Skip + Submit)
             .child(
                 div()
                     .flex_shrink_0()
-                    .pt(px(8.0))
+                    .pt(px(6.0))
                     .border_t_1()
-                    .border_color(tokens.border_subtle)
+                    .border_color(tokens.border_subtle.opacity(0.75))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -11787,7 +11714,11 @@ impl AgentPaneView {
                                                         return;
                                                     }
                                                     if !vals.is_empty() {
-                                                        summary.push(vals.join(", "));
+                                                        let labels: Vec<String> = vals
+                                                            .iter()
+                                                            .map(|v| option_label_for_value(f, v))
+                                                            .collect();
+                                                        summary.push(labels.join(", "));
                                                         obj.insert(
                                                             f.key.clone(),
                                                             Value::Array(
@@ -11816,7 +11747,7 @@ impl AgentPaneView {
                                                         }
                                                         continue;
                                                     };
-                                                    summary.push(val.clone());
+                                                    summary.push(option_label_for_value(f, &val));
                                                     obj.insert(f.key.clone(), Value::String(val));
                                                 }
                                                 AgentElicitationFieldKind::Boolean => {
@@ -11886,8 +11817,8 @@ impl AgentPaneView {
                                             "Submitted".to_string()
                                         } else {
                                             let joined = summary.join(" · ");
-                                            if joined.chars().count() > 64 {
-                                                format!("{}…", joined.chars().take(63).collect::<String>())
+                                            if joined.chars().count() > 160 {
+                                                format!("{}…", joined.chars().take(159).collect::<String>())
                                             } else {
                                                 joined
                                             }
@@ -12120,10 +12051,7 @@ impl AgentPaneView {
         div()
             .id(SharedString::from(format!("irc-block-{id}")))
             .w_full()
-            .pl(px(10.0))
             .py(px(4.0))
-            .border_l_2()
-            .border_color(accent.opacity(0.65))
             .flex()
             .flex_col()
             .gap(px(4.0))
@@ -12737,9 +12665,6 @@ impl AgentPaneView {
                                 |el, intent| {
                                     el.child(
                                         div()
-                                            .pl(px(10.0))
-                                            .border_l_2()
-                                            .border_color(tokens.accent.opacity(0.45))
                                             .text_size(px(12.2))
                                             .italic()
                                             .text_color(tokens.text_muted)
@@ -13598,8 +13523,6 @@ impl AgentPaneView {
             let hover_bg_q = hover_bg;
             let text_faint_q = tokens.text_faint;
             let text_muted_q = tokens.text_muted;
-            let text_q = tokens.text;
-            let border_q = tokens.border_subtle;
             let warning_q = tokens.warning;
             let accent_q = tokens.accent;
             let is_cancelling_q = self.snapshot.cancelling_turn;
@@ -13697,36 +13620,6 @@ impl AgentPaneView {
                                         .flex()
                                         .items_center()
                                         .gap(px(4.0))
-                                        .when(!is_steering, |row| {
-                                            row.child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "queue-send-{}",
-                                                        id_send
-                                                    )))
-                                                    .cursor_pointer()
-                                                    .px(px(6.0))
-                                                    .py(px(1.5))
-                                                    .rounded(px(4.5))
-                                                    .border_1()
-                                                    .border_color(border_q)
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(text_q)
-                                                    .hover(move |s| s.bg(hover_bg_q))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(sess) = &this.session {
-                                                            this.last_queued_msg = None;
-                                                            sess.promote_queued_message(Some(
-                                                                &id_send,
-                                                            ));
-                                                            this.poll_session(cx);
-                                                            cx.notify();
-                                                        }
-                                                    }))
-                                                    .child("Steer"),
-                                            )
-                                        })
                                         .child(
                                             div()
                                                 .id(SharedString::from(format!(
@@ -14079,18 +13972,20 @@ impl AgentPaneView {
                         .gap(px(6.0))
                         .when_some(inline_workers_chip_el, |row, chip| row.child(chip))
                         .when(show_ctx_progress_bar, |row| {
+                            let bar_col = context_progress_edge_color(smooth_ctx_ratio, tokens);
+                            let gauge_fill = smooth_ctx_ratio.clamp(0.04, 1.0);
                             row.child(
                                 div()
                                     .id("composer-context-progress-readout")
                                     .cursor_pointer()
                                     .flex_shrink_0()
-                                    .px(px(5.0))
-                                    .py(px(1.5))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
                                     .rounded(px(5.0))
                                     .hover(move |s| s.bg(hover_bg))
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(5.5))
                                     .font_family(tokens.ui_mono.clone())
                                     .text_size(px(10.5))
                                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
@@ -14106,9 +14001,34 @@ impl AgentPaneView {
                                             };
                                         cx.notify();
                                     }))
-                                    .child(div().text_color(pct_col).child(pct_label))
-                                    .child(div().text_color(tokens.text_faint).child("·"))
-                                    .child(div().text_color(tokens.text_faint).child(win_label)),
+                                    .child(
+                                        div()
+                                            .w(px(28.0))
+                                            .h(px(3.5))
+                                            .rounded_full()
+                                            .bg(ctx_track_col)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(gauge_fill))
+                                                    .rounded_full()
+                                                    .bg(bar_col),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.5))
+                                            .child(div().text_color(pct_col).child(pct_label))
+                                            .child(div().text_color(tokens.text_faint).child("·"))
+                                            .child(
+                                                div()
+                                                    .text_color(tokens.text_faint)
+                                                    .child(win_label),
+                                            ),
+                                    ),
                             )
                         }),
                 )
@@ -16358,61 +16278,54 @@ impl AgentPaneView {
                 .into_any_element()
         };
 
-        let ctx_hairline_edge = (show_ctx_progress_bar && !is_inspecting_sub).then(|| {
-            let bar_col = context_progress_edge_color(smooth_ctx_ratio, tokens);
+        // Pure loading indicator on the top edge of the composer: absent when idle,
+        // full-width gliding accent comet while the agent is actively working (never coupled
+        // to context window capacity).
+        let loading_comet_edge = (is_working && !is_inspecting_sub && !hero_mode).then(|| {
             let reduce_motion = cx.reduce_motion();
-            let fill_frac = smooth_ctx_ratio.clamp(0.012, 1.0);
-            let shimmer_pos = (self.anim_phase * 0.55).rem_euclid(1.36) - 0.30;
+            let comet_pos = (self.anim_phase * 0.42).rem_euclid(1.34) - 0.28;
             let inset_x = if full_bleed_dock {
                 0.0
             } else {
                 (chassis_radius * 0.55).clamp(4.0, 14.0)
             };
-            let tip = ctx_tip.clone();
+            let comet_core = tokens.accent.opacity(0.85);
+            let comet_tip = mix_hsla(tokens.accent, Hsla::white(), 0.52).opacity(0.95);
             div()
-                .id("composer-context-hairline-edge")
-                .cursor_pointer()
+                .id("composer-loading-comet")
                 .w_full()
                 .px(px(inset_x))
-                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.overlay = if this.overlay == ActiveOverlay::ContextBreakdown {
-                        ActiveOverlay::None
-                    } else {
-                        ActiveOverlay::ContextBreakdown
-                    };
-                    cx.notify();
-                }))
                 .child(
                     div()
                         .relative()
                         .w_full()
                         .h(px(1.5))
                         .rounded_full()
-                        .bg(tokens.border_subtle.opacity(0.42))
+                        .bg(tokens.accent.opacity(if reduce_motion { 0.45 } else { 0.10 }))
                         .overflow_hidden()
-                        .child(
-                            div()
-                                .relative()
-                                .h_full()
-                                .w(relative(fill_frac))
-                                .rounded_full()
-                                .bg(bar_col)
-                                .overflow_hidden()
-                                .when(is_working && !reduce_motion, |fill| {
-                                    fill.child(
+                        .when(!reduce_motion, |track| {
+                            track.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(relative(comet_pos))
+                                    .w(relative(0.28))
+                                    .rounded_full()
+                                    .bg(comet_core)
+                                    .overflow_hidden()
+                                    .child(
                                         div()
                                             .absolute()
                                             .top_0()
                                             .bottom_0()
-                                            .left(relative(shimmer_pos))
-                                            .w(relative(0.30))
-                                            .bg(mix_hsla(bar_col, Hsla::white(), 0.55)
-                                                .opacity(0.75)),
-                                    )
-                                }),
-                        ),
+                                            .right_0()
+                                            .w(relative(0.35))
+                                            .rounded_full()
+                                            .bg(comet_tip),
+                                    ),
+                            )
+                        }),
                 )
         });
 
@@ -16446,7 +16359,7 @@ impl AgentPaneView {
             .relative()
             .w_full()
             .bg(composer_bg)
-            .when_some(ctx_hairline_edge, |d, edge| d.child(edge))
+            .when_some(loading_comet_edge, |d, edge| d.child(edge))
             .when_some(bash_preview_mode, |d, (label, local_only)| {
                 let badge_col = if local_only {
                     tokens.warning
@@ -23885,6 +23798,7 @@ fn build_transcript_row_specs(
                     shows.push(sh);
                 }
 
+                let has_visible_steps = shows.iter().any(|&sh| sh != WorkStepShow::Gone);
                 rows.push(TranscriptRowSpec::WorkRunHead {
                     run_key: run_key.clone(),
                     start_idx: start,
@@ -23894,7 +23808,10 @@ fn build_transcript_row_specs(
                     all_open: show_all,
                     held_count,
                 });
-                if held_count > 0 {
+                // Collapsed finished runs fold their icon summary inline into `WorkRunHead`
+                // (1 single compact line); emit a separate `WorkRunMore` row only when there
+                // are visible steps beneath it (live working window or user-opened step).
+                if held_count > 0 && has_visible_steps {
                     rows.push(TranscriptRowSpec::WorkRunMore {
                         run_key: run_key.clone(),
                         start_idx: start,
@@ -25419,6 +25336,84 @@ fn context_progress_edge_color(ratio: f32, tokens: &ThemeTokens) -> Hsla {
     }
 }
 
+fn is_generic_elicitation_message(msg: &str) -> bool {
+    let lower = msg.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "the agent has a question."
+        || lower == "the agent has a question"
+        || lower == "needs your input"
+        || lower == "please answer the following question."
+        || lower == "please answer the following questions."
+        || lower == "please answer the following question(s)."
+}
+
+fn option_label_for_value(field: &AgentElicitationField, val: &str) -> String {
+    field
+        .options
+        .iter()
+        .find(|o| o.value == val)
+        .map(|o| o.label.clone())
+        .unwrap_or_else(|| val.to_string())
+}
+
+fn resolve_elicitation_question_text(e: &AgentElicitationPrompt) -> String {
+    let msg_line = e
+        .message
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .unwrap_or("");
+    if !msg_line.is_empty() && !is_generic_elicitation_message(msg_line) {
+        return msg_line.to_string();
+    }
+    if let Some(first_field) = e.fields.first() {
+        let title = first_field.title.trim();
+        if !title.is_empty() {
+            return if e.fields.len() > 1 {
+                format!("{title} (+{} more)", e.fields.len() - 1)
+            } else {
+                title.to_string()
+            };
+        }
+    }
+    if !msg_line.is_empty() {
+        msg_line.to_string()
+    } else {
+        "Question answered".to_string()
+    }
+}
+
+fn resolve_elicitation_answer_text(e: &AgentElicitationPrompt, raw_resolved: &str) -> String {
+    let trimmed = raw_resolved.trim();
+    if trimmed.is_empty() {
+        return "Submitted".to_string();
+    }
+    // Map legacy raw option values (e.g. "1" or "opt_a · opt_b") back to human-readable labels.
+    let parts: Vec<&str> = trimmed.split(" · ").collect();
+    if !e.fields.is_empty() && parts.len() == e.fields.len() {
+        let mapped: Vec<String> = parts
+            .iter()
+            .zip(e.fields.iter())
+            .map(|(part, field)| {
+                let p = part.trim();
+                if matches!(field.kind, AgentElicitationFieldKind::MultiSelect) {
+                    p.split(", ")
+                        .map(|item| option_label_for_value(field, item.trim()))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                } else {
+                    option_label_for_value(field, p)
+                }
+            })
+            .collect();
+        return mapped.join(" · ");
+    }
+    if e.fields.len() == 1 {
+        return option_label_for_value(&e.fields[0], trimmed);
+    }
+    trimmed.to_string()
+}
+
 fn is_auth_error_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     const PATTERNS: &[&str] = &[
@@ -26510,6 +26505,7 @@ mod tests {
             search_auto_expanded_runs: &empty_runs,
             search_auto_expanded_steps: &empty_steps,
         };
+        // 1. Collapsed finished run collapses into ONE single `WorkRunHead` line (inline `+4`).
         let (rows_def, turns) = build_transcript_row_specs(&items, &ctx_default);
         assert_eq!(turns.get(&0).copied(), Some(0));
         assert!(matches!(
@@ -26521,10 +26517,9 @@ mod tests {
                 ..
             })
         ));
-        assert!(matches!(
-            rows_def.get(2),
-            Some(TranscriptRowSpec::WorkRunMore { held_count: 4, .. })
-        ));
+        assert!(!rows_def
+            .iter()
+            .any(|r| matches!(r, TranscriptRowSpec::WorkRunMore { .. })));
         assert!(!rows_def
             .iter()
             .any(|r| matches!(r, TranscriptRowSpec::WorkRunStep { .. })));
@@ -27308,5 +27303,45 @@ mod tests {
         assert!(!collapsed.contains('\n'));
         assert!(!collapsed.contains('\r'));
         assert!(collapsed.ends_with('…'));
+    }
+
+    #[test]
+    fn elicitation_display_resolves_real_question_and_human_option_labels() {
+        let prompt = AgentElicitationPrompt {
+            id: "el-1".into(),
+            rpc_id: None,
+            message: "The agent has a question.".into(),
+            fields: vec![AgentElicitationField {
+                key: "q0".into(),
+                title: "How should we separate loading state and context usage?".into(),
+                description: None,
+                kind: AgentElicitationFieldKind::SingleSelect,
+                options: vec![
+                    term_core::AgentElicitationOption {
+                        value: "1".into(),
+                        label: "(Recommended) Decouple comet and mini gauge".into(),
+                        description: None,
+                    },
+                    term_core::AgentElicitationOption {
+                        value: "2".into(),
+                        label: "Static context hairline only".into(),
+                        description: None,
+                    },
+                ],
+                required: true,
+                allow_other: true,
+                default_values: vec![],
+            }],
+            resolved: Some("1".into()),
+            plan_review: None,
+        };
+        assert_eq!(
+            resolve_elicitation_question_text(&prompt),
+            "How should we separate loading state and context usage?"
+        );
+        assert_eq!(
+            resolve_elicitation_answer_text(&prompt, "1"),
+            "(Recommended) Decouple comet and mini gauge"
+        );
     }
 }
