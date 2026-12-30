@@ -134,10 +134,11 @@ pub use notifications::{
     start_notify_listener, truncate_chars, uninstall_agent_hook,
 };
 pub use omp_config::{
-    OmpConfigEntry, OmpLiveConfig, OmpValueType, load_omp_live_config,
+    OmpConfigEntry, OmpLiveConfig, OmpThemeFile, OmpThemeSelection, OmpValueType,
+    discover_omp_theme_files, discover_omp_theme_files_in_dir, load_omp_live_config,
     parse_omp_config_list_json, parse_omp_config_list_json_with_overrides,
-    parse_omp_enum_valid_values, probe_omp_enum_options, reset_omp_config_value,
-    set_omp_config_value,
+    parse_omp_enum_valid_values, parse_omp_theme_selection_yaml, probe_omp_enum_options,
+    read_omp_theme_selection, reset_omp_config_value, set_omp_config_value,
 };
 pub use omp_providers::{
     OMP_PROVIDERS, OmpProviderAuthKind, OmpProviderCategory, OmpProviderConnectionState,
@@ -155,10 +156,12 @@ pub use omp_usage::{
 };
 pub use osc::{OscEvent, OscScanner, OscUrgency, SessionKind, classify_session, detect_agent_name};
 pub use prompt_render::{
-    PromptRenderContext, collect_prompt_render_context, generate_zero_fork_zsh_prompt_script,
-    native_prompt_config_path, native_prompt_zsh_script_path, read_native_prompt_config,
-    render_ansi_prompt, run_render_prompt_cli, should_use_native_prompt, write_native_prompt_config,
-    write_zero_fork_zsh_prompt_script,
+    PromptRenderContext, PromptSchemePalette, PromptThemeAccents, collect_prompt_render_context,
+    generate_zero_fork_zsh_prompt_script, generate_zero_fork_zsh_prompt_script_with_theme,
+    native_prompt_config_path, native_prompt_zsh_script_path, prompt_scheme_palette,
+    read_native_prompt_config, render_ansi_prompt, render_ansi_prompt_with_theme,
+    run_render_prompt_cli, should_use_native_prompt, write_native_prompt_config,
+    write_zero_fork_zsh_prompt_script, write_zero_fork_zsh_prompt_script_with_theme,
 };
 pub use pty_poller::{
     IdlePtyPoller, PTY_BATCH_BUDGET, PTY_BATCH_BYTES, PTY_READER_IDLE, PTY_SATURATED_BYTES,
@@ -213,14 +216,14 @@ pub use settings::{
     AgentInterfaceMode, AgentIsolationMode, AgentOpenPlacement, AgentPermissionMode,
     AgentSandboxMode, AgentStatusBarStyle, AgentSubagentDockStyle, AgentThinkingStyle,
     AgentToolDisplay, AgentToolVisualStyle, AgentTranscriptWidth, AgentUserBubbleStyle,
-    AppSettings, AppearanceMode,
+    AppSettings, AppearanceMode, BackgroundFit, BackgroundImageSettings,
     BellBehavior, CloseOnExit, ColorAdjustments, CursorStyleSetting, CustomMcpServer,
-    DEFAULT_APP_ZOOM, DEFAULT_CHROME_CONTRAST, DEFAULT_SEMANTIC_ESCAPE_CHARS, EditorKeymap,
-    LayoutMode, MAX_AGENT_FONT_SIZE, MAX_APP_ZOOM, MAX_CHROME_CONTRAST, MIN_AGENT_FONT_SIZE,
-    MIN_APP_ZOOM, MIN_CHROME_CONTRAST,
-    NotificationSettings, PromptClockStyle, PromptColorScheme, PromptDirectoryStyle, PromptFill,
-    PromptFrame, PromptGitStyle, PromptPreset, PromptSegment, PromptSeparator, PromptShape,
-    PromptStyleSpec, RailSide, ScrollbarVisibility, TerminalPromptSettings, UiDensity,
+    DEFAULT_APP_ZOOM, DEFAULT_CHROME_CONTRAST, DEFAULT_RAIL_WIDTH, DEFAULT_SEMANTIC_ESCAPE_CHARS,
+    EditorKeymap, LayoutMode, MAX_AGENT_FONT_SIZE, MAX_APP_ZOOM, MAX_CHROME_CONTRAST,
+    MAX_RAIL_WIDTH, MIN_AGENT_FONT_SIZE, MIN_APP_ZOOM, MIN_CHROME_CONTRAST, MIN_RAIL_WIDTH,
+    NotificationSettings, PointerShape, PromptClockStyle, PromptColorScheme, PromptDirectoryStyle,
+    PromptFill, PromptFrame, PromptGitStyle, PromptPreset, PromptSegment, PromptSeparator,
+    PromptShape, PromptStyleSpec, RailSide, ScrollbarVisibility, TerminalPromptSettings, UiDensity,
     WindowMaterial,
     default_settings_path, load_settings, save_settings,
 };
@@ -235,10 +238,10 @@ pub use split_tree::{
 };
 pub use terminal::{
     RenderCell, RenderCursor, RenderRow, SearchMatch, SearchOptions, TerminalEngine,
-    TerminalLinkTarget, TerminalNotification, TerminalSnapshot, TerminalSpawnConfig,
-    ensure_zsh_integration_dir, extract_terminal_link_at_col, extract_terminal_link_span_at_col,
-    format_native_prompt_env, native_prompt_env_path, now_unix_ms, should_report_output_activity,
-    write_native_prompt_env,
+    TerminalLinkTarget, TerminalNotification, TerminalQueryPalette, TerminalSnapshot,
+    TerminalSpawnConfig, ensure_zsh_integration_dir, extract_terminal_link_at_col,
+    extract_terminal_link_span_at_col, format_native_prompt_env, native_prompt_env_path,
+    now_unix_ms, resolve_query_palette_rgb, should_report_output_activity, write_native_prompt_env,
 };
 pub use updater::{
     CURRENT_VERSION, GITHUB_REPO, ReleaseInfo, cargo_semver_string, check_for_update,

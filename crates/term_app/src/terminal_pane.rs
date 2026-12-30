@@ -1,11 +1,12 @@
 use crate::actions::{CopySelection, PasteClipboard, TerminalBackTab, TerminalTab};
 use crate::frame_pace::{
-    CADENCE_BACKGROUND, FramePacer, PROMPT_HOLD_MS, ScrollResampler, is_macos_window_occluded,
+    CADENCE_30HZ, CADENCE_BACKGROUND, FramePacer, PROMPT_HOLD_MS, ScrollResampler,
+    is_macos_window_occluded,
 };
 use crate::terminal_element::{
     PaneMetrics, TerminalElement, TerminalOverlayProps, TerminalPrepaintCache,
 };
-use crate::theme::{AppThemeState, popover_shadows, px};
+use crate::theme::{AppThemeState, ThemeTokens, popover_shadows, px};
 use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::TermMode;
 use gpui_kit::assets::IconName;
@@ -13,25 +14,72 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, ElementId, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
-    UTF16Selection, Window, div,
+    AnyWindowHandle, App, Bounds, ClipboardItem, Context, ElementId, EntityInputHandler,
+    EventEmitter, FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Point, Render, ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, UTF16Selection, Window, div,
 };
 use parking_lot::Mutex;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use term_core::{
-    AgentInterfaceMode, AgentKind, BellBehavior, KeyInput, KeyModifiers, MouseAction,
-    MouseButton as CoreMouseButton, OscUrgency, PaneId, SearchMatch, SearchOptions, TabId,
-    TerminalEngine, TerminalLinkTarget, TerminalNotification, TerminalSpawnConfig, encode_key,
-    encode_mouse, encode_paste, extract_terminal_link_span_at_col, parse_agent_shell_invocation,
-    pixel_to_grid_point, should_report_mouse,
+    AgentInterfaceMode, AgentKind, AppSettings, BellBehavior, CursorStyleSetting, KeyInput,
+    KeyModifiers, MouseAction, MouseButton as CoreMouseButton, OscUrgency, PaneId, SearchMatch,
+    SearchOptions, TabId, TerminalEngine, TerminalLinkTarget, TerminalNotification,
+    TerminalQueryPalette, TerminalSpawnConfig, encode_key, encode_mouse, encode_paste,
+    extract_terminal_link_span_at_col, parse_agent_shell_invocation, pixel_to_grid_point,
+    should_report_mouse,
 };
+
+/// Smooth asymmetric cursor-blink waveform period (420ms hold on + 240ms fade out +
+/// 260ms hold off + 120ms fast fade in = 1040ms).
+const BLINK_HOLD_ON_MS: f32 = 420.0;
+const BLINK_FADE_OUT_MS: f32 = 240.0;
+const BLINK_HOLD_OFF_MS: f32 = 260.0;
+const BLINK_FADE_IN_MS: f32 = 120.0;
+const BLINK_CYCLE_MS: f32 =
+    BLINK_HOLD_ON_MS + BLINK_FADE_OUT_MS + BLINK_HOLD_OFF_MS + BLINK_FADE_IN_MS;
+
+/// Computes smooth asymmetric blink opacity in `0.0..=1.0` starting from a solid hold-on
+/// phase right after user input or focus.
+#[inline]
+pub(crate) fn smooth_blink_alpha(elapsed_ms: f32) -> f32 {
+    if !elapsed_ms.is_finite() || elapsed_ms < 0.0 {
+        return 1.0;
+    }
+    let phase = elapsed_ms % BLINK_CYCLE_MS;
+    let smoothstep = |u: f32| {
+        let t = u.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    if phase < BLINK_HOLD_ON_MS {
+        1.0
+    } else if phase < BLINK_HOLD_ON_MS + BLINK_FADE_OUT_MS {
+        let u = (phase - BLINK_HOLD_ON_MS) / BLINK_FADE_OUT_MS;
+        (1.0 - smoothstep(u)).clamp(0.0, 1.0)
+    } else if phase < BLINK_HOLD_ON_MS + BLINK_FADE_OUT_MS + BLINK_HOLD_OFF_MS {
+        0.0
+    } else {
+        let u = (phase - (BLINK_HOLD_ON_MS + BLINK_FADE_OUT_MS + BLINK_HOLD_OFF_MS))
+            / BLINK_FADE_IN_MS;
+        smoothstep(u).clamp(0.0, 1.0)
+    }
+}
+
+fn query_palette_sig(palette: &TerminalQueryPalette) -> u64 {
+    let mut h = DefaultHasher::new();
+    palette.fg.hash(&mut h);
+    palette.bg.hash(&mut h);
+    palette.cursor.hash(&mut h);
+    palette.ansi.hash(&mut h);
+    h.finish()
+}
 
 #[derive(Debug, Clone)]
 pub enum TerminalPaneEvent {
@@ -106,8 +154,10 @@ pub struct TerminalPaneView {
     metrics: Arc<Mutex<PaneMetrics>>,
     prepaint_cache: Arc<Mutex<TerminalPrepaintCache>>,
     pub focus_handle: FocusHandle,
+    window_handle: AnyWindowHandle,
     is_tab_visible: bool,
     window_active: bool,
+    window_occluded: bool,
     marked_text: Option<String>,
     command_buf: String,
     selecting: bool,
@@ -116,6 +166,11 @@ pub struct TerminalPaneView {
     hovered_link: Option<HoveredLink>,
     pending_paste: Option<String>,
     cursor_blink_on: bool,
+    cursor_blink_alpha: f32,
+    blink_epoch: Instant,
+    blink_task_smooth: bool,
+    last_palette_sig: u64,
+    last_cursor_lock: bool,
     is_focused: bool,
     bell_flash: bool,
     find_open: bool,
@@ -160,7 +215,11 @@ impl TerminalPaneView {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        let window_handle = window.window_handle();
+        let initial_occluded = is_macos_window_occluded(window);
         let settings = cx.global::<AppThemeState>().settings.clone();
+        let initial_palette = cx.global::<AppThemeState>().tokens.query_palette();
+        let initial_palette_sig = query_palette_sig(&initial_palette);
         let mut spawn_cfg = TerminalSpawnConfig::from_settings(cwd, &settings);
         spawn_cfg.pane_id = Some(pane_id);
         spawn_cfg.tab_id = Some(tab_id);
@@ -180,6 +239,8 @@ impl TerminalPaneView {
                 fallback
             }
         };
+        engine.set_query_palette(initial_palette);
+        engine.set_cursor_programs_lock(settings.cursor_programs_lock);
 
         let engine_for_task = Arc::clone(&engine);
         let wakeup_task = cx.spawn_in(window, async move |this, cx| {
@@ -244,6 +305,11 @@ impl TerminalPaneView {
                     // Input-hold 120->60/30Hz pacing; skip wakeup repaints completely when
                     // the tab is hidden or the host macOS window is occluded.
                     let occluded = is_macos_window_occluded(window);
+                    if view.window_occluded != occluded {
+                        view.window_occluded = occluded;
+                        let s = cx.global::<AppThemeState>().settings.clone();
+                        view.sync_cursor_blink_task(&s, cx);
+                    }
                     cadence = view.frame_pacer.coalesce_interval(
                         view.is_tab_visible,
                         view.window_active,
@@ -265,30 +331,38 @@ impl TerminalPaneView {
             }
         });
 
-        let focus_sub = cx.on_focus_in(&focus_handle, window, |this, _, cx| {
+        let focus_sub = cx.on_focus_in(&focus_handle, window, |this, window, cx| {
             this.is_focused = true;
+            this.window_occluded = is_macos_window_occluded(window);
             this.cursor_blink_on = true;
+            this.cursor_blink_alpha = 1.0;
+            this.blink_epoch = Instant::now();
             this.frame_pacer.note_focus();
-            let blink = cx.global::<AppThemeState>().settings.cursor_blink;
-            this.sync_cursor_blink_task(blink, cx);
+            let s = cx.global::<AppThemeState>().settings.clone();
+            this.sync_cursor_blink_task(&s, cx);
             cx.emit(TerminalPaneEvent::Focused(this.pane_id));
             cx.notify();
         });
         let blur_sub = cx.on_focus_out(&focus_handle, window, |this, _, _, cx| {
             this.is_focused = false;
             this.cursor_blink_on = true;
+            this.cursor_blink_alpha = 1.0;
             this._blink_task = None;
+            this.prepaint_cache.lock().cursor_glide.clear_animation();
             cx.notify();
         });
         let theme_sub = cx.observe_global::<AppThemeState>(|this, cx| {
-            let s = cx.global::<AppThemeState>().settings.clone();
+            let state = cx.global::<AppThemeState>();
+            let s = state.settings.clone();
+            let tokens = state.tokens.clone();
             this.engine.update_runtime_options(
                 s.cursor_shape,
                 s.cursor_blink,
                 s.scrollback_lines,
                 &s.semantic_escape_chars,
             );
-            this.sync_cursor_blink_task(s.cursor_blink, cx);
+            this.sync_engine_theme_options(&tokens, &s);
+            this.sync_cursor_blink_task(&s, cx);
             cx.notify();
         });
 
@@ -299,8 +373,10 @@ impl TerminalPaneView {
             metrics: Arc::new(Mutex::new(PaneMetrics::default())),
             prepaint_cache: Arc::new(Mutex::new(TerminalPrepaintCache::default())),
             focus_handle,
+            window_handle,
             is_tab_visible: true,
             window_active: true,
+            window_occluded: initial_occluded,
             marked_text: None,
             command_buf: String::new(),
             selecting: false,
@@ -309,6 +385,11 @@ impl TerminalPaneView {
             hovered_link: None,
             pending_paste: None,
             cursor_blink_on: true,
+            cursor_blink_alpha: 1.0,
+            blink_epoch: Instant::now(),
+            blink_task_smooth: settings.cursor_smooth_blink,
+            last_palette_sig: initial_palette_sig,
+            last_cursor_lock: settings.cursor_programs_lock,
             is_focused: initially_focused,
             bell_flash: false,
             find_open: false,
@@ -334,8 +415,22 @@ impl TerminalPaneView {
             _prompt_resize_task: None,
             _subscriptions: vec![focus_sub, blur_sub, theme_sub],
         };
-        view.sync_cursor_blink_task(settings.cursor_blink, cx);
+        view.sync_cursor_blink_task(&settings, cx);
         view
+    }
+
+    fn sync_engine_theme_options(&mut self, tokens: &ThemeTokens, settings: &AppSettings) {
+        let palette = tokens.query_palette();
+        let sig = query_palette_sig(&palette);
+        if sig != self.last_palette_sig {
+            self.last_palette_sig = sig;
+            self.engine.set_query_palette(palette);
+        }
+        if settings.cursor_programs_lock != self.last_cursor_lock {
+            self.last_cursor_lock = settings.cursor_programs_lock;
+            self.engine
+                .set_cursor_programs_lock(settings.cursor_programs_lock);
+        }
     }
 
     pub fn set_tab_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -345,9 +440,11 @@ impl TerminalPaneView {
         self.is_tab_visible = visible;
         if visible {
             self.frame_pacer.note_focus();
+        } else {
+            self.prepaint_cache.lock().cursor_glide.clear_animation();
         }
-        let blink = cx.global::<AppThemeState>().settings.cursor_blink;
-        self.sync_cursor_blink_task(blink, cx);
+        let s = cx.global::<AppThemeState>().settings.clone();
+        self.sync_cursor_blink_task(&s, cx);
         if visible {
             if self.find_open && !self.find_query.is_empty() {
                 self.schedule_throttled_live_search(cx);
@@ -362,10 +459,13 @@ impl TerminalPaneView {
         }
         self.window_active = active;
         if active {
+            self.window_occluded = false;
             self.frame_pacer.note_focus();
+        } else {
+            self.prepaint_cache.lock().cursor_glide.clear_animation();
         }
-        let blink = cx.global::<AppThemeState>().settings.cursor_blink;
-        self.sync_cursor_blink_task(blink, cx);
+        let s = cx.global::<AppThemeState>().settings.clone();
+        self.sync_cursor_blink_task(&s, cx);
         if active && self.is_tab_visible {
             if self.find_open && !self.find_query.is_empty() {
                 self.schedule_throttled_live_search(cx);
@@ -398,50 +498,136 @@ impl TerminalPaneView {
         self._prompt_resize_task = None;
     }
 
-    fn sync_cursor_blink_task(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        if !enabled
-            || !self.is_focused
-            || !self.is_tab_visible
-            || !self.window_active
-            || !self.frame_pacer.should_blink()
-        {
+    fn sync_cursor_blink_task(&mut self, settings: &AppSettings, cx: &mut Context<Self>) {
+        let should_run = settings.cursor_blink
+            && !settings.reduce_motion
+            && self.is_focused
+            && self.is_tab_visible
+            && self.window_active
+            && !self.window_occluded
+            && self.frame_pacer.should_blink();
+        if !should_run {
             self._blink_task = None;
             self.cursor_blink_on = true;
+            self.cursor_blink_alpha = 1.0;
             return;
         }
-        if self._blink_task.is_some() {
+        let smooth = settings.cursor_smooth_blink;
+        if self._blink_task.is_some() && self.blink_task_smooth == smooth {
             return;
         }
-        self._blink_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(530))
-                    .await;
-                let mut keep_running = true;
-                let ok = this.update(cx, |v, cx| {
-                    if !v.frame_pacer.should_blink() {
-                        v.cursor_blink_on = true;
-                        v._blink_task = None;
-                        keep_running = false;
-                        cx.notify();
-                        return;
+        self.blink_task_smooth = smooth;
+        self.blink_epoch = Instant::now();
+        self.cursor_blink_on = true;
+        self.cursor_blink_alpha = 1.0;
+        let window_handle = self.window_handle;
+
+        if smooth {
+            // 30Hz smooth asymmetric fade blink; stops completely after 10s idle or occlusion (0 FPS).
+            self._blink_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(CADENCE_30HZ).await;
+                    let occluded = window_handle
+                        .update(cx, |_, window, _| is_macos_window_occluded(window))
+                        .unwrap_or(false);
+                    let mut keep_running = true;
+                    let ok = this.update(cx, |v, cx| {
+                        let (cursor_blink, smooth_blink, reduce_motion) = {
+                            let s = &cx.global::<AppThemeState>().settings;
+                            (s.cursor_blink, s.cursor_smooth_blink, s.reduce_motion)
+                        };
+                        if occluded
+                            || !cursor_blink
+                            || !smooth_blink
+                            || reduce_motion
+                            || !v.is_focused
+                            || !v.is_tab_visible
+                            || !v.window_active
+                            || !v.frame_pacer.should_blink()
+                        {
+                            let changed =
+                                !v.cursor_blink_on || (v.cursor_blink_alpha - 1.0).abs() > 0.002;
+                            v.window_occluded = occluded;
+                            v.cursor_blink_on = true;
+                            v.cursor_blink_alpha = 1.0;
+                            v._blink_task = None;
+                            keep_running = false;
+                            if changed && !occluded {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        let elapsed_ms = v.blink_epoch.elapsed().as_secs_f32() * 1000.0;
+                        let next_alpha = smooth_blink_alpha(elapsed_ms);
+                        if (next_alpha - v.cursor_blink_alpha).abs() > 0.002 {
+                            v.cursor_blink_alpha = next_alpha;
+                            v.cursor_blink_on = next_alpha > 0.004;
+                            cx.notify();
+                        }
+                    });
+                    if ok.is_err() || !keep_running {
+                        break;
                     }
-                    v.cursor_blink_on = !v.cursor_blink_on;
-                    cx.notify();
-                });
-                if ok.is_err() || !keep_running {
-                    break;
                 }
-            }
-        }));
+            }));
+        } else {
+            // Classic binary step blink (530ms); also stops completely after 10s idle or occlusion.
+            self._blink_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(530))
+                        .await;
+                    let occluded = window_handle
+                        .update(cx, |_, window, _| is_macos_window_occluded(window))
+                        .unwrap_or(false);
+                    let mut keep_running = true;
+                    let ok = this.update(cx, |v, cx| {
+                        let (cursor_blink, smooth_blink, reduce_motion) = {
+                            let s = &cx.global::<AppThemeState>().settings;
+                            (s.cursor_blink, s.cursor_smooth_blink, s.reduce_motion)
+                        };
+                        if occluded
+                            || !cursor_blink
+                            || smooth_blink
+                            || reduce_motion
+                            || !v.is_focused
+                            || !v.is_tab_visible
+                            || !v.window_active
+                            || !v.frame_pacer.should_blink()
+                        {
+                            let changed =
+                                !v.cursor_blink_on || (v.cursor_blink_alpha - 1.0).abs() > 0.002;
+                            v.window_occluded = occluded;
+                            v.cursor_blink_on = true;
+                            v.cursor_blink_alpha = 1.0;
+                            v._blink_task = None;
+                            keep_running = false;
+                            if changed && !occluded {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        v.cursor_blink_on = !v.cursor_blink_on;
+                        v.cursor_blink_alpha = if v.cursor_blink_on { 1.0 } else { 0.0 };
+                        cx.notify();
+                    });
+                    if ok.is_err() || !keep_running {
+                        break;
+                    }
+                }
+            }));
+        }
     }
 
     fn reset_blink_solid(&mut self, cx: &mut Context<Self>) {
         self.frame_pacer.note_input();
         self.cursor_blink_on = true;
-        if cx.global::<AppThemeState>().settings.cursor_blink {
+        self.cursor_blink_alpha = 1.0;
+        self.blink_epoch = Instant::now();
+        let s = cx.global::<AppThemeState>().settings.clone();
+        if s.cursor_blink && !s.reduce_motion {
             self._blink_task = None;
-            self.sync_cursor_blink_task(true, cx);
+            self.sync_cursor_blink_task(&s, cx);
         }
     }
 
@@ -873,8 +1059,9 @@ impl TerminalPaneView {
     ) {
         self.flush_pending_scroll();
         self.frame_pacer.note_input();
-        let blink = cx.global::<AppThemeState>().settings.cursor_blink;
-        self.sync_cursor_blink_task(blink, cx);
+        self.window_occluded = is_macos_window_occluded(window);
+        let s = cx.global::<AppThemeState>().settings.clone();
+        self.sync_cursor_blink_task(&s, cx);
         crate::browser_pane::ensure_gpui_first_responder(window, true);
         window.focus(&self.focus_handle, cx);
         cx.emit(TerminalPaneEvent::Focused(self.pane_id));
@@ -1242,7 +1429,18 @@ impl EntityInputHandler for TerminalPaneView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        None
+        let m = *self.metrics.lock();
+        if f32::from(m.cell_width) <= 0.0 || f32::from(m.line_height) <= 0.0 {
+            return None;
+        }
+        let origin = gpui_kit::point(
+            m.content_origin.x + m.cell_width * (m.cursor_col as f32),
+            m.content_origin.y + m.line_height * (m.cursor_row as f32),
+        );
+        Some(Bounds::new(
+            origin,
+            gpui_kit::size(m.cell_width, m.line_height),
+        ))
     }
 
     fn character_index_for_point(
@@ -1269,11 +1467,64 @@ impl Render for TerminalPaneView {
         let tokens = cx.global::<AppThemeState>().tokens.clone();
         let kt = cx.theme().clone();
         let is_focused = self.focus_handle.is_focused(window);
-        let is_dark = matches!(settings.appearance_mode, term_core::AppearanceMode::Dark);
+        let occluded = is_macos_window_occluded(window);
+        if self.window_occluded != occluded {
+            self.window_occluded = occluded;
+            self.sync_cursor_blink_task(&settings, cx);
+        }
+        let is_dark = tokens.is_dark;
+
+        let top_clearance_base = match settings.layout {
+            term_core::LayoutMode::Float => 54.0,
+            term_core::LayoutMode::Rail
+                if settings.rail_side == term_core::RailSide::Right =>
+            {
+                34.0
+            }
+            _ => 0.0,
+        };
+        let overlay_top_clearance = if top_clearance_base > 0.0 {
+            let m = *self.metrics.lock();
+            let clear = px(top_clearance_base);
+            if f32::from(m.pane_size.height) <= 0.0 {
+                clear
+            } else if m.pane_origin.y < clear {
+                clear - m.pane_origin.y
+            } else {
+                gpui_kit::px(0.0)
+            }
+        } else {
+            gpui_kit::px(0.0)
+        };
+
+        let blink_active = settings.cursor_blink && !settings.reduce_motion;
+        let blink_alpha = if !is_focused || !blink_active {
+            1.0
+        } else if settings.cursor_smooth_blink {
+            self.cursor_blink_alpha.clamp(0.0, 1.0)
+        } else if self.cursor_blink_on {
+            1.0
+        } else {
+            0.0
+        };
+        let cursor_glide_enabled = settings.cursor_glide
+            && !settings.reduce_motion
+            && is_focused
+            && self.is_tab_visible
+            && self.window_active
+            && !occluded;
+        let (glide_from, glide_progress) = if cursor_glide_enabled {
+            self.prepaint_cache
+                .lock()
+                .cursor_glide
+                .peek(Instant::now())
+        } else {
+            (None, 1.0)
+        };
 
         let overlay = TerminalOverlayProps {
             is_focused,
-            cursor_blink_on: self.cursor_blink_on || !settings.cursor_blink,
+            cursor_blink_on: self.cursor_blink_on || !blink_active,
             search_matches: Arc::clone(&self.search_matches),
             search_rev: self.search_rev,
             active_match_idx: self.active_match_idx,
@@ -1282,15 +1533,14 @@ impl Render for TerminalPaneView {
             scrollbar_visibility: settings.scrollbar_visibility,
             scrollbar_hovered: self.scrollbar_hovered,
             dragging_scrollbar: self.dragging_scrollbar,
-            top_clearance_px: match settings.layout {
-                term_core::LayoutMode::Float => 54.0,
-                term_core::LayoutMode::Rail
-                    if settings.rail_side == term_core::RailSide::Right =>
-                {
-                    34.0
-                }
-                _ => 0.0,
-            },
+            top_clearance_px: top_clearance_base,
+            font_ligatures: settings.font_ligatures,
+            soft_block: settings.cursor_shape == CursorStyleSetting::SoftBlock,
+            blink_alpha,
+            glide_from,
+            glide_progress,
+            cursor_glide_enabled,
+            pointer_shape: settings.pointer_shape,
         };
 
         let term_el = TerminalElement::new(
@@ -1402,16 +1652,16 @@ impl Render for TerminalPaneView {
             })
             // Multiline paste confirmation guard bar
             .when_some(pending_paste_preview, |el, (line_count, preview)| {
-                let top_px = if settings.layout == term_core::LayoutMode::Float {
-                    58.0
+                let top_offset = if f32::from(overlay_top_clearance) > 0.0 {
+                    px(10.0) + overlay_top_clearance
                 } else {
-                    10.0
+                    px(10.0)
                 };
                 el.child(
                     div()
                         .id("terminal-paste-guard")
                         .absolute()
-                        .top(px(top_px))
+                        .top(top_offset)
                         .left(px(14.0))
                         .right(px(14.0))
                         .p(px(11.0))
@@ -1494,11 +1744,16 @@ impl Render for TerminalPaneView {
                 let find_err = self.find_error.is_some();
                 let cs = self.find_case_sensitive;
                 let rx = self.find_regex;
+                let find_top = if f32::from(overlay_top_clearance) > 0.0 {
+                    px(10.0) + overlay_top_clearance
+                } else {
+                    px(8.0)
+                };
                 el.child(
                     div()
                         .id("terminal-find-bar")
                         .absolute()
-                        .top(px(8.0))
+                        .top(find_top)
                         .right(px(10.0))
                         .h(px(32.0))
                         .px(px(9.0))
@@ -1699,5 +1954,35 @@ mod tests {
         }
         assert_eq!(total_lines, 6);
         assert!(rem.abs() < 1e-4);
+    }
+
+    #[test]
+    fn smooth_blink_alpha_clamps_and_follows_asymmetric_phases() {
+        // Hold-on plateau right after input/focus.
+        assert_eq!(smooth_blink_alpha(0.0), 1.0);
+        assert_eq!(smooth_blink_alpha(419.0), 1.0);
+
+        // Soft fade-out phase (420..660ms) is monotonically decreasing within (0, 1).
+        let fade_out_early = smooth_blink_alpha(480.0);
+        let fade_out_mid = smooth_blink_alpha(540.0);
+        let fade_out_late = smooth_blink_alpha(600.0);
+        assert!(fade_out_early < 1.0 && fade_out_early > fade_out_mid);
+        assert!(fade_out_mid > fade_out_late && fade_out_late > 0.0);
+
+        // Hold-off plateau (660..920ms).
+        assert_eq!(smooth_blink_alpha(660.0), 0.0);
+        assert_eq!(smooth_blink_alpha(919.0), 0.0);
+
+        // Fast fade-in phase (920..1040ms) is monotonically increasing within (0, 1).
+        let fade_in_early = smooth_blink_alpha(950.0);
+        let fade_in_mid = smooth_blink_alpha(980.0);
+        let fade_in_late = smooth_blink_alpha(1010.0);
+        assert!(fade_in_early > 0.0 && fade_in_early < fade_in_mid);
+        assert!(fade_in_mid < fade_in_late && fade_in_late < 1.0);
+
+        // Periodic wrap & invalid inputs stay clamped in 0.0..=1.0.
+        assert_eq!(smooth_blink_alpha(BLINK_CYCLE_MS), 1.0);
+        assert_eq!(smooth_blink_alpha(-10.0), 1.0);
+        assert_eq!(smooth_blink_alpha(f32::NAN), 1.0);
     }
 }

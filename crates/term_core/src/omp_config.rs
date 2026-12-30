@@ -2,7 +2,7 @@ use crate::agent::resolve_omp_binary;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -513,6 +513,238 @@ pub fn reset_omp_config_value(omp_override: Option<&str>, key: &str) -> Result<(
     Ok(())
 }
 
+// ── Read-Only OMP Theme Discovery & Selection ────────────────────────────────
+
+/// Active OMP dark/light theme selection read from `~/.omp/agent/config.yml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OmpThemeSelection {
+    pub dark: Option<String>,
+    pub light: Option<String>,
+}
+
+/// Discovered custom OMP theme JSON file from `<omp_agent_dir>/themes/*.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OmpThemeFile {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub raw_json: String,
+}
+
+fn resolve_omp_theme_agent_dir() -> Option<PathBuf> {
+    for env_key in ["OMP_AGENT_DIR", "PI_CODING_AGENT_DIR"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".omp").join("agent"))
+}
+
+fn parse_yaml_scalar(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('#') {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\\' => {
+                    if let Some(escaped) = chars.next() {
+                        out.push(escaped);
+                    }
+                }
+                '"' => break,
+                _ => out.push(ch),
+            }
+        }
+        let trimmed = out.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(rest) = s.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    break;
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        let trimmed = out.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+
+    // Unquoted scalar: strip trailing YAML inline comment (`#` preceded by whitespace).
+    let mut end = s.len();
+    let bytes = s.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) {
+            end = idx;
+            break;
+        }
+    }
+    let val = s[..end].trim();
+    if val.is_empty() || val == "~" || val.eq_ignore_ascii_case("null") {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+/// Parses the top-level `theme` entry from an OMP `config.yml` string.
+///
+/// Supports scalar form (`theme: dracula`), nested block form:
+/// ```yaml
+/// theme:
+///   dark: catppuccin-mocha
+///   light: catppuccin-latte
+/// ```
+/// and inline flow mapping form (`theme: { dark: ..., light: ... }`).
+pub fn parse_omp_theme_selection_yaml(yaml: &str) -> OmpThemeSelection {
+    let mut selection = OmpThemeSelection::default();
+    let mut in_theme_block = false;
+
+    for raw_line in yaml.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let indent = line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count();
+        if indent == 0 {
+            in_theme_block = false;
+            if let Some(rest) = line.strip_prefix("theme:") {
+                let after = rest.trim();
+                if after.is_empty() || after.starts_with('#') {
+                    in_theme_block = true;
+                } else if let Some(inner) = after.strip_prefix('{') {
+                    // Inline flow map: `theme: { dark: ..., light: ... }`
+                    let body = inner.split('}').next().unwrap_or("");
+                    for pair in body.split(',') {
+                        if let Some((k, v)) = pair.split_once(':') {
+                            let val = parse_yaml_scalar(v);
+                            match k.trim() {
+                                "dark" => selection.dark = val,
+                                "light" => selection.light = val,
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if let Some(scalar) = parse_yaml_scalar(after) {
+                    selection.dark = Some(scalar.clone());
+                    selection.light = Some(scalar);
+                }
+            }
+        } else if in_theme_block {
+            if let Some((k, v)) = trimmed.split_once(':') {
+                let val = parse_yaml_scalar(v);
+                match k.trim() {
+                    "dark" => selection.dark = val,
+                    "light" => selection.light = val,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    selection
+}
+
+/// Reads the active OMP theme selection from `<omp_agent_dir>/config.yml`
+/// (honoring `OMP_AGENT_DIR` / `PI_CODING_AGENT_DIR`, falling back to `~/.omp/agent`).
+pub fn read_omp_theme_selection() -> OmpThemeSelection {
+    let Some(dir) = resolve_omp_theme_agent_dir() else {
+        return OmpThemeSelection::default();
+    };
+    let path = dir.join("config.yml");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return OmpThemeSelection::default();
+    };
+    parse_omp_theme_selection_yaml(&raw)
+}
+
+/// Scans `dir` for valid OMP theme JSON files (`*.json`), returning them sorted by ID.
+pub fn discover_omp_theme_files_in_dir(dir: &Path) -> Vec<OmpThemeFile> {
+    const MAX_THEME_FILE_BYTES: u64 = 1024 * 1024;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut themes = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        if !is_json {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.len() > MAX_THEME_FILE_BYTES {
+            continue;
+        }
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Ok(raw_json) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw_json) else {
+            continue;
+        };
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| id.clone());
+        themes.push(OmpThemeFile {
+            id,
+            name,
+            path,
+            raw_json,
+        });
+    }
+    themes.sort_by(|a, b| {
+        a.id.to_ascii_lowercase()
+            .cmp(&b.id.to_ascii_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    themes
+}
+
+/// Scans `<omp_agent_dir>/themes/*.json` (honoring `OMP_AGENT_DIR` / `PI_CODING_AGENT_DIR`,
+/// falling back to `~/.omp/agent`) for custom OMP theme JSON files.
+pub fn discover_omp_theme_files() -> Vec<OmpThemeFile> {
+    let Some(dir) = resolve_omp_theme_agent_dir() else {
+        return Vec::new();
+    };
+    discover_omp_theme_files_in_dir(&dir.join("themes"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,5 +803,92 @@ mod tests {
             parse_omp_enum_valid_values("Error: Invalid value: __probe__. Valid values: turn, agent-end\n"),
             vec!["turn".to_string(), "agent-end".to_string()]
         );
+    }
+
+    #[test]
+    fn parses_omp_theme_selection_yaml_variants() {
+        // Scalar theme
+        let scalar = "defaultThinkingLevel: high\ntheme: dracula\n";
+        assert_eq!(
+            parse_omp_theme_selection_yaml(scalar),
+            OmpThemeSelection {
+                dark: Some("dracula".to_string()),
+                light: Some("dracula".to_string()),
+            }
+        );
+
+        // Nested dark/light block with comments and quotes
+        let nested = r#"
+# User OMP config
+theme: # dark & light
+  # preferred dark
+  dark: "catppuccin-mocha" # mocha
+  light: 'catppuccin-latte'
+tools:
+  theme: should-not-override
+"#;
+        assert_eq!(
+            parse_omp_theme_selection_yaml(nested),
+            OmpThemeSelection {
+                dark: Some("catppuccin-mocha".to_string()),
+                light: Some("catppuccin-latte".to_string()),
+            }
+        );
+
+        // Inline flow mapping
+        let flow = "theme: { dark: tokyo-night, light: solarized-light } # inline\n";
+        assert_eq!(
+            parse_omp_theme_selection_yaml(flow),
+            OmpThemeSelection {
+                dark: Some("tokyo-night".to_string()),
+                light: Some("solarized-light".to_string()),
+            }
+        );
+
+        // Comments-only / empty / null
+        assert_eq!(parse_omp_theme_selection_yaml(""), OmpThemeSelection::default());
+        assert_eq!(
+            parse_omp_theme_selection_yaml("# theme: nord\ntheme: null\n"),
+            OmpThemeSelection::default()
+        );
+        assert_eq!(
+            parse_omp_theme_selection_yaml("theme:\n  dark: ~\n  light: gruvbox-light\n"),
+            OmpThemeSelection {
+                dark: None,
+                light: Some("gruvbox-light".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn discovers_omp_theme_json_files_sorted_with_name_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let themes_dir = dir.path().join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+
+        std::fs::write(
+            themes_dir.join("zebra-dark.json"),
+            r##"{"name": "Zebra Dark", "colors": {"bg": "#111111"}}"##,
+        )
+        .unwrap();
+        std::fs::write(
+            themes_dir.join("alpha-custom.json"),
+            r##"{"colors": {"bg": "#fafafa"}}"##,
+        )
+        .unwrap();
+        std::fs::write(themes_dir.join("broken.json"), "{ not valid json").unwrap();
+        std::fs::write(themes_dir.join("notes.txt"), "ignore me").unwrap();
+
+        let discovered = discover_omp_theme_files_in_dir(&themes_dir);
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].id, "alpha-custom");
+        assert_eq!(discovered[0].name, "alpha-custom");
+        assert_eq!(discovered[0].path, themes_dir.join("alpha-custom.json"));
+        assert!(discovered[0].raw_json.contains("#fafafa"));
+
+        assert_eq!(discovered[1].id, "zebra-dark");
+        assert_eq!(discovered[1].name, "Zebra Dark");
+        assert_eq!(discovered[1].path, themes_dir.join("zebra-dark.json"));
+        assert!(discovered[1].raw_json.contains("Zebra Dark"));
     }
 }

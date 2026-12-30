@@ -2,13 +2,12 @@
 //!
 //! Covers:
 //! - Flat bottom-hairline shortcut filter bar, modified count, and 2-step guarded Reset all
-//! - Code Editor Keybindings (Direct Edit, Vim, Emacs, Helix, Nano)
 //! - Category-grouped shortcut rows with conflict detection, modified dots, inline Reset,
 //!   and flat 5px-radius mono keycap chips
 
 use super::components::{
-    choice_chip, inline_reset_button, neutral_plate_bg, recessed_bg, section_footnote,
-    section_group, setting_row_ex, status_indicator,
+    inline_reset_button, neutral_plate_bg, recessed_bg, section_footnote, section_group,
+    status_indicator,
 };
 use crate::actions::{SHORTCUT_DEFS, ShortcutDef, effective_binding, format_keystroke_display};
 use crate::shell::ShellView;
@@ -23,7 +22,7 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement, Styled, div,
 };
 use std::collections::HashMap;
-use term_core::{AppSettings, EditorKeymap};
+use term_core::AppSettings;
 
 pub fn render(
     shell: &ShellView,
@@ -31,7 +30,6 @@ pub fn render(
     tokens: &ThemeTokens,
     cx: &mut Context<ShellView>,
 ) -> AnyElement {
-    let defaults = AppSettings::default();
     let query = shell.shortcut_search_query.trim().to_lowercase();
     let recording_id = shell.recording_shortcut_id;
     let overrides = &settings.keybinding_overrides;
@@ -197,71 +195,10 @@ pub fn render(
                 .into_any_element()
         } else {
             section_footnote(
-                "Click any keycap to record a custom shortcut. Changes apply immediately and sync to Command Palette.",
+                "Click any keycap to record a custom shortcut. Changes apply immediately and sync to Command Palette. Code editor keymaps live in Files & Editor.",
                 tokens,
             )
         });
-
-    // ── Code Editor Keybindings (preserved from legacy keyboard page) ────
-    let show_editor_keymap = query.is_empty()
-        || "code editor keybindings vim emacs helix nano direct".contains(&query)
-        || EditorKeymap::ALL.iter().any(|km| {
-            km.label().to_lowercase().contains(&query)
-                || km.description().to_lowercase().contains(&query)
-        });
-
-    let editor_keymap_section = show_editor_keymap.then(|| {
-        let active_km = settings.editor_keymap;
-        let km_modified = active_km != defaults.editor_keymap;
-        let default_km = defaults.editor_keymap;
-        let chips: Vec<AnyElement> = EditorKeymap::ALL
-            .iter()
-            .copied()
-            .map(|km| {
-                choice_chip(
-                    format!("kb-editor-km-{}", km.short_label()),
-                    km.label(),
-                    active_km == km,
-                    tokens,
-                    move |this, _, cx| {
-                        this.mutate_settings(|s| s.editor_keymap = km, cx);
-                        this.show_toast(format!("Editor bindings: {}", km.label()), cx);
-                    },
-                    cx,
-                )
-            })
-            .collect();
-
-        section_group(
-            "Code Editor Keybindings",
-            Some("Switch the built-in code editor between Direct Edit, Vim, Emacs, Helix, and Nano."),
-            None,
-            vec![setting_row_ex(
-                "Editor keymap",
-                Some(active_km.description()),
-                km_modified,
-                km_modified.then(|| {
-                    inline_reset_button(
-                        "kb-editor-km-reset",
-                        move |this, _, cx| {
-                            this.mutate_settings(|s| s.editor_keymap = default_km, cx);
-                        },
-                        cx,
-                    )
-                }),
-                tokens,
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(5.0))
-                    .children(chips)
-                    .into_any_element(),
-            )],
-            tokens,
-        )
-    });
 
     // ── Grouped shortcuts by category ────────────────────────────────────
     let mut group_order: Vec<&'static str> = Vec::new();
@@ -401,7 +338,7 @@ pub fn render(
         })
         .collect();
 
-    let empty_state = (group_sections.is_empty() && editor_keymap_section.is_none()).then(|| {
+    let empty_state = group_sections.is_empty().then(|| {
         div()
             .w_full()
             .py(px(28.0))
@@ -422,7 +359,6 @@ pub fn render(
         .flex_col()
         .gap(px(20.0))
         .child(filter_bar)
-        .when_some(editor_keymap_section, |d, sec| d.child(sec))
         .children(group_sections)
         .when_some(empty_state, |d, el| d.child(el))
         .into_any_element()

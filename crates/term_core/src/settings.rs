@@ -12,7 +12,16 @@ pub const MAX_APP_ZOOM: f32 = 1.60;
 pub const DEFAULT_CHROME_CONTRAST: f32 = 1.0;
 pub const MIN_CHROME_CONTRAST: f32 = 0.70;
 pub const MAX_CHROME_CONTRAST: f32 = 1.40;
+pub const DEFAULT_RAIL_WIDTH: f32 = 228.0;
+pub const MIN_RAIL_WIDTH: f32 = 160.0;
+pub const MAX_RAIL_WIDTH: f32 = 380.0;
 pub const DEFAULT_SEMANTIC_ESCAPE_CHARS: &str = ",│`|:\"' ()[]{}<>\t";
+
+#[inline]
+fn clamp_finite(v: f32, default: f32, lo: f32, hi: f32) -> f32 {
+    let safe = if v.is_finite() { v } else { default };
+    safe.clamp(lo, hi)
+}
 
 fn default_true() -> bool {
     true
@@ -22,12 +31,20 @@ fn default_chrome_contrast() -> f32 {
     DEFAULT_CHROME_CONTRAST
 }
 
-fn default_pane_padding_y() -> f32 {
-    12.0
+fn default_rail_width() -> f32 {
+    DEFAULT_RAIL_WIDTH
 }
 
-fn default_pane_margin() -> f32 {
-    6.0
+fn default_theme_dark() -> String {
+    "obsidian-liquid".to_string()
+}
+
+fn default_theme_light() -> String {
+    "alabaster-paper".to_string()
+}
+
+fn default_pane_padding_y() -> f32 {
+    12.0
 }
 
 fn default_scroll_speed_percent() -> u16 {
@@ -175,6 +192,70 @@ pub enum AppearanceMode {
     #[default]
     Dark,
     Light,
+    #[serde(rename = "system")]
+    System,
+}
+
+impl AppearanceMode {
+    pub const ALL: &[Self] = &[Self::Dark, Self::Light, Self::System];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::System => "System",
+        }
+    }
+
+    pub fn is_dark(self, os_is_dark: bool) -> bool {
+        match self {
+            Self::Dark => true,
+            Self::Light => false,
+            Self::System => os_is_dark,
+        }
+    }
+}
+
+/// Scaling mode for an optional window background wallpaper image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundFit {
+    #[default]
+    #[serde(alias = "tile")]
+    Cover,
+    Contain,
+}
+
+impl BackgroundFit {
+    pub const ALL: &[Self] = &[Self::Cover, Self::Contain];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cover => "Cover",
+            Self::Contain => "Contain",
+        }
+    }
+}
+
+/// Optional background wallpaper image rendered beneath translucent terminal panes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackgroundImageSettings {
+    pub path: String,
+    pub opacity: f32,
+    pub scrim: f32,
+    pub fit: BackgroundFit,
+}
+
+impl Default for BackgroundImageSettings {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            opacity: 0.24,
+            scrim: 0.50,
+            fit: BackgroundFit::Cover,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -191,8 +272,44 @@ pub enum UiDensity {
 pub enum CursorStyleSetting {
     #[default]
     Block,
+    #[serde(rename = "soft_block")]
+    SoftBlock,
     Beam,
     Underline,
+}
+
+impl CursorStyleSetting {
+    pub const ALL: &[Self] = &[Self::Block, Self::SoftBlock, Self::Beam, Self::Underline];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Block => "Block",
+            Self::SoftBlock => "Soft Block",
+            Self::Beam => "Beam",
+            Self::Underline => "Underline",
+        }
+    }
+}
+
+/// Mouse pointer style over terminal grids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerShape {
+    #[default]
+    #[serde(alias = "ibeam")]
+    IBeam,
+    Arrow,
+}
+
+impl PointerShape {
+    pub const ALL: &[Self] = &[Self::IBeam, Self::Arrow];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IBeam => "I-Beam",
+            Self::Arrow => "Arrow",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -714,23 +831,21 @@ impl AgentSubagentDockStyle {
 pub enum AgentContextBarStyle {
     /// Full-width thin colored progress bar above the composer (`14%` … `1M`).
     #[default]
+    #[serde(alias = "both")]
     ProgressBar,
     /// Compact circular ring chip with percentage.
     RingChip,
-    /// Show both the full-width progress bar and circular ring chip.
-    Both,
     /// Hide context usage indicators.
     Hidden,
 }
 
 impl AgentContextBarStyle {
-    pub const ALL: &[Self] = &[Self::ProgressBar, Self::RingChip, Self::Both, Self::Hidden];
+    pub const ALL: &[Self] = &[Self::ProgressBar, Self::RingChip, Self::Hidden];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::ProgressBar => "Progress Bar",
             Self::RingChip => "Ring",
-            Self::Both => "Both",
             Self::Hidden => "Hidden",
         }
     }
@@ -874,22 +989,6 @@ fn default_agent_font_size() -> f32 {
     13.5
 }
 
-fn default_agent_line_height() -> f32 {
-    1.52
-}
-
-fn default_agent_composer_radius() -> f32 {
-    14.0
-}
-
-fn default_agent_thought_lines() -> u8 {
-    2
-}
-
-fn default_agent_visible_turns() -> u16 {
-    4
-}
-
 /// Where a new Agent block opens when invoked from a terminal or shortcut (`⇧⌘A`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -987,7 +1086,6 @@ impl AgentChatStyle {
                 settings.agent_transcript_width = AgentTranscriptWidth::Wide;
                 settings.agent_density = AgentDensity::Comfortable;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::RightPill;
-                settings.agent_tool_display = AgentToolDisplay::CompactRows;
                 settings.agent_tool_visual_style = AgentToolVisualStyle::RichInline;
                 settings.agent_thinking_style = AgentThinkingStyle::Timeline;
                 settings.agent_subagent_dock_style = AgentSubagentDockStyle::TapeStrip;
@@ -1002,7 +1100,6 @@ impl AgentChatStyle {
                 settings.agent_transcript_width = AgentTranscriptWidth::Balanced;
                 settings.agent_density = AgentDensity::Comfortable;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::EditorialLeft;
-                settings.agent_tool_display = AgentToolDisplay::CompactRows;
                 settings.agent_tool_visual_style = AgentToolVisualStyle::RichInline;
                 settings.agent_thinking_style = AgentThinkingStyle::CompactRow;
                 settings.agent_subagent_dock_style = AgentSubagentDockStyle::TapeStrip;
@@ -1017,7 +1114,6 @@ impl AgentChatStyle {
                 settings.agent_transcript_width = AgentTranscriptWidth::Full;
                 settings.agent_density = AgentDensity::Compact;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::ConsoleRule;
-                settings.agent_tool_display = AgentToolDisplay::CompactRows;
                 settings.agent_tool_visual_style = AgentToolVisualStyle::RichInline;
                 settings.agent_thinking_style = AgentThinkingStyle::Timeline;
                 settings.agent_subagent_dock_style = AgentSubagentDockStyle::TapeStrip;
@@ -1032,7 +1128,6 @@ impl AgentChatStyle {
                 settings.agent_transcript_width = AgentTranscriptWidth::Balanced;
                 settings.agent_density = AgentDensity::Comfortable;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::RightPill;
-                settings.agent_tool_display = AgentToolDisplay::CompactRows;
                 settings.agent_tool_visual_style = AgentToolVisualStyle::FramedCards;
                 settings.agent_thinking_style = AgentThinkingStyle::CompactRow;
                 settings.agent_subagent_dock_style = AgentSubagentDockStyle::CompactPills;
@@ -1047,7 +1142,6 @@ impl AgentChatStyle {
                 settings.agent_transcript_width = AgentTranscriptWidth::Wide;
                 settings.agent_density = AgentDensity::Comfortable;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::RightPill;
-                settings.agent_tool_display = AgentToolDisplay::CompactRows;
                 settings.agent_tool_visual_style = AgentToolVisualStyle::FramedCards;
                 settings.agent_thinking_style = AgentThinkingStyle::Timeline;
                 settings.agent_subagent_dock_style = AgentSubagentDockStyle::TapeStrip;
@@ -1062,7 +1156,6 @@ impl AgentChatStyle {
                 settings.agent_transcript_width = AgentTranscriptWidth::Wide;
                 settings.agent_density = AgentDensity::Comfortable;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::MinimalText;
-                settings.agent_tool_display = AgentToolDisplay::CompactRows;
                 settings.agent_tool_visual_style = AgentToolVisualStyle::RichInline;
                 settings.agent_thinking_style = AgentThinkingStyle::Timeline;
                 settings.agent_subagent_dock_style = AgentSubagentDockStyle::TapeStrip;
@@ -1077,7 +1170,6 @@ impl AgentChatStyle {
                 settings.agent_transcript_width = AgentTranscriptWidth::Wide;
                 settings.agent_density = AgentDensity::Compact;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::MinimalText;
-                settings.agent_tool_display = AgentToolDisplay::CompactRows;
                 settings.agent_tool_visual_style = AgentToolVisualStyle::FramedCards;
                 settings.agent_thinking_style = AgentThinkingStyle::Narrative;
                 settings.agent_subagent_dock_style = AgentSubagentDockStyle::TapeStrip;
@@ -1092,7 +1184,6 @@ impl AgentChatStyle {
                 settings.agent_transcript_width = AgentTranscriptWidth::Focused;
                 settings.agent_density = AgentDensity::Spacious;
                 settings.agent_user_bubble_style = AgentUserBubbleStyle::MinimalText;
-                settings.agent_tool_display = AgentToolDisplay::CompactRows;
                 settings.agent_tool_visual_style = AgentToolVisualStyle::Minimal;
                 settings.agent_thinking_style = AgentThinkingStyle::CompactRow;
                 settings.agent_subagent_dock_style = AgentSubagentDockStyle::CompactPills;
@@ -1103,8 +1194,6 @@ impl AgentChatStyle {
                 settings.agent_show_heading_hashes = false;
             }
         }
-        settings.agent_line_height = settings.agent_density.line_height();
-        settings.agent_composer_radius = settings.agent_composer_shape.native_radius_px();
     }
 }
 
@@ -1995,15 +2084,14 @@ impl ColorAdjustments {
 
     pub fn clamp(&mut self) {
         let fix = |v: f32, min: f32, max: f32, fallback: f32| {
-            let safe = if v.is_finite() { v } else { fallback };
-            (safe.clamp(min, max) * 100.0).round() / 100.0
+            (clamp_finite(v, fallback, min, max) * 100.0).round() / 100.0
         };
-        self.brightness = fix(self.brightness, -0.30, 0.30, 0.0);
-        self.contrast = fix(self.contrast, -0.30, 0.40, 0.0);
+        self.brightness = fix(self.brightness, -0.35, 0.35, 0.0);
+        self.contrast = fix(self.contrast, -0.35, 0.35, 0.0);
         self.gamma = fix(self.gamma, 0.70, 1.40, 1.0);
-        self.saturation = fix(self.saturation, -0.50, 0.50, 0.0);
+        self.saturation = fix(self.saturation, -1.0, 0.60, 0.0);
         self.vibrance = fix(self.vibrance, -0.50, 0.50, 0.0);
-        self.warmth = fix(self.warmth, -0.30, 0.30, 0.0);
+        self.warmth = fix(self.warmth, -0.35, 0.35, 0.0);
     }
 }
 
@@ -2014,13 +2102,24 @@ pub struct AppSettings {
     pub layout: LayoutMode,
     #[serde(default)]
     pub rail_side: RailSide,
+    #[serde(default = "default_rail_width")]
+    pub rail_width: f32,
+    #[serde(default)]
+    pub rail_collapsed: bool,
     pub window_material: WindowMaterial,
     pub appearance_mode: AppearanceMode,
     pub theme_id: String,
+    #[serde(default = "default_theme_dark")]
+    pub theme_dark: String,
+    #[serde(default = "default_theme_light")]
+    pub theme_light: String,
+    #[serde(default)]
+    pub follow_omp_theme: bool,
     #[serde(default)]
     pub accent_preset: AccentPreset,
-    pub design_schema_id: String,
     pub color_adjustments: ColorAdjustments,
+    #[serde(default)]
+    pub background_image: BackgroundImageSettings,
     #[serde(default = "default_chrome_contrast")]
     pub chrome_contrast: f32,
     pub window_opacity: f32,
@@ -2030,10 +2129,7 @@ pub struct AppSettings {
     pub pane_padding: f32,
     #[serde(default = "default_pane_padding_y")]
     pub pane_padding_y: f32,
-    #[serde(default = "default_pane_margin")]
     pub pane_margin: f32,
-    #[serde(default)]
-    pub rounded_panes: bool,
     pub ui_density: UiDensity,
     pub app_zoom: f32,
     #[serde(default)]
@@ -2044,9 +2140,19 @@ pub struct AppSettings {
     pub font_size: f32,
     pub line_height_multiplier: f32,
     #[serde(default = "default_true")]
+    pub font_ligatures: bool,
+    #[serde(default = "default_true")]
     pub bold_is_bright: bool,
     pub cursor_shape: CursorStyleSetting,
     pub cursor_blink: bool,
+    #[serde(default = "default_true")]
+    pub cursor_smooth_blink: bool,
+    #[serde(default = "default_true")]
+    pub cursor_glide: bool,
+    #[serde(default)]
+    pub cursor_programs_lock: bool,
+    #[serde(default)]
+    pub pointer_shape: PointerShape,
     pub scrollback_lines: usize,
     #[serde(default)]
     pub scrollbar_visibility: ScrollbarVisibility,
@@ -2078,7 +2184,6 @@ pub struct AppSettings {
     pub files_panel_width: f32,
     #[serde(default = "default_companion_panel_width")]
     pub companion_panel_width: f32,
-    pub viewer_panel_width: f32,
     #[serde(default = "default_true")]
     pub viewer_line_numbers: bool,
     pub viewer_font_size: f32,
@@ -2106,20 +2211,8 @@ pub struct AppSettings {
     pub agent_chat_style: AgentChatStyle,
     #[serde(default = "default_true")]
     pub agent_fold_work: bool,
-    #[serde(default)]
-    pub agent_fold_finished_work: bool,
-    #[serde(default = "default_true")]
-    pub agent_fold_thinking: bool,
-    #[serde(default = "default_agent_thought_lines")]
-    pub agent_thought_lines: u8,
-    #[serde(default = "default_agent_visible_turns")]
-    pub agent_visible_turns: u16,
-    #[serde(default = "default_true")]
-    pub agent_show_context_line: bool,
     #[serde(default = "default_true")]
     pub agent_keep_composer_open: bool,
-    #[serde(default = "default_true")]
-    pub agent_show_provider_icon: bool,
     #[serde(default)]
     pub agent_backdrop_style: AgentBackdropStyle,
     #[serde(default)]
@@ -2132,8 +2225,6 @@ pub struct AppSettings {
     pub agent_font_style: AgentFontStyle,
     #[serde(default = "default_agent_font_size")]
     pub agent_font_size: f32,
-    #[serde(default = "default_agent_line_height")]
-    pub agent_line_height: f32,
     #[serde(default)]
     pub agent_user_bubble_style: AgentUserBubbleStyle,
     #[serde(default)]
@@ -2142,10 +2233,6 @@ pub struct AppSettings {
     pub agent_composer_shape: AgentComposerShape,
     #[serde(default)]
     pub agent_composer_layout: AgentComposerLayout,
-    #[serde(default = "default_agent_composer_radius")]
-    pub agent_composer_radius: f32,
-    #[serde(default)]
-    pub agent_tool_display: AgentToolDisplay,
     #[serde(default)]
     pub agent_tool_visual_style: AgentToolVisualStyle,
     #[serde(default)]
@@ -2157,13 +2244,7 @@ pub struct AppSettings {
     #[serde(default)]
     pub agent_status_bar_style: AgentStatusBarStyle,
     #[serde(default = "default_true")]
-    pub agent_show_live_workers: bool,
-    #[serde(default = "default_true")]
-    pub agent_group_file_reads: bool,
-    #[serde(default = "default_true")]
     pub agent_show_prompt_rail: bool,
-    #[serde(default = "default_true")]
-    pub agent_show_context_ring: bool,
     #[serde(default = "default_true")]
     pub agent_show_token_counts: bool,
     #[serde(default = "default_true")]
@@ -2172,8 +2253,6 @@ pub struct AppSettings {
     pub agent_show_activity_ticker: bool,
     #[serde(default = "default_true")]
     pub agent_show_tool_timings: bool,
-    #[serde(default = "default_true")]
-    pub agent_show_inline_git_chips: bool,
     #[serde(default)]
     pub agent_show_heading_hashes: bool,
     #[serde(default)]
@@ -2237,30 +2316,39 @@ impl Default for AppSettings {
         Self {
             layout: LayoutMode::Rail,
             rail_side: RailSide::Left,
+            rail_width: DEFAULT_RAIL_WIDTH,
+            rail_collapsed: false,
             window_material: WindowMaterial::LiquidGlass,
             appearance_mode: AppearanceMode::Dark,
-            theme_id: "obsidian-liquid".to_string(),
+            theme_id: default_theme_dark(),
+            theme_dark: default_theme_dark(),
+            theme_light: default_theme_light(),
+            follow_omp_theme: false,
             accent_preset: AccentPreset::ThemeDefault,
-            design_schema_id: "arc-studio".to_string(),
             color_adjustments: ColorAdjustments::default(),
+            background_image: BackgroundImageSettings::default(),
             chrome_contrast: DEFAULT_CHROME_CONTRAST,
             window_opacity: 0.80,
             pane_opacity: 0.88,
             unfocused_pane_opacity: 0.92,
-            pane_radius: 9.0,
+            pane_radius: 0.0,
             pane_padding: 12.0,
             pane_padding_y: 12.0,
-            pane_margin: 6.0,
-            rounded_panes: false,
+            pane_margin: 0.0,
             ui_density: UiDensity::Comfortable,
             app_zoom: DEFAULT_APP_ZOOM,
             reduce_motion: false,
             font_family: "Geist Mono".to_string(),
             font_size: 13.0,
             line_height_multiplier: 1.28,
+            font_ligatures: true,
             bold_is_bright: true,
             cursor_shape: CursorStyleSetting::Block,
             cursor_blink: false,
+            cursor_smooth_blink: true,
+            cursor_glide: true,
+            cursor_programs_lock: false,
+            pointer_shape: PointerShape::IBeam,
             scrollback_lines: 10_000,
             scrollbar_visibility: ScrollbarVisibility::Automatic,
             scroll_speed_percent: 100,
@@ -2279,7 +2367,6 @@ impl Default for AppSettings {
             show_hidden_files: false,
             files_panel_width: 224.0,
             companion_panel_width: default_companion_panel_width(),
-            viewer_panel_width: 460.0,
             viewer_line_numbers: true,
             viewer_font_size: 12.0,
             editor_tab_size: 4,
@@ -2293,40 +2380,27 @@ impl Default for AppSettings {
             agent_open_placement: AgentOpenPlacement::Replace,
             agent_chat_style: AgentChatStyle::Reader,
             agent_fold_work: true,
-            agent_fold_finished_work: false,
-            agent_fold_thinking: true,
-            agent_thought_lines: default_agent_thought_lines(),
-            agent_visible_turns: default_agent_visible_turns(),
-            agent_show_context_line: true,
             agent_keep_composer_open: true,
-            agent_show_provider_icon: true,
             agent_backdrop_style: AgentBackdropStyle::ThemeMatch,
             agent_hero_style: AgentHeroStyle::DotMatrixCards,
             agent_transcript_width: AgentTranscriptWidth::Wide,
             agent_density: AgentDensity::Comfortable,
             agent_font_style: AgentFontStyle::Sans,
             agent_font_size: default_agent_font_size(),
-            agent_line_height: default_agent_line_height(),
             agent_user_bubble_style: AgentUserBubbleStyle::RightPill,
             agent_thinking_style: AgentThinkingStyle::Timeline,
             agent_composer_shape: AgentComposerShape::FloatingCard,
             agent_composer_layout: AgentComposerLayout::Standard,
-            agent_composer_radius: default_agent_composer_radius(),
-            agent_tool_display: AgentToolDisplay::CompactRows,
             agent_tool_visual_style: AgentToolVisualStyle::RichInline,
             agent_diff_style: AgentDiffViewStyle::Unified,
             agent_subagent_dock_style: AgentSubagentDockStyle::TapeStrip,
             agent_context_bar_style: AgentContextBarStyle::ProgressBar,
             agent_status_bar_style: AgentStatusBarStyle::InlineComposer,
-            agent_show_live_workers: true,
-            agent_group_file_reads: true,
             agent_show_prompt_rail: true,
-            agent_show_context_ring: true,
             agent_show_token_counts: true,
             agent_show_session_cost: true,
             agent_show_activity_ticker: true,
             agent_show_tool_timings: true,
-            agent_show_inline_git_chips: true,
             agent_show_heading_hashes: false,
             agent_permission_mode: AgentPermissionMode::FullAccess,
             agent_sandbox_mode: AgentSandboxMode::WorkspaceWrite,
@@ -2358,46 +2432,235 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Returns the paired dark or light theme id for the resolved appearance mode.
+    pub fn active_theme_id(&self, os_is_dark: bool) -> &str {
+        if self.appearance_mode.is_dark(os_is_dark) {
+            &self.theme_dark
+        } else {
+            &self.theme_light
+        }
+    }
+
+    /// Drift-proof check for whether any visual/theme/layout/material/opacity/gap/radius/
+    /// padding/density/zoom/font/cursor/pointer/background/rail/color-adjustment/agent-visual/
+    /// prompt-visual field changed relative to `prev`.
+    ///
+    /// Exhaustively destructures `AppSettings` so adding a new field requires explicitly
+    /// classifying it as visual or non-visual.
+    pub fn visual_fingerprint_changed(&self, prev: &Self) -> bool {
+        let Self {
+            layout,
+            rail_side,
+            rail_width,
+            rail_collapsed,
+            window_material,
+            appearance_mode,
+            theme_id,
+            theme_dark,
+            theme_light,
+            follow_omp_theme,
+            accent_preset,
+            color_adjustments,
+            background_image,
+            chrome_contrast,
+            window_opacity,
+            pane_opacity,
+            unfocused_pane_opacity,
+            pane_radius,
+            pane_padding,
+            pane_padding_y,
+            pane_margin,
+            ui_density,
+            app_zoom,
+            reduce_motion,
+            font_family,
+            font_size,
+            line_height_multiplier,
+            font_ligatures,
+            bold_is_bright,
+            cursor_shape,
+            cursor_blink,
+            cursor_smooth_blink,
+            cursor_glide,
+            cursor_programs_lock,
+            pointer_shape,
+            scrollbar_visibility,
+            prompt,
+            show_hidden_files,
+            files_panel_width,
+            companion_panel_width,
+            viewer_line_numbers,
+            viewer_font_size,
+            editor_word_wrap,
+            agent_chat_style,
+            agent_fold_work,
+            agent_keep_composer_open,
+            agent_backdrop_style,
+            agent_hero_style,
+            agent_transcript_width,
+            agent_density,
+            agent_font_style,
+            agent_font_size,
+            agent_user_bubble_style,
+            agent_thinking_style,
+            agent_composer_shape,
+            agent_composer_layout,
+            agent_tool_visual_style,
+            agent_diff_style,
+            agent_subagent_dock_style,
+            agent_context_bar_style,
+            agent_status_bar_style,
+            agent_show_prompt_rail,
+            agent_show_token_counts,
+            agent_show_session_cost,
+            agent_show_activity_ticker,
+            agent_show_tool_timings,
+            agent_show_heading_hashes,
+            // Non-visual behavior/backend/persistence fields:
+            scrollback_lines: _,
+            scroll_speed_percent: _,
+            option_as_meta: _,
+            copy_on_select: _,
+            trim_trailing_whitespace: _,
+            semantic_escape_chars: _,
+            confirm_multiline_paste: _,
+            scroll_to_bottom_on_input: _,
+            bell_behavior: _,
+            close_on_exit: _,
+            confirm_close_running: _,
+            default_shell: _,
+            startup_directory: _,
+            editor_tab_size: _,
+            editor_insert_spaces: _,
+            editor_trim_trailing_whitespace: _,
+            editor_insert_final_newline: _,
+            editor_keymap: _,
+            files_auto_hide_on_open: _,
+            agent_interface_mode: _,
+            agent_open_placement: _,
+            agent_permission_mode: _,
+            agent_sandbox_mode: _,
+            agent_sandbox_network_access: _,
+            agent_sandbox_allowed_dirs: _,
+            agent_sandbox_allowed_hosts: _,
+            agent_isolation_mode: _,
+            agent_layerfs_store: _,
+            agent_attach_layerfs_mcp: _,
+            agent_layerfs_mcp_admin: _,
+            agent_attach_sandbox_mgmt_mcp: _,
+            agent_attach_sandbox_runtime_mcp: _,
+            agent_attach_sandbox_obs_mcp: _,
+            agent_default_kind: _,
+            agent_omp_binary: _,
+            agent_claude_binary: _,
+            agent_antigravity_binary: _,
+            agent_codex_binary: _,
+            agent_pi_binary: _,
+            agent_custom_mcp_servers: _,
+            agent_enabled_mcp_servers: _,
+            agent_disabled_mcp_servers: _,
+            restore_session_on_launch: _,
+            auto_check_updates: _,
+            keybinding_overrides: _,
+            notifications: _,
+        } = self;
+
+        *layout != prev.layout
+            || *rail_side != prev.rail_side
+            || *rail_width != prev.rail_width
+            || *rail_collapsed != prev.rail_collapsed
+            || *window_material != prev.window_material
+            || *appearance_mode != prev.appearance_mode
+            || *theme_id != prev.theme_id
+            || *theme_dark != prev.theme_dark
+            || *theme_light != prev.theme_light
+            || *follow_omp_theme != prev.follow_omp_theme
+            || *accent_preset != prev.accent_preset
+            || *color_adjustments != prev.color_adjustments
+            || *background_image != prev.background_image
+            || *chrome_contrast != prev.chrome_contrast
+            || *window_opacity != prev.window_opacity
+            || *pane_opacity != prev.pane_opacity
+            || *unfocused_pane_opacity != prev.unfocused_pane_opacity
+            || *pane_radius != prev.pane_radius
+            || *pane_padding != prev.pane_padding
+            || *pane_padding_y != prev.pane_padding_y
+            || *pane_margin != prev.pane_margin
+            || *ui_density != prev.ui_density
+            || *app_zoom != prev.app_zoom
+            || *reduce_motion != prev.reduce_motion
+            || *font_family != prev.font_family
+            || *font_size != prev.font_size
+            || *line_height_multiplier != prev.line_height_multiplier
+            || *font_ligatures != prev.font_ligatures
+            || *bold_is_bright != prev.bold_is_bright
+            || *cursor_shape != prev.cursor_shape
+            || *cursor_blink != prev.cursor_blink
+            || *cursor_smooth_blink != prev.cursor_smooth_blink
+            || *cursor_glide != prev.cursor_glide
+            || *cursor_programs_lock != prev.cursor_programs_lock
+            || *pointer_shape != prev.pointer_shape
+            || *scrollbar_visibility != prev.scrollbar_visibility
+            || *prompt != prev.prompt
+            || *show_hidden_files != prev.show_hidden_files
+            || *files_panel_width != prev.files_panel_width
+            || *companion_panel_width != prev.companion_panel_width
+            || *viewer_line_numbers != prev.viewer_line_numbers
+            || *viewer_font_size != prev.viewer_font_size
+            || *editor_word_wrap != prev.editor_word_wrap
+            || *agent_chat_style != prev.agent_chat_style
+            || *agent_fold_work != prev.agent_fold_work
+            || *agent_keep_composer_open != prev.agent_keep_composer_open
+            || *agent_backdrop_style != prev.agent_backdrop_style
+            || *agent_hero_style != prev.agent_hero_style
+            || *agent_transcript_width != prev.agent_transcript_width
+            || *agent_density != prev.agent_density
+            || *agent_font_style != prev.agent_font_style
+            || *agent_font_size != prev.agent_font_size
+            || *agent_user_bubble_style != prev.agent_user_bubble_style
+            || *agent_thinking_style != prev.agent_thinking_style
+            || *agent_composer_shape != prev.agent_composer_shape
+            || *agent_composer_layout != prev.agent_composer_layout
+            || *agent_tool_visual_style != prev.agent_tool_visual_style
+            || *agent_diff_style != prev.agent_diff_style
+            || *agent_subagent_dock_style != prev.agent_subagent_dock_style
+            || *agent_context_bar_style != prev.agent_context_bar_style
+            || *agent_status_bar_style != prev.agent_status_bar_style
+            || *agent_show_prompt_rail != prev.agent_show_prompt_rail
+            || *agent_show_token_counts != prev.agent_show_token_counts
+            || *agent_show_session_cost != prev.agent_show_session_cost
+            || *agent_show_activity_ticker != prev.agent_show_activity_ticker
+            || *agent_show_tool_timings != prev.agent_show_tool_timings
+            || *agent_show_heading_hashes != prev.agent_show_heading_hashes
+    }
+
     /// Resets only the Agent UI & appearance customization fields back to defaults
     /// while preserving terminal, provider, MCP, sandbox, and workspace settings.
     pub fn reset_agent_appearance_defaults(&mut self) {
         let d = Self::default();
         self.agent_chat_style = d.agent_chat_style;
         self.agent_fold_work = d.agent_fold_work;
-        self.agent_fold_finished_work = d.agent_fold_finished_work;
-        self.agent_fold_thinking = d.agent_fold_thinking;
-        self.agent_thought_lines = d.agent_thought_lines;
-        self.agent_visible_turns = d.agent_visible_turns;
-        self.agent_show_context_line = d.agent_show_context_line;
         self.agent_keep_composer_open = d.agent_keep_composer_open;
-        self.agent_show_provider_icon = d.agent_show_provider_icon;
         self.agent_backdrop_style = d.agent_backdrop_style;
         self.agent_hero_style = d.agent_hero_style;
         self.agent_transcript_width = d.agent_transcript_width;
         self.agent_density = d.agent_density;
         self.agent_font_style = d.agent_font_style;
         self.agent_font_size = d.agent_font_size;
-        self.agent_line_height = d.agent_line_height;
         self.agent_user_bubble_style = d.agent_user_bubble_style;
         self.agent_thinking_style = d.agent_thinking_style;
         self.agent_composer_shape = d.agent_composer_shape;
         self.agent_composer_layout = d.agent_composer_layout;
-        self.agent_composer_radius = d.agent_composer_radius;
-        self.agent_tool_display = d.agent_tool_display;
         self.agent_tool_visual_style = d.agent_tool_visual_style;
         self.agent_diff_style = d.agent_diff_style;
         self.agent_subagent_dock_style = d.agent_subagent_dock_style;
         self.agent_context_bar_style = d.agent_context_bar_style;
         self.agent_status_bar_style = d.agent_status_bar_style;
-        self.agent_show_live_workers = d.agent_show_live_workers;
-        self.agent_group_file_reads = d.agent_group_file_reads;
         self.agent_show_prompt_rail = d.agent_show_prompt_rail;
-        self.agent_show_context_ring = d.agent_show_context_ring;
         self.agent_show_token_counts = d.agent_show_token_counts;
         self.agent_show_session_cost = d.agent_show_session_cost;
         self.agent_show_activity_ticker = d.agent_show_activity_ticker;
         self.agent_show_tool_timings = d.agent_show_tool_timings;
-        self.agent_show_inline_git_chips = d.agent_show_inline_git_chips;
         self.agent_show_heading_hashes = d.agent_show_heading_hashes;
     }
 
@@ -2432,53 +2695,68 @@ impl AppSettings {
     pub fn clamp(&mut self) {
         self.color_adjustments.clamp();
         if self.theme_id.trim().is_empty() {
-            self.theme_id = "obsidian-liquid".to_string();
+            self.theme_id = default_theme_dark();
         }
-        if !self.chrome_contrast.is_finite() {
-            self.chrome_contrast = DEFAULT_CHROME_CONTRAST;
+        if self.theme_dark.trim().is_empty() {
+            self.theme_dark = default_theme_dark();
         }
-        self.chrome_contrast =
-            (self.chrome_contrast.clamp(MIN_CHROME_CONTRAST, MAX_CHROME_CONTRAST) * 100.0).round()
+        if self.theme_light.trim().is_empty() {
+            self.theme_light = default_theme_light();
+        }
+        self.background_image.path = self.background_image.path.trim().to_string();
+        self.background_image.opacity =
+            clamp_finite(self.background_image.opacity, 0.24, 0.0, 1.0);
+        self.background_image.scrim =
+            clamp_finite(self.background_image.scrim, 0.50, 0.0, 0.95);
+        self.rail_width = clamp_finite(
+            self.rail_width,
+            DEFAULT_RAIL_WIDTH,
+            MIN_RAIL_WIDTH,
+            MAX_RAIL_WIDTH,
+        );
+        self.chrome_contrast = (clamp_finite(
+            self.chrome_contrast,
+            DEFAULT_CHROME_CONTRAST,
+            MIN_CHROME_CONTRAST,
+            MAX_CHROME_CONTRAST,
+        ) * 100.0)
+            .round()
+            / 100.0;
+        self.window_opacity = clamp_finite(self.window_opacity, 0.80, 0.20, 1.0);
+        self.pane_opacity = clamp_finite(self.pane_opacity, 0.88, 0.10, 1.0);
+        self.unfocused_pane_opacity =
+            clamp_finite(self.unfocused_pane_opacity, 0.92, 0.50, 1.0);
+        self.pane_radius = clamp_finite(self.pane_radius, 0.0, 0.0, 24.0);
+        self.pane_padding = clamp_finite(self.pane_padding, 12.0, 4.0, 32.0);
+        self.pane_padding_y = clamp_finite(self.pane_padding_y, 12.0, 4.0, 32.0);
+        self.pane_margin = clamp_finite(self.pane_margin, 0.0, 0.0, 24.0);
+        self.app_zoom =
+            (clamp_finite(self.app_zoom, DEFAULT_APP_ZOOM, MIN_APP_ZOOM, MAX_APP_ZOOM) * 100.0)
+                .round()
                 / 100.0;
-        self.window_opacity = self.window_opacity.clamp(0.20, 1.0);
-        self.pane_opacity = self.pane_opacity.clamp(0.10, 1.0);
-        self.unfocused_pane_opacity = self.unfocused_pane_opacity.clamp(0.50, 1.0);
-        self.pane_radius = self.pane_radius.clamp(0.0, 20.0);
-        self.pane_padding = self.pane_padding.clamp(4.0, 32.0);
-        self.pane_padding_y = self.pane_padding_y.clamp(4.0, 32.0);
-        self.pane_margin = self.pane_margin.clamp(0.0, 20.0);
-        if !self.app_zoom.is_finite() {
-            self.app_zoom = DEFAULT_APP_ZOOM;
-        }
-        self.app_zoom = (self.app_zoom.clamp(MIN_APP_ZOOM, MAX_APP_ZOOM) * 100.0).round() / 100.0;
-        self.font_size = self.font_size.clamp(9.0, 26.0);
-        self.line_height_multiplier = self.line_height_multiplier.clamp(1.0, 1.8);
+        self.font_size = clamp_finite(self.font_size, 13.0, 9.0, 26.0);
+        self.line_height_multiplier =
+            clamp_finite(self.line_height_multiplier, 1.28, 1.0, 1.8);
         self.scrollback_lines = self.scrollback_lines.clamp(500, 200_000);
         self.scroll_speed_percent = self.scroll_speed_percent.clamp(50, 250);
         if self.semantic_escape_chars.is_empty() {
             self.semantic_escape_chars = DEFAULT_SEMANTIC_ESCAPE_CHARS.to_string();
         }
         self.prompt.sanitize();
-        self.files_panel_width = self.files_panel_width.clamp(170.0, 420.0);
-        self.companion_panel_width = self.companion_panel_width.clamp(240.0, 560.0);
-        self.viewer_panel_width = self.viewer_panel_width.clamp(280.0, 900.0);
-        self.viewer_font_size = self.viewer_font_size.clamp(10.0, 22.0);
-        if !self.agent_font_size.is_finite() {
-            self.agent_font_size = default_agent_font_size();
-        }
-        self.agent_font_size = self
-            .agent_font_size
-            .clamp(MIN_AGENT_FONT_SIZE, MAX_AGENT_FONT_SIZE);
-        if !self.agent_line_height.is_finite() {
-            self.agent_line_height = default_agent_line_height();
-        }
-        self.agent_line_height = (self.agent_line_height.clamp(1.25, 1.85) * 100.0).round() / 100.0;
-        if !self.agent_composer_radius.is_finite() {
-            self.agent_composer_radius = default_agent_composer_radius();
-        }
-        self.agent_composer_radius = self.agent_composer_radius.clamp(0.0, 28.0).round();
-        self.agent_thought_lines = self.agent_thought_lines.clamp(1, 12);
-        self.agent_visible_turns = self.agent_visible_turns.clamp(2, 100);
+        self.files_panel_width = clamp_finite(self.files_panel_width, 224.0, 170.0, 420.0);
+        self.companion_panel_width = clamp_finite(
+            self.companion_panel_width,
+            default_companion_panel_width(),
+            240.0,
+            560.0,
+        );
+        self.viewer_font_size = clamp_finite(self.viewer_font_size, 12.0, 10.0, 22.0);
+        self.agent_font_size = clamp_finite(
+            self.agent_font_size,
+            default_agent_font_size(),
+            MIN_AGENT_FONT_SIZE,
+            MAX_AGENT_FONT_SIZE,
+        );
         self.editor_tab_size = match self.editor_tab_size {
             2 | 4 | 8 => self.editor_tab_size,
             _ => 4,
@@ -2509,18 +2787,37 @@ pub fn load_settings(path: &Path) -> Result<AppSettings> {
         .with_context(|| format!("failed to parse settings {}", path.display()))?;
     let mut settings: AppSettings = serde_json::from_value(val.clone())
         .with_context(|| format!("failed to parse settings {}", path.display()))?;
-    // Migrate legacy shadow fields only when the modern field was absent in JSON.
+    // Backward-compatible migration from legacy / removed shadow fields directly via raw JSON.
     if let Some(obj) = val.as_object() {
         if !obj.contains_key("agent_tool_visual_style")
-            && settings.agent_tool_display == AgentToolDisplay::DetailedCards
+            && obj.get("agent_tool_display").and_then(|v| v.as_str()) == Some("detailed_cards")
         {
             settings.agent_tool_visual_style = AgentToolVisualStyle::FramedCards;
         }
-        if !obj.contains_key("agent_subagent_dock_style") && !settings.agent_show_live_workers {
+        if !obj.contains_key("agent_subagent_dock_style")
+            && obj.get("agent_show_live_workers") == Some(&serde_json::Value::Bool(false))
+        {
             settings.agent_subagent_dock_style = AgentSubagentDockStyle::Hidden;
         }
-        if !obj.contains_key("agent_thinking_style") && !settings.agent_fold_thinking {
+        if !obj.contains_key("agent_thinking_style")
+            && obj.get("agent_fold_thinking") == Some(&serde_json::Value::Bool(false))
+        {
             settings.agent_thinking_style = AgentThinkingStyle::Narrative;
+        }
+        let legacy_theme = settings.theme_id.trim();
+        if !legacy_theme.is_empty() {
+            if !obj.contains_key("theme_dark") && settings.appearance_mode == AppearanceMode::Dark {
+                settings.theme_dark = legacy_theme.to_string();
+            }
+            if !obj.contains_key("theme_light")
+                && settings.appearance_mode == AppearanceMode::Light
+            {
+                settings.theme_light = legacy_theme.to_string();
+            }
+        }
+        if obj.get("rounded_panes") == Some(&serde_json::Value::Bool(false)) {
+            settings.pane_radius = 0.0;
+            settings.pane_margin = 0.0;
         }
     }
     settings.clamp();
@@ -2615,13 +2912,239 @@ mod tests {
         s.color_adjustments.gamma = 0.10;
         s.font_size = 100.0;
         s.clamp();
-        assert_eq!(s.color_adjustments.brightness, 0.30);
+        assert_eq!(s.color_adjustments.brightness, 0.35);
         assert_eq!(s.color_adjustments.gamma, 0.70);
         assert_eq!(s.font_size, 26.0);
 
         save_settings(&path, &s).unwrap();
         let loaded = load_settings(&path).unwrap();
         assert_eq!(loaded, s);
+    }
+
+    #[test]
+    fn legacy_json_migrations_and_aliases_load_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Dark legacy `theme_id` migrates to `theme_dark`; `rounded_panes: false` zeros radius/margin;
+        // `"both"` deserializes as `ProgressBar`; unknown removed fields are ignored cleanly.
+        let p1 = dir.path().join("legacy-dark.json");
+        fs::write(
+            &p1,
+            r#"{
+                "appearance_mode": "dark",
+                "theme_id": "tokyo-night",
+                "rounded_panes": false,
+                "pane_radius": 12.0,
+                "pane_margin": 8.0,
+                "design_schema_id": "arc-studio",
+                "viewer_panel_width": 500.0,
+                "agent_fold_finished_work": true,
+                "agent_fold_thinking": false,
+                "agent_thought_lines": 5,
+                "agent_visible_turns": 10,
+                "agent_tool_display": "detailed_cards",
+                "agent_show_live_workers": false,
+                "agent_group_file_reads": false,
+                "agent_show_context_ring": false,
+                "agent_show_context_line": false,
+                "agent_show_provider_icon": false,
+                "agent_show_inline_git_chips": false,
+                "agent_line_height": 1.7,
+                "agent_composer_radius": 20.0,
+                "agent_context_bar_style": "both"
+            }"#,
+        )
+        .unwrap();
+        let s1 = load_settings(&p1).unwrap();
+        assert_eq!(s1.theme_dark, "tokyo-night");
+        assert_eq!(s1.theme_light, "alabaster-paper");
+        assert_eq!(s1.pane_radius, 0.0);
+        assert_eq!(s1.pane_margin, 0.0);
+        assert_eq!(s1.agent_context_bar_style, AgentContextBarStyle::ProgressBar);
+        assert_eq!(s1.agent_thinking_style, AgentThinkingStyle::Narrative);
+        assert_eq!(s1.agent_tool_visual_style, AgentToolVisualStyle::FramedCards);
+        assert_eq!(s1.agent_subagent_dock_style, AgentSubagentDockStyle::Hidden);
+
+        // Light legacy `theme_id` migrates to `theme_light`; `rounded_panes: true` keeps radius/margin.
+        let p2 = dir.path().join("legacy-light.json");
+        fs::write(
+            &p2,
+            r#"{
+                "appearance_mode": "light",
+                "theme_id": "solarized-light",
+                "rounded_panes": true,
+                "pane_radius": 14.0,
+                "pane_margin": 10.0
+            }"#,
+        )
+        .unwrap();
+        let s2 = load_settings(&p2).unwrap();
+        assert_eq!(s2.theme_light, "solarized-light");
+        assert_eq!(s2.theme_dark, "obsidian-liquid");
+        assert_eq!(s2.pane_radius, 14.0);
+        assert_eq!(s2.pane_margin, 10.0);
+
+        // Explicit `theme_dark` is NOT overwritten by legacy `theme_id`.
+        let p3 = dir.path().join("explicit-paired.json");
+        fs::write(
+            &p3,
+            r#"{
+                "appearance_mode": "dark",
+                "theme_id": "old-theme",
+                "theme_dark": "nord-frost"
+            }"#,
+        )
+        .unwrap();
+        let s3 = load_settings(&p3).unwrap();
+        assert_eq!(s3.theme_dark, "nord-frost");
+    }
+
+    #[test]
+    fn clamp_guards_nan_and_infinity_across_all_f32_fields() {
+        let mut s = AppSettings::default();
+        s.rail_width = f32::NAN;
+        s.chrome_contrast = f32::INFINITY;
+        s.window_opacity = f32::NEG_INFINITY;
+        s.pane_opacity = f32::NAN;
+        s.unfocused_pane_opacity = f32::INFINITY;
+        s.pane_radius = f32::NAN;
+        s.pane_padding = f32::NEG_INFINITY;
+        s.pane_padding_y = f32::NAN;
+        s.pane_margin = f32::INFINITY;
+        s.app_zoom = f32::NAN;
+        s.font_size = f32::NEG_INFINITY;
+        s.line_height_multiplier = f32::INFINITY;
+        s.files_panel_width = f32::NAN;
+        s.companion_panel_width = f32::INFINITY;
+        s.viewer_font_size = f32::NAN;
+        s.agent_font_size = f32::NEG_INFINITY;
+        s.background_image.opacity = f32::NAN;
+        s.background_image.scrim = f32::INFINITY;
+        s.color_adjustments.brightness = f32::NAN;
+        s.color_adjustments.contrast = f32::INFINITY;
+        s.color_adjustments.gamma = f32::NEG_INFINITY;
+        s.color_adjustments.saturation = f32::NAN;
+        s.color_adjustments.vibrance = f32::INFINITY;
+        s.color_adjustments.warmth = f32::NEG_INFINITY;
+
+        s.clamp();
+
+        assert_eq!(s.rail_width, DEFAULT_RAIL_WIDTH);
+        assert_eq!(s.chrome_contrast, DEFAULT_CHROME_CONTRAST);
+        assert_eq!(s.window_opacity, 0.80);
+        assert_eq!(s.pane_opacity, 0.88);
+        assert_eq!(s.unfocused_pane_opacity, 0.92);
+        assert_eq!(s.pane_radius, 0.0);
+        assert_eq!(s.pane_padding, 12.0);
+        assert_eq!(s.pane_padding_y, 12.0);
+        assert_eq!(s.pane_margin, 0.0);
+        assert_eq!(s.app_zoom, DEFAULT_APP_ZOOM);
+        assert_eq!(s.font_size, 13.0);
+        assert_eq!(s.line_height_multiplier, 1.28);
+        assert_eq!(s.files_panel_width, 224.0);
+        assert_eq!(s.companion_panel_width, default_companion_panel_width());
+        assert_eq!(s.viewer_font_size, 12.0);
+        assert_eq!(s.agent_font_size, default_agent_font_size());
+        assert_eq!(s.background_image.opacity, 0.24);
+        assert_eq!(s.background_image.scrim, 0.50);
+        assert_eq!(s.color_adjustments, ColorAdjustments::default());
+
+        // Expanded clamp ranges
+        s.pane_radius = 24.0;
+        s.pane_margin = 24.0;
+        s.rail_width = 500.0;
+        s.background_image.opacity = 2.0;
+        s.background_image.scrim = 1.0;
+        s.color_adjustments.brightness = -0.5;
+        s.color_adjustments.contrast = 0.5;
+        s.color_adjustments.saturation = -1.5;
+        s.color_adjustments.warmth = 0.5;
+        s.clamp();
+        assert_eq!(s.pane_radius, 24.0);
+        assert_eq!(s.pane_margin, 24.0);
+        assert_eq!(s.rail_width, MAX_RAIL_WIDTH);
+        assert_eq!(s.background_image.opacity, 1.0);
+        assert_eq!(s.background_image.scrim, 0.95);
+        assert_eq!(s.color_adjustments.brightness, -0.35);
+        assert_eq!(s.color_adjustments.contrast, 0.35);
+        assert_eq!(s.color_adjustments.saturation, -1.0);
+        assert_eq!(s.color_adjustments.warmth, 0.35);
+    }
+
+    #[test]
+    fn appearance_system_mode_and_visual_fingerprint_work() {
+        assert!(AppearanceMode::Dark.is_dark(false));
+        assert!(AppearanceMode::Dark.is_dark(true));
+        assert!(!AppearanceMode::Light.is_dark(true));
+        assert!(!AppearanceMode::Light.is_dark(false));
+        assert!(AppearanceMode::System.is_dark(true));
+        assert!(!AppearanceMode::System.is_dark(false));
+
+        for &mode in AppearanceMode::ALL {
+            let enc = serde_json::to_string(&mode).unwrap();
+            assert_eq!(serde_json::from_str::<AppearanceMode>(&enc).unwrap(), mode);
+        }
+        assert_eq!(
+            serde_json::to_string(&AppearanceMode::System).unwrap(),
+            "\"system\""
+        );
+        for &shape in CursorStyleSetting::ALL {
+            let enc = serde_json::to_string(&shape).unwrap();
+            assert_eq!(serde_json::from_str::<CursorStyleSetting>(&enc).unwrap(), shape);
+        }
+        assert_eq!(
+            serde_json::to_string(&CursorStyleSetting::SoftBlock).unwrap(),
+            "\"soft_block\""
+        );
+        for &ptr in PointerShape::ALL {
+            let enc = serde_json::to_string(&ptr).unwrap();
+            assert_eq!(serde_json::from_str::<PointerShape>(&enc).unwrap(), ptr);
+        }
+        for &fit in BackgroundFit::ALL {
+            let enc = serde_json::to_string(&fit).unwrap();
+            assert_eq!(serde_json::from_str::<BackgroundFit>(&enc).unwrap(), fit);
+        }
+
+        let base = AppSettings::default();
+        assert_eq!(base.pane_radius, 0.0);
+        assert_eq!(base.pane_margin, 0.0);
+        assert!(!base.visual_fingerprint_changed(&base));
+
+        // Active theme resolution for System mode
+        let mut sys = base.clone();
+        sys.appearance_mode = AppearanceMode::System;
+        sys.theme_dark = "dracula".to_string();
+        sys.theme_light = "alabaster-paper".to_string();
+        assert_eq!(sys.active_theme_id(true), "dracula");
+        assert_eq!(sys.active_theme_id(false), "alabaster-paper");
+        assert!(sys.visual_fingerprint_changed(&base));
+
+        // Visual changes trigger fingerprint
+        let mut v = base.clone();
+        v.rail_collapsed = true;
+        assert!(v.visual_fingerprint_changed(&base));
+
+        let mut v2 = base.clone();
+        v2.background_image.opacity = 0.5;
+        assert!(v2.visual_fingerprint_changed(&base));
+
+        let mut v3 = base.clone();
+        v3.cursor_glide = false;
+        assert!(v3.visual_fingerprint_changed(&base));
+
+        let mut v4 = base.clone();
+        v4.pointer_shape = PointerShape::Arrow;
+        assert!(v4.visual_fingerprint_changed(&base));
+
+        let mut v5 = base.clone();
+        v5.prompt.icons = !v5.prompt.icons;
+        assert!(v5.visual_fingerprint_changed(&base));
+
+        // Non-visual change does NOT trigger visual fingerprint
+        let mut nv = base.clone();
+        nv.scrollback_lines = 50_000;
+        nv.auto_check_updates = false;
+        assert!(!nv.visual_fingerprint_changed(&base));
     }
 
     #[test]

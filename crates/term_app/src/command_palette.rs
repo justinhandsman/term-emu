@@ -3,8 +3,8 @@ use crate::file_preview_pane::language_icon_and_color;
 use crate::motion::{modal_spring, spring_f32};
 use crate::shell::{RecentlyClosedItem, ShellView};
 use crate::theme::{
-    AppThemeState, DESIGN_SCHEMAS, THEME_PACKS, ThemeTokens, mix_hsla, modal_shadows, px, rgb_hex,
-    theme_pack_by_id,
+    AppThemeState, DESIGN_SCHEMAS, ThemeSource, ThemeTokens, active_design_schema_id,
+    all_available_themes, modal_shadows, px, rgb_hex, theme_pack_by_id,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -101,7 +101,7 @@ impl PaletteSection {
 pub enum PaletteIcon {
     Glyph(IconName),
     File { name: String },
-    Swatches([Hsla; 2]),
+    Swatches([Hsla; 4]),
     Rewind,
 }
 
@@ -109,8 +109,9 @@ pub enum PaletteIcon {
 pub enum PaletteAction {
     SetLayout(LayoutMode),
     ToggleRailSide,
+    ToggleRail,
     ApplyDesignSchema(&'static str),
-    ApplyTheme(&'static str),
+    ApplyTheme(String),
     SetAgentBackdrop(AgentBackdropStyle),
     OpenFile(PathBuf),
     SaveFile,
@@ -187,6 +188,7 @@ impl CommandPaletteState {
                     shell.command_palette.query = next;
                     shell.command_palette.selected = 0;
                     shell.command_palette.scroll.scroll_to_item(0);
+                    shell.sync_palette_theme_preview(cx);
                     cx.notify();
                 }
             }
@@ -239,6 +241,27 @@ impl CommandPaletteState {
         .detach();
         self.input.update(cx, |inp, cx| {
             inp.set_value("", window, cx);
+        });
+        window.focus(&self.input.read(cx).focus_handle(cx), cx);
+    }
+
+    pub fn open_with_query(
+        &mut self,
+        query: &str,
+        window: &mut Window,
+        cx: &mut Context<ShellView>,
+    ) {
+        self.query = query.to_string();
+        self.filter = if query.trim().to_ascii_lowercase().starts_with("theme:") {
+            PaletteFilter::Themes
+        } else {
+            PaletteFilter::All
+        };
+        self.selected = 0;
+        self.scroll.scroll_to_item(0);
+        let q = self.query.clone();
+        self.input.update(cx, |inp, cx| {
+            inp.set_value(q, window, cx);
         });
         window.focus(&self.input.read(cx).focus_handle(cx), cx);
     }
@@ -350,11 +373,25 @@ fn match_score(query: &str, label: &str, detail: &str, section: &str) -> Option<
     Some(score)
 }
 
+pub fn highlighted_theme_id(shell: &ShellView, cx: &Context<ShellView>) -> Option<String> {
+    let items = build_palette_items(shell, cx);
+    if items.is_empty() {
+        return None;
+    }
+    let sel = shell.command_palette.selected.min(items.len() - 1);
+    match &items[sel].action {
+        PaletteAction::ApplyTheme(id) => Some(id.clone()),
+        _ => None,
+    }
+}
+
 pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<PaletteItem> {
-    let settings = &cx.global::<AppThemeState>().settings;
+    let app_theme = cx.global::<AppThemeState>();
+    let settings = &app_theme.settings;
+    let is_dark = app_theme.tokens.is_dark;
     let active_layout = settings.layout;
-    let active_schema = settings.design_schema_id.as_str();
-    let active_theme = settings.theme_id.as_str();
+    let active_schema = active_design_schema_id(settings);
+    let active_theme = settings.active_theme_id(is_dark);
     let active_backdrop = settings.agent_backdrop_style;
     let active_tab_id = shell.workspace.active_tab_id;
     let filter = shell.command_palette.filter;
@@ -975,6 +1012,19 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
         }
         push(PaletteItem {
             section: PaletteSection::Layouts,
+            label: if settings.rail_collapsed {
+                "Show Rail sidebar".into()
+            } else {
+                "Hide Rail sidebar".into()
+            },
+            detail: "rail visibility".into(),
+            icon: PaletteIcon::Glyph(IconName::PanelLeft),
+            shortcut: sc("toggle_rail"),
+            is_active: !settings.rail_collapsed,
+            action: PaletteAction::ToggleRail,
+        });
+        push(PaletteItem {
+            section: PaletteSection::Layouts,
             label: if rail_side == RailSide::Left {
                 "Move Rail to right".into()
             } else {
@@ -1001,7 +1051,7 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
         };
         for schema in DESIGN_SCHEMAS.iter().take(schema_limit) {
             let pack = theme_pack_by_id(schema.theme_id);
-            let is_cur = schema.id == active_schema;
+            let is_cur = active_schema == Some(schema.id);
             push(PaletteItem {
                 section: PaletteSection::Schemas,
                 label: schema.name.into(),
@@ -1010,28 +1060,51 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                 } else {
                     schema.tagline.into()
                 },
-                icon: PaletteIcon::Swatches([rgb_hex(pack.ansi[4]), rgb_hex(pack.ansi[5])]),
+                icon: PaletteIcon::Swatches([
+                    rgb_hex(pack.term_bg),
+                    rgb_hex(pack.term_fg),
+                    rgb_hex(pack.accent_rgb()),
+                    rgb_hex(pack.ansi[2]),
+                ]),
                 shortcut: None,
                 is_active: is_cur,
                 action: PaletteAction::ApplyDesignSchema(schema.id),
             });
         }
+        let available_themes = all_available_themes();
         let theme_limit = if filter == PaletteFilter::Themes || has_query {
-            THEME_PACKS.len()
+            available_themes.len()
         } else {
             4
         };
-        for pack in THEME_PACKS.iter().take(theme_limit) {
-            let is_cur = pack.id == active_theme;
+        for pack in available_themes.into_iter().take(theme_limit) {
+            let is_cur = pack.id.eq_ignore_ascii_case(active_theme);
+            let source_label = match pack.source {
+                ThemeSource::BuiltIn => {
+                    if matches!(pack.appearance, AppearanceMode::Light) {
+                        "Light"
+                    } else {
+                        "Dark"
+                    }
+                }
+                ThemeSource::CustomJson => "Custom JSON",
+                ThemeSource::Omp => "OMP theme",
+                ThemeSource::Imported => "Imported",
+            };
             push(PaletteItem {
                 section: PaletteSection::Themes,
-                label: pack.name.into(),
+                label: format!("Theme: {}", pack.name),
                 detail: if is_cur {
-                    format!("{} · current", pack.category.label())
+                    format!("{source_label} · current")
                 } else {
-                    pack.category.label().into()
+                    source_label.to_string()
                 },
-                icon: PaletteIcon::Swatches([rgb_hex(pack.ansi[4]), rgb_hex(pack.ansi[2])]),
+                icon: PaletteIcon::Swatches([
+                    rgb_hex(pack.term_bg),
+                    rgb_hex(pack.term_fg),
+                    rgb_hex(pack.accent_rgb),
+                    rgb_hex(pack.ansi[2]),
+                ]),
                 shortcut: None,
                 is_active: is_cur,
                 action: PaletteAction::ApplyTheme(pack.id),
@@ -1050,8 +1123,10 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
                         "agent gradient".into()
                     },
                     icon: PaletteIcon::Swatches([
+                        rgb_hex(cur_pack.term_bg),
+                        rgb_hex(cur_pack.term_fg),
                         rgb_hex(cur_pack.accent_rgb()),
-                        rgb_hex(cur_pack.cursor_rgb),
+                        rgb_hex(cur_pack.ansi[2]),
                     ]),
                     shortcut: None,
                     is_active: is_cur,
@@ -1064,7 +1139,9 @@ pub fn build_palette_items(shell: &ShellView, cx: &Context<ShellView>) -> Vec<Pa
     if has_query {
         all.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     }
-    let cap = if filter == PaletteFilter::All && !has_query {
+    let cap = if filter == PaletteFilter::Themes || has_query {
+        96
+    } else if filter == PaletteFilter::All {
         36
     } else {
         48
@@ -1170,19 +1247,14 @@ pub fn render_command_palette(
     let t = open_t.clamp(0.0, 1.0);
     let settings = &cx.global::<AppThemeState>().settings;
     let is_dock = settings.layout == LayoutMode::Dock;
-    let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
     let is_solid = settings.window_material == WindowMaterial::Solid;
     let tokens = cx.global::<AppThemeState>().tokens.clone();
+    let is_dark = tokens.is_dark;
     let kt = cx.theme().clone();
 
-    let card_bg = if is_dark {
-        mix_hsla(tokens.surface_dialog, rgb_hex(0x0B0E12), 0.34)
-            .opacity(if is_solid { 1.0 } else { 0.90 })
-    } else {
-        tokens
-            .surface_dialog
-            .opacity(if is_solid { 1.0 } else { 0.93 })
-    };
+    let card_bg = tokens
+        .surface_dialog
+        .opacity(if is_solid { 1.0 } else { 0.94 });
     let card_rim = if is_dark {
         Hsla::white().opacity(0.115)
     } else {
@@ -1273,6 +1345,10 @@ pub fn render_command_palette(
             }
             let is_sel = idx == sel;
             let action = item.action.clone();
+            let preview_theme_id = match &item.action {
+                PaletteAction::ApplyTheme(id) => Some(id.clone()),
+                _ => None,
+            };
             let icon_el = render_palette_icon(&item.icon, item.is_active, is_sel, &tokens, &kt);
 
             rows.push(
@@ -1294,6 +1370,15 @@ pub fn render_command_palette(
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
+                    .when_some(preview_theme_id, |d, pid| {
+                        d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.set_preview_theme_id(Some(pid.clone()), cx);
+                            } else {
+                                this.end_palette_theme_hover(&pid, cx);
+                            }
+                        }))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.execute_palette_action(action.clone(), window, cx);
                     }))
@@ -1387,6 +1472,7 @@ pub fn render_command_palette(
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.command_palette.set_filter(f);
+                    this.sync_palette_theme_preview(cx);
                     window.focus(&this.command_palette.input.read(cx).focus_handle(cx), cx);
                     cx.notify();
                 }))
@@ -1432,12 +1518,14 @@ pub fn render_command_palette(
                     .on_action(cx.listener(|this, _: &PaletteNextFilter, window, cx| {
                         let next = this.command_palette.filter.next();
                         this.command_palette.set_filter(next);
+                        this.sync_palette_theme_preview(cx);
                         window.focus(&this.command_palette.input.read(cx).focus_handle(cx), cx);
                         cx.notify();
                     }))
                     .on_action(cx.listener(|this, _: &PalettePrevFilter, window, cx| {
                         let prev = this.command_palette.filter.prev();
                         this.command_palette.set_filter(prev);
+                        this.sync_palette_theme_preview(cx);
                         window.focus(&this.command_palette.input.read(cx).focus_handle(cx), cx);
                         cx.notify();
                     }))
@@ -1606,10 +1694,33 @@ fn render_palette_icon(
                 .child(Icon::new(ico).size(px(15.0)).text_color(col))
                 .into_any_element()
         }
-        PaletteIcon::Swatches(colors) => slot()
+        PaletteIcon::Swatches(colors) => div()
+            .h(px(18.0))
+            .px(px(4.5))
+            .flex_none()
+            .rounded_full()
+            .bg(if tokens.is_dark {
+                Hsla::white().opacity(0.05)
+            } else {
+                Hsla::black().opacity(0.045)
+            })
+            .border_1()
+            .border_color(tokens.border_subtle)
+            .flex()
+            .items_center()
             .gap(px(2.5))
-            .child(div().w(px(7.5)).h(px(7.5)).rounded_full().bg(colors[0]))
-            .child(div().w(px(7.5)).h(px(7.5)).rounded_full().bg(colors[1]))
+            .child(
+                div()
+                    .w(px(6.5))
+                    .h(px(6.5))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(tokens.border_subtle)
+                    .bg(colors[0]),
+            )
+            .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(colors[1]))
+            .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(colors[2]))
+            .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(colors[3]))
             .into_any_element(),
     }
 }

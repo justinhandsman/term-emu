@@ -8,21 +8,23 @@
 //! 5. **Segments** — toggleable chips for all `PromptSegment::ALL`
 
 use crate::settings::components::{
-    choice_chip, inline_reset_button, neutral_plate_bg, recessed_bg, section_footnote,
-    section_group, section_panel, segmented_control, setting_row_ex, status_indicator,
+    choice_chip, choice_chip_disabled, dim_if, inline_reset_button, neutral_plate_bg, recessed_bg,
+    section_footnote, section_group, section_panel, segmented_control_disabled, setting_row_ex,
+    status_indicator,
 };
 use crate::shell::ShellView;
-use crate::theme::{AppThemeState, ThemeTokens, px, rgb_hex};
+use crate::theme::{AppThemeState, ThemeTokens, detected_nerd_font_fallbacks, px, rgb_hex};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, Context, CursorStyle, FontWeight, Hsla, InteractiveElement, IntoElement,
     ParentElement, Rgba, SharedString, StatefulInteractiveElement, Styled, div,
 };
+use term_core::prompt_render::prompt_scheme_palette;
 use term_core::{
     AppSettings, PromptClockStyle, PromptColorScheme, PromptDirectoryStyle, PromptFill,
     PromptFrame, PromptGitStyle, PromptPreset, PromptSegment, PromptSeparator, PromptShape,
@@ -31,136 +33,9 @@ use term_core::{
 
 const QUICK_GLYPHS: &[&str] = &["❯", "λ", "›", "$", "➜"];
 
-fn prompt_preview_colors(scheme: PromptColorScheme) -> (Hsla, Hsla, Hsla, Hsla, Hsla, Hsla, Hsla) {
-    // Returns (dir_bg, dir_fg, git_bg, git_fg, dur_bg, meta_fg, accent)
-    match scheme {
-        PromptColorScheme::Tern => (
-            rgb_hex(0x2563EB),
-            rgb_hex(0xF8FAFC),
-            rgb_hex(0x16A34A),
-            rgb_hex(0x052E16),
-            rgb_hex(0xD97706),
-            rgb_hex(0xCBD5E1),
-            rgb_hex(0x38BDF8),
-        ),
-        PromptColorScheme::Classic => (
-            rgb_hex(0x1E293B),
-            rgb_hex(0x60A5FA),
-            rgb_hex(0x1F2937),
-            rgb_hex(0x4ADE80),
-            rgb_hex(0x1F2937),
-            rgb_hex(0x94A3B8),
-            rgb_hex(0x4ADE80),
-        ),
-        PromptColorScheme::Rainbow => (
-            rgb_hex(0x0284C7),
-            rgb_hex(0xFFFFFF),
-            rgb_hex(0x65A30D),
-            rgb_hex(0x0F172A),
-            rgb_hex(0xEA580C),
-            rgb_hex(0xC4B5FD),
-            rgb_hex(0x22C55E),
-        ),
-        PromptColorScheme::Lean => (
-            rgb_hex(0x1E293B),
-            rgb_hex(0x38BDF8),
-            rgb_hex(0x1E293B),
-            rgb_hex(0x94A3B8),
-            rgb_hex(0x1E293B),
-            rgb_hex(0x94A3B8),
-            rgb_hex(0xA855F7),
-        ),
-        PromptColorScheme::Pure => (
-            rgb_hex(0x1E293B),
-            rgb_hex(0x60A5FA),
-            rgb_hex(0x1E293B),
-            rgb_hex(0x9CA3AF),
-            rgb_hex(0x1E293B),
-            rgb_hex(0x9CA3AF),
-            rgb_hex(0xEC4899),
-        ),
-        PromptColorScheme::Starship => (
-            rgb_hex(0x164E63),
-            rgb_hex(0x22D3EE),
-            rgb_hex(0x3B0764),
-            rgb_hex(0xC084FC),
-            rgb_hex(0x422006),
-            rgb_hex(0xA7F3D0),
-            rgb_hex(0x4ADE80),
-        ),
-        PromptColorScheme::Agnoster => (
-            rgb_hex(0x2563EB),
-            rgb_hex(0xFFFFFF),
-            rgb_hex(0x84CC16),
-            rgb_hex(0x0F172A),
-            rgb_hex(0xEAB308),
-            rgb_hex(0xE2E8F0),
-            rgb_hex(0x38BDF8),
-        ),
-        PromptColorScheme::Catppuccin => (
-            rgb_hex(0x89B4FA),
-            rgb_hex(0x1E1E2E),
-            rgb_hex(0xA6E3A1),
-            rgb_hex(0x1E1E2E),
-            rgb_hex(0xFAB387),
-            rgb_hex(0xCBA6F7),
-            rgb_hex(0xF5C2E7),
-        ),
-        PromptColorScheme::Gruvbox => (
-            rgb_hex(0x458588),
-            rgb_hex(0xFBF1C7),
-            rgb_hex(0x98971A),
-            rgb_hex(0x282828),
-            rgb_hex(0xD79921),
-            rgb_hex(0xEBDBB2),
-            rgb_hex(0xB8BB26),
-        ),
-        PromptColorScheme::Pastel => (
-            rgb_hex(0x93C5FD),
-            rgb_hex(0x0F172A),
-            rgb_hex(0x86EFAC),
-            rgb_hex(0x0F172A),
-            rgb_hex(0xFDE68A),
-            rgb_hex(0xE9D5FF),
-            rgb_hex(0xF9A8D4),
-        ),
-        PromptColorScheme::TokyoNight => (
-            rgb_hex(0x7AA2F7),
-            rgb_hex(0x1A1B26),
-            rgb_hex(0x9ECE6A),
-            rgb_hex(0x1A1B26),
-            rgb_hex(0xE0AF68),
-            rgb_hex(0xBB9AF7),
-            rgb_hex(0x7DCFFF),
-        ),
-        PromptColorScheme::Nord => (
-            rgb_hex(0x5E81AC),
-            rgb_hex(0xECEFF4),
-            rgb_hex(0xA3BE8C),
-            rgb_hex(0x2E3440),
-            rgb_hex(0xEBCB8B),
-            rgb_hex(0xD8DEE9),
-            rgb_hex(0x88C0D0),
-        ),
-        PromptColorScheme::Dracula => (
-            rgb_hex(0xBD93F9),
-            rgb_hex(0x282A36),
-            rgb_hex(0x50FA7B),
-            rgb_hex(0x282A36),
-            rgb_hex(0xFFB86C),
-            rgb_hex(0x8BE9FD),
-            rgb_hex(0xFF79C6),
-        ),
-        PromptColorScheme::Monochrome => (
-            rgb_hex(0x3F3F46),
-            rgb_hex(0xF4F4F5),
-            rgb_hex(0x27272A),
-            rgb_hex(0xD4D4D8),
-            rgb_hex(0x27272A),
-            rgb_hex(0xA1A1AA),
-            rgb_hex(0xE4E4E7),
-        ),
-    }
+#[inline]
+fn rgb_u8((r, g, b): (u8, u8, u8)) -> Hsla {
+    rgb_hex(((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
 }
 
 fn luma(c: Hsla) -> f32 {
@@ -178,15 +53,32 @@ fn text_mode_ink(bg: Hsla, fg: Hsla, canvas_bg: Hsla) -> Hsla {
     }
 }
 
+struct PreviewSegment {
+    icon: Option<IconName>,
+    text: String,
+    bg: Hsla,
+    fg: Hsla,
+}
+
 fn render_prompt_live_preview(settings: &AppSettings, tokens: &ThemeTokens) -> AnyElement {
     let p = &settings.prompt;
-    let (dir_bg, dir_fg, git_bg, git_fg, dur_bg, meta_fg, accent) = prompt_preview_colors(p.colors);
+    let pal = prompt_scheme_palette(p.colors, Some(tokens.prompt_theme_accents()));
+    let dir_bg = rgb_u8(pal.dir_bg);
+    let dir_fg = rgb_u8(pal.dir_fg);
+    let git_bg = rgb_u8(pal.git_bg);
+    let git_fg = rgb_u8(pal.git_fg);
+    let dur_bg = rgb_u8(pal.dur_bg);
+    let dur_fg = rgb_u8(pal.dur_fg);
+    let lang_bg = rgb_u8(pal.lang_bg);
+    let lang_fg = rgb_u8(pal.lang_fg);
+    let accent = rgb_u8(pal.accent_fg);
+    let ok_fg = rgb_u8(pal.ok_fg);
+    let muted_fg = rgb_u8(pal.muted_fg);
+    let os_fg = rgb_u8(pal.os_fg);
+
     let is_blocks = p.fill == PromptFill::Blocks;
-    let chip_radius = match p.shape {
-        PromptShape::Pill => 99.0,
-        PromptShape::Rounded | PromptShape::Chips => 5.0,
-        PromptShape::Square | PromptShape::Arrow | PromptShape::Slanted | PromptShape::Fade => 2.0,
-    };
+    let has_nerd_font = detected_nerd_font_fallbacks().is_some();
+
     let dir_label = match p.directory_style {
         PromptDirectoryStyle::FullPath => "~/Projects/term-emu",
         PromptDirectoryStyle::FromRepo => "term-emu/crates/term_app",
@@ -194,13 +86,7 @@ fn render_prompt_live_preview(settings: &AppSettings, tokens: &ThemeTokens) -> A
         PromptDirectoryStyle::LastOnly => "term-emu",
     };
     let git_label = match p.git_style {
-        PromptGitStyle::Counts => {
-            if p.icons {
-                " main *2 +1"
-            } else {
-                "main *2 +1"
-            }
-        }
+        PromptGitStyle::Counts => "main *2 +1",
         PromptGitStyle::Symbols => "main ✚●",
         PromptGitStyle::Compact => "main*",
         PromptGitStyle::BranchOnly => "main",
@@ -225,84 +111,382 @@ fn render_prompt_live_preview(settings: &AppSettings, tokens: &ThemeTokens) -> A
         "❯".to_string()
     };
 
-    let render_seg = |seg: PromptSegment| -> (String, Hsla, Hsla) {
+    let render_seg = |seg: PromptSegment| -> PreviewSegment {
         match seg {
-            PromptSegment::OsIcon => (
-                if p.icons { "" } else { "mac" }.to_string(),
-                rgb_hex(0x272B36),
-                rgb_hex(0xE2E8F0),
-            ),
-            PromptSegment::Directory => (
-                if p.icons {
-                    format!(" {dir_label}")
-                } else {
-                    dir_label.to_string()
-                },
-                dir_bg,
-                if is_blocks {
+            PromptSegment::OsIcon => PreviewSegment {
+                icon: None,
+                text: if p.icons { "" } else { "mac" }.to_string(),
+                bg: lang_bg,
+                fg: if is_blocks { os_fg } else { os_fg },
+            },
+            PromptSegment::Directory => PreviewSegment {
+                icon: p.icons.then_some(IconName::Folder),
+                text: dir_label.to_string(),
+                bg: dir_bg,
+                fg: if is_blocks {
                     dir_fg
                 } else {
                     text_mode_ink(dir_bg, dir_fg, tokens.term_bg)
                 },
-            ),
-            PromptSegment::Git => (
-                git_label.to_string(),
-                git_bg,
-                if is_blocks {
+            },
+            PromptSegment::Git => PreviewSegment {
+                icon: p.icons.then_some(IconName::GitBranch),
+                text: git_label.to_string(),
+                bg: git_bg,
+                fg: if is_blocks {
                     git_fg
                 } else {
                     text_mode_ink(git_bg, git_fg, tokens.term_bg)
                 },
-            ),
-            PromptSegment::CommandDuration => ("1.4s".to_string(), dur_bg, rgb_hex(0xFBBF24)),
-            PromptSegment::NodeVersion => ("v22".to_string(), rgb_hex(0x1E293B), rgb_hex(0x4ADE80)),
-            PromptSegment::RustVersion => {
-                ("1.86".to_string(), rgb_hex(0x1E293B), rgb_hex(0xFB923C))
-            }
-            PromptSegment::PythonVenv => ("venv".to_string(), rgb_hex(0x1E293B), rgb_hex(0xFACC15)),
-            PromptSegment::Context => ("justin".to_string(), rgb_hex(0x1E293B), meta_fg),
-            PromptSegment::ExitStatus => ("✓".to_string(), rgb_hex(0x1E293B), accent),
-            PromptSegment::Clock => (clock_label.to_string(), rgb_hex(0x1E293B), meta_fg),
-            PromptSegment::Host => ("macbook".to_string(), rgb_hex(0x1E293B), meta_fg),
-            PromptSegment::Shell => ("zsh".to_string(), rgb_hex(0x1E293B), meta_fg),
+            },
+            PromptSegment::CommandDuration => PreviewSegment {
+                icon: None,
+                text: "1.4s".to_string(),
+                bg: dur_bg,
+                fg: if is_blocks {
+                    dur_fg
+                } else {
+                    text_mode_ink(dur_bg, dur_fg, tokens.term_bg)
+                },
+            },
+            PromptSegment::NodeVersion => PreviewSegment {
+                icon: None,
+                text: if p.icons { "⬢ v22" } else { "v22" }.to_string(),
+                bg: lang_bg,
+                fg: if is_blocks { lang_fg } else { ok_fg },
+            },
+            PromptSegment::RustVersion => PreviewSegment {
+                icon: None,
+                text: "1.86".to_string(),
+                bg: lang_bg,
+                fg: if is_blocks { lang_fg } else { accent },
+            },
+            PromptSegment::PythonVenv => PreviewSegment {
+                icon: None,
+                text: "venv".to_string(),
+                bg: lang_bg,
+                fg: if is_blocks { lang_fg } else { accent },
+            },
+            PromptSegment::Context => PreviewSegment {
+                icon: None,
+                text: "justin".to_string(),
+                bg: lang_bg,
+                fg: if is_blocks { lang_fg } else { muted_fg },
+            },
+            PromptSegment::ExitStatus => PreviewSegment {
+                icon: None,
+                text: "✓".to_string(),
+                bg: lang_bg,
+                fg: ok_fg,
+            },
+            PromptSegment::Clock => PreviewSegment {
+                icon: p.icons.then_some(IconName::Clock),
+                text: clock_label.to_string(),
+                bg: lang_bg,
+                fg: if is_blocks { lang_fg } else { muted_fg },
+            },
+            PromptSegment::Host => PreviewSegment {
+                icon: None,
+                text: "macbook".to_string(),
+                bg: lang_bg,
+                fg: if is_blocks { lang_fg } else { muted_fg },
+            },
+            PromptSegment::Shell => PreviewSegment {
+                icon: p.icons.then_some(IconName::Terminal),
+                text: "zsh".to_string(),
+                bg: lang_bg,
+                fg: if is_blocks { lang_fg } else { muted_fg },
+            },
         }
     };
 
-    let build_row_segs = |segs: &[PromptSegment]| -> Vec<AnyElement> {
+    let render_seg_content = |item: &PreviewSegment| -> AnyElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .when_some(item.icon, |el, ic| {
+                el.child(Icon::new(ic).size(px(10.5)).text_color(item.fg))
+            })
+            .child(item.text.clone())
+            .into_any_element()
+    };
+
+    let build_row_segs = |segs: &[PromptSegment], is_right: bool| -> Vec<AnyElement> {
+        let items: Vec<PreviewSegment> = segs.iter().copied().map(render_seg).collect();
+        if items.is_empty() {
+            return Vec::new();
+        }
         let mut out = Vec::new();
-        for (idx, &seg) in segs.iter().enumerate() {
-            let (text, bg, fg) = render_seg(seg);
-            if idx > 0 && !is_blocks {
+        if !is_blocks {
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(
+                        div()
+                            .text_color(muted_fg)
+                            .child(sep_str)
+                            .into_any_element(),
+                    );
+                }
                 out.push(
                     div()
-                        .text_color(tokens.text_faint)
-                        .child(sep_str)
+                        .text_color(item.fg)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(render_seg_content(item))
                         .into_any_element(),
                 );
             }
-            if is_blocks {
+            return out;
+        }
+
+        let last_idx = items.len() - 1;
+        match p.shape {
+            PromptShape::Square => {
+                for item in &items {
+                    out.push(
+                        div()
+                            .px(px(6.5))
+                            .py(px(1.5))
+                            .bg(item.bg)
+                            .text_color(item.fg)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(render_seg_content(item))
+                            .into_any_element(),
+                    );
+                }
+            }
+            PromptShape::Chips => {
+                for item in &items {
+                    out.push(
+                        div()
+                            .px(px(6.5))
+                            .py(px(1.5))
+                            .rounded(px(3.5))
+                            .bg(item.bg)
+                            .border_1()
+                            .border_color(item.fg.opacity(0.18))
+                            .text_color(item.fg)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(render_seg_content(item))
+                            .into_any_element(),
+                    );
+                }
+            }
+            PromptShape::Rounded => {
+                for (idx, item) in items.iter().enumerate() {
+                    let is_first = idx == 0;
+                    let is_last = idx == last_idx;
+                    out.push(
+                        div()
+                            .px(px(7.5))
+                            .py(px(1.5))
+                            .when(is_first, |d| d.rounded_l(px(7.0)))
+                            .when(is_last, |d| d.rounded_r(px(7.0)))
+                            .bg(item.bg)
+                            .text_color(item.fg)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(render_seg_content(item))
+                            .into_any_element(),
+                    );
+                }
+            }
+            PromptShape::Pill => {
+                for item in &items {
+                    out.push(
+                        div()
+                            .px(px(8.5))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(item.bg)
+                            .text_color(item.fg)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(render_seg_content(item))
+                            .into_any_element(),
+                    );
+                }
+            }
+            PromptShape::Arrow => {
+                let tri_right = if p.icons && has_nerd_font {
+                    "\u{E0B0}"
+                } else {
+                    "▸"
+                };
+                let tri_left = if p.icons && has_nerd_font {
+                    "\u{E0B2}"
+                } else {
+                    "◂"
+                };
+                if is_right {
+                    for (idx, item) in items.iter().enumerate() {
+                        let cap_bg = if idx == 0 {
+                            Hsla::transparent_black()
+                        } else {
+                            items[idx - 1].bg
+                        };
+                        out.push(
+                            div()
+                                .py(px(1.5))
+                                .bg(cap_bg)
+                                .text_color(item.bg)
+                                .child(tri_left)
+                                .into_any_element(),
+                        );
+                        out.push(
+                            div()
+                                .px(px(6.5))
+                                .py(px(1.5))
+                                .bg(item.bg)
+                                .text_color(item.fg)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(render_seg_content(item))
+                                .into_any_element(),
+                        );
+                    }
+                } else {
+                    for (idx, item) in items.iter().enumerate() {
+                        if idx > 0 {
+                            let prev = &items[idx - 1];
+                            out.push(
+                                div()
+                                    .py(px(1.5))
+                                    .bg(item.bg)
+                                    .text_color(prev.bg)
+                                    .child(tri_right)
+                                    .into_any_element(),
+                            );
+                        }
+                        out.push(
+                            div()
+                                .px(px(6.5))
+                                .py(px(1.5))
+                                .bg(item.bg)
+                                .text_color(item.fg)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(render_seg_content(item))
+                                .into_any_element(),
+                        );
+                    }
+                    out.push(
+                        div()
+                            .py(px(1.5))
+                            .text_color(items[last_idx].bg)
+                            .child(tri_right)
+                            .into_any_element(),
+                    );
+                }
+            }
+            PromptShape::Slanted => {
+                let slash = if p.icons && has_nerd_font {
+                    if is_right { "\u{E0BA}" } else { "\u{E0B8}" }
+                } else {
+                    "/"
+                };
+                if is_right {
+                    for (idx, item) in items.iter().enumerate() {
+                        let cap_bg = if idx == 0 {
+                            Hsla::transparent_black()
+                        } else {
+                            items[idx - 1].bg
+                        };
+                        out.push(
+                            div()
+                                .py(px(1.5))
+                                .bg(cap_bg)
+                                .text_color(item.bg)
+                                .font_weight(FontWeight::BOLD)
+                                .child(slash)
+                                .into_any_element(),
+                        );
+                        out.push(
+                            div()
+                                .px(px(6.5))
+                                .py(px(1.5))
+                                .bg(item.bg)
+                                .text_color(item.fg)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(render_seg_content(item))
+                                .into_any_element(),
+                        );
+                    }
+                } else {
+                    for (idx, item) in items.iter().enumerate() {
+                        if idx > 0 {
+                            let prev = &items[idx - 1];
+                            out.push(
+                                div()
+                                    .py(px(1.5))
+                                    .bg(item.bg)
+                                    .text_color(prev.bg)
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(slash)
+                                    .into_any_element(),
+                            );
+                        }
+                        out.push(
+                            div()
+                                .px(px(6.5))
+                                .py(px(1.5))
+                                .bg(item.bg)
+                                .text_color(item.fg)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(render_seg_content(item))
+                                .into_any_element(),
+                        );
+                    }
+                    out.push(
+                        div()
+                            .py(px(1.5))
+                            .text_color(items[last_idx].bg)
+                            .font_weight(FontWeight::BOLD)
+                            .child(slash)
+                            .into_any_element(),
+                    );
+                }
+            }
+            PromptShape::Fade => {
                 out.push(
                     div()
-                        .px(px(6.5))
                         .py(px(1.5))
-                        .rounded(px(chip_radius))
-                        .bg(bg)
-                        .text_color(fg)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(text)
+                        .text_color(items[0].bg)
+                        .child("░▒▓")
                         .into_any_element(),
                 );
-            } else {
+                for item in &items {
+                    out.push(
+                        div()
+                            .px(px(6.5))
+                            .py(px(1.5))
+                            .bg(item.bg)
+                            .text_color(item.fg)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(render_seg_content(item))
+                            .into_any_element(),
+                    );
+                }
                 out.push(
                     div()
-                        .text_color(fg)
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(text)
+                        .py(px(1.5))
+                        .text_color(items[last_idx].bg)
+                        .child("▓▒░")
                         .into_any_element(),
                 );
             }
         }
         out
+    };
+
+    let block_gap: f32 = if !is_blocks {
+        0.0
+    } else {
+        match p.shape {
+            PromptShape::Chips => 4.0,
+            PromptShape::Pill => 5.0,
+            PromptShape::Square
+            | PromptShape::Rounded
+            | PromptShape::Arrow
+            | PromptShape::Slanted
+            | PromptShape::Fade => 0.0,
+        }
     };
 
     let (top_frame, bot_frame) = match p.frame {
@@ -349,9 +533,9 @@ fn render_prompt_live_preview(settings: &AppSettings, tokens: &ThemeTokens) -> A
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(if is_blocks { 4.0 } else { 5.0 }))
+                            .gap(px(if is_blocks { block_gap.max(4.0) } else { 5.0 }))
                             .child(div().text_color(accent).font_weight(FontWeight::BOLD).child(glyph.clone()))
-                            .children(build_row_segs(&p.left_segments))
+                            .children(build_row_segs(&p.left_segments, false))
                             .child(div().text_color(tokens.term_fg).child("cargo test --workspace"))
                             .child(
                                 div()
@@ -365,8 +549,8 @@ fn render_prompt_live_preview(settings: &AppSettings, tokens: &ThemeTokens) -> A
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(if is_blocks { 4.0 } else { 0.0 }))
-                            .children(build_row_segs(&p.right_segments)),
+                            .gap(px(block_gap))
+                            .children(build_row_segs(&p.right_segments, true)),
                     ),
             )
         })
@@ -384,18 +568,18 @@ fn render_prompt_live_preview(settings: &AppSettings, tokens: &ThemeTokens) -> A
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap(px(if is_blocks { 4.0 } else { 0.0 }))
+                                .gap(px(block_gap))
                                 .when(!top_frame.is_empty(), |f| {
-                                    f.child(div().text_color(tokens.text_faint).child(top_frame))
+                                    f.child(div().text_color(rgb_u8(pal.leader_fg)).child(top_frame))
                                 })
-                                .children(build_row_segs(&p.left_segments)),
+                                .children(build_row_segs(&p.left_segments, false)),
                         )
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(if is_blocks { 4.0 } else { 0.0 }))
-                                .children(build_row_segs(&p.right_segments)),
+                                .gap(px(block_gap))
+                                .children(build_row_segs(&p.right_segments, true)),
                         ),
                 )
             })
@@ -405,7 +589,7 @@ fn render_prompt_live_preview(settings: &AppSettings, tokens: &ThemeTokens) -> A
                     .items_center()
                     .gap(px(6.0))
                     .when(!bot_frame.is_empty(), |f| {
-                        f.child(div().text_color(tokens.text_faint).child(bot_frame))
+                        f.child(div().text_color(rgb_u8(pal.leader_fg)).child(bot_frame))
                     })
                     .child(
                         div()
@@ -623,6 +807,8 @@ pub fn render(
     let default_preset = dp.preset;
     let hover_bg = tokens.hover_bg;
     let plate_bg = neutral_plate_bg(tokens);
+    let theme_accents = tokens.prompt_theme_accents();
+    let is_p10k = p.preset == PromptPreset::P10kConfig;
 
     let preset_chips = div()
         .w_full()
@@ -632,16 +818,16 @@ pub fn render(
         .children(PromptPreset::ALL.iter().copied().map(|preset| {
             let active = p.preset == preset;
             let spec = preset.defaults();
-            let (dir_bg, dir_fg, git_bg, _, _, _, accent) = prompt_preview_colors(spec.colors);
+            let spec_pal = prompt_scheme_palette(spec.colors, Some(theme_accents));
             let dot_a = if spec.fill == PromptFill::Blocks {
-                dir_bg
+                rgb_u8(spec_pal.dir_bg)
             } else {
-                dir_fg
+                rgb_u8(spec_pal.dir_fg)
             };
             let dot_b = if spec.fill == PromptFill::Blocks {
-                git_bg
+                rgb_u8(spec_pal.git_bg)
             } else {
-                accent
+                rgb_u8(spec_pal.accent_fg)
             };
             div()
                 .id(SharedString::from(format!("prompt-preset-{}", preset.label())))
@@ -740,7 +926,7 @@ pub fn render(
                 .when(colors_mod, |el| {
                     el.child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(tokens.accent))
                 })
-                .when(colors_mod, |el| {
+                .when(colors_mod && !is_p10k, |el| {
                     let def_col = dp.colors;
                     el.child(inline_reset_button(
                         "reset-prompt-colors",
@@ -759,13 +945,19 @@ pub fn render(
                 .gap(px(5.0))
                 .children(PromptColorScheme::ALL.iter().copied().map(|scheme| {
                     let active = p.colors == scheme;
-                    let (_, _, _, _, _, _, swatch) = prompt_preview_colors(scheme);
+                    let swatch = rgb_u8(
+                        prompt_scheme_palette(scheme, Some(theme_accents)).accent_fg,
+                    );
                     div()
                         .id(SharedString::from(format!("prompt-col-{}", scheme.label())))
                         .h(px(26.0))
                         .px(px(9.0))
                         .rounded(px(6.0))
-                        .cursor(CursorStyle::PointingHand)
+                        .cursor(if is_p10k {
+                            CursorStyle::Arrow
+                        } else {
+                            CursorStyle::PointingHand
+                        })
                         .bg(if active {
                             plate_bg
                         } else {
@@ -777,13 +969,15 @@ pub fn render(
                         } else {
                             tokens.border_subtle
                         })
-                        .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+                        .when(!active && !is_p10k, |d| d.hover(move |s| s.bg(hover_bg)))
                         .flex()
                         .items_center()
                         .gap(px(5.5))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.mutate_settings(|s| s.prompt.colors = scheme, cx);
-                        }))
+                        .when(!is_p10k, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                this.mutate_settings(|s| s.prompt.colors = scheme, cx);
+                            }))
+                        })
                         .child(div().w(px(6.5)).h(px(6.5)).rounded_full().bg(swatch))
                         .child(
                             div()
@@ -804,6 +998,9 @@ pub fn render(
         )
         .into_any_element();
 
+    let shape_dimmed = is_p10k || p.fill == PromptFill::Text;
+    let sep_dimmed = is_p10k || p.fill == PromptFill::Blocks;
+
     let shape_chips = div()
         .max_w(px(410.0))
         .flex()
@@ -812,10 +1009,11 @@ pub fn render(
         .justify_end()
         .gap(px(5.0))
         .children(PromptShape::ALL.iter().copied().map(|shape| {
-            choice_chip(
+            choice_chip_disabled(
                 format!("prompt-shape-{}", shape.label()),
                 shape.label(),
                 p.shape == shape,
+                shape_dimmed,
                 tokens,
                 move |this, _, cx| {
                     this.mutate_settings(|s| s.prompt.shape = shape, cx);
@@ -833,10 +1031,11 @@ pub fn render(
         .justify_end()
         .gap(px(5.0))
         .children(PromptGitStyle::ALL.iter().copied().map(|git_style| {
-            choice_chip(
+            choice_chip_disabled(
                 format!("prompt-git-{}", git_style.label()),
                 git_style.label(),
                 p.git_style == git_style,
+                is_p10k,
                 tokens,
                 move |this, _, cx| {
                     this.mutate_settings(|s| s.prompt.git_style = git_style, cx);
@@ -846,224 +1045,238 @@ pub fn render(
         }))
         .into_any_element();
 
-    let style_section = section_group(
-        "Style & Structure",
-        None::<&str>,
-        None,
-        vec![
-            color_scheme_row,
-            setting_row_ex(
-                "Fill",
-                Some("Render segments as filled powerline blocks or clean colored text."),
-                fill_mod,
-                fill_mod.then(|| {
-                    let def_fill = dp.fill;
-                    inline_reset_button(
-                        "reset-prompt-fill",
-                        move |this, _, cx| {
-                            this.mutate_settings(|s| s.prompt.fill = def_fill, cx);
-                        },
-                        cx,
-                    )
-                }),
-                tokens,
-                segmented_control(
-                    "prompt-fill",
-                    [
-                        ("Blocks", p.fill == PromptFill::Blocks),
-                        ("Text", p.fill == PromptFill::Text),
-                    ],
+    let style_section = dim_if(
+        is_p10k,
+        section_group(
+            "Style & Structure",
+            is_p10k.then_some("Inactive while Powerlevel10k (~/.p10k.zsh) preset is selected."),
+            None,
+            vec![
+                color_scheme_row,
+                setting_row_ex(
+                    "Fill",
+                    Some("Render segments as filled powerline blocks or clean colored text."),
+                    fill_mod,
+                    (fill_mod && !is_p10k).then(|| {
+                        let def_fill = dp.fill;
+                        inline_reset_button(
+                            "reset-prompt-fill",
+                            move |this, _, cx| {
+                                this.mutate_settings(|s| s.prompt.fill = def_fill, cx);
+                            },
+                            cx,
+                        )
+                    }),
                     tokens,
-                    |idx, this, _, cx| {
-                        let fill = if idx == 0 {
-                            PromptFill::Blocks
-                        } else {
-                            PromptFill::Text
-                        };
-                        this.mutate_settings(|s| s.prompt.fill = fill, cx);
-                    },
-                    cx,
+                    segmented_control_disabled(
+                        "prompt-fill",
+                        [
+                            ("Blocks", p.fill == PromptFill::Blocks),
+                            ("Text", p.fill == PromptFill::Text),
+                        ],
+                        is_p10k,
+                        tokens,
+                        |idx, this, _, cx| {
+                            let fill = if idx == 0 {
+                                PromptFill::Blocks
+                            } else {
+                                PromptFill::Text
+                            };
+                            this.mutate_settings(|s| s.prompt.fill = fill, cx);
+                        },
+                        cx,
+                    ),
                 ),
-            ),
-            setting_row_ex(
-                "Shape",
-                Some("Segment cap style when Fill is set to Blocks."),
-                shape_mod,
-                shape_mod.then(|| {
-                    let def_shape = dp.shape;
-                    inline_reset_button(
-                        "reset-prompt-shape",
-                        move |this, _, cx| {
-                            this.mutate_settings(|s| s.prompt.shape = def_shape, cx);
-                        },
-                        cx,
-                    )
-                }),
-                tokens,
-                shape_chips,
-            ),
-            setting_row_ex(
-                "Frame",
-                Some("Optional two-line box connectors joining info and input lines."),
-                frame_mod,
-                frame_mod.then(|| {
-                    let def_frame = dp.frame;
-                    inline_reset_button(
-                        "reset-prompt-frame",
-                        move |this, _, cx| {
-                            this.mutate_settings(|s| s.prompt.frame = def_frame, cx);
-                        },
-                        cx,
-                    )
-                }),
-                tokens,
-                segmented_control(
-                    "prompt-frame",
-                    [
-                        ("None", p.frame == PromptFrame::None),
-                        ("Rounded", p.frame == PromptFrame::Rounded),
-                        ("Square", p.frame == PromptFrame::Square),
-                    ],
+                dim_if(
+                    !is_p10k && p.fill == PromptFill::Text,
+                    setting_row_ex(
+                        "Shape",
+                        Some("Segment cap style when Fill is set to Blocks."),
+                        shape_mod && !shape_dimmed,
+                        (shape_mod && !shape_dimmed).then(|| {
+                            let def_shape = dp.shape;
+                            inline_reset_button(
+                                "reset-prompt-shape",
+                                move |this, _, cx| {
+                                    this.mutate_settings(|s| s.prompt.shape = def_shape, cx);
+                                },
+                                cx,
+                            )
+                        }),
+                        tokens,
+                        shape_chips,
+                    ),
+                ),
+                setting_row_ex(
+                    "Frame",
+                    Some("Optional two-line box connectors joining info and input lines."),
+                    frame_mod,
+                    (frame_mod && !is_p10k).then(|| {
+                        let def_frame = dp.frame;
+                        inline_reset_button(
+                            "reset-prompt-frame",
+                            move |this, _, cx| {
+                                this.mutate_settings(|s| s.prompt.frame = def_frame, cx);
+                            },
+                            cx,
+                        )
+                    }),
                     tokens,
-                    |idx, this, _, cx| {
-                        let frame = match idx {
-                            0 => PromptFrame::None,
-                            1 => PromptFrame::Rounded,
-                            _ => PromptFrame::Square,
-                        };
-                        this.mutate_settings(|s| s.prompt.frame = frame, cx);
-                    },
-                    cx,
+                    segmented_control_disabled(
+                        "prompt-frame",
+                        [
+                            ("None", p.frame == PromptFrame::None),
+                            ("Rounded", p.frame == PromptFrame::Rounded),
+                            ("Square", p.frame == PromptFrame::Square),
+                        ],
+                        is_p10k,
+                        tokens,
+                        |idx, this, _, cx| {
+                            let frame = match idx {
+                                0 => PromptFrame::None,
+                                1 => PromptFrame::Rounded,
+                                _ => PromptFrame::Square,
+                            };
+                            this.mutate_settings(|s| s.prompt.frame = frame, cx);
+                        },
+                        cx,
+                    ),
                 ),
-            ),
-            setting_row_ex(
-                "Separators",
-                Some("Delimiter placed between adjacent text segments."),
-                sep_mod,
-                sep_mod.then(|| {
-                    let def_sep = dp.separators;
-                    inline_reset_button(
-                        "reset-prompt-sep",
-                        move |this, _, cx| {
-                            this.mutate_settings(|s| s.prompt.separators = def_sep, cx);
-                        },
-                        cx,
-                    )
-                }),
-                tokens,
-                segmented_control(
-                    "prompt-sep",
-                    [
-                        ("Space", p.separators == PromptSeparator::Space),
-                        ("Words", p.separators == PromptSeparator::Words),
-                        ("Dot", p.separators == PromptSeparator::Dot),
-                        ("Bar", p.separators == PromptSeparator::Bar),
-                    ],
-                    tokens,
-                    |idx, this, _, cx| {
-                        let sep = match idx {
-                            0 => PromptSeparator::Space,
-                            1 => PromptSeparator::Words,
-                            2 => PromptSeparator::Dot,
-                            _ => PromptSeparator::Bar,
-                        };
-                        this.mutate_settings(|s| s.prompt.separators = sep, cx);
-                    },
-                    cx,
-                ),
-            ),
-            setting_row_ex(
-                "Directory style",
-                None::<&str>,
-                dir_mod,
-                dir_mod.then(|| {
-                    let def_dir = dp.directory_style;
-                    inline_reset_button(
-                        "reset-prompt-dir",
-                        move |this, _, cx| {
-                            this.mutate_settings(|s| s.prompt.directory_style = def_dir, cx);
-                        },
-                        cx,
-                    )
-                }),
-                tokens,
-                segmented_control(
-                    "prompt-dir",
-                    [
-                        ("Full path", p.directory_style == PromptDirectoryStyle::FullPath),
-                        ("From repo", p.directory_style == PromptDirectoryStyle::FromRepo),
-                        ("Last 3", p.directory_style == PromptDirectoryStyle::LastThree),
-                        ("Folder", p.directory_style == PromptDirectoryStyle::LastOnly),
-                    ],
-                    tokens,
-                    |idx, this, _, cx| {
-                        let ds = match idx {
-                            0 => PromptDirectoryStyle::FullPath,
-                            1 => PromptDirectoryStyle::FromRepo,
-                            2 => PromptDirectoryStyle::LastThree,
-                            _ => PromptDirectoryStyle::LastOnly,
-                        };
-                        this.mutate_settings(|s| s.prompt.directory_style = ds, cx);
-                    },
-                    cx,
-                ),
-            ),
-            setting_row_ex(
-                "Git style",
-                None::<&str>,
-                git_mod,
-                git_mod.then(|| {
-                    let def_git = dp.git_style;
-                    inline_reset_button(
-                        "reset-prompt-git",
-                        move |this, _, cx| {
-                            this.mutate_settings(|s| s.prompt.git_style = def_git, cx);
-                        },
-                        cx,
-                    )
-                }),
-                tokens,
-                git_chips,
-            ),
-            setting_row_ex(
-                "Clock style",
-                None::<&str>,
-                clock_mod,
-                clock_mod.then(|| {
-                    let def_clock = dp.clock_style;
-                    inline_reset_button(
-                        "reset-prompt-clock",
-                        move |this, _, cx| {
-                            this.mutate_settings(|s| s.prompt.clock_style = def_clock, cx);
-                        },
-                        cx,
-                    )
-                }),
-                tokens,
-                segmented_control(
-                    "prompt-clock",
-                    [
-                        ("24h", p.clock_style == PromptClockStyle::Hour24),
-                        (
-                            "24h:ss",
-                            p.clock_style == PromptClockStyle::Hour24WithSeconds,
+                dim_if(
+                    !is_p10k && p.fill == PromptFill::Blocks,
+                    setting_row_ex(
+                        "Separators",
+                        Some("Delimiter placed between adjacent text segments (Fill = Text)."),
+                        sep_mod && !sep_dimmed,
+                        (sep_mod && !sep_dimmed).then(|| {
+                            let def_sep = dp.separators;
+                            inline_reset_button(
+                                "reset-prompt-sep",
+                                move |this, _, cx| {
+                                    this.mutate_settings(|s| s.prompt.separators = def_sep, cx);
+                                },
+                                cx,
+                            )
+                        }),
+                        tokens,
+                        segmented_control_disabled(
+                            "prompt-sep",
+                            [
+                                ("Space", p.separators == PromptSeparator::Space),
+                                ("Words", p.separators == PromptSeparator::Words),
+                                ("Dot", p.separators == PromptSeparator::Dot),
+                                ("Bar", p.separators == PromptSeparator::Bar),
+                            ],
+                            sep_dimmed,
+                            tokens,
+                            |idx, this, _, cx| {
+                                let sep = match idx {
+                                    0 => PromptSeparator::Space,
+                                    1 => PromptSeparator::Words,
+                                    2 => PromptSeparator::Dot,
+                                    _ => PromptSeparator::Bar,
+                                };
+                                this.mutate_settings(|s| s.prompt.separators = sep, cx);
+                            },
+                            cx,
                         ),
-                        ("12h", p.clock_style == PromptClockStyle::Hour12),
-                    ],
-                    tokens,
-                    |idx, this, _, cx| {
-                        let cs = match idx {
-                            0 => PromptClockStyle::Hour24,
-                            1 => PromptClockStyle::Hour24WithSeconds,
-                            _ => PromptClockStyle::Hour12,
-                        };
-                        this.mutate_settings(|s| s.prompt.clock_style = cs, cx);
-                    },
-                    cx,
+                    ),
                 ),
-            ),
-        ],
-        tokens,
+                setting_row_ex(
+                    "Directory style",
+                    None::<&str>,
+                    dir_mod,
+                    (dir_mod && !is_p10k).then(|| {
+                        let def_dir = dp.directory_style;
+                        inline_reset_button(
+                            "reset-prompt-dir",
+                            move |this, _, cx| {
+                                this.mutate_settings(|s| s.prompt.directory_style = def_dir, cx);
+                            },
+                            cx,
+                        )
+                    }),
+                    tokens,
+                    segmented_control_disabled(
+                        "prompt-dir",
+                        [
+                            ("Full path", p.directory_style == PromptDirectoryStyle::FullPath),
+                            ("From repo", p.directory_style == PromptDirectoryStyle::FromRepo),
+                            ("Last 3", p.directory_style == PromptDirectoryStyle::LastThree),
+                            ("Folder", p.directory_style == PromptDirectoryStyle::LastOnly),
+                        ],
+                        is_p10k,
+                        tokens,
+                        |idx, this, _, cx| {
+                            let ds = match idx {
+                                0 => PromptDirectoryStyle::FullPath,
+                                1 => PromptDirectoryStyle::FromRepo,
+                                2 => PromptDirectoryStyle::LastThree,
+                                _ => PromptDirectoryStyle::LastOnly,
+                            };
+                            this.mutate_settings(|s| s.prompt.directory_style = ds, cx);
+                        },
+                        cx,
+                    ),
+                ),
+                setting_row_ex(
+                    "Git style",
+                    None::<&str>,
+                    git_mod,
+                    (git_mod && !is_p10k).then(|| {
+                        let def_git = dp.git_style;
+                        inline_reset_button(
+                            "reset-prompt-git",
+                            move |this, _, cx| {
+                                this.mutate_settings(|s| s.prompt.git_style = def_git, cx);
+                            },
+                            cx,
+                        )
+                    }),
+                    tokens,
+                    git_chips,
+                ),
+                setting_row_ex(
+                    "Clock style",
+                    None::<&str>,
+                    clock_mod,
+                    (clock_mod && !is_p10k).then(|| {
+                        let def_clock = dp.clock_style;
+                        inline_reset_button(
+                            "reset-prompt-clock",
+                            move |this, _, cx| {
+                                this.mutate_settings(|s| s.prompt.clock_style = def_clock, cx);
+                            },
+                            cx,
+                        )
+                    }),
+                    tokens,
+                    segmented_control_disabled(
+                        "prompt-clock",
+                        [
+                            ("24h", p.clock_style == PromptClockStyle::Hour24),
+                            (
+                                "24h:ss",
+                                p.clock_style == PromptClockStyle::Hour24WithSeconds,
+                            ),
+                            ("12h", p.clock_style == PromptClockStyle::Hour12),
+                        ],
+                        is_p10k,
+                        tokens,
+                        |idx, this, _, cx| {
+                            let cs = match idx {
+                                0 => PromptClockStyle::Hour24,
+                                1 => PromptClockStyle::Hour24WithSeconds,
+                                _ => PromptClockStyle::Hour12,
+                            };
+                            this.mutate_settings(|s| s.prompt.clock_style = cs, cx);
+                        },
+                        cx,
+                    ),
+                ),
+            ],
+            tokens,
+        ),
     );
 
     // ── 5. Segments ───────────────────────────────────────────────────────
@@ -1081,10 +1294,11 @@ pub fn render(
             .filter(|&seg| is_right_default(seg) == on_right)
             .map(|seg| {
                 let active = p.left_segments.contains(&seg) || p.right_segments.contains(&seg);
-                choice_chip(
+                choice_chip_disabled(
                     format!("prompt-seg-{}", seg.label()),
                     seg.label(),
                     active,
+                    is_p10k,
                     tokens,
                     move |this, _, cx| {
                         this.mutate_settings(|s| s.prompt.toggle_segment(seg, on_right), cx);
@@ -1125,38 +1339,45 @@ pub fn render(
         .flex()
         .flex_col()
         .gap(px(6.0))
-        .child(section_panel(
-            "Segments",
-            Some("Click any segment to toggle it on or off."),
-            segs_mod.then(|| {
-                inline_reset_button(
-                    "reset-prompt-segments",
-                    move |this, _, cx| {
-                        let l = default_left.clone();
-                        let r = default_right.clone();
-                        this.mutate_settings(
-                            |s| {
-                                s.prompt.left_segments = l;
-                                s.prompt.right_segments = r;
-                            },
-                            cx,
-                        );
-                    },
-                    cx,
-                )
-            }),
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(left_group)
-                .child(right_group)
-                .into_any_element(),
-            tokens,
+        .child(dim_if(
+            is_p10k,
+            section_panel(
+                "Segments",
+                Some(if is_p10k {
+                    "Inactive while Powerlevel10k (~/.p10k.zsh) preset is selected."
+                } else {
+                    "Click any segment to toggle it on or off."
+                }),
+                (segs_mod && !is_p10k).then(|| {
+                    inline_reset_button(
+                        "reset-prompt-segments",
+                        move |this, _, cx| {
+                            let l = default_left.clone();
+                            let r = default_right.clone();
+                            this.mutate_settings(
+                                |s| {
+                                    s.prompt.left_segments = l;
+                                    s.prompt.right_segments = r;
+                                },
+                                cx,
+                            );
+                        },
+                        cx,
+                    )
+                }),
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(left_group)
+                    .child(right_group)
+                    .into_any_element(),
+                tokens,
+            ),
         ))
         .child(section_footnote(
-            "Prompt configuration syncs immediately to ~/.config/term-emu/prompt.env for zero-latency zsh reloads.",
+            "Prompt configuration syncs immediately to ~/.config/term-emu/native-prompt.zsh with live zero-fork reload in open shells.",
             tokens,
         ))
         .into_any_element();

@@ -1,14 +1,43 @@
-use gpui_kit::{Bounds, Hsla, Pixels, point, px, size};
+use gpui_kit::{
+    Bounds, Hsla, LineCap, LineJoin, Path, PathBuilder, PathStyle, Pixels, StrokeOptions, point,
+    px, size,
+};
 
-/// Returns `true` for Unicode box-drawing (`U+2500..=U+257F`), block-element
-/// (`U+2580..=U+259F`), and Legacy Computing sextant (`U+1FB00..=U+1FB3B`) glyphs
-/// rendered procedurally as device-pixel-snapped, strictly disjoint quads.
+/// Returns `true` for Powerline & Powerline Extra vector separator glyphs (`U+E0B0..=U+E0BF`).
+#[cfg(test)]
 #[inline]
-pub fn is_procedural_sprite(c: char) -> bool {
+pub fn is_powerline_sprite(c: char) -> bool {
+    matches!(c, '\u{E0B0}'..='\u{E0BF}')
+}
+
+/// Returns `true` for glyphs rendered procedurally as smooth antialiased vector paths
+/// via [`sprite_path`] / [`sprite_path_translated`]:
+/// - Rounded box-drawing arc corners (`╭╮╯╰`, `U+256D..=U+2570`)
+/// - Powerline triangles, chevrons, semicircles, and slanted wedges (`U+E0B0..=U+E0BF`)
+#[inline]
+pub fn is_vector_sprite(c: char) -> bool {
+    matches!(c, '\u{256D}'..='\u{2570}' | '\u{E0B0}'..='\u{E0BF}')
+}
+
+/// Returns `true` for Unicode box-drawing, block-element, and Legacy Computing sextant
+/// glyphs rendered procedurally as device-pixel-snapped, strictly disjoint quads.
+#[inline]
+pub fn is_quad_sprite(c: char) -> bool {
     matches!(
         c,
-        '\u{2500}'..='\u{257F}' | '\u{2580}'..='\u{259F}' | '\u{1FB00}'..='\u{1FB3B}'
+        '\u{2500}'..='\u{256C}'
+            | '\u{2571}'..='\u{257F}'
+            | '\u{2580}'..='\u{259F}'
+            | '\u{1FB00}'..='\u{1FB3B}'
     )
+}
+
+/// Returns `true` for all procedural terminal sprites (quad sprites and smooth vector sprites):
+/// box-drawing (`U+2500..=U+257F`), block elements (`U+2580..=U+259F`), Legacy Computing
+/// sextants (`U+1FB00..=U+1FB3B`), and Powerline separators (`U+E0B0..=U+E0BF`).
+#[inline]
+pub fn is_procedural_sprite(c: char) -> bool {
+    is_quad_sprite(c) || is_vector_sprite(c)
 }
 
 #[inline]
@@ -623,52 +652,324 @@ fn box_dashed(g: &CellGrid, horizontal: bool, count: i32, heavy: bool, raw: &mut
     }
 }
 
-/// Crisp pixel-snapped rounded corners (`╭╮╯╰`) with a subtle bevel step; strictly disjoint.
-fn box_rounded(g: &CellGrid, go_right: bool, go_down: bool, raw: &mut Vec<IRect>) {
-    let bevel = g
-        .light
-        .min((g.x1 - g.cx_l1).max(0))
-        .min((g.cx_l0 - g.x0).max(0))
-        .min((g.y1 - g.cy_l1).max(0))
-        .min((g.cy_l0 - g.y0).max(0));
-
-    if bevel <= 0 {
-        let (l, r) = if go_right {
-            (Arm::None, Arm::Light)
-        } else {
-            (Arm::Light, Arm::None)
-        };
-        let (u, d) = if go_down {
-            (Arm::None, Arm::Light)
-        } else {
-            (Arm::Light, Arm::None)
-        };
-        box_light_heavy(g, l, r, u, d, raw);
-        return;
+/// Builds an antialiased vector [`Path`] for rounded box corners (`╭╮╯╰`, `U+256D..=U+2570`)
+/// and Powerline separator glyphs (`U+E0B0..=U+E0BF`), snapped to the exact same device-pixel
+/// [`CellGrid`] as [`sprite_quads`] and optionally translated by `(translate_x, translate_y)`.
+pub fn sprite_path_translated(
+    c: char,
+    cell_x: f32,
+    cell_y: f32,
+    cell_w: f32,
+    cell_h: f32,
+    scale: f32,
+    translate_x: f32,
+    translate_y: f32,
+) -> Option<Path> {
+    if !is_vector_sprite(c) || cell_w <= 0.0 || cell_h <= 0.0 {
+        return None;
     }
-
-    let step = (bevel + 1) / 2;
-    if go_right && go_down {
-        // ╭
-        raw.push((g.cx_l0 + bevel, g.cy_l0, g.x1, g.cy_l1));
-        raw.push((g.cx_l0, g.cy_l0 + bevel, g.cx_l1, g.y1));
-        raw.push((g.cx_l0 + step, g.cy_l0 + step, g.cx_l1 + step, g.cy_l1 + step));
-    } else if !go_right && go_down {
-        // ╮
-        raw.push((g.x0, g.cy_l0, g.cx_l1 - bevel, g.cy_l1));
-        raw.push((g.cx_l0, g.cy_l0 + bevel, g.cx_l1, g.y1));
-        raw.push((g.cx_l0 - step, g.cy_l0 + step, g.cx_l1 - step, g.cy_l1 + step));
-    } else if !go_right && !go_down {
-        // ╯
-        raw.push((g.x0, g.cy_l0, g.cx_l1 - bevel, g.cy_l1));
-        raw.push((g.cx_l0, g.y0, g.cx_l1, g.cy_l1 - bevel));
-        raw.push((g.cx_l0 - step, g.cy_l0 - step, g.cx_l1 - step, g.cy_l1 - step));
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
     } else {
-        // ╰
-        raw.push((g.cx_l0 + bevel, g.cy_l0, g.x1, g.cy_l1));
-        raw.push((g.cx_l0, g.y0, g.cx_l1, g.cy_l1 - bevel));
-        raw.push((g.cx_l0 + step, g.cy_l0 - step, g.cx_l1 + step, g.cy_l1 - step));
+        1.0
+    };
+    let g = CellGrid::new(cell_x, cell_y, cell_w, cell_h, scale);
+    let inv = 1.0 / scale;
+
+    let x0 = g.x0 as f32 * inv;
+    let y0 = g.y0 as f32 * inv;
+    let x1 = g.x1 as f32 * inv;
+    let y1 = g.y1 as f32 * inv;
+    let stroke_w = (g.light as f32 * inv).max(inv);
+    let half_s = stroke_w * 0.5;
+    let ym = (y0 + y1) * 0.5;
+    let rx = (x1 - x0).max(inv);
+    let ry = ((y1 - y0) * 0.5).max(inv);
+    // Standard cubic Bezier approximation constant for a 90° circular/elliptical arc:
+    // 4/3 * (sqrt(2) - 1) ≈ 0.55228475.
+    const K: f32 = 0.55228475;
+
+    let make_stroke = || {
+        PathBuilder::stroke(px(stroke_w)).with_style(PathStyle::Stroke(StrokeOptions {
+            line_width: stroke_w,
+            line_cap: LineCap::Butt,
+            line_join: LineJoin::Round,
+            miter_limit: 4.0,
+        }))
+    };
+
+    let mut pb = match c {
+        // ── Smooth Antialiased Rounded Box Corners (U+256D..=U+2570) ────────
+        // Terminated flush at the exact device-pixel midpoints of `─` (`cy`) and `│` (`cx`)
+        // with `LineCap::Butt` so adjacent box-drawing cells join seamlessly at any DPI.
+        '\u{256D}' | '\u{256E}' | '\u{256F}' | '\u{2570}' => {
+            let cx = (g.cx_l0 + g.cx_l1) as f32 * 0.5 * inv;
+            let cy = (g.cy_l0 + g.cy_l1) as f32 * 0.5 * inv;
+            let mut pb = PathBuilder::stroke(px(stroke_w));
+            match c {
+                // ╭ right + down
+                '\u{256D}' => {
+                    let r = (x1 - cx).min(y1 - cy).max(0.0);
+                    pb.move_to(point(px(x1), px(cy)));
+                    if x1 - (cx + r) > 1e-4 {
+                        pb.line_to(point(px(cx + r), px(cy)));
+                    }
+                    if r > 1e-4 {
+                        pb.cubic_bezier_to(
+                            point(px(cx), px(cy + r)),
+                            point(px(cx + r * (1.0 - K)), px(cy)),
+                            point(px(cx), px(cy + r * (1.0 - K))),
+                        );
+                    }
+                    if y1 - (cy + r) > 1e-4 {
+                        pb.line_to(point(px(cx), px(y1)));
+                    }
+                }
+                // ╮ left + down
+                '\u{256E}' => {
+                    let r = (cx - x0).min(y1 - cy).max(0.0);
+                    pb.move_to(point(px(x0), px(cy)));
+                    if (cx - r) - x0 > 1e-4 {
+                        pb.line_to(point(px(cx - r), px(cy)));
+                    }
+                    if r > 1e-4 {
+                        pb.cubic_bezier_to(
+                            point(px(cx), px(cy + r)),
+                            point(px(cx - r * (1.0 - K)), px(cy)),
+                            point(px(cx), px(cy + r * (1.0 - K))),
+                        );
+                    }
+                    if y1 - (cy + r) > 1e-4 {
+                        pb.line_to(point(px(cx), px(y1)));
+                    }
+                }
+                // ╯ left + up
+                '\u{256F}' => {
+                    let r = (cx - x0).min(cy - y0).max(0.0);
+                    pb.move_to(point(px(x0), px(cy)));
+                    if (cx - r) - x0 > 1e-4 {
+                        pb.line_to(point(px(cx - r), px(cy)));
+                    }
+                    if r > 1e-4 {
+                        pb.cubic_bezier_to(
+                            point(px(cx), px(cy - r)),
+                            point(px(cx - r * (1.0 - K)), px(cy)),
+                            point(px(cx), px(cy - r * (1.0 - K))),
+                        );
+                    }
+                    if (cy - r) - y0 > 1e-4 {
+                        pb.line_to(point(px(cx), px(y0)));
+                    }
+                }
+                // ╰ right + up
+                '\u{2570}' => {
+                    let r = (x1 - cx).min(cy - y0).max(0.0);
+                    pb.move_to(point(px(x1), px(cy)));
+                    if x1 - (cx + r) > 1e-4 {
+                        pb.line_to(point(px(cx + r), px(cy)));
+                    }
+                    if r > 1e-4 {
+                        pb.cubic_bezier_to(
+                            point(px(cx), px(cy - r)),
+                            point(px(cx + r * (1.0 - K)), px(cy)),
+                            point(px(cx), px(cy - r * (1.0 - K))),
+                        );
+                    }
+                    if (cy - r) - y0 > 1e-4 {
+                        pb.line_to(point(px(cx), px(y0)));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            pb
+        }
+
+        // ── Powerline Triangles & Chevrons (U+E0B0..=U+E0B3) ────────────────
+        // U+E0B0: Rightwards black arrowhead (filled right triangle)
+        '\u{E0B0}' => {
+            let mut pb = PathBuilder::fill();
+            pb.move_to(point(px(x0), px(y0)));
+            pb.line_to(point(px(x1), px(ym)));
+            pb.line_to(point(px(x0), px(y1)));
+            pb.close();
+            pb
+        }
+        // U+E0B1: Rightwards chevron outline
+        '\u{E0B1}' => {
+            let mut pb = make_stroke();
+            pb.move_to(point(px(x0), px(y0)));
+            pb.line_to(point(px((x1 - half_s).max(x0)), px(ym)));
+            pb.line_to(point(px(x0), px(y1)));
+            pb
+        }
+        // U+E0B2: Leftwards black arrowhead (filled left triangle)
+        '\u{E0B2}' => {
+            let mut pb = PathBuilder::fill();
+            pb.move_to(point(px(x1), px(y0)));
+            pb.line_to(point(px(x0), px(ym)));
+            pb.line_to(point(px(x1), px(y1)));
+            pb.close();
+            pb
+        }
+        // U+E0B3: Leftwards chevron outline
+        '\u{E0B3}' => {
+            let mut pb = make_stroke();
+            pb.move_to(point(px(x1), px(y0)));
+            pb.line_to(point(px((x0 + half_s).min(x1)), px(ym)));
+            pb.line_to(point(px(x1), px(y1)));
+            pb
+        }
+
+        // ── Powerline Extra Semicircles (U+E0B4..=U+E0B7) ───────────────────
+        // U+E0B4: Filled right half-circle
+        '\u{E0B4}' => {
+            let mut pb = PathBuilder::fill();
+            pb.move_to(point(px(x0), px(y0)));
+            pb.cubic_bezier_to(
+                point(px(x1), px(ym)),
+                point(px(x0 + rx * K), px(y0)),
+                point(px(x1), px(ym - ry * K)),
+            );
+            pb.cubic_bezier_to(
+                point(px(x0), px(y1)),
+                point(px(x1), px(ym + ry * K)),
+                point(px(x0 + rx * K), px(y1)),
+            );
+            pb.close();
+            pb
+        }
+        // U+E0B5: Right half-circle outline
+        '\u{E0B5}' => {
+            let mut pb = make_stroke();
+            let y0_in = (y0 + half_s).min(ym);
+            let y1_in = (y1 - half_s).max(ym);
+            let x1_in = (x1 - half_s).max(x0);
+            let rx_in = (x1_in - x0).max(inv);
+            let ry_in = ((y1_in - y0_in) * 0.5).max(inv);
+            pb.move_to(point(px(x0), px(y0_in)));
+            pb.cubic_bezier_to(
+                point(px(x1_in), px(ym)),
+                point(px(x0 + rx_in * K), px(y0_in)),
+                point(px(x1_in), px(ym - ry_in * K)),
+            );
+            pb.cubic_bezier_to(
+                point(px(x0), px(y1_in)),
+                point(px(x1_in), px(ym + ry_in * K)),
+                point(px(x0 + rx_in * K), px(y1_in)),
+            );
+            pb
+        }
+        // U+E0B6: Filled left half-circle
+        '\u{E0B6}' => {
+            let mut pb = PathBuilder::fill();
+            pb.move_to(point(px(x1), px(y0)));
+            pb.cubic_bezier_to(
+                point(px(x0), px(ym)),
+                point(px(x1 - rx * K), px(y0)),
+                point(px(x0), px(ym - ry * K)),
+            );
+            pb.cubic_bezier_to(
+                point(px(x1), px(y1)),
+                point(px(x0), px(ym + ry * K)),
+                point(px(x1 - rx * K), px(y1)),
+            );
+            pb.close();
+            pb
+        }
+        // U+E0B7: Left half-circle outline
+        '\u{E0B7}' => {
+            let mut pb = make_stroke();
+            let y0_in = (y0 + half_s).min(ym);
+            let y1_in = (y1 - half_s).max(ym);
+            let x0_in = (x0 + half_s).min(x1);
+            let rx_in = (x1 - x0_in).max(inv);
+            let ry_in = ((y1_in - y0_in) * 0.5).max(inv);
+            pb.move_to(point(px(x1), px(y0_in)));
+            pb.cubic_bezier_to(
+                point(px(x0_in), px(ym)),
+                point(px(x1 - rx_in * K), px(y0_in)),
+                point(px(x0_in), px(ym - ry_in * K)),
+            );
+            pb.cubic_bezier_to(
+                point(px(x1), px(y1_in)),
+                point(px(x0_in), px(ym + ry_in * K)),
+                point(px(x1 - rx_in * K), px(y1_in)),
+            );
+            pb
+        }
+
+        // ── Powerline Extra Slanted Wedges & Dividers (U+E0B8..=U+E0BF) ─────
+        // U+E0B8: Lower-left filled triangle
+        '\u{E0B8}' => {
+            let mut pb = PathBuilder::fill();
+            pb.move_to(point(px(x0), px(y0)));
+            pb.line_to(point(px(x1), px(y1)));
+            pb.line_to(point(px(x0), px(y1)));
+            pb.close();
+            pb
+        }
+        // U+E0B9 / U+E0BF: Backslash divider (`\`)
+        '\u{E0B9}' | '\u{E0BF}' => {
+            let mut pb = make_stroke();
+            pb.move_to(point(px(x0), px(y0)));
+            pb.line_to(point(px(x1), px(y1)));
+            pb
+        }
+        // U+E0BA: Lower-right filled triangle
+        '\u{E0BA}' => {
+            let mut pb = PathBuilder::fill();
+            pb.move_to(point(px(x1), px(y0)));
+            pb.line_to(point(px(x1), px(y1)));
+            pb.line_to(point(px(x0), px(y1)));
+            pb.close();
+            pb
+        }
+        // U+E0BB / U+E0BD: Forward slash divider (`/`)
+        '\u{E0BB}' | '\u{E0BD}' => {
+            let mut pb = make_stroke();
+            pb.move_to(point(px(x1), px(y0)));
+            pb.line_to(point(px(x0), px(y1)));
+            pb
+        }
+        // U+E0BC: Upper-left filled triangle
+        '\u{E0BC}' => {
+            let mut pb = PathBuilder::fill();
+            pb.move_to(point(px(x0), px(y0)));
+            pb.line_to(point(px(x1), px(y0)));
+            pb.line_to(point(px(x0), px(y1)));
+            pb.close();
+            pb
+        }
+        // U+E0BE: Upper-right filled triangle
+        '\u{E0BE}' => {
+            let mut pb = PathBuilder::fill();
+            pb.move_to(point(px(x0), px(y0)));
+            pb.line_to(point(px(x1), px(y0)));
+            pb.line_to(point(px(x1), px(y1)));
+            pb.close();
+            pb
+        }
+        _ => return None,
+    };
+
+    if translate_x != 0.0 || translate_y != 0.0 {
+        pb.translate(point(px(translate_x), px(translate_y)));
     }
+    pb.build().ok()
+}
+
+/// Builds an antialiased vector [`Path`] for a vector sprite glyph at `(cell_x, cell_y)`.
+#[cfg(test)]
+#[inline]
+pub fn sprite_path(
+    c: char,
+    cell_x: f32,
+    cell_y: f32,
+    cell_w: f32,
+    cell_h: f32,
+    scale: f32,
+) -> Option<Path> {
+    sprite_path_translated(c, cell_x, cell_y, cell_w, cell_h, scale, 0.0, 0.0)
 }
 
 /// Stepped disjoint horizontal slices for `╱`, `╲`, `╳` (merging center overlap on `╳`).
@@ -861,7 +1162,7 @@ pub fn sprite_quads(
     scale: f32,
     color: Hsla,
 ) -> Vec<(Bounds<Pixels>, Hsla)> {
-    if !is_procedural_sprite(c) || cell_w <= 0.0 || cell_h <= 0.0 {
+    if !is_quad_sprite(c) || cell_w <= 0.0 || cell_h <= 0.0 {
         return Vec::new();
     }
     let scale = if scale.is_finite() && scale > 0.0 {
@@ -1034,10 +1335,6 @@ pub fn sprite_quads(
             '\u{254E}' => box_dashed(&g, false, 2, false, &mut raw),
             '\u{254F}' => box_dashed(&g, false, 2, true, &mut raw),
             '\u{2550}'..='\u{256C}' => box_double(&g, c, &mut raw),
-            '\u{256D}' => box_rounded(&g, true, true, &mut raw),
-            '\u{256E}' => box_rounded(&g, false, true, &mut raw),
-            '\u{256F}' => box_rounded(&g, false, false, &mut raw),
-            '\u{2570}' => box_rounded(&g, true, false, &mut raw),
             '\u{2571}' => box_diagonal(&g, true, false, &mut raw),
             '\u{2572}' => box_diagonal(&g, false, true, &mut raw),
             '\u{2573}' => box_diagonal(&g, true, true, &mut raw),
@@ -1132,7 +1429,7 @@ mod tests {
     }
 
     #[test]
-    fn classification_covers_all_three_unicode_blocks() {
+    fn classification_covers_all_procedural_blocks_and_powerline() {
         for cp in 0x2500u32..=0x259F {
             let c = char::from_u32(cp).unwrap();
             assert!(is_procedural_sprite(c), "missing U+{cp:04X}");
@@ -1141,11 +1438,28 @@ mod tests {
             let c = char::from_u32(cp).unwrap();
             assert!(is_procedural_sprite(c), "missing sextant U+{cp:04X}");
         }
+        for cp in 0xE0B0u32..=0xE0BF {
+            let c = char::from_u32(cp).unwrap();
+            assert!(is_powerline_sprite(c), "missing powerline U+{cp:04X}");
+            assert!(is_vector_sprite(c), "missing vector sprite U+{cp:04X}");
+            assert!(is_procedural_sprite(c), "missing procedural U+{cp:04X}");
+            assert!(!is_quad_sprite(c), "powerline U+{cp:04X} should be vector, not quad");
+        }
+        for c in ['╭', '╮', '╯', '╰'] {
+            assert!(is_vector_sprite(c));
+            assert!(is_procedural_sprite(c));
+            assert!(!is_quad_sprite(c));
+            assert!(!is_powerline_sprite(c));
+        }
         assert!(!is_procedural_sprite('A'));
         assert!(!is_procedural_sprite(' '));
         assert!(!is_procedural_sprite('\u{24FF}'));
         assert!(!is_procedural_sprite('\u{25A0}'));
         assert!(!is_procedural_sprite('\u{1FB3C}'));
+        assert!(!is_powerline_sprite('\u{E0AF}'));
+        assert!(!is_powerline_sprite('\u{E0C0}'));
+        assert!(!is_procedural_sprite('\u{E0AF}'));
+        assert!(!is_procedural_sprite('\u{E0C0}'));
     }
 
     #[test]
@@ -1153,8 +1467,75 @@ mod tests {
         for scale in [1.0f32, 2.0, 3.0] {
             for cp in (0x2500u32..=0x259F).chain(0x1FB00u32..=0x1FB3B) {
                 let c = char::from_u32(cp).unwrap();
-                assert_disjoint_and_snapped(c, 10.3, 20.0, 8.4, 17.0, scale);
+                if is_vector_sprite(c) {
+                    assert!(
+                        sprite_path(c, 10.3, 20.0, 8.4, 17.0, scale).is_some(),
+                        "vector sprite U+{cp:04X} failed to build path at scale {scale}"
+                    );
+                } else {
+                    assert_disjoint_and_snapped(c, 10.3, 20.0, 8.4, 17.0, scale);
+                }
             }
+        }
+    }
+
+    #[test]
+    fn rounded_corners_and_powerline_build_valid_vector_paths_at_all_scales() {
+        for scale in [1.0f32, 2.0, 3.0] {
+            for c in ['╭', '╮', '╯', '╰'] {
+                assert!(
+                    sprite_path(c, 0.0, 0.0, 8.4, 17.0, scale).is_some(),
+                    "rounded corner {c} returned None at scale {scale}"
+                );
+                assert!(
+                    sprite_path_translated(c, 8.4, 0.0, 8.4, 17.0, scale, 12.0, 34.0).is_some(),
+                    "translated rounded corner {c} returned None at scale {scale}"
+                );
+                // Vector sprites should return empty quad lists so they never double-paint.
+                assert!(sprite_quads(c, 0.0, 0.0, 8.4, 17.0, scale, Hsla::white()).is_empty());
+            }
+            for cp in 0xE0B0u32..=0xE0BF {
+                let c = char::from_u32(cp).unwrap();
+                assert!(
+                    sprite_path(c, 0.0, 0.0, 8.4, 17.0, scale).is_some(),
+                    "powerline U+{cp:04X} returned None at scale {scale}"
+                );
+                assert!(
+                    sprite_path_translated(c, 8.4, 0.0, 8.4, 17.0, scale, 10.0, 20.0).is_some(),
+                    "translated powerline U+{cp:04X} returned None at scale {scale}"
+                );
+            }
+        }
+        // Invalid/non-vector inputs return None safely.
+        assert!(sprite_path('─', 0.0, 0.0, 8.4, 17.0, 2.0).is_none());
+        assert!(sprite_path('╭', 0.0, 0.0, 0.0, 17.0, 2.0).is_none());
+        assert!(sprite_path('\u{E0B0}', 0.0, 0.0, 8.4, 0.0, 2.0).is_none());
+    }
+
+    #[test]
+    fn rounded_corner_centerlines_match_adjacent_box_segments() {
+        let color = Hsla::white();
+        for scale in [1.0f32, 2.0, 3.0] {
+            let cw = 8.4;
+            let ch = 17.0;
+            let g_corner = CellGrid::new(0.0, 0.0, cw, ch, scale);
+            let h_seg = sprite_quads('─', cw, 0.0, cw, ch, scale, color);
+            let v_seg = sprite_quads('│', 0.0, ch, cw, ch, scale, color);
+            assert_eq!(h_seg.len(), 1);
+            assert_eq!(v_seg.len(), 1);
+
+            let inv = 1.0 / scale;
+            let corner_cy = (g_corner.cy_l0 + g_corner.cy_l1) as f32 * 0.5 * inv;
+            let corner_cx = (g_corner.cx_l0 + g_corner.cx_l1) as f32 * 0.5 * inv;
+            let h_cy = f32::from(h_seg[0].0.origin.y) + f32::from(h_seg[0].0.size.height) * 0.5;
+            let v_cx = f32::from(v_seg[0].0.origin.x) + f32::from(v_seg[0].0.size.width) * 0.5;
+            let corner_right = g_corner.x1 as f32 * inv;
+            let corner_bottom = g_corner.y1 as f32 * inv;
+
+            assert!((corner_cy - h_cy).abs() < 1e-5, "horizontal centerline drift at scale {scale}");
+            assert!((corner_cx - v_cx).abs() < 1e-5, "vertical centerline drift at scale {scale}");
+            assert!((corner_right - f32::from(h_seg[0].0.origin.x)).abs() < 1e-5);
+            assert!((corner_bottom - f32::from(v_seg[0].0.origin.y)).abs() < 1e-5);
         }
     }
 

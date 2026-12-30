@@ -86,8 +86,7 @@ fn render_show_hidden_files_row(
             inline_reset_button(
                 "reset-files-show-hidden",
                 move |this, _, cx| {
-                    this.mutate_settings(|s| s.show_hidden_files = default_val, cx);
-                    this.refresh_files_panel(cx);
+                    this.set_show_hidden_files(default_val, cx);
                 },
                 cx,
             )
@@ -96,9 +95,7 @@ fn render_show_hidden_files_row(
         Switch::new("files-show-hidden")
             .checked(settings.show_hidden_files)
             .on_click(cx.listener(|this, next: &bool, _, cx| {
-                let val = *next;
-                this.mutate_settings(|s| s.show_hidden_files = val, cx);
-                this.refresh_files_panel(cx);
+                this.set_show_hidden_files(*next, cx);
             }))
             .into_any_element(),
     )

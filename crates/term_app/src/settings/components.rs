@@ -377,7 +377,7 @@ pub fn setting_slider_row(
         .w_full()
         .min_h(px(40.0))
         .py(px(8.0))
-        .when(dimmed, |d| d.opacity(0.45))
+        .when(dimmed, |d| d.opacity(0.45).cursor_default())
         .flex()
         .items_center()
         .justify_between()
@@ -422,7 +422,12 @@ pub fn setting_slider_row(
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .child(div().flex_1().child(Slider::new(slider)))
+                .child(
+                    div()
+                        .flex_1()
+                        .when(dimmed, |d| d.cursor_default())
+                        .child(Slider::new(slider).disabled(dimmed)),
+                )
                 .child(
                     div()
                         .w(px(52.0))
@@ -437,10 +442,36 @@ pub fn setting_slider_row(
         .into_any_element()
 }
 
+/// Dims an inapplicable row or section visually while keeping default cursor semantics.
+pub fn dim_if(dimmed: bool, el: AnyElement) -> AnyElement {
+    if dimmed {
+        div()
+            .w_full()
+            .opacity(0.45)
+            .cursor_default()
+            .child(el)
+            .into_any_element()
+    } else {
+        el
+    }
+}
+
 /// Flat editorial segmented control using neutral lifted active plate (no harsh accent fill).
 pub fn segmented_control<const N: usize>(
     id_prefix: &'static str,
     options: [(&'static str, bool); N],
+    tokens: &ThemeTokens,
+    on_select: impl Fn(usize, &mut ShellView, &mut gpui_kit::Window, &mut Context<ShellView>) + 'static,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    segmented_control_disabled(id_prefix, options, false, tokens, on_select, cx)
+}
+
+/// Flat editorial segmented control with an explicit `disabled` state that strips click handlers.
+pub fn segmented_control_disabled<const N: usize>(
+    id_prefix: &'static str,
+    options: [(&'static str, bool); N],
+    disabled: bool,
     tokens: &ThemeTokens,
     on_select: impl Fn(usize, &mut ShellView, &mut gpui_kit::Window, &mut Context<ShellView>) + 'static,
     cx: &mut Context<ShellView>,
@@ -468,13 +499,17 @@ pub fn segmented_control<const N: usize>(
                 .h(px(24.0))
                 .px(px(9.0))
                 .rounded(px(5.0))
-                .cursor(CursorStyle::PointingHand)
+                .cursor(if disabled {
+                    CursorStyle::Arrow
+                } else {
+                    CursorStyle::PointingHand
+                })
                 .when(active, |d| {
                     d.bg(active_bg)
                         .border_1()
                         .border_color(border_subtle)
                 })
-                .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+                .when(!active && !disabled, |d| d.hover(move |s| s.bg(hover_bg)))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -485,9 +520,11 @@ pub fn segmented_control<const N: usize>(
                     FontWeight::NORMAL
                 })
                 .text_color(if active { text_col } else { muted_col })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cb(idx, this, window, cx);
-                }))
+                .when(!disabled, |d| {
+                    d.on_click(cx.listener(move |this, _, window, cx| {
+                        cb(idx, this, window, cx);
+                    }))
+                })
                 .child(lbl)
         }))
         .into_any_element()
@@ -498,6 +535,19 @@ pub fn choice_chip(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
     active: bool,
+    tokens: &ThemeTokens,
+    on_click: impl Fn(&mut ShellView, &mut gpui_kit::Window, &mut Context<ShellView>) + 'static,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    choice_chip_disabled(id, label, active, false, tokens, on_click, cx)
+}
+
+/// Flat 6px-radius choice chip with explicit `disabled` state that strips click/hover handlers.
+pub fn choice_chip_disabled(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    active: bool,
+    disabled: bool,
     tokens: &ThemeTokens,
     on_click: impl Fn(&mut ShellView, &mut gpui_kit::Window, &mut Context<ShellView>) + 'static,
     cx: &mut Context<ShellView>,
@@ -514,11 +564,15 @@ pub fn choice_chip(
         .h(px(26.0))
         .px(px(10.0))
         .rounded(px(6.0))
-        .cursor(CursorStyle::PointingHand)
+        .cursor(if disabled {
+            CursorStyle::Arrow
+        } else {
+            CursorStyle::PointingHand
+        })
         .bg(if active { active_bg } else { Hsla::transparent_black() })
         .border_1()
         .border_color(border_col)
-        .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+        .when(!active && !disabled, |d| d.hover(move |s| s.bg(hover_bg)))
         .flex()
         .items_center()
         .gap(px(5.0))
@@ -533,9 +587,11 @@ pub fn choice_chip(
         } else {
             tokens.text_muted
         })
-        .on_click(cx.listener(move |this, _, window, cx| {
-            on_click(this, window, cx);
-        }))
+        .when(!disabled, |d| {
+            d.on_click(cx.listener(move |this, _, window, cx| {
+                on_click(this, window, cx);
+            }))
+        })
         .child(label.into())
         .into_any_element()
 }

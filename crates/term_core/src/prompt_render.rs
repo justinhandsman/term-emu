@@ -1,6 +1,7 @@
 use crate::settings::{
     PromptClockStyle, PromptColorScheme, PromptDirectoryStyle, PromptFill, PromptFrame,
-    PromptGitStyle, PromptPreset, PromptSegment, PromptSeparator, TerminalPromptSettings,
+    PromptGitStyle, PromptPreset, PromptSegment, PromptSeparator, PromptShape,
+    TerminalPromptSettings,
 };
 use crate::workspace::detect_git_context;
 use anyhow::{Context, Result};
@@ -17,6 +18,53 @@ const OS_TEXT_RGB: Rgb = Rgb(226, 232, 240);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Rgb(u8, u8, u8);
 
+impl Rgb {
+    #[inline]
+    const fn to_tuple(self) -> (u8, u8, u8) {
+        (self.0, self.1, self.2)
+    }
+
+    #[inline]
+    const fn from_tuple(t: (u8, u8, u8)) -> Self {
+        Self(t.0, t.1, t.2)
+    }
+}
+
+/// Active app theme colors passed into prompt palette resolution so the `Tern` scheme
+/// (and light-mode foregrounds/leaders) adapt automatically to dark and light themes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptThemeAccents {
+    pub is_dark: bool,
+    pub bg: (u8, u8, u8),
+    pub fg: (u8, u8, u8),
+    pub accent: (u8, u8, u8),
+    pub success: (u8, u8, u8),
+    pub warning: (u8, u8, u8),
+    pub danger: (u8, u8, u8),
+    pub info: (u8, u8, u8),
+    pub muted: (u8, u8, u8),
+}
+
+/// Canonical RGB palette for a `PromptColorScheme`, shared between the Settings live preview
+/// and the real terminal ANSI / zero-fork zsh prompt renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptSchemePalette {
+    pub dir_bg: (u8, u8, u8),
+    pub dir_fg: (u8, u8, u8),
+    pub git_bg: (u8, u8, u8),
+    pub git_fg: (u8, u8, u8),
+    pub dur_bg: (u8, u8, u8),
+    pub dur_fg: (u8, u8, u8),
+    pub lang_bg: (u8, u8, u8),
+    pub lang_fg: (u8, u8, u8),
+    pub accent_fg: (u8, u8, u8),
+    pub ok_fg: (u8, u8, u8),
+    pub err_fg: (u8, u8, u8),
+    pub muted_fg: (u8, u8, u8),
+    pub leader_fg: (u8, u8, u8),
+    pub os_fg: (u8, u8, u8),
+}
+
 #[derive(Debug, Clone, Copy)]
 struct AnsiPalette {
     dir_bg: Rgb,
@@ -32,12 +80,174 @@ struct AnsiPalette {
     meta_fg: Rgb,
     meta_text: Rgb,
     accent: Rgb,
+    ok: Rgb,
     muted: Rgb,
     error: Rgb,
+    leader: Rgb,
+    os_text: Rgb,
 }
 
-fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
-    match scheme {
+fn srgb_channel_linear(c: u8) -> f32 {
+    let s = c as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(rgb: (u8, u8, u8)) -> f32 {
+    0.2126 * srgb_channel_linear(rgb.0)
+        + 0.7152 * srgb_channel_linear(rgb.1)
+        + 0.0722 * srgb_channel_linear(rgb.2)
+}
+
+fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn blend_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    let mix = |x: u8, y: u8| -> u8 {
+        ((x as f32 * inv + y as f32 * t).round()).clamp(0.0, 255.0) as u8
+    };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+fn pick_contrast_fg(
+    bg: (u8, u8, u8),
+    light_ink: (u8, u8, u8),
+    dark_ink: (u8, u8, u8),
+) -> (u8, u8, u8) {
+    if contrast_ratio(bg, light_ink) >= contrast_ratio(bg, dark_ink) {
+        light_ink
+    } else {
+        dark_ink
+    }
+}
+
+fn ensure_contrast(
+    color: (u8, u8, u8),
+    surface: (u8, u8, u8),
+    is_dark_surface: bool,
+    min_ratio: f32,
+) -> (u8, u8, u8) {
+    if contrast_ratio(color, surface) >= min_ratio {
+        return color;
+    }
+    let target = if is_dark_surface {
+        (248, 250, 252)
+    } else {
+        (15, 23, 42)
+    };
+    for step in 1..=10 {
+        let candidate = blend_rgb(color, target, step as f32 * 0.1);
+        if contrast_ratio(candidate, surface) >= min_ratio {
+            return candidate;
+        }
+    }
+    target
+}
+
+fn ansi_palette(
+    scheme: PromptColorScheme,
+    theme_accents: Option<PromptThemeAccents>,
+) -> AnsiPalette {
+    if scheme == PromptColorScheme::Tern
+        && let Some(ta) = theme_accents
+    {
+        if ta.is_dark {
+            let dir_bg = blend_rgb(ta.accent, ta.bg, 0.12);
+            let dir_fg = pick_contrast_fg(dir_bg, (248, 250, 252), (15, 23, 42));
+            let git_bg = blend_rgb(ta.success, ta.bg, 0.15);
+            let git_fg = pick_contrast_fg(git_bg, (248, 250, 252), (5, 46, 22));
+            let dur_bg = blend_rgb(ta.warning, ta.bg, 0.15);
+            let dur_fg = pick_contrast_fg(dur_bg, (248, 250, 252), (28, 25, 23));
+            let meta_bg = blend_rgb(ta.bg, ta.fg, 0.16);
+            let meta_fg = ensure_contrast(blend_rgb(ta.fg, ta.muted, 0.2), meta_bg, true, 4.5);
+
+            let dir_text = ensure_contrast(ta.accent, ta.bg, true, 4.5);
+            let git_text = ensure_contrast(ta.success, ta.bg, true, 4.5);
+            let dur_text = ensure_contrast(ta.warning, ta.bg, true, 4.5);
+            let meta_text = ensure_contrast(blend_rgb(ta.fg, ta.muted, 0.3), ta.bg, true, 4.5);
+            let accent = ensure_contrast(ta.info, ta.bg, true, 4.5);
+            let ok = ensure_contrast(ta.success, ta.bg, true, 4.5);
+            let error = ensure_contrast(ta.danger, ta.bg, true, 4.5);
+            let muted = ensure_contrast(ta.muted, ta.bg, true, 3.0);
+            let leader = blend_rgb(ta.bg, ta.muted, 0.45);
+            let os_text = ensure_contrast(ta.fg, ta.bg, true, 4.5);
+
+            return AnsiPalette {
+                dir_bg: Rgb::from_tuple(dir_bg),
+                dir_fg: Rgb::from_tuple(dir_fg),
+                dir_text: Rgb::from_tuple(dir_text),
+                git_bg: Rgb::from_tuple(git_bg),
+                git_fg: Rgb::from_tuple(git_fg),
+                git_text: Rgb::from_tuple(git_text),
+                dur_bg: Rgb::from_tuple(dur_bg),
+                dur_fg: Rgb::from_tuple(dur_fg),
+                dur_text: Rgb::from_tuple(dur_text),
+                meta_bg: Rgb::from_tuple(meta_bg),
+                meta_fg: Rgb::from_tuple(meta_fg),
+                meta_text: Rgb::from_tuple(meta_text),
+                accent: Rgb::from_tuple(accent),
+                ok: Rgb::from_tuple(ok),
+                muted: Rgb::from_tuple(muted),
+                error: Rgb::from_tuple(error),
+                leader: Rgb::from_tuple(leader),
+                os_text: Rgb::from_tuple(os_text),
+            };
+        } else {
+            // Light theme: soft tinted segment chips with deep high-contrast inks
+            // so segments, OS glyph, and dot leader stay crisp on bright canvases.
+            let dir_bg = blend_rgb(ta.bg, ta.accent, 0.20);
+            let dir_fg = ensure_contrast(blend_rgb(ta.accent, ta.fg, 0.35), dir_bg, false, 5.0);
+            let git_bg = blend_rgb(ta.bg, ta.success, 0.20);
+            let git_fg = ensure_contrast(blend_rgb(ta.success, ta.fg, 0.35), git_bg, false, 5.0);
+            let dur_bg = blend_rgb(ta.bg, ta.warning, 0.24);
+            let dur_fg = ensure_contrast(blend_rgb(ta.warning, ta.fg, 0.45), dur_bg, false, 5.0);
+            let meta_bg = blend_rgb(ta.bg, ta.fg, 0.09);
+            let meta_fg = ensure_contrast(blend_rgb(ta.muted, ta.fg, 0.35), meta_bg, false, 4.5);
+
+            let dir_text = ensure_contrast(ta.accent, ta.bg, false, 4.5);
+            let git_text = ensure_contrast(ta.success, ta.bg, false, 4.5);
+            let dur_text = ensure_contrast(ta.warning, ta.bg, false, 4.5);
+            let meta_text = ensure_contrast(ta.muted, ta.bg, false, 4.5);
+            let accent = ensure_contrast(ta.accent, ta.bg, false, 4.5);
+            let ok = ensure_contrast(ta.success, ta.bg, false, 4.5);
+            let error = ensure_contrast(ta.danger, ta.bg, false, 4.5);
+            let muted = ensure_contrast(ta.muted, ta.bg, false, 3.5);
+            let leader = blend_rgb(ta.bg, ta.muted, 0.42);
+            let os_text = ensure_contrast(ta.fg, ta.bg, false, 4.5);
+
+            return AnsiPalette {
+                dir_bg: Rgb::from_tuple(dir_bg),
+                dir_fg: Rgb::from_tuple(dir_fg),
+                dir_text: Rgb::from_tuple(dir_text),
+                git_bg: Rgb::from_tuple(git_bg),
+                git_fg: Rgb::from_tuple(git_fg),
+                git_text: Rgb::from_tuple(git_text),
+                dur_bg: Rgb::from_tuple(dur_bg),
+                dur_fg: Rgb::from_tuple(dur_fg),
+                dur_text: Rgb::from_tuple(dur_text),
+                meta_bg: Rgb::from_tuple(meta_bg),
+                meta_fg: Rgb::from_tuple(meta_fg),
+                meta_text: Rgb::from_tuple(meta_text),
+                accent: Rgb::from_tuple(accent),
+                ok: Rgb::from_tuple(ok),
+                muted: Rgb::from_tuple(muted),
+                error: Rgb::from_tuple(error),
+                leader: Rgb::from_tuple(leader),
+                os_text: Rgb::from_tuple(os_text),
+            };
+        }
+    }
+
+    let mut pal = match scheme {
         PromptColorScheme::Tern => AnsiPalette {
             dir_bg: Rgb(0x25, 0x63, 0xEB),
             dir_fg: Rgb(0xF8, 0xFA, 0xFC),
@@ -52,8 +262,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0xCB, 0xD5, 0xE1),
             meta_text: Rgb(0xCB, 0xD5, 0xE1),
             accent: Rgb(0x38, 0xBD, 0xF8),
+            ok: Rgb(0x4A, 0xDE, 0x80),
             muted: Rgb(0x64, 0x74, 0x8B),
             error: ERROR_CORAL_RGB,
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::Classic => AnsiPalette {
             dir_bg: Rgb(0x1E, 0x29, 0x3B),
@@ -69,8 +282,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0x94, 0xA3, 0xB8),
             meta_text: Rgb(0x94, 0xA3, 0xB8),
             accent: Rgb(0x4A, 0xDE, 0x80),
+            ok: Rgb(0x4A, 0xDE, 0x80),
             muted: Rgb(0x64, 0x74, 0x8B),
             error: ERROR_CORAL_RGB,
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::Rainbow => AnsiPalette {
             dir_bg: Rgb(0x02, 0x84, 0xC7),
@@ -86,8 +302,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0xF5, 0xF3, 0xFF),
             meta_text: Rgb(0xC4, 0xB5, 0xFD),
             accent: Rgb(0x22, 0xC5, 0x5E),
+            ok: Rgb(0x22, 0xC5, 0x5E),
             muted: Rgb(0x94, 0xA3, 0xB8),
             error: ERROR_CORAL_RGB,
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::Lean => AnsiPalette {
             dir_bg: Rgb(0x1E, 0x29, 0x3B),
@@ -103,8 +322,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0x64, 0x74, 0x8B),
             meta_text: Rgb(0x94, 0xA3, 0xB8),
             accent: Rgb(0xA8, 0x55, 0xF7),
+            ok: Rgb(0x4A, 0xDE, 0x80),
             muted: Rgb(0x64, 0x74, 0x8B),
             error: ERROR_CORAL_RGB,
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::Pure => AnsiPalette {
             dir_bg: Rgb(0x1E, 0x29, 0x3B),
@@ -120,8 +342,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0x9C, 0xA3, 0xAF),
             meta_text: Rgb(0x9C, 0xA3, 0xAF),
             accent: Rgb(0xEC, 0x48, 0x99),
+            ok: Rgb(0x4A, 0xDE, 0x80),
             muted: Rgb(0x6B, 0x72, 0x80),
             error: ERROR_CORAL_RGB,
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::Starship => AnsiPalette {
             dir_bg: Rgb(0x1E, 0x29, 0x3B),
@@ -137,8 +362,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0x4A, 0xDE, 0x80),
             meta_text: Rgb(0x4A, 0xDE, 0x80),
             accent: Rgb(0x4A, 0xDE, 0x80),
+            ok: Rgb(0x4A, 0xDE, 0x80),
             muted: Rgb(0x64, 0x74, 0x8B),
             error: ERROR_CORAL_RGB,
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::Agnoster => AnsiPalette {
             dir_bg: Rgb(0x1D, 0x4E, 0xD8),
@@ -154,8 +382,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0xE2, 0xE8, 0xF0),
             meta_text: Rgb(0xE2, 0xE8, 0xF0),
             accent: Rgb(0xF8, 0xFA, 0xFC),
+            ok: Rgb(0x4A, 0xDE, 0x80),
             muted: Rgb(0x94, 0xA3, 0xB8),
             error: ERROR_CORAL_RGB,
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::Catppuccin => AnsiPalette {
             dir_bg: Rgb(0xF3, 0x8B, 0xA8),
@@ -171,8 +402,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0x11, 0x11, 0x1B),
             meta_text: Rgb(0x89, 0xB4, 0xFA),
             accent: Rgb(0xCB, 0xA6, 0xF7),
+            ok: Rgb(0xA6, 0xE3, 0xA1),
             muted: Rgb(0x7F, 0x84, 0x9C),
             error: ERROR_CORAL_RGB,
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::Gruvbox => AnsiPalette {
             dir_bg: Rgb(0xD6, 0x5D, 0x0E),
@@ -188,8 +422,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0xFB, 0xF1, 0xC7),
             meta_text: Rgb(0x83, 0xA5, 0x98),
             accent: Rgb(0xB8, 0xBB, 0x26),
+            ok: Rgb(0xB8, 0xBB, 0x26),
             muted: Rgb(0x92, 0x83, 0x74),
             error: Rgb(0xFB, 0x49, 0x34),
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::Pastel => AnsiPalette {
             dir_bg: Rgb(0x93, 0xC5, 0xFD),
@@ -205,8 +442,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0x0F, 0x17, 0x2A),
             meta_text: Rgb(0xC4, 0xB5, 0xFD),
             accent: Rgb(0xA7, 0xF3, 0xD0),
+            ok: Rgb(0x86, 0xEF, 0xAC),
             muted: Rgb(0x94, 0xA3, 0xB8),
             error: ERROR_CORAL_RGB,
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::TokyoNight => AnsiPalette {
             dir_bg: Rgb(0x3D, 0x59, 0xA1),
@@ -222,8 +462,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0x7A, 0xA2, 0xF7),
             meta_text: Rgb(0x9A, 0xA5, 0xCE),
             accent: Rgb(0x7D, 0xCF, 0xFF),
+            ok: Rgb(0x9E, 0xCE, 0x6A),
             muted: Rgb(0x56, 0x5F, 0x89),
             error: Rgb(0xF7, 0x76, 0x8E),
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::Nord => AnsiPalette {
             dir_bg: Rgb(0x5E, 0x81, 0xAC),
@@ -239,8 +482,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0xD8, 0xDE, 0xE9),
             meta_text: Rgb(0xD8, 0xDE, 0xE9),
             accent: Rgb(0x88, 0xC0, 0xD0),
+            ok: Rgb(0xA3, 0xBE, 0x8C),
             muted: Rgb(0x61, 0x6E, 0x88),
             error: Rgb(0xBF, 0x61, 0x6A),
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::Dracula => AnsiPalette {
             dir_bg: Rgb(0xBD, 0x93, 0xF9),
@@ -256,8 +502,11 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0xF8, 0xF8, 0xF2),
             meta_text: Rgb(0xF8, 0xF8, 0xF2),
             accent: Rgb(0x50, 0xFA, 0x7B),
+            ok: Rgb(0x50, 0xFA, 0x7B),
             muted: Rgb(0x62, 0x72, 0xA4),
             error: Rgb(0xFF, 0x55, 0x55),
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
         PromptColorScheme::Monochrome => AnsiPalette {
             dir_bg: Rgb(0x3F, 0x3F, 0x46),
@@ -273,9 +522,47 @@ fn ansi_palette(scheme: PromptColorScheme) -> AnsiPalette {
             meta_fg: Rgb(0xA1, 0xA1, 0xAA),
             meta_text: Rgb(0xA1, 0xA1, 0xAA),
             accent: Rgb(0xE4, 0xE4, 0xE7),
+            ok: Rgb(0xD4, 0xD4, 0xD8),
             muted: Rgb(0x71, 0x71, 0x7A),
             error: ERROR_CORAL_RGB,
+            leader: LEADER_DOT_RGB,
+            os_text: OS_TEXT_RGB,
         },
+    };
+
+    if let Some(ta) = theme_accents
+        && !ta.is_dark
+    {
+        // Keep OS glyph and leader dots legible on Light mode across all schemes.
+        pal.os_text = Rgb::from_tuple(ensure_contrast(ta.fg, ta.bg, false, 4.5));
+        pal.leader = Rgb::from_tuple(blend_rgb(ta.bg, ta.muted, 0.42));
+    }
+
+    pal
+}
+
+/// Returns the canonical `PromptSchemePalette` for a color scheme, dynamically adapting
+/// `PromptColorScheme::Tern` (and light-mode `os_fg`/`leader_fg`) to `theme_accents` when provided.
+pub fn prompt_scheme_palette(
+    scheme: PromptColorScheme,
+    theme_accents: Option<PromptThemeAccents>,
+) -> PromptSchemePalette {
+    let pal = ansi_palette(scheme, theme_accents);
+    PromptSchemePalette {
+        dir_bg: pal.dir_bg.to_tuple(),
+        dir_fg: pal.dir_fg.to_tuple(),
+        git_bg: pal.git_bg.to_tuple(),
+        git_fg: pal.git_fg.to_tuple(),
+        dur_bg: pal.dur_bg.to_tuple(),
+        dur_fg: pal.dur_fg.to_tuple(),
+        lang_bg: pal.meta_bg.to_tuple(),
+        lang_fg: pal.meta_fg.to_tuple(),
+        accent_fg: pal.accent.to_tuple(),
+        ok_fg: pal.ok.to_tuple(),
+        err_fg: pal.error.to_tuple(),
+        muted_fg: pal.muted.to_tuple(),
+        leader_fg: pal.leader.to_tuple(),
+        os_fg: pal.os_text.to_tuple(),
     }
 }
 
@@ -292,17 +579,35 @@ pub fn native_prompt_zsh_script_path() -> Option<PathBuf> {
 /// Atomically writes the compiled zero-fork pure-zsh prompt script to
 /// `~/.config/term-emu/native-prompt.zsh`.
 pub fn write_zero_fork_zsh_prompt_script(prompt: &TerminalPromptSettings) -> Result<()> {
+    write_zero_fork_zsh_prompt_script_with_theme(prompt, None)
+}
+
+/// Atomically writes the compiled zero-fork pure-zsh prompt script using optional live
+/// app theme accents for dynamic palette resolution.
+pub fn write_zero_fork_zsh_prompt_script_with_theme(
+    prompt: &TerminalPromptSettings,
+    theme_accents: Option<PromptThemeAccents>,
+) -> Result<()> {
     let Some(path) = native_prompt_zsh_script_path() else {
         return Ok(());
     };
-    write_zero_fork_zsh_prompt_script_to(&path, prompt)
+    write_zero_fork_zsh_prompt_script_to_with_theme(&path, prompt, theme_accents)
 }
 
+#[cfg(test)]
 fn write_zero_fork_zsh_prompt_script_to(
     path: &Path,
     prompt: &TerminalPromptSettings,
 ) -> Result<()> {
-    let content = generate_zero_fork_zsh_prompt_script(prompt);
+    write_zero_fork_zsh_prompt_script_to_with_theme(path, prompt, None)
+}
+
+fn write_zero_fork_zsh_prompt_script_to_with_theme(
+    path: &Path,
+    prompt: &TerminalPromptSettings,
+    theme_accents: Option<PromptThemeAccents>,
+) -> Result<()> {
+    let content = generate_zero_fork_zsh_prompt_script_with_theme(prompt, theme_accents);
     if let Ok(existing) = std::fs::read_to_string(path)
         && existing == content
     {
@@ -639,7 +944,18 @@ pub fn render_ansi_prompt(
     ctx: &PromptRenderContext,
     wrap_zsh: bool,
 ) -> String {
-    let pal = ansi_palette(prompt.colors);
+    render_ansi_prompt_with_theme(prompt, ctx, wrap_zsh, None)
+}
+
+/// Renders a TrueColor ANSI inline prompt using optional live app theme accents for dynamic
+/// palette resolution (`PromptColorScheme::Tern` and light-mode contrast).
+pub fn render_ansi_prompt_with_theme(
+    prompt: &TerminalPromptSettings,
+    ctx: &PromptRenderContext,
+    wrap_zsh: bool,
+    theme_accents: Option<PromptThemeAccents>,
+) -> String {
+    let pal = ansi_palette(prompt.colors, theme_accents);
     let cols = if ctx.cols == 0 { 80 } else { ctx.cols };
 
     let mut left_items: Vec<RenderedSegment> = prompt
@@ -676,6 +992,10 @@ pub fn render_ansi_prompt(
 
     let mut out = String::with_capacity(256);
 
+    if prompt.blank_line {
+        out.push('\n');
+    }
+
     let has_top_line = !left_items.is_empty() || !right_items.is_empty();
     if has_top_line {
         if !top_left.is_empty() {
@@ -693,7 +1013,7 @@ pub fn render_ansi_prompt(
             let fill_len = cols.saturating_sub(used);
             if fill_len >= 3 {
                 out.push(' ');
-                push_fg(&mut out, LEADER_DOT_RGB, wrap_zsh);
+                push_fg(&mut out, pal.leader, wrap_zsh);
                 for _ in 0..(fill_len - 2) {
                     out.push('·');
                 }
@@ -729,7 +1049,7 @@ pub fn render_ansi_prompt(
     let glyph_rgb = if ctx.exit_code == 0 {
         pal.accent
     } else {
-        ERROR_CORAL_RGB
+        pal.error
     };
     push_fg(&mut out, glyph_rgb, wrap_zsh);
     push_text(&mut out, &glyph, wrap_zsh);
@@ -747,64 +1067,306 @@ fn render_segment_group(
     is_right: bool,
     wrap_zsh: bool,
 ) -> (String, usize) {
+    if items.is_empty() {
+        return (String::new(), 0);
+    }
     let mut buf = String::new();
     let mut width: usize = 0;
-    let is_blocks = prompt.fill == PromptFill::Blocks;
 
-    for (idx, seg) in items.iter().enumerate() {
-        if idx > 0 {
-            if is_blocks {
-                buf.push(' ');
-                width += 1;
-            } else {
-                match prompt.separators {
-                    PromptSeparator::Space => {
+    if prompt.fill == PromptFill::Blocks {
+        let icons = prompt.icons;
+        let last_idx = items.len() - 1;
+        match prompt.shape {
+            PromptShape::Square => {
+                // Crisp flat block edges, tightly joined (no cap glyphs, no gap).
+                for seg in items {
+                    push_bg_fg(&mut buf, seg.bg, seg.fg, wrap_zsh);
+                    if seg.bold {
+                        push_esc(&mut buf, "\x1b[1m", wrap_zsh);
+                    }
+                    buf.push(' ');
+                    push_text(&mut buf, &seg.text, wrap_zsh);
+                    buf.push(' ');
+                    push_reset(&mut buf, wrap_zsh);
+                    width += display_width(&seg.text) + 2;
+                }
+            }
+            PromptShape::Chips => {
+                // Separated half-block-edged chips with a 1-space gap between segments.
+                for (idx, seg) in items.iter().enumerate() {
+                    if idx > 0 {
                         buf.push(' ');
                         width += 1;
                     }
-                    PromptSeparator::Dot => {
-                        push_fg(&mut buf, pal.muted, wrap_zsh);
-                        push_text(&mut buf, " · ", wrap_zsh);
-                        push_reset(&mut buf, wrap_zsh);
-                        width += 3;
+                    push_fg(&mut buf, seg.bg, wrap_zsh);
+                    push_text(&mut buf, "▐", wrap_zsh);
+                    push_bg_fg(&mut buf, seg.bg, seg.fg, wrap_zsh);
+                    if seg.bold {
+                        push_esc(&mut buf, "\x1b[1m", wrap_zsh);
                     }
-                    PromptSeparator::Bar => {
-                        push_fg(&mut buf, pal.muted, wrap_zsh);
-                        push_text(&mut buf, " │ ", wrap_zsh);
+                    push_text(&mut buf, &seg.text, wrap_zsh);
+                    push_reset(&mut buf, wrap_zsh);
+                    push_fg(&mut buf, seg.bg, wrap_zsh);
+                    push_text(&mut buf, "▌", wrap_zsh);
+                    push_reset(&mut buf, wrap_zsh);
+                    width += display_width(&seg.text) + 2;
+                }
+            }
+            PromptShape::Rounded => {
+                if icons {
+                    // Continuous bar with semicircle outer caps & curved interior seams.
+                    push_fg(&mut buf, items[0].bg, wrap_zsh);
+                    push_text(&mut buf, "\u{E0B6}", wrap_zsh);
+                    width += 1;
+                    for (idx, seg) in items.iter().enumerate() {
+                        if idx > 0 {
+                            let prev = &items[idx - 1];
+                            if is_right {
+                                push_bg_fg(&mut buf, prev.bg, seg.bg, wrap_zsh);
+                                push_text(&mut buf, "\u{E0B6}", wrap_zsh);
+                            } else {
+                                push_bg_fg(&mut buf, seg.bg, prev.bg, wrap_zsh);
+                                push_text(&mut buf, "\u{E0B4}", wrap_zsh);
+                            }
+                            width += 1;
+                        }
+                        push_bg_fg(&mut buf, seg.bg, seg.fg, wrap_zsh);
+                        if seg.bold {
+                            push_esc(&mut buf, "\x1b[1m", wrap_zsh);
+                        }
+                        buf.push(' ');
+                        push_text(&mut buf, &seg.text, wrap_zsh);
+                        buf.push(' ');
                         push_reset(&mut buf, wrap_zsh);
-                        width += 3;
+                        width += display_width(&seg.text) + 2;
                     }
-                    PromptSeparator::Words => {
-                        let word = word_separator_for(seg.kind, is_right);
-                        let sep = format!(" {word} ");
-                        push_fg(&mut buf, pal.muted, wrap_zsh);
-                        push_text(&mut buf, &sep, wrap_zsh);
+                    push_fg(&mut buf, items[last_idx].bg, wrap_zsh);
+                    push_text(&mut buf, "\u{E0B4}", wrap_zsh);
+                    push_reset(&mut buf, wrap_zsh);
+                    width += 1;
+                } else {
+                    // Crisp soft-padded rounded bar fallback (zero Nerd Font PUA).
+                    for (idx, seg) in items.iter().enumerate() {
+                        push_bg_fg(&mut buf, seg.bg, seg.fg, wrap_zsh);
+                        if seg.bold {
+                            push_esc(&mut buf, "\x1b[1m", wrap_zsh);
+                        }
+                        if idx == 0 {
+                            buf.push_str("  ");
+                            width += 2;
+                        } else {
+                            buf.push(' ');
+                            width += 1;
+                        }
+                        push_text(&mut buf, &seg.text, wrap_zsh);
+                        if idx == last_idx {
+                            buf.push_str("  ");
+                            width += 2;
+                        } else {
+                            buf.push(' ');
+                            width += 1;
+                        }
                         push_reset(&mut buf, wrap_zsh);
-                        width += display_width(&sep);
+                        width += display_width(&seg.text);
                     }
+                }
+            }
+            PromptShape::Pill => {
+                // Full separated segment pills with a 1-space gap between pills.
+                for (idx, seg) in items.iter().enumerate() {
+                    if idx > 0 {
+                        buf.push(' ');
+                        width += 1;
+                    }
+                    if icons {
+                        push_fg(&mut buf, seg.bg, wrap_zsh);
+                        push_text(&mut buf, "\u{E0B6}", wrap_zsh);
+                        push_bg_fg(&mut buf, seg.bg, seg.fg, wrap_zsh);
+                        if seg.bold {
+                            push_esc(&mut buf, "\x1b[1m", wrap_zsh);
+                        }
+                        push_text(&mut buf, &seg.text, wrap_zsh);
+                        push_reset(&mut buf, wrap_zsh);
+                        push_fg(&mut buf, seg.bg, wrap_zsh);
+                        push_text(&mut buf, "\u{E0B4}", wrap_zsh);
+                        push_reset(&mut buf, wrap_zsh);
+                        width += display_width(&seg.text) + 2;
+                    } else {
+                        push_fg(&mut buf, seg.bg, wrap_zsh);
+                        push_text(&mut buf, "(", wrap_zsh);
+                        push_bg_fg(&mut buf, seg.bg, seg.fg, wrap_zsh);
+                        if seg.bold {
+                            push_esc(&mut buf, "\x1b[1m", wrap_zsh);
+                        }
+                        buf.push(' ');
+                        push_text(&mut buf, &seg.text, wrap_zsh);
+                        buf.push(' ');
+                        push_reset(&mut buf, wrap_zsh);
+                        push_fg(&mut buf, seg.bg, wrap_zsh);
+                        push_text(&mut buf, ")", wrap_zsh);
+                        push_reset(&mut buf, wrap_zsh);
+                        width += display_width(&seg.text) + 4;
+                    }
+                }
+            }
+            PromptShape::Arrow => {
+                let tri_right = if icons { "\u{E0B0}" } else { "▸" };
+                let tri_left = if icons { "\u{E0B2}" } else { "◂" };
+                if is_right {
+                    for (idx, seg) in items.iter().enumerate() {
+                        if idx == 0 {
+                            push_fg(&mut buf, seg.bg, wrap_zsh);
+                            push_text(&mut buf, tri_left, wrap_zsh);
+                        } else {
+                            let prev = &items[idx - 1];
+                            push_bg_fg(&mut buf, prev.bg, seg.bg, wrap_zsh);
+                            push_text(&mut buf, tri_left, wrap_zsh);
+                        }
+                        width += 1;
+                        push_bg_fg(&mut buf, seg.bg, seg.fg, wrap_zsh);
+                        if seg.bold {
+                            push_esc(&mut buf, "\x1b[1m", wrap_zsh);
+                        }
+                        buf.push(' ');
+                        push_text(&mut buf, &seg.text, wrap_zsh);
+                        buf.push(' ');
+                        push_reset(&mut buf, wrap_zsh);
+                        width += display_width(&seg.text) + 2;
+                    }
+                } else {
+                    for (idx, seg) in items.iter().enumerate() {
+                        if idx > 0 {
+                            let prev = &items[idx - 1];
+                            push_bg_fg(&mut buf, seg.bg, prev.bg, wrap_zsh);
+                            push_text(&mut buf, tri_right, wrap_zsh);
+                            width += 1;
+                        }
+                        push_bg_fg(&mut buf, seg.bg, seg.fg, wrap_zsh);
+                        if seg.bold {
+                            push_esc(&mut buf, "\x1b[1m", wrap_zsh);
+                        }
+                        buf.push(' ');
+                        push_text(&mut buf, &seg.text, wrap_zsh);
+                        buf.push(' ');
+                        push_reset(&mut buf, wrap_zsh);
+                        width += display_width(&seg.text) + 2;
+                    }
+                    push_fg(&mut buf, items[last_idx].bg, wrap_zsh);
+                    push_text(&mut buf, tri_right, wrap_zsh);
+                    push_reset(&mut buf, wrap_zsh);
+                    width += 1;
+                }
+            }
+            PromptShape::Slanted => {
+                let slash_right = if icons { "\u{E0B8}" } else { "/" };
+                let slash_left = if icons { "\u{E0BA}" } else { "/" };
+                if is_right {
+                    for (idx, seg) in items.iter().enumerate() {
+                        if idx == 0 {
+                            push_fg(&mut buf, seg.bg, wrap_zsh);
+                            push_text(&mut buf, slash_left, wrap_zsh);
+                        } else {
+                            let prev = &items[idx - 1];
+                            push_bg_fg(&mut buf, prev.bg, seg.bg, wrap_zsh);
+                            push_text(&mut buf, slash_left, wrap_zsh);
+                        }
+                        width += 1;
+                        push_bg_fg(&mut buf, seg.bg, seg.fg, wrap_zsh);
+                        if seg.bold {
+                            push_esc(&mut buf, "\x1b[1m", wrap_zsh);
+                        }
+                        buf.push(' ');
+                        push_text(&mut buf, &seg.text, wrap_zsh);
+                        buf.push(' ');
+                        push_reset(&mut buf, wrap_zsh);
+                        width += display_width(&seg.text) + 2;
+                    }
+                } else {
+                    for (idx, seg) in items.iter().enumerate() {
+                        if idx > 0 {
+                            let prev = &items[idx - 1];
+                            push_bg_fg(&mut buf, seg.bg, prev.bg, wrap_zsh);
+                            push_text(&mut buf, slash_right, wrap_zsh);
+                            width += 1;
+                        }
+                        push_bg_fg(&mut buf, seg.bg, seg.fg, wrap_zsh);
+                        if seg.bold {
+                            push_esc(&mut buf, "\x1b[1m", wrap_zsh);
+                        }
+                        buf.push(' ');
+                        push_text(&mut buf, &seg.text, wrap_zsh);
+                        buf.push(' ');
+                        push_reset(&mut buf, wrap_zsh);
+                        width += display_width(&seg.text) + 2;
+                    }
+                    push_fg(&mut buf, items[last_idx].bg, wrap_zsh);
+                    push_text(&mut buf, slash_right, wrap_zsh);
+                    push_reset(&mut buf, wrap_zsh);
+                    width += 1;
+                }
+            }
+            PromptShape::Fade => {
+                // Shaded block fade caps (works in every font, zero Nerd Font required).
+                push_fg(&mut buf, items[0].bg, wrap_zsh);
+                push_text(&mut buf, "░▒▓", wrap_zsh);
+                width += 3;
+                for seg in items {
+                    push_bg_fg(&mut buf, seg.bg, seg.fg, wrap_zsh);
+                    if seg.bold {
+                        push_esc(&mut buf, "\x1b[1m", wrap_zsh);
+                    }
+                    buf.push(' ');
+                    push_text(&mut buf, &seg.text, wrap_zsh);
+                    buf.push(' ');
+                    push_reset(&mut buf, wrap_zsh);
+                    width += display_width(&seg.text) + 2;
+                }
+                push_fg(&mut buf, items[last_idx].bg, wrap_zsh);
+                push_text(&mut buf, "▓▒░", wrap_zsh);
+                push_reset(&mut buf, wrap_zsh);
+                width += 3;
+            }
+        }
+        return (buf, width);
+    }
+
+    for (idx, seg) in items.iter().enumerate() {
+        if idx > 0 {
+            match prompt.separators {
+                PromptSeparator::Space => {
+                    buf.push(' ');
+                    width += 1;
+                }
+                PromptSeparator::Dot => {
+                    push_fg(&mut buf, pal.muted, wrap_zsh);
+                    push_text(&mut buf, " · ", wrap_zsh);
+                    push_reset(&mut buf, wrap_zsh);
+                    width += 3;
+                }
+                PromptSeparator::Bar => {
+                    push_fg(&mut buf, pal.muted, wrap_zsh);
+                    push_text(&mut buf, " │ ", wrap_zsh);
+                    push_reset(&mut buf, wrap_zsh);
+                    width += 3;
+                }
+                PromptSeparator::Words => {
+                    let word = word_separator_for(seg.kind, is_right);
+                    let sep = format!(" {word} ");
+                    push_fg(&mut buf, pal.muted, wrap_zsh);
+                    push_text(&mut buf, &sep, wrap_zsh);
+                    push_reset(&mut buf, wrap_zsh);
+                    width += display_width(&sep);
                 }
             }
         }
 
-        if is_blocks {
-            push_bg_fg(&mut buf, seg.bg, seg.fg, wrap_zsh);
-            if seg.bold {
-                push_esc(&mut buf, "\x1b[1m", wrap_zsh);
-            }
-            buf.push(' ');
-            push_text(&mut buf, &seg.text, wrap_zsh);
-            buf.push(' ');
-            push_reset(&mut buf, wrap_zsh);
-            width += display_width(&seg.text) + 2;
-        } else {
-            push_fg(&mut buf, seg.text_fg, wrap_zsh);
-            if seg.bold {
-                push_esc(&mut buf, "\x1b[1m", wrap_zsh);
-            }
-            push_text(&mut buf, &seg.text, wrap_zsh);
-            push_reset(&mut buf, wrap_zsh);
-            width += display_width(&seg.text);
+        push_fg(&mut buf, seg.text_fg, wrap_zsh);
+        if seg.bold {
+            push_esc(&mut buf, "\x1b[1m", wrap_zsh);
         }
+        push_text(&mut buf, &seg.text, wrap_zsh);
+        push_reset(&mut buf, wrap_zsh);
+        width += display_width(&seg.text);
     }
 
     (buf, width)
@@ -815,21 +1377,44 @@ fn segment_group_width(
     prompt: &TerminalPromptSettings,
     is_right: bool,
 ) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    if prompt.fill == PromptFill::Blocks {
+        let n = items.len();
+        let text_sum: usize = items.iter().map(|s| display_width(&s.text)).sum();
+        return match prompt.shape {
+            PromptShape::Square => text_sum + n * 2,
+            PromptShape::Chips => text_sum + n * 2 + (n - 1),
+            PromptShape::Rounded => {
+                if prompt.icons {
+                    text_sum + n * 2 + (n + 1)
+                } else {
+                    text_sum + n * 2 + 2
+                }
+            }
+            PromptShape::Pill => {
+                if prompt.icons {
+                    text_sum + n * 2 + (n - 1)
+                } else {
+                    text_sum + n * 4 + (n - 1)
+                }
+            }
+            PromptShape::Arrow | PromptShape::Slanted => text_sum + n * 2 + n,
+            PromptShape::Fade => text_sum + n * 2 + 6,
+        };
+    }
+
     let mut width = 0;
-    let is_blocks = prompt.fill == PromptFill::Blocks;
     for (idx, seg) in items.iter().enumerate() {
         if idx > 0 {
-            width += if is_blocks {
-                1
-            } else {
-                match prompt.separators {
-                    PromptSeparator::Space => 1,
-                    PromptSeparator::Dot | PromptSeparator::Bar => 3,
-                    PromptSeparator::Words => display_width(word_separator_for(seg.kind, is_right)) + 2,
-                }
+            width += match prompt.separators {
+                PromptSeparator::Space => 1,
+                PromptSeparator::Dot | PromptSeparator::Bar => 3,
+                PromptSeparator::Words => display_width(word_separator_for(seg.kind, is_right)) + 2,
             };
         }
-        width += display_width(&seg.text) + if is_blocks { 2 } else { 0 };
+        width += display_width(&seg.text);
     }
     width
 }
@@ -1028,7 +1613,7 @@ fn build_segment(
                 text,
                 bg: pal.dir_bg,
                 fg: pal.dir_fg,
-                text_fg: OS_TEXT_RGB,
+                text_fg: pal.os_text,
                 bold: false,
             })
         }
@@ -1773,6 +2358,10 @@ fn zsh_fg_ansi_literal(rgb: Rgb) -> String {
     format!("$'%{{{}%}}'", format!("\\033[38;2;{};{};{}m", rgb.0, rgb.1, rgb.2))
 }
 
+fn zsh_bg_ansi_literal(rgb: Rgb) -> String {
+    format!("$'%{{{}%}}'", format!("\\033[48;2;{};{};{}m", rgb.0, rgb.1, rgb.2))
+}
+
 fn zsh_bg_fg_ansi_literal(bg: Rgb, fg: Rgb) -> String {
     format!(
         "$'%{{{}%}}'",
@@ -1783,23 +2372,26 @@ fn zsh_bg_fg_ansi_literal(bg: Rgb, fg: Rgb) -> String {
     )
 }
 
-fn zsh_segment_style_vars(seg: PromptSegment, is_blocks: bool) -> (&'static str, bool) {
-    let style_var = match (seg, is_blocks) {
-        (PromptSegment::OsIcon, true) => "$_TE_B_DIR",
-        (PromptSegment::OsIcon, false) => "$_TE_T_OS",
-        (PromptSegment::Directory, true) => "$_TE_B_DIR",
-        (PromptSegment::Directory, false) => "$_TE_T_DIR",
-        (PromptSegment::Git, true) => "$_TE_B_GIT",
-        (PromptSegment::Git, false) => "$_TE_T_GIT",
-        (PromptSegment::CommandDuration, true) => "$_TE_B_DUR",
-        (PromptSegment::CommandDuration, false) => "$_TE_T_DUR",
-        (PromptSegment::ExitStatus, true) => "$_TE_B_ERR",
-        (PromptSegment::ExitStatus, false) => "$_TE_T_ERR",
-        (_, true) => "$_TE_B_META",
-        (_, false) => "$_TE_T_META",
+fn zsh_segment_style_vars(
+    seg: PromptSegment,
+    is_blocks: bool,
+) -> (&'static str, &'static str, &'static str, bool) {
+    let (style_var, bg_fg_var, bg_raw_var) = match (seg, is_blocks) {
+        (PromptSegment::OsIcon, true) => ("$_TE_B_DIR", "$_TE_BFG_DIR", "$_TE_BG_DIR"),
+        (PromptSegment::OsIcon, false) => ("$_TE_T_OS", "$_TE_BFG_DIR", "$_TE_BG_DIR"),
+        (PromptSegment::Directory, true) => ("$_TE_B_DIR", "$_TE_BFG_DIR", "$_TE_BG_DIR"),
+        (PromptSegment::Directory, false) => ("$_TE_T_DIR", "$_TE_BFG_DIR", "$_TE_BG_DIR"),
+        (PromptSegment::Git, true) => ("$_TE_B_GIT", "$_TE_BFG_GIT", "$_TE_BG_GIT"),
+        (PromptSegment::Git, false) => ("$_TE_T_GIT", "$_TE_BFG_GIT", "$_TE_BG_GIT"),
+        (PromptSegment::CommandDuration, true) => ("$_TE_B_DUR", "$_TE_BFG_DUR", "$_TE_BG_DUR"),
+        (PromptSegment::CommandDuration, false) => ("$_TE_T_DUR", "$_TE_BFG_DUR", "$_TE_BG_DUR"),
+        (PromptSegment::ExitStatus, true) => ("$_TE_B_ERR", "$_TE_BFG_ERR", "$_TE_BG_ERR"),
+        (PromptSegment::ExitStatus, false) => ("$_TE_T_ERR", "$_TE_BFG_ERR", "$_TE_BG_ERR"),
+        (_, true) => ("$_TE_B_META", "$_TE_BFG_META", "$_TE_BG_META"),
+        (_, false) => ("$_TE_T_META", "$_TE_BFG_META", "$_TE_BG_META"),
     };
     let bold = matches!(seg, PromptSegment::Directory | PromptSegment::ExitStatus);
-    (style_var, bold)
+    (style_var, bg_fg_var, bg_raw_var, bold)
 }
 
 fn emit_zsh_segment_collector(
@@ -1810,12 +2402,16 @@ fn emit_zsh_segment_collector(
     is_right: bool,
 ) {
     let is_blocks = prompt.fill == PromptFill::Blocks;
-    let (style_var, bold) = zsh_segment_style_vars(seg, is_blocks);
+    let (style_var, bg_fg_var, bg_raw_var, bold) = zsh_segment_style_vars(seg, is_blocks);
     let bold_str = if bold { "${_TE_BOLD}" } else { "" };
     let word_sep = word_separator_for(seg, is_right);
 
     out.push_str("  _te_seg_txt=\"\"\n");
     out.push_str(&format!("  _te_seg_style=\"{style_var}{bold_str}\"\n"));
+    if is_blocks {
+        out.push_str(&format!("  _te_seg_bfg=\"{bg_fg_var}\"\n"));
+        out.push_str(&format!("  _te_seg_bg=\"{bg_raw_var}\"\n"));
+    }
 
     match seg {
         PromptSegment::OsIcon => {
@@ -1974,6 +2570,10 @@ fn emit_zsh_segment_collector(
     out.push_str(&format!("    {side_prefix}_txts+=(\"$_te_seg_txt\")\n"));
     out.push_str(&format!("    {side_prefix}_styles+=(\"$_te_seg_style\")\n"));
     out.push_str(&format!("    {side_prefix}_words+=('{word_sep}')\n"));
+    if is_blocks {
+        out.push_str(&format!("    {side_prefix}_bfgs+=(\"$_te_seg_bfg\")\n"));
+        out.push_str(&format!("    {side_prefix}_bgs+=(\"$_te_seg_bg\")\n"));
+    }
     out.push_str("  fi\n");
 }
 
@@ -1988,7 +2588,16 @@ fn emit_zsh_segment_collector(
 /// `TRAPWINCH`) and refreshed asynchronously via `zle -F` after the prompt is painted so
 /// `precmd` never blocks.
 pub fn generate_zero_fork_zsh_prompt_script(prompt: &TerminalPromptSettings) -> String {
-    let pal = ansi_palette(prompt.colors);
+    generate_zero_fork_zsh_prompt_script_with_theme(prompt, None)
+}
+
+/// Compiles `TerminalPromptSettings` into a pure zero-fork zsh prompt script using optional
+/// live app theme accents for dynamic palette resolution.
+pub fn generate_zero_fork_zsh_prompt_script_with_theme(
+    prompt: &TerminalPromptSettings,
+    theme_accents: Option<PromptThemeAccents>,
+) -> String {
+    let pal = ansi_palette(prompt.colors, theme_accents);
     let glyph = sanitize_prompt_glyph(&prompt.custom_prompt_glyph);
     let is_blocks = prompt.fill == PromptFill::Blocks;
     let is_p10k_preset = prompt.preset == PromptPreset::P10kConfig;
@@ -2014,26 +2623,41 @@ pub fn generate_zero_fork_zsh_prompt_script(prompt: &TerminalPromptSettings) -> 
     let mut out = String::with_capacity(8192);
     out.push_str("# Generated by TermEmu — zero-fork pure-zsh native prompt\n");
     out.push_str(&format!(
-        "# preset={:?} colors={:?} fill={:?} frame={:?} sep={:?} dir={:?} git={:?} clock={:?}\n",
+        "# preset={:?} colors={:?} fill={:?} shape={:?} frame={:?} sep={:?} dir={:?} git={:?} clock={:?} icons={}\n",
         prompt.preset,
         prompt.colors,
         prompt.fill,
+        prompt.shape,
         prompt.frame,
         prompt.separators,
         prompt.directory_style,
         prompt.git_style,
         prompt.clock_style,
+        prompt.icons,
     ));
     out.push_str("zmodload zsh/datetime 2>/dev/null\n");
     out.push_str("zmodload -F zsh/stat b:zstat 2>/dev/null\n\n");
 
+    // Capture the script's absolute path & stat signature at source time for zero-fork live reload.
+    out.push_str("typeset -g _TERM_EMU_PROMPT_FILE=\"${${(%):-%x}:A}\"\n");
+    out.push_str("typeset -g _TERM_EMU_PROMPT_MTIME=\"\"\n");
+    out.push_str("() {\n");
+    out.push_str("  local -a _te_st _te_in\n");
+    out.push_str("  if [[ -n \"$_TERM_EMU_PROMPT_FILE\" && -r \"$_TERM_EMU_PROMPT_FILE\" ]] && (( $+builtins[zstat] )); then\n");
+    out.push_str("    if zstat -A _te_st +mtime \"$_TERM_EMU_PROMPT_FILE\" 2>/dev/null; then\n");
+    out.push_str("      zstat -A _te_in +inode \"$_TERM_EMU_PROMPT_FILE\" 2>/dev/null\n");
+    out.push_str("      _TERM_EMU_PROMPT_MTIME=\"${_te_st[1]}:${_te_in[1]:-0}\"\n");
+    out.push_str("    fi\n");
+    out.push_str("  fi\n");
+    out.push_str("}\n\n");
+
     out.push_str("typeset -g _TERM_EMU_ORIG_PROMPT=\"${_TERM_EMU_ORIG_PROMPT:-${PROMPT:-%n@%m %1~ %# }}\"\n");
     out.push_str("typeset -g _TERM_EMU_ORIG_RPROMPT=\"${_TERM_EMU_ORIG_RPROMPT:-${RPROMPT:-}}\"\n");
-    out.push_str("typeset -g _TERM_EMU_HAD_CMD=0\n");
-    out.push_str("typeset -g _TERM_EMU_LAST_EC=0\n");
-    out.push_str("typeset -g _TERM_EMU_CMD_START_MS=0\n");
-    out.push_str("typeset -g _TERM_EMU_LAST_DUR_MS=0\n");
-    out.push_str("typeset -g _TERM_EMU_LAST_WINCH_MS=0\n");
+    out.push_str("typeset -g _TERM_EMU_HAD_CMD=\"${_TERM_EMU_HAD_CMD:-0}\"\n");
+    out.push_str("typeset -g _TERM_EMU_LAST_EC=\"${_TERM_EMU_LAST_EC:-0}\"\n");
+    out.push_str("typeset -g _TERM_EMU_CMD_START_MS=\"${_TERM_EMU_CMD_START_MS:-0}\"\n");
+    out.push_str("typeset -g _TERM_EMU_LAST_DUR_MS=\"${_TERM_EMU_LAST_DUR_MS:-0}\"\n");
+    out.push_str("typeset -g _TERM_EMU_LAST_WINCH_MS=\"${_TERM_EMU_LAST_WINCH_MS:-0}\"\n");
     out.push_str(&format!(
         "typeset -g _TERM_EMU_PROMPT_ENABLED={}\n",
         if prompt.enabled { 1 } else { 0 }
@@ -2054,33 +2678,43 @@ pub fn generate_zero_fork_zsh_prompt_script(prompt: &TerminalPromptSettings) -> 
     // Compiled TrueColor palette constants (zero runtime computation)
     out.push_str(&format!("typeset -g _TE_T_DIR={}\n", zsh_fg_ansi_literal(pal.dir_text)));
     out.push_str(&format!("typeset -g _TE_B_DIR={}\n", zsh_bg_fg_ansi_literal(pal.dir_bg, pal.dir_fg)));
+    out.push_str(&format!("typeset -g _TE_BG_DIR={}\n", zsh_bg_ansi_literal(pal.dir_bg)));
+    out.push_str(&format!("typeset -g _TE_BFG_DIR={}\n", zsh_fg_ansi_literal(pal.dir_bg)));
     out.push_str(&format!("typeset -g _TE_T_GIT={}\n", zsh_fg_ansi_literal(pal.git_text)));
     out.push_str(&format!("typeset -g _TE_B_GIT={}\n", zsh_bg_fg_ansi_literal(pal.git_bg, pal.git_fg)));
+    out.push_str(&format!("typeset -g _TE_BG_GIT={}\n", zsh_bg_ansi_literal(pal.git_bg)));
+    out.push_str(&format!("typeset -g _TE_BFG_GIT={}\n", zsh_fg_ansi_literal(pal.git_bg)));
     out.push_str(&format!("typeset -g _TE_T_DUR={}\n", zsh_fg_ansi_literal(pal.dur_text)));
     out.push_str(&format!("typeset -g _TE_B_DUR={}\n", zsh_bg_fg_ansi_literal(pal.dur_bg, pal.dur_fg)));
+    out.push_str(&format!("typeset -g _TE_BG_DUR={}\n", zsh_bg_ansi_literal(pal.dur_bg)));
+    out.push_str(&format!("typeset -g _TE_BFG_DUR={}\n", zsh_fg_ansi_literal(pal.dur_bg)));
     out.push_str(&format!("typeset -g _TE_T_META={}\n", zsh_fg_ansi_literal(pal.meta_text)));
     out.push_str(&format!("typeset -g _TE_B_META={}\n", zsh_bg_fg_ansi_literal(pal.meta_bg, pal.meta_fg)));
-    out.push_str(&format!("typeset -g _TE_T_OS={}\n", zsh_fg_ansi_literal(OS_TEXT_RGB)));
+    out.push_str(&format!("typeset -g _TE_BG_META={}\n", zsh_bg_ansi_literal(pal.meta_bg)));
+    out.push_str(&format!("typeset -g _TE_BFG_META={}\n", zsh_fg_ansi_literal(pal.meta_bg)));
+    out.push_str(&format!("typeset -g _TE_T_OS={}\n", zsh_fg_ansi_literal(pal.os_text)));
     out.push_str(&format!("typeset -g _TE_T_ACCENT={}\n", zsh_fg_ansi_literal(pal.accent)));
     out.push_str(&format!("typeset -g _TE_T_MUTED={}\n", zsh_fg_ansi_literal(pal.muted)));
     out.push_str(&format!("typeset -g _TE_T_ERR={}\n", zsh_fg_ansi_literal(pal.error)));
     out.push_str(&format!("typeset -g _TE_B_ERR={}\n", zsh_bg_fg_ansi_literal(pal.error, Rgb(0xFF, 0xFF, 0xFF))));
-    out.push_str(&format!("typeset -g _TE_T_GLYPH_ERR={}\n", zsh_fg_ansi_literal(ERROR_CORAL_RGB)));
-    out.push_str(&format!("typeset -g _TE_FG_LEADER={}\n", zsh_fg_ansi_literal(LEADER_DOT_RGB)));
+    out.push_str(&format!("typeset -g _TE_BG_ERR={}\n", zsh_bg_ansi_literal(pal.error)));
+    out.push_str(&format!("typeset -g _TE_BFG_ERR={}\n", zsh_fg_ansi_literal(pal.error)));
+    out.push_str(&format!("typeset -g _TE_T_GLYPH_ERR={}\n", zsh_fg_ansi_literal(pal.error)));
+    out.push_str(&format!("typeset -g _TE_FG_LEADER={}\n", zsh_fg_ansi_literal(pal.leader)));
     out.push_str("typeset -g _TE_BOLD=$'%{\\033[1m%}'\n");
     out.push_str("typeset -g _TE_RST=$'%{\\033[0m%}'\n");
     out.push_str("typeset -g _TE_OSC133A=$'%{\\033]133;A\\007%}'\n");
     out.push_str("typeset -g _TE_OSC133B=$'%{\\033]133;B\\007%}'\n\n");
 
     if needs_git_dirty {
-        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_ROOT=\"\"\n");
-        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_KEY=\"\"\n");
-        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_AHEAD=0\n");
-        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_MOD=0\n");
-        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_UNTRACKED=0\n");
-        out.push_str("typeset -g _TERM_EMU_GIT_ASYNC_FD=\"\"\n");
-        out.push_str("typeset -g _TERM_EMU_GIT_ASYNC_ROOT=\"\"\n");
-        out.push_str("typeset -g _TERM_EMU_GIT_ASYNC_KEY=\"\"\n\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_ROOT=\"${_TERM_EMU_GIT_CACHE_ROOT:-}\"\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_KEY=\"${_TERM_EMU_GIT_CACHE_KEY:-}\"\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_AHEAD=\"${_TERM_EMU_GIT_CACHE_AHEAD:-0}\"\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_MOD=\"${_TERM_EMU_GIT_CACHE_MOD:-0}\"\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_CACHE_UNTRACKED=\"${_TERM_EMU_GIT_CACHE_UNTRACKED:-0}\"\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_ASYNC_FD=\"${_TERM_EMU_GIT_ASYNC_FD:-}\"\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_ASYNC_ROOT=\"${_TERM_EMU_GIT_ASYNC_ROOT:-}\"\n");
+        out.push_str("typeset -g _TERM_EMU_GIT_ASYNC_KEY=\"${_TERM_EMU_GIT_ASYNC_KEY:-}\"\n\n");
     }
 
     // Pure-zsh millisecond timestamp helper via EPOCHREALTIME
@@ -2316,9 +2950,9 @@ _term_emu_git_refresh_async() {
     }
 
     // Collect configured left & right segments
-    out.push_str("  local -a _te_l_kinds _te_l_txts _te_l_styles _te_l_words\n");
-    out.push_str("  local -a _te_r_kinds _te_r_txts _te_r_styles _te_r_words\n");
-    out.push_str("  local _te_seg_txt=\"\" _te_seg_style=\"\"\n");
+    out.push_str("  local -a _te_l_kinds _te_l_txts _te_l_styles _te_l_words _te_l_bfgs _te_l_bgs\n");
+    out.push_str("  local -a _te_r_kinds _te_r_txts _te_r_styles _te_r_words _te_r_bfgs _te_r_bgs\n");
+    out.push_str("  local _te_seg_txt=\"\" _te_seg_style=\"\" _te_seg_bfg=\"\" _te_seg_bg=\"\"\n");
 
     for &seg in &prompt.left_segments {
         emit_zsh_segment_collector(&mut out, seg, prompt, "_te_l", false);
@@ -2328,7 +2962,6 @@ _term_emu_git_refresh_async() {
     }
 
     // Width calculation & overflow fitting purely in zsh
-    let block_pad = if is_blocks { 2 } else { 0 };
     let sep_kind = match (is_blocks, prompt.separators) {
         (true, _) | (false, PromptSeparator::Space) => "space",
         (false, PromptSeparator::Dot) => "dot",
@@ -2336,11 +2969,40 @@ _term_emu_git_refresh_async() {
         (false, PromptSeparator::Words) => "words",
     };
 
+    // Per-side width helper for blocks vs text (exact column parity with Rust renderer).
+    let (block_per_seg_extra, block_gap_w, block_group_fixed_w) = if is_blocks {
+        match prompt.shape {
+            PromptShape::Square => (2usize, 0usize, 0usize),
+            PromptShape::Chips => (2, 1, 0),
+            PromptShape::Rounded => {
+                if prompt.icons {
+                    (3, 0, 1) // n*(w+2) + (n-1) + 2 = sum(w) + 3n + 1
+                } else {
+                    (2, 0, 2) // n*(w+2) + 2 outer soft spaces
+                }
+            }
+            PromptShape::Pill => {
+                if prompt.icons {
+                    (2, 1, 0) // cap + text + cap = w + 2, 1-space gap
+                } else {
+                    (4, 1, 0) // "(" + " text " + ")" = w + 4, 1-space gap
+                }
+            }
+            PromptShape::Arrow | PromptShape::Slanted => (3, 0, 0), // w + 2 + 1 cap per seg
+            PromptShape::Fade => (2, 0, 6),                         // ░▒▓ + segs + ▓▒░
+        }
+    } else {
+        (0, 0, 0)
+    };
+
     out.push_str(&format!(
         r#"
   local _te_frame_w={frame_overhead}
   local _te_has_tr={has_tr}
-  local _te_pad={block_pad}
+  local _te_is_blocks={is_blk}
+  local _te_blk_extra={block_per_seg_extra}
+  local _te_blk_gap={block_gap_w}
+  local _te_blk_fixed={block_group_fixed_w}
   local _te_sep_kind='{sep_kind}'
   local _te_lw=0 _te_rw=0 _te_i=0 _te_n=0 _te_need=0
 
@@ -2348,32 +3010,53 @@ _term_emu_git_refresh_async() {
     _te_lw=0
     _te_rw=0
     local _k=1 _w=0 _sw=0
-    for (( _k=1; _k<=${{#_te_l_txts}}; _k++ )); do
-      if (( _k > 1 )); then
-        case "$_te_sep_kind" in
-          space) _sw=1 ;;
-          dot|bar) _sw=3 ;;
-          words) _sw=$(( ${{(m)#_te_l_words[_k]}} + 2 )) ;;
-        esac
-        (( _te_lw += _sw ))
+    local _ln=${{#_te_l_txts}}
+    local _rn=${{#_te_r_txts}}
+    if (( _te_is_blocks )); then
+      if (( _ln > 0 )); then
+        (( _te_lw += _te_blk_fixed ))
+        for (( _k=1; _k<=_ln; _k++ )); do
+          (( _k > 1 )) && (( _te_lw += _te_blk_gap ))
+          _w=${{(m)#_te_l_txts[_k]}}
+          (( _te_lw += _w + _te_blk_extra ))
+        done
       fi
-      _w=${{(m)#_te_l_txts[_k]}}
-      (( _te_lw += _w + _te_pad ))
-    done
-    for (( _k=1; _k<=${{#_te_r_txts}}; _k++ )); do
-      if (( _k > 1 )); then
-        case "$_te_sep_kind" in
-          space) _sw=1 ;;
-          dot|bar) _sw=3 ;;
-          words) _sw=$(( ${{(m)#_te_r_words[_k]}} + 2 )) ;;
-        esac
-        (( _te_rw += _sw ))
+      if (( _rn > 0 )); then
+        (( _te_rw += _te_blk_fixed ))
+        for (( _k=1; _k<=_rn; _k++ )); do
+          (( _k > 1 )) && (( _te_rw += _te_blk_gap ))
+          _w=${{(m)#_te_r_txts[_k]}}
+          (( _te_rw += _w + _te_blk_extra ))
+        done
       fi
-      _w=${{(m)#_te_r_txts[_k]}}
-      (( _te_rw += _w + _te_pad ))
-    done
+    else
+      for (( _k=1; _k<=_ln; _k++ )); do
+        if (( _k > 1 )); then
+          case "$_te_sep_kind" in
+            space) _sw=1 ;;
+            dot|bar) _sw=3 ;;
+            words) _sw=$(( ${{(m)#_te_l_words[_k]}} + 2 )) ;;
+          esac
+          (( _te_lw += _sw ))
+        fi
+        _w=${{(m)#_te_l_txts[_k]}}
+        (( _te_lw += _w ))
+      done
+      for (( _k=1; _k<=_rn; _k++ )); do
+        if (( _k > 1 )); then
+          case "$_te_sep_kind" in
+            space) _sw=1 ;;
+            dot|bar) _sw=3 ;;
+            words) _sw=$(( ${{(m)#_te_r_words[_k]}} + 2 )) ;;
+          esac
+          (( _te_rw += _sw ))
+        fi
+        _w=${{(m)#_te_r_txts[_k]}}
+        (( _te_rw += _w ))
+      done
+    fi
     _te_need=$(( _te_lw + _te_rw + _te_frame_w ))
-    if (( ${{#_te_l_txts}} > 0 && (${{#_te_r_txts}} > 0 || _te_has_tr) )); then
+    if (( _ln > 0 && (_rn > 0 || _te_has_tr) )); then
       (( _te_need += 1 ))
     fi
   }}
@@ -2395,6 +3078,7 @@ _term_emu_git_refresh_async() {
     _te_r_txts[-1]=()
     _te_r_styles[-1]=()
     _te_r_words[-1]=()
+    (( _te_is_blocks )) && _te_r_bfgs[-1]=() && _te_r_bgs[-1]=()
     _te_calc_widths
   done
   # 3. Clamp remaining left segments if ultra-narrow split
@@ -2403,49 +3087,52 @@ _term_emu_git_refresh_async() {
     _te_l_txts[-1]=()
     _te_l_styles[-1]=()
     _te_l_words[-1]=()
+    (( _te_is_blocks )) && _te_l_bfgs[-1]=() && _te_l_bgs[-1]=()
     _te_calc_widths
   done
 
-  local _te_left_ansi="" _te_right_ansi="" _te_esc="" _te_sep_ansi=""
-  for (( _te_i=1; _te_i<=${{#_te_l_txts}}; _te_i++ )); do
+  local _te_left_ansi="" _te_right_ansi="" _te_esc="" _te_ln=${{#_te_l_txts}} _te_rn=${{#_te_r_txts}}
+"#,
+        has_tr = if has_top_right { 1 } else { 0 },
+        is_blk = if is_blocks { 1 } else { 0 },
+    ));
+
+    if is_blocks {
+        emit_zsh_block_group_renderer(&mut out, "_te_l", "_te_ln", "_te_left_ansi", prompt.shape, prompt.icons, false);
+        emit_zsh_block_group_renderer(&mut out, "_te_r", "_te_rn", "_te_right_ansi", prompt.shape, prompt.icons, true);
+    } else {
+        out.push_str(
+            r#"  for (( _te_i=1; _te_i<=_te_ln; _te_i++ )); do
     if (( _te_i > 1 )); then
       case "$_te_sep_kind" in
         space) _te_left_ansi+=' ' ;;
-        dot) _te_left_ansi+="${{_TE_T_MUTED}} · ${{_TE_RST}}" ;;
-        bar) _te_left_ansi+="${{_TE_T_MUTED}} │ ${{_TE_RST}}" ;;
-        words) _te_left_ansi+="${{_TE_T_MUTED}} ${{_te_l_words[_te_i]}} ${{_TE_RST}}" ;;
+        dot) _te_left_ansi+="${_TE_T_MUTED} · ${_TE_RST}" ;;
+        bar) _te_left_ansi+="${_TE_T_MUTED} │ ${_TE_RST}" ;;
+        words) _te_left_ansi+="${_TE_T_MUTED} ${_te_l_words[_te_i]} ${_TE_RST}" ;;
       esac
     fi
-    _te_esc="${{_te_l_txts[_te_i]//\%/%%}}"
-    if (( _te_pad > 0 )); then
-      _te_left_ansi+="${{_te_l_styles[_te_i]}} ${{_te_esc}} ${{_TE_RST}}"
-    else
-      _te_left_ansi+="${{_te_l_styles[_te_i]}}${{_te_esc}}${{_TE_RST}}"
-    fi
+    _te_esc="${_te_l_txts[_te_i]//\%/%%}"
+    _te_left_ansi+="${_te_l_styles[_te_i]}${_te_esc}${_TE_RST}"
   done
 
-  for (( _te_i=1; _te_i<=${{#_te_r_txts}}; _te_i++ )); do
+  for (( _te_i=1; _te_i<=_te_rn; _te_i++ )); do
     if (( _te_i > 1 )); then
       case "$_te_sep_kind" in
         space) _te_right_ansi+=' ' ;;
-        dot) _te_right_ansi+="${{_TE_T_MUTED}} · ${{_TE_RST}}" ;;
-        bar) _te_right_ansi+="${{_TE_T_MUTED}} │ ${{_TE_RST}}" ;;
-        words) _te_right_ansi+="${{_TE_T_MUTED}} ${{_te_r_words[_te_i]}} ${{_TE_RST}}" ;;
+        dot) _te_right_ansi+="${_TE_T_MUTED} · ${_TE_RST}" ;;
+        bar) _te_right_ansi+="${_TE_T_MUTED} │ ${_TE_RST}" ;;
+        words) _te_right_ansi+="${_TE_T_MUTED} ${_te_r_words[_te_i]} ${_TE_RST}" ;;
       esac
     fi
-    _te_esc="${{_te_r_txts[_te_i]//\%/%%}}"
-    if (( _te_pad > 0 )); then
-      _te_right_ansi+="${{_te_r_styles[_te_i]}} ${{_te_esc}} ${{_TE_RST}}"
-    else
-      _te_right_ansi+="${{_te_r_styles[_te_i]}}${{_te_esc}}${{_TE_RST}}"
-    fi
+    _te_esc="${_te_r_txts[_te_i]//\%/%%}"
+    _te_right_ansi+="${_te_r_styles[_te_i]}${_te_esc}${_TE_RST}"
   done
-
-  local _te_out=""
-  if (( ${{#_te_l_txts}} > 0 || ${{#_te_r_txts}} > 0 )); then
 "#,
-        has_tr = if has_top_right { 1 } else { 0 },
-    ));
+        );
+    }
+
+    out.push_str("\n  local _te_out=\"\"\n");
+    out.push_str("  if (( _te_ln > 0 || _te_rn > 0 )); then\n");
 
     if !top_left.is_empty() {
         out.push_str(&format!(
@@ -2493,9 +3180,21 @@ _term_emu_git_refresh_async() {
     out.push_str("  RPROMPT=\"\"\n");
     out.push_str("}\n\n");
 
-    // preexec, precmd, TRAPWINCH (debounced via EPOCHREALTIME, zero-fork!)
+    // preexec, precmd (with zero-fork zstat live reload), TRAPWINCH (debounced via EPOCHREALTIME)
     out.push_str(
-        r#"_term_emu_preexec() {
+        r#"_term_emu_maybe_reload() {
+  if [[ -n "${_TERM_EMU_PROMPT_FILE:-}" && -r "$_TERM_EMU_PROMPT_FILE" ]] && (( $+builtins[zstat] )); then
+    local -a _te_st _te_in
+    if zstat -A _te_st +mtime "$_TERM_EMU_PROMPT_FILE" 2>/dev/null; then
+      zstat -A _te_in +inode "$_TERM_EMU_PROMPT_FILE" 2>/dev/null
+      if [[ "${_te_st[1]}:${_te_in[1]:-0}" != "$_TERM_EMU_PROMPT_MTIME" ]]; then
+        builtin source "$_TERM_EMU_PROMPT_FILE" 2>/dev/null
+      fi
+    fi
+  fi
+}
+
+_term_emu_preexec() {
   _TERM_EMU_HAD_CMD=1
   _term_emu_now_ms
   _TERM_EMU_CMD_START_MS=$REPLY
@@ -2504,6 +3203,7 @@ _term_emu_git_refresh_async() {
 
 _term_emu_precmd() {
   local _ec=$?
+  _term_emu_maybe_reload
   _TERM_EMU_LAST_EC=$_ec
   local _dur_ms=0
   if (( _TERM_EMU_HAD_CMD )); then
@@ -2542,6 +3242,7 @@ if (( $+functions[add-zsh-hook] )); then
 fi
 
 TRAPWINCH() {
+  _term_emu_maybe_reload
   _term_emu_should_render_native || return 0
   _term_emu_now_ms
   if (( REPLY > 0 && _TERM_EMU_LAST_WINCH_MS > 0 && (REPLY - _TERM_EMU_LAST_WINCH_MS) < 100 )); then
@@ -2555,6 +3256,179 @@ TRAPWINCH() {
     );
 
     out
+}
+
+fn emit_zsh_block_group_renderer(
+    out: &mut String,
+    prefix: &str,
+    len_var: &str,
+    out_var: &str,
+    shape: PromptShape,
+    icons: bool,
+    is_right: bool,
+) {
+    out.push_str(&format!("  if (( {len_var} > 0 )); then\n"));
+    match shape {
+        PromptShape::Square => {
+            out.push_str(&format!(
+                "    for (( _te_i=1; _te_i<={len_var}; _te_i++ )); do\n"
+            ));
+            out.push_str(&format!(
+                "      _te_esc=\"${{{prefix}_txts[_te_i]//\\%/%%}}\"\n"
+            ));
+            out.push_str(&format!(
+                "      {out_var}+=\"${{{prefix}_styles[_te_i]}} ${{_te_esc}} ${{_TE_RST}}\"\n"
+            ));
+            out.push_str("    done\n");
+        }
+        PromptShape::Chips => {
+            out.push_str(&format!(
+                "    for (( _te_i=1; _te_i<={len_var}; _te_i++ )); do\n"
+            ));
+            out.push_str(&format!(
+                "      (( _te_i > 1 )) && {out_var}+=' '\n"
+            ));
+            out.push_str(&format!(
+                "      _te_esc=\"${{{prefix}_txts[_te_i]//\\%/%%}}\"\n"
+            ));
+            out.push_str(&format!(
+                "      {out_var}+=\"${{{prefix}_bfgs[_te_i]}}▐${{{prefix}_styles[_te_i]}}${{_te_esc}}${{_TE_RST}}${{{prefix}_bfgs[_te_i]}}▌${{_TE_RST}}\"\n"
+            ));
+            out.push_str("    done\n");
+        }
+        PromptShape::Rounded => {
+            if icons {
+                out.push_str(&format!(
+                    "    {out_var}+=\"${{{prefix}_bfgs[1]}}\u{E0B6}\"\n"
+                ));
+                out.push_str(&format!(
+                    "    for (( _te_i=1; _te_i<={len_var}; _te_i++ )); do\n"
+                ));
+                out.push_str("      if (( _te_i > 1 )); then\n");
+                if is_right {
+                    out.push_str(&format!(
+                        "        {out_var}+=\"${{{prefix}_bgs[_te_i-1]}}${{{prefix}_bfgs[_te_i]}}\u{E0B6}\"\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "        {out_var}+=\"${{{prefix}_bgs[_te_i]}}${{{prefix}_bfgs[_te_i-1]}}\u{E0B4}\"\n"
+                    ));
+                }
+                out.push_str("      fi\n");
+                out.push_str(&format!(
+                    "      _te_esc=\"${{{prefix}_txts[_te_i]//\\%/%%}}\"\n"
+                ));
+                out.push_str(&format!(
+                    "      {out_var}+=\"${{{prefix}_styles[_te_i]}} ${{_te_esc}} ${{_TE_RST}}\"\n"
+                ));
+                out.push_str("    done\n");
+                out.push_str(&format!(
+                    "    {out_var}+=\"${{{prefix}_bfgs[{len_var}]}}\u{E0B4}${{_TE_RST}}\"\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "    for (( _te_i=1; _te_i<={len_var}; _te_i++ )); do\n"
+                ));
+                out.push_str(&format!(
+                    "      _te_esc=\"${{{prefix}_txts[_te_i]//\\%/%%}}\"\n"
+                ));
+                out.push_str("      local _te_lp=' ' _te_rp=' '\n");
+                out.push_str("      (( _te_i == 1 )) && _te_lp='  '\n");
+                out.push_str(&format!("      (( _te_i == {len_var} )) && _te_rp='  '\n"));
+                out.push_str(&format!(
+                    "      {out_var}+=\"${{{prefix}_styles[_te_i]}}${{_te_lp}}${{_te_esc}}${{_te_rp}}${{_TE_RST}}\"\n"
+                ));
+                out.push_str("    done\n");
+            }
+        }
+        PromptShape::Pill => {
+            out.push_str(&format!(
+                "    for (( _te_i=1; _te_i<={len_var}; _te_i++ )); do\n"
+            ));
+            out.push_str(&format!("      (( _te_i > 1 )) && {out_var}+=' '\n"));
+            out.push_str(&format!(
+                "      _te_esc=\"${{{prefix}_txts[_te_i]//\\%/%%}}\"\n"
+            ));
+            if icons {
+                out.push_str(&format!(
+                    "      {out_var}+=\"${{{prefix}_bfgs[_te_i]}}\u{E0B6}${{{prefix}_styles[_te_i]}}${{_te_esc}}${{_TE_RST}}${{{prefix}_bfgs[_te_i]}}\u{E0B4}${{_TE_RST}}\"\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "      {out_var}+=\"${{{prefix}_bfgs[_te_i]}}(${{{prefix}_styles[_te_i]}} ${{_te_esc}} ${{_TE_RST}}${{{prefix}_bfgs[_te_i]}})${{_TE_RST}}\"\n"
+                ));
+            }
+            out.push_str("    done\n");
+        }
+        PromptShape::Arrow | PromptShape::Slanted => {
+            let (cap_right, cap_left) = match (shape, icons) {
+                (PromptShape::Arrow, true) => ("\u{E0B0}", "\u{E0B2}"),
+                (PromptShape::Arrow, false) => ("▸", "◂"),
+                (PromptShape::Slanted, true) => ("\u{E0B8}", "\u{E0BA}"),
+                (PromptShape::Slanted, false) => ("/", "/"),
+                _ => unreachable!(),
+            };
+            if is_right {
+                out.push_str(&format!(
+                    "    for (( _te_i=1; _te_i<={len_var}; _te_i++ )); do\n"
+                ));
+                out.push_str("      if (( _te_i == 1 )); then\n");
+                out.push_str(&format!(
+                    "        {out_var}+=\"${{{prefix}_bfgs[1]}}{cap_left}\"\n"
+                ));
+                out.push_str("      else\n");
+                out.push_str(&format!(
+                    "        {out_var}+=\"${{{prefix}_bgs[_te_i-1]}}${{{prefix}_bfgs[_te_i]}}{cap_left}\"\n"
+                ));
+                out.push_str("      fi\n");
+                out.push_str(&format!(
+                    "      _te_esc=\"${{{prefix}_txts[_te_i]//\\%/%%}}\"\n"
+                ));
+                out.push_str(&format!(
+                    "      {out_var}+=\"${{{prefix}_styles[_te_i]}} ${{_te_esc}} ${{_TE_RST}}\"\n"
+                ));
+                out.push_str("    done\n");
+            } else {
+                out.push_str(&format!(
+                    "    for (( _te_i=1; _te_i<={len_var}; _te_i++ )); do\n"
+                ));
+                out.push_str("      if (( _te_i > 1 )); then\n");
+                out.push_str(&format!(
+                    "        {out_var}+=\"${{{prefix}_bgs[_te_i]}}${{{prefix}_bfgs[_te_i-1]}}{cap_right}\"\n"
+                ));
+                out.push_str("      fi\n");
+                out.push_str(&format!(
+                    "      _te_esc=\"${{{prefix}_txts[_te_i]//\\%/%%}}\"\n"
+                ));
+                out.push_str(&format!(
+                    "      {out_var}+=\"${{{prefix}_styles[_te_i]}} ${{_te_esc}} ${{_TE_RST}}\"\n"
+                ));
+                out.push_str("    done\n");
+                out.push_str(&format!(
+                    "    {out_var}+=\"${{{prefix}_bfgs[{len_var}]}}{cap_right}${{_TE_RST}}\"\n"
+                ));
+            }
+        }
+        PromptShape::Fade => {
+            out.push_str(&format!(
+                "    {out_var}+=\"${{{prefix}_bfgs[1]}}░▒▓\"\n"
+            ));
+            out.push_str(&format!(
+                "    for (( _te_i=1; _te_i<={len_var}; _te_i++ )); do\n"
+            ));
+            out.push_str(&format!(
+                "      _te_esc=\"${{{prefix}_txts[_te_i]//\\%/%%}}\"\n"
+            ));
+            out.push_str(&format!(
+                "      {out_var}+=\"${{{prefix}_styles[_te_i]}} ${{_te_esc}} ${{_TE_RST}}\"\n"
+            ));
+            out.push_str("    done\n");
+            out.push_str(&format!(
+                "    {out_var}+=\"${{{prefix}_bfgs[{len_var}]}}▓▒░${{_TE_RST}}\"\n"
+            ));
+        }
+    }
+    out.push_str("  fi\n");
 }
 
 #[cfg(test)]
@@ -2678,10 +3552,14 @@ mod tests {
 
     #[test]
     fn renders_two_line_tern_prompt_with_exact_width_and_zsh_wrapping() {
-        let prompt = TerminalPromptSettings::default();
+        let prompt = TerminalPromptSettings {
+            blank_line: false,
+            ..Default::default()
+        };
         let ctx = sample_ctx();
 
         let rendered = render_ansi_prompt(&prompt, &ctx, true);
+        assert!(!rendered.starts_with('\n'));
         assert!(rendered.contains("%{\x1b]133;A\x07%}"));
         assert!(rendered.contains("%{\x1b]133;B\x07%}"));
         assert!(rendered.contains("%{\x1b[38;2;"));
@@ -2741,6 +3619,7 @@ mod tests {
         let blocks_prompt = TerminalPromptSettings {
             fill: PromptFill::Blocks,
             frame: PromptFrame::Rounded,
+            blank_line: false,
             ..Default::default()
         };
         let blocks_out = render_ansi_prompt(&blocks_prompt, &ctx, false);
@@ -2761,6 +3640,7 @@ mod tests {
             git_style: PromptGitStyle::Symbols,
             directory_style: PromptDirectoryStyle::FromRepo,
             clock_style: PromptClockStyle::Hour12,
+            blank_line: false,
             ..Default::default()
         };
         let words_out = render_ansi_prompt(&words_prompt, &ctx, false);
@@ -2794,7 +3674,10 @@ mod tests {
 
     #[test]
     fn escapes_literal_percent_in_zsh_mode_without_breaking_alignment() {
-        let prompt = TerminalPromptSettings::default();
+        let prompt = TerminalPromptSettings {
+            blank_line: false,
+            ..Default::default()
+        };
         let mut ctx = sample_ctx();
         ctx.cwd = PathBuf::from("/Users/justin/100%done");
         ctx.cols = 88;
@@ -2816,6 +3699,13 @@ mod tests {
         ctx.rust_version = Some("1.84.0".to_string());
         ctx.python_venv = Some(".venv".to_string());
 
+        let is_powerline_shape_cap = |c: char| {
+            matches!(
+                c,
+                '\u{E0B0}' | '\u{E0B2}' | '\u{E0B4}' | '\u{E0B6}' | '\u{E0B8}' | '\u{E0BA}' | '\u{E0BC}'
+            )
+        };
+
         for preset in PromptPreset::ALL {
             let mut prompt = TerminalPromptSettings::default();
             prompt.apply_preset(*preset);
@@ -2836,11 +3726,24 @@ mod tests {
                 PromptSegment::Clock,
             ];
 
+            // With icons disabled, ZERO PUA glyphs may be emitted.
+            let mut no_icons = prompt.clone();
+            no_icons.icons = false;
+            let rendered_no_icons = render_ansi_prompt(&no_icons, &ctx, true);
+            for ch in rendered_no_icons.chars() {
+                assert!(
+                    !is_nerd_font_pua(ch),
+                    "preset {preset:?} (icons=false) emitted PUA char U+{:04X}",
+                    ch as u32
+                );
+            }
+
+            // With icons enabled, only intentional Powerline block shape caps may appear.
             let rendered = render_ansi_prompt(&prompt, &ctx, true);
             for ch in rendered.chars() {
                 assert!(
-                    !is_nerd_font_pua(ch),
-                    "preset {preset:?} emitted Nerd Font PUA char U+{:04X}",
+                    !is_nerd_font_pua(ch) || (prompt.fill == PromptFill::Blocks && is_powerline_shape_cap(ch)),
+                    "preset {preset:?} emitted unexpected Nerd Font PUA char U+{:04X}",
                     ch as u32
                 );
             }
@@ -2851,6 +3754,7 @@ mod tests {
                 let prompt = TerminalPromptSettings {
                     colors: *scheme,
                     fill: *fill,
+                    icons: false,
                     ..Default::default()
                 };
                 let rendered = render_ansi_prompt(&prompt, &ctx, true);
@@ -2929,6 +3833,7 @@ mod tests {
         let prompt = TerminalPromptSettings {
             fill: PromptFill::Blocks,
             frame: PromptFrame::Square,
+            blank_line: false,
             left_segments: vec![
                 PromptSegment::OsIcon,
                 PromptSegment::Directory,
@@ -3103,5 +4008,236 @@ mod tests {
             assert!(rendered.contains("λ"), "missing glyph: {rendered:?}");
             assert!(rendered.contains("1.3s") || rendered.contains("1.2s"), "missing duration: {rendered:?}");
         }
+    }
+
+    #[test]
+    fn all_seven_prompt_shapes_produce_distinct_ansi_and_zsh_outputs() {
+        use std::collections::HashSet;
+
+        let ctx = sample_ctx();
+        let zsh_path = Path::new("/bin/zsh");
+        let dir = tempfile::tempdir().unwrap();
+
+        for icons in [true, false] {
+            let mut ansi_outputs = HashSet::new();
+            let mut zsh_scripts = HashSet::new();
+            let mut zsh_rendered = HashSet::new();
+
+            for &shape in PromptShape::ALL {
+                let prompt = TerminalPromptSettings {
+                    fill: PromptFill::Blocks,
+                    shape,
+                    icons,
+                    blank_line: false,
+                    ..Default::default()
+                };
+                let ansi = render_ansi_prompt(&prompt, &ctx, false);
+                let visible = strip_zsh_and_ansi(&ansi);
+                let line1 = visible.lines().next().expect("line 1 present");
+                assert_eq!(
+                    display_width(line1),
+                    ctx.cols,
+                    "shape {shape:?} (icons={icons}) misaligned line 1: {line1:?}"
+                );
+                assert!(
+                    ansi_outputs.insert(ansi),
+                    "shape {shape:?} (icons={icons}) duplicated ANSI output of another shape"
+                );
+
+                let script = generate_zero_fork_zsh_prompt_script(&prompt);
+                assert!(
+                    zsh_scripts.insert(script),
+                    "shape {shape:?} (icons={icons}) duplicated zsh script of another shape"
+                );
+
+                if zsh_path.exists() {
+                    let path = dir
+                        .path()
+                        .join(format!("shape-{shape:?}-{icons}.zsh"));
+                    write_zero_fork_zsh_prompt_script_to(&path, &prompt).unwrap();
+                    let out = Command::new(zsh_path)
+                        .args(["-n", path.to_str().unwrap()])
+                        .output()
+                        .expect("run zsh -n");
+                    assert!(
+                        out.status.success(),
+                        "zsh -n failed for shape {shape:?} (icons={icons}): {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+
+                    let run = Command::new(zsh_path)
+                        .env("LANG", "en_US.UTF-8")
+                        .args([
+                            "-c",
+                            &format!(
+                                "source {} && COLUMNS=90 _term_emu_build_prompt 0 1250 0 && print -r -- \"$PROMPT\"",
+                                zsh_single_quote(&path.display().to_string())
+                            ),
+                        ])
+                        .output()
+                        .expect("run compiled zsh shape");
+                    assert!(
+                        run.status.success(),
+                        "zsh execution failed for shape {shape:?} (icons={icons}): {}",
+                        String::from_utf8_lossy(&run.stderr)
+                    );
+                    let rendered = String::from_utf8_lossy(&run.stdout).into_owned();
+                    assert!(
+                        zsh_rendered.insert(rendered),
+                        "shape {shape:?} (icons={icons}) duplicated runtime zsh $PROMPT"
+                    );
+                }
+            }
+            assert_eq!(ansi_outputs.len(), 7);
+            assert_eq!(zsh_scripts.len(), 7);
+            if zsh_path.exists() {
+                assert_eq!(zsh_rendered.len(), 7);
+            }
+        }
+
+        // Verify Fade emits shaded caps even with icons=false
+        let fade_prompt = TerminalPromptSettings {
+            fill: PromptFill::Blocks,
+            shape: PromptShape::Fade,
+            icons: false,
+            blank_line: false,
+            ..Default::default()
+        };
+        let fade_vis = strip_zsh_and_ansi(&render_ansi_prompt(&fade_prompt, &ctx, false));
+        assert!(fade_vis.contains("░▒▓"));
+        assert!(fade_vis.contains("▓▒░"));
+    }
+
+    #[test]
+    fn blank_line_controls_leading_newline_in_render_ansi_prompt() {
+        let ctx = sample_ctx();
+        let with_blank = TerminalPromptSettings {
+            blank_line: true,
+            ..Default::default()
+        };
+        let without_blank = TerminalPromptSettings {
+            blank_line: false,
+            ..Default::default()
+        };
+
+        let out_with = render_ansi_prompt(&with_blank, &ctx, false);
+        let out_without = render_ansi_prompt(&without_blank, &ctx, false);
+        assert!(out_with.starts_with('\n'), "blank_line=true must prepend newline");
+        assert!(!out_without.starts_with('\n'), "blank_line=false must not prepend newline");
+        assert_eq!(&out_with[1..], out_without);
+    }
+
+    #[test]
+    fn zsh_script_emits_zstat_live_reload_hook_and_reloads_on_change() {
+        let mut p1 = TerminalPromptSettings::default();
+        p1.custom_prompt_glyph = "❯".to_string();
+        let script = generate_zero_fork_zsh_prompt_script(&p1);
+
+        assert!(script.contains("zmodload -F zsh/stat b:zstat"));
+        assert!(script.contains("_TERM_EMU_PROMPT_FILE"));
+        assert!(script.contains("_TERM_EMU_PROMPT_MTIME"));
+        assert!(script.contains("zstat -A _te_st +mtime"));
+        assert!(script.contains("builtin source \"$_TERM_EMU_PROMPT_FILE\""));
+        assert!(script.contains("_term_emu_maybe_reload"));
+
+        // Verify real zsh live-reloads updated glyph on next _term_emu_precmd call!
+        let zsh_path = Path::new("/bin/zsh");
+        if zsh_path.exists() {
+            let dir = tempfile::tempdir().unwrap();
+            let script_path = dir.path().join("native-prompt.zsh");
+            write_zero_fork_zsh_prompt_script_to(&script_path, &p1).unwrap();
+
+            let mut p2 = p1.clone();
+            p2.custom_prompt_glyph = "λ".to_string();
+            let script_p2 = generate_zero_fork_zsh_prompt_script(&p2);
+            let next_path = dir.path().join("native-prompt-next.zsh");
+            std::fs::write(&next_path, &script_p2).unwrap();
+
+            let cmd = format!(
+                "source {} && _term_emu_precmd && before=\"$PROMPT\" && mv {} {} && _term_emu_precmd && after=\"$PROMPT\" && print -r -- \"BEFORE:$before\" && print -r -- \"AFTER:$after\"",
+                zsh_single_quote(&script_path.display().to_string()),
+                zsh_single_quote(&next_path.display().to_string()),
+                zsh_single_quote(&script_path.display().to_string()),
+            );
+            let out = Command::new(zsh_path)
+                .env("LANG", "en_US.UTF-8")
+                .args(["-c", &cmd])
+                .output()
+                .expect("run live reload zsh check");
+            assert!(
+                out.status.success(),
+                "zsh live-reload script failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let (before, after) = stdout.split_once("AFTER:").expect("expected BEFORE/AFTER markers");
+            assert!(before.contains("❯"), "expected initial glyph ❯, got: {before:?}");
+            assert!(after.contains("λ"), "expected reloaded glyph λ, got: {after:?}");
+        }
+    }
+
+    #[test]
+    fn tern_palette_adapts_legibly_to_light_vs_dark_theme_accents() {
+        let dark_accents = PromptThemeAccents {
+            is_dark: true,
+            bg: (17, 19, 24),
+            fg: (238, 242, 248),
+            accent: (59, 130, 246),
+            success: (34, 197, 94),
+            warning: (245, 158, 11),
+            danger: (239, 68, 68),
+            info: (56, 189, 248),
+            muted: (139, 148, 158),
+        };
+        let light_accents = PromptThemeAccents {
+            is_dark: false,
+            bg: (250, 250, 252),
+            fg: (24, 24, 27),
+            accent: (37, 99, 235),
+            success: (22, 163, 74),
+            warning: (217, 119, 6),
+            danger: (220, 38, 38),
+            info: (2, 132, 199),
+            muted: (100, 116, 139),
+        };
+
+        let dark_pal = prompt_scheme_palette(PromptColorScheme::Tern, Some(dark_accents));
+        let light_pal = prompt_scheme_palette(PromptColorScheme::Tern, Some(light_accents));
+
+        assert_ne!(dark_pal.dir_bg, light_pal.dir_bg);
+        assert_ne!(dark_pal.os_fg, light_pal.os_fg);
+        assert_ne!(dark_pal.leader_fg, light_pal.leader_fg);
+        assert_ne!(dark_pal.lang_bg, light_pal.lang_bg);
+
+        // Light mode segment chips & foregrounds must maintain strong WCAG contrast.
+        assert!(
+            contrast_ratio(light_pal.dir_bg, light_pal.dir_fg) >= 4.5,
+            "light dir contrast too low: {:?}",
+            light_pal
+        );
+        assert!(
+            contrast_ratio(light_pal.git_bg, light_pal.git_fg) >= 4.5,
+            "light git contrast too low: {:?}",
+            light_pal
+        );
+        assert!(
+            contrast_ratio(light_pal.dur_bg, light_pal.dur_fg) >= 4.5,
+            "light dur contrast too low: {:?}",
+            light_pal
+        );
+        assert!(
+            contrast_ratio(light_pal.lang_bg, light_pal.lang_fg) >= 4.5,
+            "light lang contrast too low: {:?}",
+            light_pal
+        );
+        assert!(
+            contrast_ratio(light_accents.bg, light_pal.os_fg) >= 4.5,
+            "light os_fg must be legible on light canvas: {:?}",
+            light_pal.os_fg
+        );
+        assert!(
+            relative_luminance(light_pal.dir_bg) > relative_luminance(dark_pal.dir_bg),
+            "light mode dir chip should be lighter than dark mode dir chip"
+        );
     }
 }

@@ -1,16 +1,21 @@
 use crate::frame_pace::{PerfTelemetry, thread_cpu_ns};
 use crate::terminal_pane::TerminalPaneView;
-use crate::terminal_sprites::{is_procedural_sprite, snap_to_device_pixel, sprite_quads};
+use crate::terminal_sprites::{
+    is_procedural_sprite, is_vector_sprite, snap_to_device_pixel, sprite_path_translated,
+    sprite_quads,
+};
 use crate::theme::{ThemeTokens, legible_on, rgb_hex};
+use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::{Color, CursorShape};
 use foldhash::fast::FixedState;
 use gpui_kit::{
     App, BorderStyle, Bounds, ContentMask, Corners, CursorStyle, Edges, Element, ElementId,
-    ElementInputHandler, Entity, FocusHandle, Font, FontStyle, FontWeight, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InputHandler, InspectorElementId, LayoutId, Pixels, Point, ShapedLine,
-    SharedString, Size, StrikethroughStyle, Style, TextAlign, TextRun, UTF16Selection,
-    UnderlineStyle, Window, fill, point, px, quad, relative, size,
+    ElementInputHandler, Entity, FocusHandle, Font, FontFeatures, FontStyle, FontWeight,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InputHandler, InspectorElementId, LayoutId,
+    PathBuilder, Pixels, Point, ShapedLine, SharedString, Size, StrikethroughStyle, Style,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, fill, point, px, quad, relative,
+    size,
 };
 use parking_lot::Mutex;
 use std::collections::hash_map::DefaultHasher;
@@ -19,9 +24,121 @@ use std::ops::Range;
 use std::panic::Location;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use term_core::{
-    RenderCursor, RenderRow, ScrollbarVisibility, SearchMatch, TerminalEngine, TerminalSnapshot,
+    PointerShape, RenderCursor, RenderRow, ScrollbarVisibility, SearchMatch, TerminalEngine,
+    TerminalSnapshot,
 };
+
+pub(crate) const CURSOR_GLIDE_DURATION: Duration = Duration::from_millis(95);
+
+/// Smooth cubic ease-out (`1 - (1 - t)^3`), clamped safely to `0.0..=1.0`.
+#[inline]
+pub(crate) fn ease_out_cubic(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 1.0;
+    }
+    let c = t.clamp(0.0, 1.0);
+    let inv = 1.0 - c;
+    1.0 - inv * inv * inv
+}
+
+/// Tracks same-viewport cursor movement to drive a short 95ms cubic glide animation
+/// that drops strictly back to 0 FPS once settled or when scrolling / switching screens.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CursorGlideState {
+    last_cursor: Option<(usize, usize, usize, bool)>,
+    from: Option<(f32, f32)>,
+    started_at: Option<Instant>,
+}
+
+impl CursorGlideState {
+    /// Returns the currently active `(glide_from, linear_progress)` without mutating state.
+    pub fn peek(&self, now: Instant) -> (Option<(f32, f32)>, f32) {
+        let (Some(from), Some(started)) = (self.from, self.started_at) else {
+            return (None, 1.0);
+        };
+        let progress = Self::progress_at(started, now);
+        if progress >= 1.0 {
+            (None, 1.0)
+        } else {
+            (Some(from), progress)
+        }
+    }
+
+    #[inline]
+    fn progress_at(started: Instant, now: Instant) -> f32 {
+        let dur_secs = CURSOR_GLIDE_DURATION.as_secs_f32().max(1e-4);
+        (now.saturating_duration_since(started).as_secs_f32() / dur_secs).clamp(0.0, 1.0)
+    }
+
+    /// Observes the latest cursor position and returns `(glide_from, linear_progress, is_animating)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe(
+        &mut self,
+        col: usize,
+        row: usize,
+        display_offset: usize,
+        alt_screen: bool,
+        visible: bool,
+        enabled: bool,
+        now: Instant,
+    ) -> (Option<(f32, f32)>, f32, bool) {
+        let cur = (col, row, display_offset, alt_screen);
+        if !enabled || !visible {
+            self.from = None;
+            self.started_at = None;
+            self.last_cursor = Some(cur);
+            return (None, 1.0, false);
+        }
+
+        match self.last_cursor {
+            Some((prev_col, prev_row, prev_offset, prev_alt)) => {
+                if prev_offset != display_offset || prev_alt != alt_screen {
+                    self.from = None;
+                    self.started_at = None;
+                    self.last_cursor = Some(cur);
+                    (None, 1.0, false)
+                } else if prev_col != col || prev_row != row {
+                    // Retarget mid-flight smoothly from the current eased visual position.
+                    let start = if let (Some((fx, fy)), Some(started)) = (self.from, self.started_at) {
+                        let p = ease_out_cubic(Self::progress_at(started, now));
+                        (
+                            fx + (prev_col as f32 - fx) * p,
+                            fy + (prev_row as f32 - fy) * p,
+                        )
+                    } else {
+                        (prev_col as f32, prev_row as f32)
+                    };
+                    self.from = Some(start);
+                    self.started_at = Some(now);
+                    self.last_cursor = Some(cur);
+                    (Some(start), 0.0, true)
+                } else if let (Some(from_pt), Some(started)) = (self.from, self.started_at) {
+                    let progress = Self::progress_at(started, now);
+                    if progress >= 1.0 {
+                        self.from = None;
+                        self.started_at = None;
+                        (None, 1.0, false)
+                    } else {
+                        (Some(from_pt), progress, true)
+                    }
+                } else {
+                    (None, 1.0, false)
+                }
+            }
+            None => {
+                self.last_cursor = Some(cur);
+                (None, 1.0, false)
+            }
+        }
+    }
+
+    pub fn clear_animation(&mut self) {
+        self.from = None;
+        self.started_at = None;
+    }
+}
 
 static DEFER_PTY_RESIZE: AtomicBool = AtomicBool::new(false);
 
@@ -45,6 +162,8 @@ pub struct PaneMetrics {
     pub rows: usize,
     pub history_size: usize,
     pub display_offset: usize,
+    pub cursor_col: usize,
+    pub cursor_row: usize,
 }
 
 impl Default for PaneMetrics {
@@ -60,6 +179,8 @@ impl Default for PaneMetrics {
             rows: 24,
             history_size: 0,
             display_offset: 0,
+            cursor_col: 0,
+            cursor_row: 0,
         }
     }
 }
@@ -77,6 +198,38 @@ pub struct TerminalOverlayProps {
     pub scrollbar_hovered: bool,
     pub dragging_scrollbar: bool,
     pub top_clearance_px: f32,
+    pub font_ligatures: bool,
+    pub soft_block: bool,
+    pub blink_alpha: f32,
+    pub glide_from: Option<(f32, f32)>,
+    pub glide_progress: f32,
+    pub cursor_glide_enabled: bool,
+    pub pointer_shape: PointerShape,
+}
+
+impl Default for TerminalOverlayProps {
+    fn default() -> Self {
+        Self {
+            is_focused: false,
+            cursor_blink_on: true,
+            search_matches: Arc::new(Vec::new()),
+            search_rev: 0,
+            active_match_idx: 0,
+            marked_text: None,
+            hovered_link: None,
+            scrollbar_visibility: ScrollbarVisibility::Automatic,
+            scrollbar_hovered: false,
+            dragging_scrollbar: false,
+            top_clearance_px: 0.0,
+            font_ligatures: true,
+            soft_block: false,
+            blink_alpha: 1.0,
+            glide_from: None,
+            glide_progress: 1.0,
+            cursor_glide_enabled: false,
+            pointer_shape: PointerShape::IBeam,
+        }
+    }
 }
 
 struct TerminalInputHandler {
@@ -193,7 +346,23 @@ struct SnapshotMeta {
     rows: usize,
     history_size: usize,
     display_offset: usize,
+    mode: TermMode,
     cursor: RenderCursor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CustomUnderlineKind {
+    Double,
+    Dotted,
+    Dashed,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CustomUnderlineRun {
+    pub(crate) x0: f32,
+    pub(crate) x1: f32,
+    pub(crate) kind: CustomUnderlineKind,
+    pub(crate) color: Hsla,
 }
 
 /// Per-row cached rendering geometry stored in row-relative coordinates so scrolling and
@@ -206,8 +375,12 @@ pub(crate) struct CachedRow {
     pub(crate) bg_quads: Vec<(f32, f32, Hsla)>,
     /// Relative `(dx, dy, w, h, color)` from `(content_origin.x, row_y)`; lifted at paint time.
     pub(crate) sprite_quads: Vec<(f32, f32, f32, f32, Hsla)>,
+    /// Vector sprites `(char, cell_x_rel, cell_w, cell_h, color)` built and translated at paint time.
+    pub(crate) vector_sprites: Vec<(char, f32, f32, f32, Hsla)>,
     /// Relative `(x_offset, ShapedLine)` from `content_origin.x`; Y lifted at paint time.
     pub(crate) text_segments: Vec<(f32, ShapedLine)>,
+    /// Merged row-relative double/dotted/dashed underline spans painted with SGR 58 color support.
+    pub(crate) custom_underlines: Vec<CustomUnderlineRun>,
 }
 
 #[derive(Default)]
@@ -219,6 +392,7 @@ pub struct TerminalPrepaintCache {
     snapshot_meta: Option<SnapshotMeta>,
     cached_rows: Vec<Option<Arc<CachedRow>>>,
     last_resize_dims: Option<(u16, u16, u16, u16)>,
+    pub(crate) cursor_glide: CursorGlideState,
     pub telemetry: PerfTelemetry,
 }
 
@@ -236,10 +410,14 @@ fn hash_hsla(h: &mut DefaultHasher, c: Hsla) {
     c.a.to_bits().hash(h);
 }
 
-fn terminal_theme_sig(theme: &ThemeTokens) -> u64 {
+fn terminal_theme_sig(theme: &ThemeTokens, font_ligatures: bool) -> u64 {
     let mut h = DefaultHasher::new();
     theme.is_dark.hash(&mut h);
     theme.bold_is_bright.hash(&mut h);
+    font_ligatures.hash(&mut h);
+    if let Some(fallbacks) = &theme.nerd_font_fallbacks {
+        fallbacks.fallback_list().hash(&mut h);
+    }
     hash_hsla(&mut h, theme.term_bg);
     hash_hsla(&mut h, theme.term_fg);
     hash_hsla(&mut h, theme.selection_bg);
@@ -294,6 +472,12 @@ fn effective_row_stamp(row: &RenderRow) -> u64 {
         }
         hash_ansi_color(&mut h, cell.fg);
         hash_ansi_color(&mut h, cell.bg);
+        if let Some(ul) = cell.underline_color {
+            1u8.hash(&mut h);
+            hash_ansi_color(&mut h, ul);
+        } else {
+            0u8.hash(&mut h);
+        }
         cell.flags.bits().hash(&mut h);
         let style_bits = (u8::from(cell.selected))
             | (u8::from(cell.search_match) << 1)
@@ -453,7 +637,10 @@ impl TerminalElement {
 
         let mut bg_quads: Vec<(f32, f32, Hsla)> = Vec::new();
         let mut sprite_quads_out: Vec<(f32, f32, f32, f32, Hsla)> = Vec::new();
+        let mut vector_sprites_out: Vec<(char, f32, f32, f32, Hsla)> = Vec::new();
         let mut text_segments: Vec<(f32, ShapedLine)> = Vec::new();
+        let mut custom_underlines: Vec<CustomUnderlineRun> = Vec::new();
+        let font_ligatures = self.overlay.font_ligatures;
 
         // 1. Merge contiguous cell backgrounds snapped cleanly to device pixels.
         let mut run_bg: Option<(usize, usize, Hsla)> = None;
@@ -501,23 +688,45 @@ impl TerminalElement {
             }
         }
 
-        // 2. Foreground pass: procedural sprites + pixel-snapped shaped text runs.
+        // 2. Foreground pass: procedural quad & vector sprites + pixel-snapped shaped text runs
+        //    + SGR 8 HIDDEN concealment + SGR 58 underline_color & all 5 underline styles.
         let last_visible_col = row.cells.iter().rposition(|cell| {
-            !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            let is_hidden = cell.flags.contains(Flags::HIDDEN)
+                && !cell.selected
+                && !cell.search_match
+                && !cell.search_active;
+            !is_hidden
+                && !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
                 && (cell.c != ' '
                     || cell.zerowidth.is_some()
-                    || cell.flags.intersects(
-                        Flags::UNDERLINE
-                            | Flags::DOUBLE_UNDERLINE
-                            | Flags::UNDERCURL
-                            | Flags::STRIKEOUT,
-                    ))
+                    || cell
+                        .flags
+                        .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT))
         });
 
         if let Some(last_col) = last_visible_col {
             let mut seg_start: Option<usize> = None;
+            let mut seg_is_ascii = true;
             let mut seg_text = String::with_capacity(last_col + 1);
             let mut seg_runs: Vec<TextRun> = Vec::with_capacity(8);
+            let mut run_custom_ul: Option<(usize, usize, CustomUnderlineKind, Hsla)> = None;
+
+            let flush_custom_ul =
+                |run_ul: &mut Option<(usize, usize, CustomUnderlineKind, Hsla)>,
+                 out: &mut Vec<CustomUnderlineRun>| {
+                    if let Some((start, end, kind, color)) = run_ul.take() {
+                        let x0 = snap_to_device_pixel(cw_f32 * (start as f32), scale);
+                        let x1 = snap_to_device_pixel(cw_f32 * (end as f32), scale);
+                        if x1 > x0 {
+                            out.push(CustomUnderlineRun {
+                                x0,
+                                x1,
+                                kind,
+                                color,
+                            });
+                        }
+                    }
+                };
 
             let flush = |seg_start: &mut Option<usize>,
                          seg_text: &mut String,
@@ -526,11 +735,19 @@ impl TerminalElement {
                 if let Some(start_col) = seg_start.take()
                     && !seg_text.is_empty()
                 {
+                    // CRITICAL GPUI RULE: pass `None` as `force_width` for pure ASCII runs
+                    // when ligatures are enabled so multi-cell ligatures (`->`, `!=`, `<=`,
+                    // `===`) preserve exact 2-cell/3-cell width instead of collapsing left.
+                    let force_width = if font_ligatures && seg_text.is_ascii() {
+                        None
+                    } else {
+                        Some(cell_width)
+                    };
                     let shaped = window.text_system().shape_line(
                         SharedString::from(std::mem::take(seg_text)),
                         font_size,
                         seg_runs,
-                        Some(cell_width),
+                        force_width,
                     );
                     let x_off = snap_to_device_pixel(cw_f32 * (start_col as f32), scale);
                     out.push((x_off, shaped));
@@ -543,21 +760,40 @@ impl TerminalElement {
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
                     continue;
                 }
+
+                // SGR 8 (HIDDEN): conceal foreground text/sprites/underlines unless selected
+                // or matched by Find so passwords/hidden prompts stay concealed.
+                let is_hidden = cell.flags.contains(Flags::HIDDEN)
+                    && !cell.selected
+                    && !cell.search_match
+                    && !cell.search_active;
+                if is_hidden {
+                    flush(&mut seg_start, &mut seg_text, &mut seg_runs, &mut text_segments);
+                    flush_custom_ul(&mut run_custom_ul, &mut custom_underlines);
+                    continue;
+                }
+
                 let plain_space = cell.c == ' '
                     && cell.zerowidth.is_none()
-                    && !cell.flags.intersects(
-                        Flags::UNDERLINE
-                            | Flags::DOUBLE_UNDERLINE
-                            | Flags::UNDERCURL
-                            | Flags::STRIKEOUT,
-                    );
-                if seg_start.is_none() && plain_space {
-                    continue;
+                    && !cell
+                        .flags
+                        .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+                if plain_space {
+                    flush_custom_ul(&mut run_custom_ul, &mut custom_underlines);
+                    if seg_start.is_none() {
+                        continue;
+                    }
                 }
 
                 let fg = if solid_block_cursor_col == Some(col_idx) {
                     legible_on(
                         self.theme.cursor_color,
+                        rgb_hex(0x0B0D10),
+                        rgb_hex(0xF8FAFC),
+                    )
+                } else if cell.search_active {
+                    legible_on(
+                        self.theme.search_active_bg,
                         rgb_hex(0x0B0D10),
                         rgb_hex(0xF8FAFC),
                     )
@@ -571,29 +807,92 @@ impl TerminalElement {
                         .unwrap_or(self.theme.term_fg)
                 };
 
-                // Procedural disjoint quad sprites for box-drawing, blocks, and sextants (#8).
+                // SGR 58 underline_color + all 5 underline styles.
+                let ul_color = cell
+                    .underline_color
+                    .and_then(|c| self.theme.resolve_color(c, Flags::empty(), true))
+                    .unwrap_or(fg);
+
+                let (underline, custom_ul_kind) = if cell.flags.contains(Flags::UNDERCURL) {
+                    (
+                        Some(UnderlineStyle {
+                            thickness: px(1.0),
+                            color: Some(ul_color),
+                            wavy: true,
+                        }),
+                        None,
+                    )
+                } else if cell.flags.contains(Flags::DOUBLE_UNDERLINE) {
+                    (None, Some(CustomUnderlineKind::Double))
+                } else if cell.flags.contains(Flags::DOTTED_UNDERLINE) {
+                    (None, Some(CustomUnderlineKind::Dotted))
+                } else if cell.flags.contains(Flags::DASHED_UNDERLINE) {
+                    (None, Some(CustomUnderlineKind::Dashed))
+                } else if cell.flags.contains(Flags::UNDERLINE) {
+                    (
+                        Some(UnderlineStyle {
+                            thickness: px(1.0),
+                            color: Some(ul_color),
+                            wavy: false,
+                        }),
+                        None,
+                    )
+                } else {
+                    (None, None)
+                };
+
+                if let Some(kind) = custom_ul_kind {
+                    let span = if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+                    let next_end = (col_idx + span).min(row.cells.len());
+                    match &mut run_custom_ul {
+                        Some((_, end, cur_kind, cur_color))
+                            if *end == col_idx && *cur_kind == kind && *cur_color == ul_color =>
+                        {
+                            *end = next_end;
+                        }
+                        _ => {
+                            flush_custom_ul(&mut run_custom_ul, &mut custom_underlines);
+                            run_custom_ul = Some((col_idx, next_end, kind, ul_color));
+                        }
+                    }
+                } else {
+                    flush_custom_ul(&mut run_custom_ul, &mut custom_underlines);
+                }
+
+                // Procedural sprites: smooth vector paths (rounded corners & Powerline) and
+                // strictly disjoint quads (box-drawing, blocks, sextants).
                 if is_procedural_sprite(cell.c)
                     && cell.zerowidth.is_none()
                     && !cell.flags.contains(Flags::WIDE_CHAR)
                 {
                     flush(&mut seg_start, &mut seg_text, &mut seg_runs, &mut text_segments);
-                    let quads = sprite_quads(
-                        cell.c,
-                        cw_f32 * (col_idx as f32),
-                        0.0,
-                        cw_f32,
-                        lh_f32,
-                        scale,
-                        fg,
-                    );
-                    for (qbounds, qcolor) in quads {
-                        sprite_quads_out.push((
-                            f32::from(qbounds.origin.x),
-                            f32::from(qbounds.origin.y),
-                            f32::from(qbounds.size.width),
-                            f32::from(qbounds.size.height),
-                            qcolor,
+                    if is_vector_sprite(cell.c) {
+                        vector_sprites_out.push((
+                            cell.c,
+                            cw_f32 * (col_idx as f32),
+                            cw_f32,
+                            lh_f32,
+                            fg,
                         ));
+                    } else {
+                        let quads = sprite_quads(
+                            cell.c,
+                            cw_f32 * (col_idx as f32),
+                            0.0,
+                            cw_f32,
+                            lh_f32,
+                            scale,
+                            fg,
+                        );
+                        for (qbounds, qcolor) in quads {
+                            sprite_quads_out.push((
+                                f32::from(qbounds.origin.x),
+                                f32::from(qbounds.origin.y),
+                                f32::from(qbounds.size.width),
+                                f32::from(qbounds.size.height),
+                                qcolor,
+                            ));
+                        }
                     }
                     continue;
                 }
@@ -602,14 +901,6 @@ impl TerminalElement {
                     | (usize::from(cell.flags.contains(Flags::ITALIC)) << 1);
                 let run_font = &font_variants[variant_idx];
 
-                let underline = cell
-                    .flags
-                    .intersects(Flags::UNDERLINE | Flags::DOUBLE_UNDERLINE | Flags::UNDERCURL)
-                    .then(|| UnderlineStyle {
-                        thickness: px(1.0),
-                        color: Some(fg),
-                        wavy: cell.flags.contains(Flags::UNDERCURL),
-                    });
                 let strikethrough = cell.flags.contains(Flags::STRIKEOUT).then(|| {
                     StrikethroughStyle {
                         thickness: px(1.0),
@@ -643,8 +934,13 @@ impl TerminalElement {
                     let x_off = snap_to_device_pixel(cw_f32 * (col_idx as f32), scale);
                     text_segments.push((x_off, shaped));
                 } else {
+                    let ch_is_ascii = cell.c.is_ascii();
+                    if font_ligatures && seg_start.is_some() && seg_is_ascii != ch_is_ascii {
+                        flush(&mut seg_start, &mut seg_text, &mut seg_runs, &mut text_segments);
+                    }
                     if seg_start.is_none() {
                         seg_start = Some(col_idx);
+                        seg_is_ascii = ch_is_ascii;
                     }
                     let mut buf = [0u8; 4];
                     let s = cell.c.encode_utf8(&mut buf);
@@ -673,6 +969,7 @@ impl TerminalElement {
                 }
             }
             flush(&mut seg_start, &mut seg_text, &mut seg_runs, &mut text_segments);
+            flush_custom_ul(&mut run_custom_ul, &mut custom_underlines);
         }
 
         let _ = row_idx;
@@ -682,20 +979,39 @@ impl TerminalElement {
             had_solid_block_cursor: solid_block_cursor_col.is_some(),
             bg_quads,
             sprite_quads: sprite_quads_out,
+            vector_sprites: vector_sprites_out,
             text_segments,
+            custom_underlines,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CursorRenderSpec {
+    target_col: f32,
+    target_row: f32,
+    glide_from: Option<(f32, f32)>,
+    glide_progress: f32,
+    shape: CursorShape,
+    soft_block: bool,
+    is_focused: bool,
+    blink_alpha: f32,
+    color: Hsla,
+    cell_width: Pixels,
+    line_height: Pixels,
 }
 
 pub struct TerminalPrepaint {
     hitbox: Hitbox,
     content_origin: Point<Pixels>,
     rows: Vec<Arc<CachedRow>>,
-    cursor_quad: Option<(Bounds<Pixels>, Hsla, bool)>,
+    cursor: Option<CursorRenderSpec>,
     link_underline_quad: Option<(Bounds<Pixels>, Hsla)>,
     scrollbar_thumb: Option<(Bounds<Pixels>, Hsla, Pixels)>,
     marked_text_line: Option<(Point<Pixels>, ShapedLine, Bounds<Pixels>)>,
     line_height: Pixels,
+    scale: f32,
+    term_mode: TermMode,
 }
 
 impl Element for TerminalElement {
@@ -741,14 +1057,21 @@ impl Element for TerminalElement {
             (f32::from(font_size) * self.theme.line_height_multiplier).round(),
             scale,
         ));
+        let features = if self.overlay.font_ligatures {
+            FontFeatures(Arc::new(vec![("calt".into(), 1), ("liga".into(), 1)]))
+        } else {
+            FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0)]))
+        };
         let base_font = Font {
             family: self.theme.font_family.clone(),
+            features,
+            fallbacks: self.theme.nerd_font_fallbacks.clone(),
             ..Font::default()
         };
         let font_variants = [
             base_font.clone(),
             Font {
-                weight: FontWeight::SEMIBOLD,
+                weight: FontWeight::BOLD,
                 ..base_font.clone()
             },
             Font {
@@ -756,7 +1079,7 @@ impl Element for TerminalElement {
                 ..base_font.clone()
             },
             Font {
-                weight: FontWeight::SEMIBOLD,
+                weight: FontWeight::BOLD,
                 style: FontStyle::Italic,
                 ..base_font
             },
@@ -788,7 +1111,8 @@ impl Element for TerminalElement {
 
         let pad_x = self.theme.pane_padding;
         let pad_y = self.theme.pane_padding_y;
-        let clear = px(self.overlay.top_clearance_px);
+        // Scale `top_clearance_px` with `app_zoom` so the Float pill never clips row 0 when zoomed.
+        let clear = crate::theme::px(self.overlay.top_clearance_px);
         let top_pad = if self.overlay.top_clearance_px > 0.0 && bounds.origin.y < clear {
             pad_y.max(clear - bounds.origin.y)
         } else {
@@ -866,8 +1190,19 @@ impl Element for TerminalElement {
             .marked_text
             .as_ref()
             .is_some_and(|t| !t.is_empty());
+        let effective_blink_alpha = if self.overlay.is_focused {
+            if self.overlay.cursor_blink_on {
+                self.overlay.blink_alpha.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        } else {
+            1.0
+        };
+        // Only flip block-cursor glyph inversion when `blink_alpha` crosses 0.5 so smooth
+        // fade frames reuse `CachedRow` without invalidating `SnapshotFastKey`.
         let solid_block_cursor_allowed =
-            !has_marked && self.overlay.is_focused && self.overlay.cursor_blink_on;
+            !has_marked && self.overlay.is_focused && effective_blink_alpha > 0.5;
 
         let layout_key = RowCacheLayoutKey {
             cols,
@@ -876,7 +1211,7 @@ impl Element for TerminalElement {
             line_height_bits: f32::from(line_height).to_bits(),
             cell_width_bits: f32::from(cell_width).to_bits(),
             scale_bits: scale.to_bits(),
-            theme_sig: terminal_theme_sig(&self.theme),
+            theme_sig: terminal_theme_sig(&self.theme, self.overlay.font_ligatures),
         };
         let snapshot_key = SnapshotFastKey {
             grid_revision: self.engine.grid_revision(),
@@ -940,7 +1275,7 @@ impl Element for TerminalElement {
             let cursor_drawn_here = snap.cursor.visible
                 && snap.cursor.shape != CursorShape::Hidden
                 && !has_marked
-                && (self.overlay.cursor_blink_on || !self.overlay.is_focused);
+                && (effective_blink_alpha > 0.5 || !self.overlay.is_focused);
             let solid_block_cursor_pos = if cursor_drawn_here
                 && self.overlay.is_focused
                 && matches!(snap.cursor.shape, CursorShape::Block)
@@ -1030,6 +1365,7 @@ impl Element for TerminalElement {
                 rows: snap.rows,
                 history_size: snap.history_size,
                 display_offset: snap.display_offset,
+                mode: snap.mode,
                 cursor: snap.cursor,
             };
 
@@ -1044,7 +1380,7 @@ impl Element for TerminalElement {
 
         let sprite_quads_drawn: u64 = paint_rows
             .iter()
-            .map(|r| r.sprite_quads.len() as u64)
+            .map(|r| (r.sprite_quads.len() + r.vector_sprites.len()) as u64)
             .sum();
 
         {
@@ -1059,41 +1395,52 @@ impl Element for TerminalElement {
             m.rows = rows;
             m.history_size = meta.history_size;
             m.display_offset = meta.display_offset;
+            m.cursor_col = meta.cursor.col;
+            m.cursor_row = meta.cursor.row;
         }
 
         let cw_f32 = f32::from(cell_width);
-        let cursor_drawn = meta.cursor.visible
-            && meta.cursor.shape != CursorShape::Hidden
-            && !has_marked
-            && (self.overlay.cursor_blink_on || !self.overlay.is_focused);
-
-        let cursor_quad = if cursor_drawn {
-            let cx_pos =
-                content_origin.x + px(snap_to_device_pixel(cw_f32 * (meta.cursor.col as f32), scale));
-            let cy_pos = content_origin.y + line_height * (meta.cursor.row as f32);
-            let hollow = !self.overlay.is_focused || meta.cursor.shape == CursorShape::HollowBlock;
-            let cbounds = if hollow {
-                Bounds::new(point(cx_pos, cy_pos), size(cell_width, line_height))
-            } else {
-                match meta.cursor.shape {
-                    CursorShape::Beam => Bounds::new(
-                        point(cx_pos, cy_pos + px(1.0)),
-                        size(px(2.0), (line_height - px(2.0)).max(px(4.0))),
-                    ),
-                    CursorShape::Underline => Bounds::new(
-                        point(cx_pos, cy_pos + line_height - px(2.0)),
-                        size(cell_width, px(2.0)),
-                    ),
-                    CursorShape::Block | CursorShape::HollowBlock => {
-                        Bounds::new(point(cx_pos, cy_pos), size(cell_width, line_height))
-                    }
-                    CursorShape::Hidden => unreachable!(),
-                }
-            };
-            Some((cbounds, self.theme.cursor_color, hollow))
-        } else {
-            None
+        let cursor_visible =
+            meta.cursor.visible && meta.cursor.shape != CursorShape::Hidden && !has_marked;
+        let now = Instant::now();
+        let (live_glide_from, live_glide_progress, glide_animating) = {
+            let mut cache = self.prepaint_cache.lock();
+            cache.cursor_glide.observe(
+                meta.cursor.col,
+                meta.cursor.row,
+                meta.display_offset,
+                meta.mode.contains(TermMode::ALT_SCREEN),
+                cursor_visible,
+                self.overlay.cursor_glide_enabled,
+                now,
+            )
         };
+        if glide_animating {
+            window.request_animation_frame();
+        }
+        let (glide_from, glide_progress) = if live_glide_from.is_some() {
+            (live_glide_from, live_glide_progress)
+        } else if self.overlay.glide_from.is_some() {
+            (self.overlay.glide_from, self.overlay.glide_progress.clamp(0.0, 1.0))
+        } else {
+            (None, 1.0)
+        };
+
+        let cursor_drawn =
+            cursor_visible && (!self.overlay.is_focused || effective_blink_alpha > 0.004);
+        let cursor = cursor_drawn.then_some(CursorRenderSpec {
+            target_col: meta.cursor.col as f32,
+            target_row: meta.cursor.row as f32,
+            glide_from,
+            glide_progress,
+            shape: meta.cursor.shape,
+            soft_block: self.overlay.soft_block,
+            is_focused: self.overlay.is_focused,
+            blink_alpha: effective_blink_alpha,
+            color: self.theme.cursor_color,
+            cell_width,
+            line_height,
+        });
 
         let marked_text_line = self
             .overlay
@@ -1196,11 +1543,13 @@ impl Element for TerminalElement {
             hitbox,
             content_origin,
             rows: paint_rows,
-            cursor_quad,
+            cursor,
             link_underline_quad,
             scrollbar_thumb,
             marked_text_line,
             line_height,
+            scale,
+            term_mode: meta.mode,
         }
     }
 
@@ -1221,19 +1570,27 @@ impl Element for TerminalElement {
             },
             cx,
         );
+        let mouse_tracking = prepaint.term_mode.intersects(TermMode::MOUSE_MODE);
         window.set_cursor_style(
             if prepaint.link_underline_quad.is_some() {
                 CursorStyle::PointingHand
-            } else if self.overlay.scrollbar_hovered || self.overlay.dragging_scrollbar {
+            } else if self.overlay.scrollbar_hovered
+                || self.overlay.dragging_scrollbar
+                || mouse_tracking
+            {
                 CursorStyle::Arrow
             } else {
-                CursorStyle::IBeam
+                match self.overlay.pointer_shape {
+                    PointerShape::IBeam => CursorStyle::IBeam,
+                    PointerShape::Arrow => CursorStyle::Arrow,
+                }
             },
             &prepaint.hitbox,
         );
         let origin_x = f32::from(prepaint.content_origin.x);
         let origin_y = f32::from(prepaint.content_origin.y);
         let lh = f32::from(prepaint.line_height);
+        let scale = prepaint.scale;
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             // 1. Background quads lifted by row_y at paint time.
@@ -1253,32 +1610,163 @@ impl Element for TerminalElement {
                 }
             }
 
-            // 2. Cursor quad (under text/sprites so solid-block contrast remains legible).
-            if let Some((cbounds, color, hollow)) = prepaint.cursor_quad {
-                if hollow {
-                    window.paint_quad(quad(
-                        cbounds,
-                        Corners::all(px(1.5)),
-                        Hsla::transparent_black(),
-                        Edges::all(px(1.25)),
-                        color.opacity(0.80),
-                        BorderStyle::Solid,
-                    ));
+            // 2. Cursor painted strictly in `paint()` (smooth blink + cubic glide + unfocused
+            //    shape fidelity + SoftBlock pill radius) without invalidating `CachedRow`.
+            if let Some(spec) = prepaint.cursor {
+                let cw = f32::from(spec.cell_width);
+                let (cx_pos, cy_pos) = match spec.glide_from {
+                    Some((from_col, from_row)) if spec.glide_progress < 1.0 => {
+                        let t = ease_out_cubic(spec.glide_progress);
+                        let draw_col = from_col + (spec.target_col - from_col) * t;
+                        let draw_row = from_row + (spec.target_row - from_row) * t;
+                        (
+                            prepaint.content_origin.x + px(cw * draw_col),
+                            prepaint.content_origin.y + px(lh * draw_row),
+                        )
+                    }
+                    _ => (
+                        prepaint.content_origin.x
+                            + px(snap_to_device_pixel(cw * spec.target_col, scale)),
+                        prepaint.content_origin.y + prepaint.line_height * spec.target_row,
+                    ),
+                };
+
+                let soft_filled_radius = px((cw * 0.38).min(6.0));
+                let soft_hollow_radius = px((cw * 0.36).min(6.0));
+
+                if !spec.is_focused {
+                    // Unfocused shape fidelity: Beam stays Beam, Underline stays Underline,
+                    // Block/SoftBlock/HollowBlock become crisp hollow outlines.
+                    match spec.shape {
+                        CursorShape::Block | CursorShape::HollowBlock => {
+                            let cbounds = Bounds::new(
+                                point(cx_pos, cy_pos),
+                                size(spec.cell_width, spec.line_height),
+                            );
+                            let radius = if spec.soft_block {
+                                soft_hollow_radius
+                            } else {
+                                px(1.5)
+                            };
+                            window.paint_quad(quad(
+                                cbounds,
+                                Corners::all(radius),
+                                Hsla::transparent_black(),
+                                Edges::all(px(1.0)),
+                                spec.color.opacity(0.65),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                        CursorShape::Beam => {
+                            let cbounds = Bounds::new(
+                                point(cx_pos, cy_pos + px(1.0)),
+                                size(px(2.0), (spec.line_height - px(2.0)).max(px(4.0))),
+                            );
+                            window.paint_quad(quad(
+                                cbounds,
+                                Corners::all(px(1.0)),
+                                spec.color.opacity(0.40),
+                                Edges::default(),
+                                Hsla::transparent_black(),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                        CursorShape::Underline => {
+                            let cbounds = Bounds::new(
+                                point(cx_pos, cy_pos + spec.line_height - px(2.0)),
+                                size(spec.cell_width, px(2.0)),
+                            );
+                            window.paint_quad(quad(
+                                cbounds,
+                                Corners::all(px(1.0)),
+                                spec.color.opacity(0.40),
+                                Edges::default(),
+                                Hsla::transparent_black(),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                        CursorShape::Hidden => {}
+                    }
                 } else {
-                    window.paint_quad(quad(
-                        cbounds,
-                        Corners::all(px(1.5)),
-                        color,
-                        Edges::default(),
-                        Hsla::transparent_black(),
-                        BorderStyle::Solid,
-                    ));
+                    let alpha = spec.blink_alpha.clamp(0.0, 1.0);
+                    if alpha > 0.004 {
+                        match spec.shape {
+                            CursorShape::HollowBlock => {
+                                let cbounds = Bounds::new(
+                                    point(cx_pos, cy_pos),
+                                    size(spec.cell_width, spec.line_height),
+                                );
+                                let radius = if spec.soft_block {
+                                    soft_hollow_radius
+                                } else {
+                                    px(1.5)
+                                };
+                                window.paint_quad(quad(
+                                    cbounds,
+                                    Corners::all(radius),
+                                    Hsla::transparent_black(),
+                                    Edges::all(px(1.0)),
+                                    spec.color.opacity(0.80 * alpha),
+                                    BorderStyle::Solid,
+                                ));
+                            }
+                            CursorShape::Block => {
+                                let cbounds = Bounds::new(
+                                    point(cx_pos, cy_pos),
+                                    size(spec.cell_width, spec.line_height),
+                                );
+                                let radius = if spec.soft_block {
+                                    soft_filled_radius
+                                } else {
+                                    px(1.5)
+                                };
+                                window.paint_quad(quad(
+                                    cbounds,
+                                    Corners::all(radius),
+                                    spec.color.opacity(alpha),
+                                    Edges::default(),
+                                    Hsla::transparent_black(),
+                                    BorderStyle::Solid,
+                                ));
+                            }
+                            CursorShape::Beam => {
+                                let cbounds = Bounds::new(
+                                    point(cx_pos, cy_pos + px(1.0)),
+                                    size(px(2.0), (spec.line_height - px(2.0)).max(px(4.0))),
+                                );
+                                window.paint_quad(quad(
+                                    cbounds,
+                                    Corners::all(px(1.0)),
+                                    spec.color.opacity(alpha),
+                                    Edges::default(),
+                                    Hsla::transparent_black(),
+                                    BorderStyle::Solid,
+                                ));
+                            }
+                            CursorShape::Underline => {
+                                let cbounds = Bounds::new(
+                                    point(cx_pos, cy_pos + spec.line_height - px(2.0)),
+                                    size(spec.cell_width, px(2.0)),
+                                );
+                                window.paint_quad(quad(
+                                    cbounds,
+                                    Corners::all(px(1.0)),
+                                    spec.color.opacity(alpha),
+                                    Edges::default(),
+                                    Hsla::transparent_black(),
+                                    BorderStyle::Solid,
+                                ));
+                            }
+                            CursorShape::Hidden => {}
+                        }
+                    }
                 }
             }
 
-            // 3. Procedural box/block/sextant sprite quads lifted by (origin_x, row_y).
+            // 3. Procedural box/block/sextant sprite quads + smooth vector sprites (rounded
+            //    box corners & Powerline separators) lifted by (origin_x, row_y).
             for (row_idx, row) in prepaint.rows.iter().enumerate() {
-                if row.sprite_quads.is_empty() {
+                if row.sprite_quads.is_empty() && row.vector_sprites.is_empty() {
                     continue;
                 }
                 let row_y = origin_y + lh * (row_idx as f32);
@@ -1290,6 +1778,13 @@ impl Element for TerminalElement {
                         ),
                         color,
                     ));
+                }
+                for &(c, cell_x_rel, cw, ch, color) in &row.vector_sprites {
+                    if let Some(path) =
+                        sprite_path_translated(c, cell_x_rel, 0.0, cw, ch, scale, origin_x, row_y)
+                    {
+                        window.paint_path(path, color);
+                    }
                 }
             }
 
@@ -1308,6 +1803,60 @@ impl Element for TerminalElement {
                         window,
                         cx,
                     );
+                }
+            }
+
+            // 5. Custom SGR underline styles (Double, Dotted, Dashed) with SGR 58 color support.
+            let double_y_bot = snap_to_device_pixel((lh - 1.5).max(2.5), scale);
+            let double_y_top = snap_to_device_pixel((double_y_bot - 2.0).max(0.5), scale);
+            let stroke_ul_y = snap_to_device_pixel((lh - 2.0).max(1.0), scale);
+            for (row_idx, row) in prepaint.rows.iter().enumerate() {
+                if row.custom_underlines.is_empty() {
+                    continue;
+                }
+                let row_y = origin_y + lh * (row_idx as f32);
+                for ul in &row.custom_underlines {
+                    let x0 = origin_x + ul.x0;
+                    let x1 = origin_x + ul.x1;
+                    let w = (x1 - x0).max(1.0);
+                    match ul.kind {
+                        CustomUnderlineKind::Double => {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(x0), px(row_y + double_y_top)),
+                                    size(px(w), px(1.0)),
+                                ),
+                                ul.color,
+                            ));
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(x0), px(row_y + double_y_bot)),
+                                    size(px(w), px(1.0)),
+                                ),
+                                ul.color,
+                            ));
+                        }
+                        CustomUnderlineKind::Dotted => {
+                            let mut pb =
+                                PathBuilder::stroke(px(1.2)).dash_array(&[px(1.5), px(2.0)]);
+                            let y = px(row_y + stroke_ul_y);
+                            pb.move_to(point(px(x0), y));
+                            pb.line_to(point(px(x1), y));
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, ul.color);
+                            }
+                        }
+                        CustomUnderlineKind::Dashed => {
+                            let mut pb =
+                                PathBuilder::stroke(px(1.2)).dash_array(&[px(4.0), px(2.5)]);
+                            let y = px(row_y + stroke_ul_y);
+                            pb.move_to(point(px(x0), y));
+                            pb.line_to(point(px(x1), y));
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, ul.color);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1422,5 +1971,76 @@ mod tests {
         assert_eq!(cached[3], Some((13, 23)));
         assert_eq!(cached[4], None);
         assert_eq!(cached[5], None);
+    }
+
+    #[test]
+    fn ease_out_cubic_clamps_and_monotonically_eases() {
+        assert_eq!(ease_out_cubic(-1.0), 0.0);
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert!((ease_out_cubic(0.5) - 0.875).abs() < 1e-6);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert_eq!(ease_out_cubic(2.5), 1.0);
+        assert_eq!(ease_out_cubic(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn cursor_glide_animates_on_same_viewport_move_and_settles_to_zero_fps() {
+        let mut glide = CursorGlideState::default();
+        let t0 = Instant::now();
+
+        // Initial observation seeds cursor without animating.
+        let (from, progress, animating) = glide.observe(2, 4, 0, false, true, true, t0);
+        assert_eq!(from, None);
+        assert_eq!(progress, 1.0);
+        assert!(!animating);
+
+        // Moving on the same viewport & screen initiates a 95ms glide.
+        let t1 = t0 + Duration::from_millis(10);
+        let (from, progress, animating) = glide.observe(8, 4, 0, false, true, true, t1);
+        assert_eq!(from, Some((2.0, 4.0)));
+        assert_eq!(progress, 0.0);
+        assert!(animating);
+
+        // Mid-flight at ~47.5ms: still animating, progress clamped in (0, 1).
+        let t2 = t1 + Duration::from_millis(47);
+        let (from, progress, animating) = glide.observe(8, 4, 0, false, true, true, t2);
+        assert_eq!(from, Some((2.0, 4.0)));
+        assert!(progress > 0.4 && progress < 0.6);
+        assert!(animating);
+
+        // Settled at >= 95ms: animation clears and drops back to 0 FPS.
+        let t3 = t1 + CURSOR_GLIDE_DURATION + Duration::from_millis(1);
+        let (from, progress, animating) = glide.observe(8, 4, 0, false, true, true, t3);
+        assert_eq!(from, None);
+        assert_eq!(progress, 1.0);
+        assert!(!animating);
+    }
+
+    #[test]
+    fn cursor_glide_cancels_on_scroll_alt_screen_or_reduce_motion() {
+        let mut glide = CursorGlideState::default();
+        let t0 = Instant::now();
+        glide.observe(1, 1, 0, false, true, true, t0);
+
+        // Viewport scroll (display_offset change) must NOT glide.
+        let (from, progress, animating) =
+            glide.observe(5, 3, 2, false, true, true, t0 + Duration::from_millis(10));
+        assert_eq!(from, None);
+        assert_eq!(progress, 1.0);
+        assert!(!animating);
+
+        // Alt-screen switch must NOT glide.
+        let (from, progress, animating) =
+            glide.observe(0, 0, 2, true, true, true, t0 + Duration::from_millis(20));
+        assert_eq!(from, None);
+        assert_eq!(progress, 1.0);
+        assert!(!animating);
+
+        // Disabled / reduce_motion suppresses glide cleanly.
+        let (from, progress, animating) =
+            glide.observe(4, 0, 2, true, true, false, t0 + Duration::from_millis(30));
+        assert_eq!(from, None);
+        assert_eq!(progress, 1.0);
+        assert!(!animating);
     }
 }

@@ -521,6 +521,17 @@ pub const OMP_PROVIDERS: &[OmpProviderSpec] = &[
         description: "Local Splash inference server detected automatically by OMP.",
         accent_hex: 0x8AC5BD,
     },
+    OmpProviderSpec {
+        id: "fermion",
+        name: "Fermion (Local)",
+        icon_key: "generic",
+        category: OmpProviderCategory::Local,
+        auth_kind: OmpProviderAuthKind::Local,
+        env_vars: &[],
+        login_id: None,
+        description: "Local Fermion Research runtime (Neutrino-2) via OpenAI-compatible API.",
+        accent_hex: 0x38BDF8,
+    },
     // ── Search & Judgment Tools ──────────────────────────────────────────────
     OmpProviderSpec {
         id: "exa",

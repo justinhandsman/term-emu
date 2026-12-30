@@ -1,6 +1,6 @@
 use crate::motion::{popover_transition, sample_presence, sheet_transition};
 use crate::shell::ShellView;
-use crate::theme::{AppThemeState, ThemeTokens, mix_hsla, popover_shadows, px, rgb_hex};
+use crate::theme::{AppThemeState, ThemeTokens, popover_shadows, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -12,8 +12,8 @@ use gpui_kit::{
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
 use term_core::{
-    AgentNotification, AppearanceMode, LayoutMode, NotificationFilter, NotificationKind, RailSide,
-    WindowMaterial, format_relative_time, now_unix_ms,
+    AgentNotification, LayoutMode, NotificationFilter, NotificationKind, RailSide, WindowMaterial,
+    format_relative_time, now_unix_ms,
 };
 
 pub fn kind_color(kind: NotificationKind, kt: &gpui_kit::component::Theme, tokens: &ThemeTokens) -> Hsla {
@@ -76,20 +76,15 @@ pub fn render_notification_toasts(
         return None;
     }
 
-    let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
     let is_solid = settings.window_material == WindowMaterial::Solid;
     let layout = settings.layout;
     let tokens = cx.global::<AppThemeState>().tokens.clone();
+    let is_dark = tokens.is_dark;
     let kt = cx.theme().clone();
 
-    let card_bg = if is_dark {
-        mix_hsla(tokens.surface_dialog, rgb_hex(0x0D1014), 0.28)
-            .opacity(if is_solid { 1.0 } else { 0.94 })
-    } else {
-        tokens
-            .surface_dialog
-            .opacity(if is_solid { 1.0 } else { 0.96 })
-    };
+    let card_bg = tokens
+        .surface_dialog
+        .opacity(if is_solid { 1.0 } else { 0.96 });
     let card_rim = if is_dark {
         Hsla::white().opacity(0.115)
     } else {
@@ -106,11 +101,7 @@ pub fn render_notification_toasts(
         LayoutMode::Float => 56.0,
         LayoutMode::Rail | LayoutMode::Dock | LayoutMode::Focus => 14.0,
     };
-    let right_offset = if layout == LayoutMode::Rail && settings.rail_side == RailSide::Right {
-        234.0
-    } else {
-        14.0
-    };
+    let right_offset = shell.effective_right_rail_inset_px(&settings);
 
     let cards: Vec<AnyElement> = toasts
         .into_iter()
@@ -316,21 +307,16 @@ pub fn render_notification_center(
 
     let open_t = pres.progress.clamp(0.0, 1.0);
     let settings = cx.global::<AppThemeState>().settings.clone();
-    let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
     let is_solid = settings.window_material == WindowMaterial::Solid;
     let dnd = settings.notifications.do_not_disturb;
     let layout = settings.layout;
     let tokens = cx.global::<AppThemeState>().tokens.clone();
+    let is_dark = tokens.is_dark;
     let kt = cx.theme().clone();
 
-    let card_bg = if is_dark {
-        mix_hsla(tokens.surface_dialog, rgb_hex(0x0D1014), 0.28)
-            .opacity(if is_solid { 1.0 } else { 0.94 })
-    } else {
-        tokens
-            .surface_dialog
-            .opacity(if is_solid { 1.0 } else { 0.96 })
-    };
+    let card_bg = tokens
+        .surface_dialog
+        .opacity(if is_solid { 1.0 } else { 0.96 });
     let card_rim = if is_dark {
         Hsla::white().opacity(0.115)
     } else {
@@ -852,7 +838,7 @@ pub fn render_notification_center(
             .absolute()
             .inset_0()
             .pt(px((14.0 - slide_px).max(2.0)))
-            .pr(px(234.0))
+            .pr(px(shell.effective_right_rail_inset_px(&settings)))
             .flex()
             .items_start()
             .justify_end()
@@ -862,7 +848,7 @@ pub fn render_notification_center(
             )
             .child(card),
         LayoutMode::Rail => {
-            let rail_inset = if shell.files_open { 62.0 } else { 232.0 };
+            let rail_inset = shell.effective_left_rail_inset_px(&settings);
             div()
                 .id("notif-center-backdrop")
                 .absolute()

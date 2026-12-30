@@ -1,6 +1,6 @@
 use crate::motion::sample_enter;
 use crate::shell::ShellView;
-use crate::theme::{AppThemeState, app_zoom, mix_hsla, popover_shadows, px, rgb_hex};
+use crate::theme::{AppThemeState, app_zoom, popover_shadows, px, rgb_hex};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -11,7 +11,7 @@ use gpui_kit::{
     IntoElement, MouseButton, ParentElement, Pixels, Point, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div,
 };
-use term_core::{AppearanceMode, Direction, PaneId, PaneKind, SplitAxis, TabId, WindowMaterial};
+use term_core::{Direction, PaneId, PaneKind, SplitAxis, TabId, WindowMaterial};
 
 /// Curated 8-dot tab color palette matching our tab right-click menu.
 pub const TAB_TAG_COLORS: [u32; 8] = [
@@ -172,9 +172,9 @@ pub fn render_pane_context_menu(
     )
     .clamp(0.0, 1.0);
     let settings = &cx.global::<AppThemeState>().settings;
-    let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
     let is_solid = settings.window_material == WindowMaterial::Solid;
     let tokens = cx.global::<AppThemeState>().tokens.clone();
+    let is_dark = tokens.is_dark;
     let kt = cx.theme().clone();
 
     let pane_kind = shell.pane_kind(menu.pane_id);
@@ -244,14 +244,9 @@ pub fn render_pane_context_menu(
         zoom,
     );
 
-    let card_bg = if is_dark {
-        mix_hsla(tokens.surface_dialog, rgb_hex(0x0D1014), 0.30)
-            .opacity(if is_solid { 1.0 } else { 0.94 })
-    } else {
-        tokens
-            .surface_dialog
-            .opacity(if is_solid { 1.0 } else { 0.96 })
-    };
+    let card_bg = tokens
+        .surface_dialog
+        .opacity(if is_solid { 1.0 } else { 0.96 });
     let card_rim = if is_dark {
         Hsla::white().opacity(0.115)
     } else {
@@ -744,9 +739,9 @@ pub fn render_tab_context_menu(
     )
     .clamp(0.0, 1.0);
     let settings = &cx.global::<AppThemeState>().settings;
-    let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
     let is_solid = settings.window_material == WindowMaterial::Solid;
     let tokens = cx.global::<AppThemeState>().tokens.clone();
+    let is_dark = tokens.is_dark;
 
     let zoom = app_zoom();
     let vp = window.viewport_size();
@@ -767,14 +762,9 @@ pub fn render_tab_context_menu(
         zoom,
     );
 
-    let card_bg = if is_dark {
-        mix_hsla(tokens.surface_dialog, rgb_hex(0x0D1014), 0.30)
-            .opacity(if is_solid { 1.0 } else { 0.94 })
-    } else {
-        tokens
-            .surface_dialog
-            .opacity(if is_solid { 1.0 } else { 0.96 })
-    };
+    let card_bg = tokens
+        .surface_dialog
+        .opacity(if is_solid { 1.0 } else { 0.96 });
     let card_rim = if is_dark {
         Hsla::white().opacity(0.115)
     } else {
@@ -893,7 +883,7 @@ pub fn render_tab_context_menu(
                             d.border_2().border_color(if is_dark {
                                 Hsla::white()
                             } else {
-                                rgb_hex(0x181B20)
+                                tokens.text
                             })
                         })
                         .hover(|s| s.opacity(0.85))
@@ -1197,9 +1187,9 @@ pub fn render_rename_tab_modal(
     )
     .clamp(0.0, 1.0);
     let settings = &cx.global::<AppThemeState>().settings;
-    let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
     let is_solid = settings.window_material == WindowMaterial::Solid;
     let tokens = cx.global::<AppThemeState>().tokens.clone();
+    let is_dark = tokens.is_dark;
     let is_group_mode = shell.rename_tab.mode == TabModalMode::Group;
     let existing_groups = if is_group_mode {
         shell.workspace.existing_tab_groups()
@@ -1216,14 +1206,9 @@ pub fn render_rename_tab_modal(
     let active_bg = tokens.active_bg;
     let accent = tokens.accent;
 
-    let card_bg = if is_dark {
-        mix_hsla(tokens.surface_dialog, rgb_hex(0x0B0E12), 0.34)
-            .opacity(if is_solid { 1.0 } else { 0.93 })
-    } else {
-        tokens
-            .surface_dialog
-            .opacity(if is_solid { 1.0 } else { 0.96 })
-    };
+    let card_bg = tokens
+        .surface_dialog
+        .opacity(if is_solid { 1.0 } else { 0.96 });
     let card_rim = if is_dark {
         Hsla::white().opacity(0.115)
     } else {

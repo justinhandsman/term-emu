@@ -8,9 +8,10 @@ use crate::agent_canvas::{
     render_working_ring, thinking_effort_colors,
 };
 use crate::agent_rich_blocks::{
-    RichBlockUiState, extract_shell_error_snippet, render_rich_grep_card,
-    render_rich_markdown_body, render_rich_read_card, render_smart_markdown_view,
-    render_tool_script_card, summarize_shell_command,
+    RichBlockUiState, extract_shell_error_snippet, highlight_line_memoized,
+    infer_lang_from_filename, render_rich_grep_card, render_rich_markdown_body,
+    render_rich_read_card, render_smart_markdown_view, render_tool_script_card,
+    summarize_shell_command,
 };
 use crate::motion::{
     nav_spring, popover_transition, progress_spring, sample_enter, sample_presence, slider_spring,
@@ -36,7 +37,8 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle,
     DragMoveEvent, EmptyView, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, Hsla, Image as GpuiImage, ImageFormat, InteractiveElement, IntoElement,
+    FontWeight, HighlightStyle, Hsla, Image as GpuiImage, ImageFormat, InteractiveElement,
+    IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, ParentElement, PathPromptOptions, Pixels,
     Render, ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement,
     Styled, StyledImage as _, Subscription, Task, Window, canvas, div, img, point, relative,
@@ -263,25 +265,48 @@ struct QuotedExcerpt {
     text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WorkStepShow {
+    Now,
+    Line,
+    Open,
+    Inline,
+    Gone,
+}
+
+#[derive(Debug, Clone, Default)]
+struct WorkRunUiState {
+    show_all: bool,
+    opened_steps: HashSet<String>,
+    collapsed_steps: HashSet<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TranscriptRowSpec {
-    FoldedWorkGroup {
-        group_key: String,
+    WorkRunHead {
+        run_key: String,
         start_idx: usize,
         end_idx: usize,
         turn_idx: usize,
+        working: bool,
+        all_open: bool,
+        held_count: usize,
     },
-    ExpandedWorkGroupHeader {
-        group_key: String,
+    WorkRunMore {
+        run_key: String,
         start_idx: usize,
         end_idx: usize,
+        held_count: usize,
         turn_idx: usize,
     },
-    WorkGroupItem {
-        group_key: String,
-        item_idx: usize,
+    WorkRunStep {
+        run_key: String,
+        step_key: String,
+        item_start: usize,
+        item_end: usize,
+        show: WorkStepShow,
+        is_last_in_run: bool,
         turn_idx: usize,
-        is_last: bool,
     },
     GroupedReads {
         group_key: String,
@@ -296,9 +321,7 @@ enum TranscriptRowSpec {
     BottomPad,
 }
 
-const FOLD_GRACE_DURATION: Duration = Duration::from_millis(1500);
-const FOLD_ASSISTANT_FAST_CAP: Duration = Duration::from_millis(600);
-const FOLD_HOVER_COOLDOWN: Duration = Duration::from_millis(350);
+const WORK_RUN_RECENT: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum PlanCardMode {
@@ -378,21 +401,15 @@ pub struct AgentPaneView {
     cached_rows_toggle_gen: u64,
     cached_rows_stream_gen: u64,
     cached_rows_rich_gen: u64,
-    cached_rows_fold_gen: u64,
     work_group_toggle_gen: u64,
     stream_reveal_gen: u64,
     rich_ui_gen: u64,
-    fold_clock_gen: u64,
-    seen_items_watermark: usize,
-    seen_running_tools: HashSet<String>,
-    tool_grace_deadlines: Vec<(String, Instant)>,
-    hovered_grace_tool: Option<(String, Option<Instant>)>,
-    pinned_open_tools: HashSet<String>,
     last_visible_range: Rc<Cell<(usize, usize)>>,
-    search_auto_expanded_groups: HashSet<String>,
+    work_runs_ui: HashMap<String, WorkRunUiState>,
+    search_auto_expanded_runs: HashSet<String>,
+    search_auto_expanded_steps: HashSet<String>,
     last_seen_diff_style: AgentDiffViewStyle,
     last_stable_pane_width: Option<f32>,
-    _fold_timer: Option<Task<()>>,
     active_rail_turn: Option<usize>,
     last_emitted_sid: Option<String>,
     last_emitted_title: Option<String>,
@@ -452,7 +469,6 @@ pub struct AgentPaneView {
     inspecting_worker_id: Option<String>,
     inspecting_bg_job_id: Option<String>,
     expanded_read_groups: HashSet<String>,
-    work_group_pins: HashMap<String, bool>,
     copied_item: Option<(String, Instant)>,
     _copied_clear_task: Option<Task<()>>,
     diff_style_override: Option<AgentDiffViewStyle>,
@@ -597,11 +613,7 @@ impl AgentPaneView {
                 if last_scrolled_up.replace(now_scrolled_up) != now_scrolled_up {
                     let weak = weak_self.clone();
                     cx.defer(move |cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            this.hovered_grace_tool = None;
-                            if !now_scrolled_up && !this.tool_grace_deadlines.is_empty() {
-                                this.prune_expired_grace_tools(false, cx);
-                            }
+                        let _ = weak.update(cx, |_, cx| {
                             cx.notify();
                         });
                     });
@@ -858,7 +870,7 @@ impl AgentPaneView {
         let mut initial_stream_bytes = HashMap::new();
         for it in &snapshot.items {
             match it {
-                AgentTranscriptItem::Assistant { id, text }
+                AgentTranscriptItem::Assistant { id, text, .. }
                 | AgentTranscriptItem::Thinking { id, text, .. } => {
                     initial_stream_bytes.insert(id.clone(), text.len() as f32);
                 }
@@ -985,7 +997,6 @@ impl AgentPaneView {
         .detach();
         let focus_handle = cx.focus_handle();
         let origin_cwd = cwd.clone();
-        let initial_items_len = snapshot.items.len();
         Self {
             pane_id,
             agent_kind,
@@ -1012,21 +1023,15 @@ impl AgentPaneView {
             cached_rows_toggle_gen: u64::MAX,
             cached_rows_stream_gen: u64::MAX,
             cached_rows_rich_gen: u64::MAX,
-            cached_rows_fold_gen: u64::MAX,
             work_group_toggle_gen: 0,
             stream_reveal_gen: 0,
             rich_ui_gen: 0,
-            fold_clock_gen: 0,
-            seen_items_watermark: initial_items_len,
-            seen_running_tools: HashSet::new(),
-            tool_grace_deadlines: Vec::new(),
-            hovered_grace_tool: None,
-            pinned_open_tools: HashSet::new(),
             last_visible_range,
-            search_auto_expanded_groups: HashSet::new(),
+            work_runs_ui: HashMap::new(),
+            search_auto_expanded_runs: HashSet::new(),
+            search_auto_expanded_steps: HashSet::new(),
             last_seen_diff_style: cx.global::<AppThemeState>().settings.agent_diff_style,
             last_stable_pane_width: None,
-            _fold_timer: None,
             active_rail_turn: None,
             last_emitted_sid: None,
             last_emitted_title: None,
@@ -1086,7 +1091,6 @@ impl AgentPaneView {
             inspecting_worker_id: None,
             inspecting_bg_job_id: None,
             expanded_read_groups: HashSet::new(),
-            work_group_pins: HashMap::new(),
             copied_item: None,
             _copied_clear_task: None,
             diff_style_override: None,
@@ -1202,30 +1206,74 @@ impl AgentPaneView {
         }
     }
 
-    pub(crate) fn pin_tool_open_on_interaction(&mut self, call_id: &str, cx: &mut Context<Self>) {
-        let was_grace = self.tool_grace_deadlines.iter().any(|(id, _)| id == call_id);
-        let inserted = self.pinned_open_tools.insert(call_id.to_string());
-        if was_grace {
-            self.tool_grace_deadlines.retain(|(id, _)| id != call_id);
-            self.fold_clock_gen = self.fold_clock_gen.wrapping_add(1);
+    fn maybe_resume_tail_follow_after_collapse(&mut self) {
+        let (_, vis_end) = self.last_visible_range.get();
+        let total = self.render_rows.len();
+        let tail_in_view = total == 0
+            || vis_end.saturating_add(1) >= total
+            || self.transcript_list_state.is_scrolled_to_end().unwrap_or(false);
+        if tail_in_view {
+            self.transcript_list_state.set_follow_mode(FollowMode::Tail);
+        } else {
+            self.pause_transcript_tail_follow();
         }
-        if inserted {
-            self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
-            cx.notify();
+    }
+
+    fn toggle_work_run_show_all(&mut self, run_key: &str, current_all_open: bool, cx: &mut Context<Self>) {
+        let next_open = !current_all_open;
+        if next_open {
+            self.pause_transcript_tail_follow();
+        } else {
+            self.search_auto_expanded_runs.remove(run_key);
+            self.maybe_resume_tail_follow_after_collapse();
         }
+        self.work_runs_ui
+            .entry(run_key.to_string())
+            .or_default()
+            .show_all = next_open;
+        self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn open_work_run_all(&mut self, run_key: &str, cx: &mut Context<Self>) {
+        self.pause_transcript_tail_follow();
+        self.work_runs_ui
+            .entry(run_key.to_string())
+            .or_default()
+            .show_all = true;
+        self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn toggle_work_step(
+        &mut self,
+        run_key: &str,
+        step_key: &str,
+        current_show: WorkStepShow,
+        cx: &mut Context<Self>,
+    ) {
+        let collapsing = matches!(
+            current_show,
+            WorkStepShow::Open | WorkStepShow::Inline | WorkStepShow::Now
+        );
+        if collapsing {
+            self.search_auto_expanded_steps.remove(step_key);
+            let ui = self.work_runs_ui.entry(run_key.to_string()).or_default();
+            ui.opened_steps.remove(step_key);
+            ui.collapsed_steps.insert(step_key.to_string());
+            self.maybe_resume_tail_follow_after_collapse();
+        } else {
+            self.pause_transcript_tail_follow();
+            let ui = self.work_runs_ui.entry(run_key.to_string()).or_default();
+            ui.collapsed_steps.remove(step_key);
+            ui.opened_steps.insert(step_key.to_string());
+        }
+        self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
+        cx.notify();
     }
 
     pub(crate) fn toggle_tool_expanded_pub(&mut self, call_id: &str, cx: &mut Context<Self>) {
         self.pause_transcript_tail_follow();
-        let was_expanded = self.snapshot.items.iter().any(|it| {
-            matches!(it, AgentTranscriptItem::Tool(tc) if tc.call_id == call_id && tc.expanded)
-        });
-        if was_expanded {
-            self.pinned_open_tools.remove(call_id);
-        } else {
-            self.pinned_open_tools.insert(call_id.to_string());
-            self.tool_grace_deadlines.retain(|(id, _)| id != call_id);
-        }
         if let Some(sess) = &self.session {
             sess.toggle_item_expanded(call_id);
             self.poll_session(cx);
@@ -1242,226 +1290,6 @@ impl AgentPaneView {
             ActiveOverlay::CustomizePanel
         };
         cx.notify();
-    }
-
-    fn is_tool_in_spotlight_grace(&self, call_id: &str) -> bool {
-        self.tool_grace_deadlines.iter().any(|(id, _)| id == call_id)
-    }
-
-    fn update_fold_spotlight_on_snapshot(&mut self, cx: &mut Context<Self>) {
-        let len = self.snapshot.items.len();
-        if matches!(self.snapshot.status, AgentRunStatus::Connecting) {
-            self.seen_items_watermark = len;
-            self.seen_running_tools.clear();
-            self.tool_grace_deadlines.clear();
-            self._fold_timer = None;
-            return;
-        }
-        if len < self.seen_items_watermark {
-            self.seen_items_watermark = len;
-            self.seen_running_tools.clear();
-            self.tool_grace_deadlines.clear();
-            self._fold_timer = None;
-            return;
-        }
-
-        let now = Instant::now();
-        let mut any_running = false;
-        let mut saw_new_assistant = false;
-        let mut newly_completed: Vec<String> = Vec::new();
-
-        // Check previously running tools that may have completed before `seen_items_watermark`.
-        if !self.seen_running_tools.is_empty() {
-            let mut still_running = HashSet::new();
-            for item in &self.snapshot.items {
-                if let AgentTranscriptItem::Tool(tc) = item
-                    && self.seen_running_tools.contains(&tc.call_id)
-                {
-                    if tc.status == AgentToolStatus::Running {
-                        still_running.insert(tc.call_id.clone());
-                        any_running = true;
-                    } else if tc.status == AgentToolStatus::Completed
-                        && tc.exit_code.unwrap_or(0) == 0
-                        && !tc.call_id.starts_with("local-bash-")
-                        && !is_irc_write_tool(tc)
-                        && !tc.expanded
-                        && !self.pinned_open_tools.contains(&tc.call_id)
-                    {
-                        newly_completed.push(tc.call_id.clone());
-                    }
-                }
-            }
-            self.seen_running_tools = still_running;
-        }
-
-        // Scan only newly appended items from watermark onward.
-        for item in &self.snapshot.items[self.seen_items_watermark..] {
-            match item {
-                AgentTranscriptItem::Tool(tc) if !is_irc_write_tool(tc) => {
-                    if tc.status == AgentToolStatus::Running {
-                        self.seen_running_tools.insert(tc.call_id.clone());
-                        any_running = true;
-                    } else if tc.status == AgentToolStatus::Completed
-                        && tc.exit_code.unwrap_or(0) == 0
-                        && !tc.call_id.starts_with("local-bash-")
-                        && !tc.expanded
-                        && !self.pinned_open_tools.contains(&tc.call_id)
-                    {
-                        newly_completed.push(tc.call_id.clone());
-                    }
-                }
-                AgentTranscriptItem::Assistant { .. } => {
-                    saw_new_assistant = true;
-                }
-                _ => {}
-            }
-        }
-        self.seen_items_watermark = len;
-
-        // Also detect if any trailing tool in the active turn is still running.
-        if !any_running {
-            any_running = self.snapshot.items.iter().rev().take(8).any(|it| {
-                matches!(
-                    it,
-                    AgentTranscriptItem::Tool(t) if t.status == AgentToolStatus::Running
-                )
-            });
-        }
-
-        let mut grace_changed = false;
-        for cid in newly_completed {
-            if !self.tool_grace_deadlines.iter().any(|(id, _)| id == &cid) {
-                self.tool_grace_deadlines
-                    .push((cid, now + FOLD_GRACE_DURATION));
-                grace_changed = true;
-            }
-        }
-
-        if saw_new_assistant && !self.tool_grace_deadlines.is_empty() {
-            let cap_deadline = now + FOLD_ASSISTANT_FAST_CAP;
-            for (_, dl) in &mut self.tool_grace_deadlines {
-                if *dl > cap_deadline {
-                    *dl = cap_deadline;
-                }
-            }
-        }
-
-        // Enforce bounded spotlight cap (max 1 while any tool is running, max 2 otherwise).
-        let cap = if any_running { 1 } else { 2 };
-        let hovered_id = self
-            .hovered_grace_tool
-            .as_ref()
-            .map(|(id, _)| id.as_str())
-            .map(str::to_string);
-        while self.tool_grace_deadlines.len() > cap {
-            if let Some(pos) = self.tool_grace_deadlines.iter().position(|(id, _)| {
-                hovered_id.as_deref() != Some(id.as_str()) && !self.pinned_open_tools.contains(id)
-            }) {
-                self.tool_grace_deadlines.remove(pos);
-                grace_changed = true;
-            } else {
-                break;
-            }
-        }
-
-        if grace_changed {
-            self.fold_clock_gen = self.fold_clock_gen.wrapping_add(1);
-        }
-        self.schedule_fold_deadline_timer(cx);
-    }
-
-    fn schedule_fold_deadline_timer(&mut self, cx: &mut Context<Self>) {
-        if !self.is_tab_visible || self.tool_grace_deadlines.is_empty() {
-            self._fold_timer = None;
-            return;
-        }
-        let now = Instant::now();
-        let earliest = self
-            .tool_grace_deadlines
-            .iter()
-            .map(|(_, dl)| *dl)
-            .min()
-            .unwrap_or(now);
-        let wait = earliest
-            .saturating_duration_since(now)
-            .max(Duration::from_millis(250));
-        self._fold_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
-            let _ = this.update(cx, |view, cx| {
-                view._fold_timer = None;
-                view.prune_expired_grace_tools(false, cx);
-            });
-        }));
-    }
-
-    fn prune_expired_grace_tools(&mut self, force_visible: bool, cx: &mut Context<Self>) {
-        if self.tool_grace_deadlines.is_empty() {
-            self._fold_timer = None;
-            return;
-        }
-        let now = Instant::now();
-        let following_tail = self.transcript_list_state.is_following_tail();
-        let dragging_sb = self.transcript_list_state.is_scrollbar_dragging();
-        let (_, vis_end) = self.last_visible_range.get();
-        let has_pending_approval =
-            self.cached_pending_approvals.0 > 0 || self.cached_pending_approvals.1 > 0;
-
-        let hovered_blocks = |cid: &str, hovered: &Option<(String, Option<Instant>)>| -> bool {
-            let Some((h_id, exit_at)) = hovered else {
-                return false;
-            };
-            if h_id != cid {
-                return false;
-            }
-            match exit_at {
-                None => true,
-                Some(exited) => now.saturating_duration_since(*exited) < FOLD_HOVER_COOLDOWN,
-            }
-        };
-
-        let mut changed = false;
-        let mut kept = Vec::with_capacity(self.tool_grace_deadlines.len());
-        let deadlines = std::mem::take(&mut self.tool_grace_deadlines);
-        for (cid, dl) in deadlines {
-            if now < dl {
-                kept.push((cid, dl));
-                continue;
-            }
-            if !force_visible {
-                if has_pending_approval || dragging_sb || hovered_blocks(&cid, &self.hovered_grace_tool) {
-                    kept.push((cid, now + Duration::from_millis(350)));
-                    continue;
-                }
-                if !following_tail {
-                    // Only fold below-viewport tools while the user is scrolled up reading earlier output.
-                    let row_of_tool = self.render_rows.iter().position(|spec| match spec {
-                        TranscriptRowSpec::Item { item_idx, .. } => matches!(
-                            self.snapshot.items.get(*item_idx),
-                            Some(AgentTranscriptItem::Tool(t)) if t.call_id == cid
-                        ),
-                        _ => false,
-                    });
-                    if let Some(r_ix) = row_of_tool
-                        && r_ix < vis_end
-                    {
-                        kept.push((cid, dl));
-                        continue;
-                    }
-                }
-            }
-            changed = true;
-        }
-        self.tool_grace_deadlines = kept;
-        if let Some((_, Some(exited))) = &self.hovered_grace_tool
-            && now.saturating_duration_since(*exited) >= FOLD_HOVER_COOLDOWN
-        {
-            self.hovered_grace_tool = None;
-        }
-        if changed {
-            self.fold_clock_gen = self.fold_clock_gen.wrapping_add(1);
-            cx.notify();
-        }
-        self.schedule_fold_deadline_timer(cx);
     }
 
     pub fn switch_agent_kind(&mut self, next: AgentKind, cx: &mut Context<Self>) {
@@ -1839,31 +1667,52 @@ impl AgentPaneView {
         self.transcript_search_matches.clear();
         if q.is_empty() {
             self.transcript_search_cursor = 0;
-            if !self.search_auto_expanded_groups.is_empty() {
-                self.search_auto_expanded_groups.clear();
+            if !self.search_auto_expanded_runs.is_empty()
+                || !self.search_auto_expanded_steps.is_empty()
+            {
+                self.search_auto_expanded_runs.clear();
+                self.search_auto_expanded_steps.clear();
                 self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
             }
             return;
         }
+        let settings = cx.global::<AppThemeState>().settings.clone();
+        if settings.agent_fold_work {
+            let hide_thinking = settings.agent_thinking_style == AgentThinkingStyle::Hidden;
+            let (matched_runs, matched_steps) =
+                collect_matching_work_run_keys(&self.snapshot.items, hide_thinking, &q);
+            if matched_runs != self.search_auto_expanded_runs
+                || matched_steps != self.search_auto_expanded_steps
+            {
+                self.search_auto_expanded_runs = matched_runs;
+                self.search_auto_expanded_steps = matched_steps;
+                self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
+                self.sync_transcript_rows(cx);
+            }
+        }
         for (row_idx, spec) in self.render_rows.iter().enumerate() {
             let matches_row = match spec {
-                TranscriptRowSpec::Item { item_idx, .. }
-                | TranscriptRowSpec::WorkGroupItem { item_idx, .. } => self
+                TranscriptRowSpec::Item { item_idx, .. } => self
                     .snapshot
                     .items
                     .get(*item_idx)
                     .is_some_and(|it| transcript_item_contains(it, &q)),
-                TranscriptRowSpec::FoldedWorkGroup {
-                    start_idx, end_idx, ..
+                TranscriptRowSpec::WorkRunStep {
+                    item_start,
+                    item_end,
+                    ..
                 }
                 | TranscriptRowSpec::GroupedReads {
-                    start_idx, end_idx, ..
+                    start_idx: item_start,
+                    end_idx: item_end,
+                    ..
                 } => self
                     .snapshot
                     .items
-                    .get(*start_idx..*end_idx)
+                    .get(*item_start..*item_end)
                     .is_some_and(|slice| slice.iter().any(|it| transcript_item_contains(it, &q))),
-                TranscriptRowSpec::ExpandedWorkGroupHeader { .. }
+                TranscriptRowSpec::WorkRunHead { .. }
+                | TranscriptRowSpec::WorkRunMore { .. }
                 | TranscriptRowSpec::BottomPad => false,
             };
             if matches_row {
@@ -1890,65 +1739,7 @@ impl AgentPaneView {
         }
     }
 
-    fn reveal_active_search_match(&mut self, cx: &mut Context<Self>) {
-        let Some(&row_idx) = self
-            .transcript_search_matches
-            .get(self.transcript_search_cursor)
-        else {
-            return;
-        };
-        if let Some(TranscriptRowSpec::FoldedWorkGroup { group_key, .. }) =
-            self.render_rows.get(row_idx).cloned()
-        {
-            let target_key = group_key.clone();
-            self.search_auto_expanded_groups.clear();
-            self.search_auto_expanded_groups.insert(target_key.clone());
-            self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
-            self.sync_transcript_rows(cx);
-            self.recompute_transcript_search_matches(false, cx);
-            if let Some(pos) = self.transcript_search_matches.iter().position(|&r| {
-                matches!(
-                    self.render_rows.get(r),
-                    Some(TranscriptRowSpec::WorkGroupItem { group_key: gk, .. }) if *gk == target_key
-                )
-            }) {
-                self.transcript_search_cursor = pos;
-                let expanded_row = self.transcript_search_matches[pos];
-                self.transcript_list_state.pause_following_tail();
-                self.transcript_list_state.scroll_to(ListOffset {
-                    item_ix: expanded_row,
-                    offset_in_item: px(0.0),
-                });
-                return;
-            }
-        } else if !self.search_auto_expanded_groups.is_empty() {
-            let active_group = match self.render_rows.get(row_idx) {
-                Some(TranscriptRowSpec::WorkGroupItem { group_key, .. }) => Some(group_key.clone()),
-                _ => None,
-            };
-            if active_group
-                .as_ref()
-                .is_none_or(|gk| !self.search_auto_expanded_groups.contains(gk))
-            {
-                let target_anchor = self
-                    .render_rows
-                    .get(row_idx)
-                    .and_then(transcript_row_anchor_item);
-                self.search_auto_expanded_groups.clear();
-                self.work_group_toggle_gen = self.work_group_toggle_gen.wrapping_add(1);
-                self.sync_transcript_rows(cx);
-                self.recompute_transcript_search_matches(false, cx);
-                if let Some(anchor) = target_anchor
-                    && let Some(pos) = self.transcript_search_matches.iter().position(|&r| {
-                        self.render_rows
-                            .get(r)
-                            .is_some_and(|spec| transcript_row_contains_item(spec, anchor))
-                    })
-                {
-                    self.transcript_search_cursor = pos;
-                }
-            }
-        }
+    fn reveal_active_search_match(&mut self, _cx: &mut Context<Self>) {
         if let Some(&final_row) = self
             .transcript_search_matches
             .get(self.transcript_search_cursor)
@@ -1987,7 +1778,7 @@ impl AgentPaneView {
         self.stream_reveal_bytes.clear();
         for it in &self.snapshot.items {
             match it {
-                AgentTranscriptItem::Assistant { id, text }
+                AgentTranscriptItem::Assistant { id, text, .. }
                 | AgentTranscriptItem::Thinking { id, text, .. } => {
                     self.stream_reveal_bytes
                         .insert(id.clone(), text.len() as f32);
@@ -1998,16 +1789,11 @@ impl AgentPaneView {
         self.stream_reveal_scan_idx = self.snapshot.items.len();
         self.stream_reveal_dirty_from = usize::MAX;
         self.has_catching_up_stream = false;
-        self.seen_items_watermark = self.snapshot.items.len();
-        self.seen_running_tools.clear();
-        self.tool_grace_deadlines.clear();
-        self.hovered_grace_tool = None;
-        self.pinned_open_tools.clear();
-        self.work_group_pins.clear();
+        self.work_runs_ui.clear();
         self.expanded_read_groups.clear();
-        self.search_auto_expanded_groups.clear();
+        self.search_auto_expanded_runs.clear();
+        self.search_auto_expanded_steps.clear();
         self.diff_style_override = None;
-        self._fold_timer = None;
         self.image_cache_scanned_len = 0;
         self.transcript_image_cache.clear();
         self.cached_rows_revision = u64::MAX;
@@ -2085,8 +1871,6 @@ impl AgentPaneView {
         self.is_tab_visible = visible;
         if !visible {
             self._anim_clock_task = None;
-            self._fold_timer = None;
-            self.hovered_grace_tool = None;
         }
     }
 
@@ -2152,8 +1936,6 @@ impl AgentPaneView {
         self.is_tab_visible = true;
         self.active_rail_turn = None;
         let _ = self.sync_session_snapshot(cx);
-        // Synchronously fold tools that finished while unfocused before painting frame 1.
-        self.prune_expired_grace_tools(true, cx);
         self.emit_activity_if_changed(cx);
         if self.transcript_list_state.is_following_tail() {
             self.transcript_list_state.scroll_to_end();
@@ -2324,10 +2106,13 @@ impl AgentPaneView {
                     alert,
                 });
             }
+            let prev_queued_len = self.snapshot.queued_messages.len();
             if sess.sync_snapshot_into(&mut self.snapshot) {
+                if prev_queued_len == 0 && !self.snapshot.queued_messages.is_empty() {
+                    self.queue_expanded = true;
+                }
                 self.last_revision = self.snapshot.revision;
                 self.rebuild_transcript_caches();
-                self.update_fold_spotlight_on_snapshot(cx);
                 if self.snapshot.config_option("thought_level").is_some()
                     || self.snapshot.config_option("thinking").is_some()
                 {
@@ -2409,7 +2194,7 @@ impl AgentPaneView {
         let mut earliest_changed = usize::MAX;
         for (idx, item) in self.snapshot.items.iter().enumerate().skip(start) {
             let (id, full_len) = match item {
-                AgentTranscriptItem::Assistant { id, text }
+                AgentTranscriptItem::Assistant { id, text, .. }
                 | AgentTranscriptItem::Thinking { id, text, .. } => (id, text.len()),
                 _ => continue,
             };
@@ -4422,31 +4207,42 @@ impl AgentPaneView {
                     text.len().hash(h);
                     images.len().hash(h);
                 }
-                AgentTranscriptItem::Assistant { id, text } => {
+                AgentTranscriptItem::Assistant { id, text, .. } => {
                     id.hash(h);
                     text.len().hash(h);
                     self.visible_stream_text(id, text).0.len().hash(h);
                     self.rich_ui.item_ui_hash(id).hash(h);
                 }
-                AgentTranscriptItem::Thinking { id, text, collapsed } => {
+                AgentTranscriptItem::Thinking {
+                    id,
+                    text,
+                    collapsed,
+                    started_ms,
+                    duration_ms,
+                } => {
                     id.hash(h);
                     text.len().hash(h);
                     self.visible_stream_text(id, text).0.len().hash(h);
                     collapsed.hash(h);
+                    started_ms.hash(h);
+                    duration_ms.hash(h);
                 }
                 AgentTranscriptItem::Tool(tc) => {
                     tc.call_id.hash(h);
                     std::mem::discriminant(&tc.status).hash(h);
                     tc.expanded.hash(h);
-                    self.is_tool_in_spotlight_grace(&tc.call_id).hash(h);
                     tc.title.len().hash(h);
                     tc.input_json.len().hash(h);
                     tc.output_text.len().hash(h);
                     tc.terminal_output.len().hash(h);
-                    tc.diff.is_some().hash(h);
+                    tc.diff.as_ref().map(|d| d.line_stats()).hash(h);
                     tc.extra_diffs.len().hash(h);
+                    for extra in &tc.extra_diffs {
+                        extra.line_stats().hash(h);
+                    }
                     tc.sources.len().hash(h);
                     tc.exit_code.hash(h);
+                    tc.duration_ms.hash(h);
                     self.rich_ui.item_ui_hash(&tc.call_id).hash(h);
                     if tc.category == AgentToolCategory::Subagent {
                         let mut matching_workers = 0usize;
@@ -4517,40 +4313,91 @@ impl AgentPaneView {
 
         match spec {
             TranscriptRowSpec::BottomPad => {}
-            TranscriptRowSpec::Item { item_idx, turn_idx }
-            | TranscriptRowSpec::WorkGroupItem {
-                item_idx, turn_idx, ..
-            } => {
+            TranscriptRowSpec::Item { item_idx, turn_idx } => {
                 item_idx.hash(&mut h);
                 turn_idx.hash(&mut h);
                 if let Some(item) = self.snapshot.items.get(*item_idx) {
                     hash_item(item, &mut h);
                 }
             }
-            TranscriptRowSpec::FoldedWorkGroup {
-                group_key,
+            TranscriptRowSpec::WorkRunHead {
+                run_key,
                 start_idx,
                 end_idx,
                 turn_idx,
-            }
-            | TranscriptRowSpec::ExpandedWorkGroupHeader {
-                group_key,
-                start_idx,
-                end_idx,
-                turn_idx,
+                working,
+                all_open,
+                held_count,
             } => {
-                group_key.hash(&mut h);
+                run_key.hash(&mut h);
                 start_idx.hash(&mut h);
                 end_idx.hash(&mut h);
                 turn_idx.hash(&mut h);
+                working.hash(&mut h);
+                all_open.hash(&mut h);
+                held_count.hash(&mut h);
                 if let Some(run) = self.snapshot.items.get(*start_idx..*end_idx) {
                     for it in run {
-                        if let AgentTranscriptItem::Tool(tc) = it {
-                            std::mem::discriminant(&tc.status).hash(&mut h);
-                            tc.duration_ms.hash(&mut h);
-                            tc.diff.is_some().hash(&mut h);
-                            tc.extra_diffs.len().hash(&mut h);
+                        match it {
+                            AgentTranscriptItem::Tool(tc) => {
+                                std::mem::discriminant(&tc.status).hash(&mut h);
+                                tc.exit_code.hash(&mut h);
+                                tc.duration_ms.hash(&mut h);
+                                tc.diff.as_ref().map(|d| d.line_stats()).hash(&mut h);
+                                tc.extra_diffs.len().hash(&mut h);
+                                for extra in &tc.extra_diffs {
+                                    extra.line_stats().hash(&mut h);
+                                }
+                            }
+                            AgentTranscriptItem::Thinking {
+                                text,
+                                started_ms,
+                                duration_ms,
+                                ..
+                            } => {
+                                text.len().hash(&mut h);
+                                started_ms.hash(&mut h);
+                                duration_ms.hash(&mut h);
+                            }
+                            _ => {}
                         }
+                    }
+                }
+                compute_work_run_elapsed_ms(&self.snapshot.items, *start_idx, *end_idx)
+                    .hash(&mut h);
+            }
+            TranscriptRowSpec::WorkRunMore {
+                run_key,
+                start_idx,
+                end_idx,
+                held_count,
+                turn_idx,
+            } => {
+                run_key.hash(&mut h);
+                start_idx.hash(&mut h);
+                end_idx.hash(&mut h);
+                held_count.hash(&mut h);
+                turn_idx.hash(&mut h);
+            }
+            TranscriptRowSpec::WorkRunStep {
+                run_key,
+                step_key,
+                item_start,
+                item_end,
+                show,
+                is_last_in_run,
+                turn_idx,
+            } => {
+                run_key.hash(&mut h);
+                step_key.hash(&mut h);
+                item_start.hash(&mut h);
+                item_end.hash(&mut h);
+                show.hash(&mut h);
+                is_last_in_run.hash(&mut h);
+                turn_idx.hash(&mut h);
+                if let Some(slice) = self.snapshot.items.get(*item_start..*item_end) {
+                    for it in slice {
+                        hash_item(it, &mut h);
                     }
                 }
             }
@@ -4614,7 +4461,6 @@ impl AgentPaneView {
             && self.cached_rows_settings_sig == sig
             && self.cached_rows_toggle_gen == self.work_group_toggle_gen
             && self.cached_rows_rich_gen == self.rich_ui_gen
-            && self.cached_rows_fold_gen == self.fold_clock_gen
             && !self.rich_ui.has_running_scripts()
             && !self.render_rows.is_empty()
             && self.transcript_list_state.item_count() == self.render_rows.len()
@@ -4631,13 +4477,11 @@ impl AgentPaneView {
             self.stream_reveal_dirty_from = usize::MAX;
             for row_idx in (0..self.render_rows.len()).rev() {
                 let row_max_item = match &self.render_rows[row_idx] {
-                    TranscriptRowSpec::Item { item_idx, .. }
-                    | TranscriptRowSpec::WorkGroupItem { item_idx, .. } => *item_idx,
+                    TranscriptRowSpec::Item { item_idx, .. } => *item_idx,
+                    TranscriptRowSpec::WorkRunStep { item_end, .. } => item_end.saturating_sub(1),
                     TranscriptRowSpec::GroupedReads { end_idx, .. }
-                    | TranscriptRowSpec::FoldedWorkGroup { end_idx, .. }
-                    | TranscriptRowSpec::ExpandedWorkGroupHeader { end_idx, .. } => {
-                        end_idx.saturating_sub(1)
-                    }
+                    | TranscriptRowSpec::WorkRunHead { end_idx, .. }
+                    | TranscriptRowSpec::WorkRunMore { end_idx, .. } => end_idx.saturating_sub(1),
                     TranscriptRowSpec::BottomPad => continue,
                 };
                 if row_max_item < min_item_idx {
@@ -4659,11 +4503,6 @@ impl AgentPaneView {
             !self.render_rows.is_empty() && self.cached_rows_settings_sig.3 != style_hash;
         self.stream_reveal_dirty_from = usize::MAX;
 
-        let active_grace_ids: HashSet<&str> = self
-            .tool_grace_deadlines
-            .iter()
-            .map(|(id, _)| id.as_str())
-            .collect();
         let active_subagent_parents: HashSet<&str> = self
             .snapshot
             .subagents
@@ -4685,14 +4524,13 @@ impl AgentPaneView {
             .collect();
         let ctx_fold = BuildRowsFoldContext {
             fold_work: settings.agent_fold_work,
-            hide_thinking,
+            thinking_style: settings.agent_thinking_style,
             is_session_busy: self.snapshot.status.is_busy(),
-            grace_call_ids: &active_grace_ids,
-            pinned_open_tools: &self.pinned_open_tools,
             active_subagent_parents: &active_subagent_parents,
             running_script_call_ids: &running_script_call_ids,
-            work_group_pins: &self.work_group_pins,
-            search_auto_expanded: &self.search_auto_expanded_groups,
+            work_runs_ui: &self.work_runs_ui,
+            search_auto_expanded_runs: &self.search_auto_expanded_runs,
+            search_auto_expanded_steps: &self.search_auto_expanded_steps,
         };
         let (new_rows, new_user_map) = build_transcript_row_specs(&self.snapshot.items, &ctx_fold);
         let new_fps: Vec<u64> = new_rows
@@ -4714,7 +4552,6 @@ impl AgentPaneView {
             self.cached_rows_toggle_gen = self.work_group_toggle_gen;
             self.cached_rows_stream_gen = self.stream_reveal_gen;
             self.cached_rows_rich_gen = self.rich_ui_gen;
-            self.cached_rows_fold_gen = self.fold_clock_gen;
             if session_changed || new_len == 0 {
                 self.rich_ui.clear_session_state();
             } else {
@@ -4735,10 +4572,10 @@ impl AgentPaneView {
             {
                 let top = self.transcript_list_state.logical_scroll_top();
                 if splice_old.contains(&top.item_ix) {
-                    self.render_rows
-                        .get(top.item_ix)
-                        .and_then(transcript_row_anchor_item)
-                        .map(|anchor_item| (anchor_item, top.offset_in_item))
+                    self.render_rows.get(top.item_ix).and_then(|old_spec| {
+                        transcript_row_anchor_item(old_spec)
+                            .map(|anchor_item| (anchor_item, old_spec.clone(), top.offset_in_item))
+                    })
                 } else {
                     None
                 }
@@ -4755,7 +4592,6 @@ impl AgentPaneView {
             self.cached_rows_toggle_gen = self.work_group_toggle_gen;
             self.cached_rows_stream_gen = self.stream_reveal_gen;
             self.cached_rows_rich_gen = self.rich_ui_gen;
-            self.cached_rows_fold_gen = self.fold_clock_gen;
 
             if let Some((old_range, new_count)) = plan.splice {
                 self.rich_ui
@@ -4767,15 +4603,20 @@ impl AgentPaneView {
                 self.transcript_list_state.remeasure_items(range);
             }
 
-            if let Some((anchor_item, offset_in_item)) = semantic_restore
+            if let Some((anchor_item, old_spec, old_offset_in_item)) = semantic_restore
                 && let Some(new_row_ix) = self
                     .render_rows
                     .iter()
                     .position(|spec| transcript_row_contains_item(spec, anchor_item))
             {
+                let clamped_offset = compute_semantic_restore_offset(
+                    &old_spec,
+                    &self.render_rows[new_row_ix],
+                    old_offset_in_item,
+                );
                 self.transcript_list_state.scroll_to(ListOffset {
                     item_ix: new_row_ix,
-                    offset_in_item,
+                    offset_in_item: clamped_offset,
                 });
             }
 
@@ -4825,7 +4666,7 @@ impl AgentPaneView {
         &mut self,
         row_idx: usize,
         tokens: &ThemeTokens,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(spec) = self.render_rows.get(row_idx).cloned() else {
@@ -4843,6 +4684,25 @@ impl AgentPaneView {
             return div().w_full().h(px(16.0)).into_any_element();
         }
 
+        // Flush visual rhythm inside WorkRuns: pb(0) for every row followed by another row
+        // of the same run, pb(item_gap) only on the final visible row of the run.
+        let current_run_key = match &spec {
+            TranscriptRowSpec::WorkRunHead { run_key, .. }
+            | TranscriptRowSpec::WorkRunMore { run_key, .. }
+            | TranscriptRowSpec::WorkRunStep { run_key, .. } => Some(run_key.as_str()),
+            _ => None,
+        };
+        let next_same_run = current_run_key.is_some_and(|rk| {
+            matches!(
+                self.render_rows.get(row_idx + 1),
+                Some(
+                    TranscriptRowSpec::WorkRunMore { run_key: nk, .. }
+                        | TranscriptRowSpec::WorkRunStep { run_key: nk, .. }
+                ) if nk == rk
+            )
+        });
+        let row_pb = if next_same_run { 0.0 } else { item_gap };
+
         self.rich_ui.begin_row_render(row_idx);
 
         let chat_style = settings.agent_chat_style;
@@ -4850,6 +4710,7 @@ impl AgentPaneView {
         let user_bubble_style = settings.agent_user_bubble_style;
         let style_is_dark = tokens.is_dark;
         let style_border = tokens.border_subtle;
+        let style_spine_ring = tokens.term_bg;
         let style_surface = if style_is_dark {
             Hsla::white().opacity(0.032)
         } else {
@@ -4865,7 +4726,8 @@ impl AgentPaneView {
                                         dot_color: Hsla,
                                         is_user: bool,
                                         role_tag: &'static str,
-                                        turn_num: usize|
+                                        turn_num: usize,
+                                        show_spine_dot: bool|
               -> AnyElement {
             let is_prose_turn = is_user || role_tag == "AGENT";
             match chat_style {
@@ -4889,26 +4751,24 @@ impl AgentPaneView {
                             .absolute()
                             .left(px(6.5))
                             .top_0()
-                            .bottom(px(-item_gap))
+                            .bottom(px(-row_pb))
                             .w(px(1.5))
                             .bg(style_border.opacity(0.85)),
                     )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(3.0))
-                            .top(px(if is_user { 12.0 } else { 7.0 }))
-                            .w(px(8.5))
-                            .h(px(8.5))
-                            .rounded_full()
-                            .bg(dot_color)
-                            .border_1()
-                            .border_color(if style_is_dark {
-                                rgb_hex(0x0D1014)
-                            } else {
-                                Hsla::white()
-                            }),
-                    )
+                    .when(show_spine_dot, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(3.0))
+                                .top(px(if is_user { 12.0 } else { 7.0 }))
+                                .w(px(8.5))
+                                .h(px(8.5))
+                                .rounded_full()
+                                .bg(dot_color)
+                                .border_1()
+                                .border_color(style_spine_ring),
+                        )
+                    })
                     .child(el)
                     .into_any_element(),
                 AgentChatStyle::Console => {
@@ -5171,87 +5031,73 @@ impl AgentPaneView {
                 == Some(row_idx);
 
         let content_el: AnyElement = match spec {
-            TranscriptRowSpec::FoldedWorkGroup {
-                group_key,
+            TranscriptRowSpec::WorkRunHead {
+                run_key,
                 start_idx,
                 end_idx,
                 turn_idx,
+                working,
+                all_open,
+                held_count,
             } => {
-                if let Some(run) = self.snapshot.items.get(start_idx..end_idx) {
-                    let el = self.render_work_group_header(
-                        &group_key,
-                        run,
-                        false,
-                        tokens,
-                        cx,
-                    );
-                    wrap_for_chat_style(el, tokens.accent, false, "WORK", turn_idx)
+                let el = self.render_work_run_head(
+                    &run_key,
+                    start_idx,
+                    end_idx,
+                    working,
+                    all_open,
+                    held_count,
+                    tokens,
+                    cx,
+                );
+                let dot = if working {
+                    tokens.accent
+                } else if count_work_run_failures(&self.snapshot.items, start_idx, end_idx) > 0 {
+                    tokens.danger
                 } else {
-                    div().into_any_element()
-                }
+                    tokens.text_faint
+                };
+                wrap_for_chat_style(el, dot, false, "WORK", turn_idx, true)
             }
-            TranscriptRowSpec::ExpandedWorkGroupHeader {
-                group_key,
+            TranscriptRowSpec::WorkRunMore {
+                run_key,
                 start_idx,
                 end_idx,
+                held_count,
                 turn_idx,
             } => {
-                if let Some(run) = self.snapshot.items.get(start_idx..end_idx) {
-                    let el = self.render_work_group_header(
-                        &group_key,
-                        run,
-                        true,
-                        tokens,
-                        cx,
-                    );
-                    wrap_for_chat_style(el, tokens.accent, false, "WORK", turn_idx)
-                } else {
-                    div().into_any_element()
-                }
+                let el = self.render_work_run_more(
+                    &run_key,
+                    start_idx,
+                    end_idx,
+                    held_count,
+                    !next_same_run,
+                    tokens,
+                    cx,
+                );
+                wrap_for_chat_style(el, tokens.text_faint, false, "WORK", turn_idx, false)
             }
-            TranscriptRowSpec::WorkGroupItem {
-                item_idx,
+            TranscriptRowSpec::WorkRunStep {
+                run_key,
+                step_key,
+                item_start,
+                item_end,
+                show,
+                is_last_in_run,
                 turn_idx,
-                is_last,
-                ..
             } => {
-                let Some(item) = self.snapshot.items.get(item_idx) else {
-                    self.rich_ui.end_row_render();
-                    return div().into_any_element();
-                };
-                let is_tail_item = item_idx + 1 == self.snapshot.items.len();
-                let inner: AnyElement = match item {
-                    AgentTranscriptItem::Thinking {
-                        id,
-                        text,
-                        collapsed,
-                    } => {
-                        if settings.agent_thinking_style == AgentThinkingStyle::Hidden {
-                            div().into_any_element()
-                        } else {
-                            self.render_thinking_narrative(
-                                id,
-                                text,
-                                *collapsed,
-                                is_tail_item,
-                                tokens,
-                                cx,
-                            )
-                        }
-                    }
-                    AgentTranscriptItem::Tool(tc) => self.render_tool_item(tc, tokens, cx),
-                    _ => div().into_any_element(),
-                };
-                let rail_col = tokens.border_subtle.opacity(0.75);
-                let el = div()
-                    .pl(px(14.0))
-                    .ml(px(4.0))
-                    .border_l_1()
-                    .border_color(rail_col)
-                    .when(is_last, |d| d.pb(px(3.0)))
-                    .child(inner)
-                    .into_any_element();
-                wrap_for_chat_style(el, tokens.text_faint, false, "WORK", turn_idx)
+                let el = self.render_work_run_step(
+                    &run_key,
+                    &step_key,
+                    item_start,
+                    item_end,
+                    show,
+                    is_last_in_run,
+                    tokens,
+                    window,
+                    cx,
+                );
+                wrap_for_chat_style(el, tokens.text_faint, false, "WORK", turn_idx, false)
             }
             TranscriptRowSpec::GroupedReads {
                 group_key,
@@ -5268,7 +5114,7 @@ impl AgentPaneView {
                         })
                         .collect();
                     let el = self.render_grouped_reads(&group_key, &run, tokens, cx);
-                    wrap_for_chat_style(el, tokens.accent, false, "READ", turn_idx)
+                    wrap_for_chat_style(el, tokens.accent, false, "READ", turn_idx, true)
                 } else {
                     div().into_any_element()
                 }
@@ -5284,12 +5130,13 @@ impl AgentPaneView {
                         id, text, images, ..
                     } => {
                         let el = self.render_user_bubble(id, text, images, turn_idx, tokens, cx);
-                        wrap_for_chat_style(el, tokens.accent, true, "YOU", turn_idx)
+                        wrap_for_chat_style(el, tokens.accent, true, "YOU", turn_idx, true)
                     }
                     AgentTranscriptItem::Thinking {
                         id,
                         text,
                         collapsed,
+                        ..
                     } => {
                         if settings.agent_thinking_style == AgentThinkingStyle::Hidden {
                             self.rich_ui.end_row_render();
@@ -5303,9 +5150,9 @@ impl AgentPaneView {
                             tokens,
                             cx,
                         );
-                        wrap_for_chat_style(el, tokens.warning, false, "THINK", turn_idx)
+                        wrap_for_chat_style(el, tokens.warning, false, "THINK", turn_idx, true)
                     }
-                    AgentTranscriptItem::Assistant { id, text } => {
+                    AgentTranscriptItem::Assistant { id, text, .. } => {
                         let el = self.render_assistant_editorial(
                             id,
                             text,
@@ -5313,49 +5160,26 @@ impl AgentPaneView {
                             tokens,
                             cx,
                         );
-                        wrap_for_chat_style(el, tokens.success, false, "AGENT", turn_idx)
+                        wrap_for_chat_style(el, tokens.success, false, "AGENT", turn_idx, true)
                     }
                     AgentTranscriptItem::Tool(tc) => {
-                        let in_grace = self.is_tool_in_spotlight_grace(&tc.call_id);
                         let el = self.render_tool_item(tc, tokens, cx);
-                        let el = if in_grace {
-                            let cid_hover = tc.call_id.clone();
-                            div()
-                                .id(SharedString::from(format!("grace-wrap-{}", tc.call_id)))
-                                .w_full()
-                                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                    if *hovered {
-                                        this.hovered_grace_tool = Some((cid_hover.clone(), None));
-                                    } else if this
-                                        .hovered_grace_tool
-                                        .as_ref()
-                                        .is_some_and(|(id, _)| id == &cid_hover)
-                                    {
-                                        this.hovered_grace_tool =
-                                            Some((cid_hover.clone(), Some(Instant::now())));
-                                        this.schedule_fold_deadline_timer(cx);
-                                    }
-                                }))
-                                .child(el)
-                                .into_any_element()
-                        } else {
-                            el
-                        };
                         wrap_for_chat_style(
                             el,
-                            tool_category_visual(tc.category).1,
+                            tool_category_visual(tc.category, tokens).1,
                             false,
                             "TOOL",
                             turn_idx,
+                            true,
                         )
                     }
                     AgentTranscriptItem::Permission(p) => {
                         let el = self.render_permission_callout(p, tokens, cx);
-                        wrap_for_chat_style(el, tokens.warning, false, "PERM", turn_idx)
+                        wrap_for_chat_style(el, tokens.warning, false, "PERM", turn_idx, true)
                     }
                     AgentTranscriptItem::Elicitation(e) => {
                         let el = self.render_elicitation_callout(e, tokens, cx);
-                        wrap_for_chat_style(el, tokens.accent, false, "ASK", turn_idx)
+                        wrap_for_chat_style(el, tokens.accent, false, "ASK", turn_idx, true)
                     }
                     AgentTranscriptItem::Compaction {
                         id,
@@ -5381,6 +5205,7 @@ impl AgentPaneView {
                             false,
                             "NOTE",
                             turn_idx,
+                            true,
                         )
                     }
                     AgentTranscriptItem::Irc {
@@ -5406,7 +5231,7 @@ impl AgentPaneView {
                             tokens,
                             cx,
                         );
-                        wrap_for_chat_style(el, dot, false, "IRC", turn_idx)
+                        wrap_for_chat_style(el, dot, false, "IRC", turn_idx, true)
                     }
                 }
             }
@@ -5420,7 +5245,7 @@ impl AgentPaneView {
             .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
             .px(px(24.0))
             .pt(px(top_pad_px))
-            .pb(px(item_gap))
+            .pb(px(row_pb))
             .child(
                 div()
                     .w_full()
@@ -5629,8 +5454,11 @@ impl AgentPaneView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.transcript_search_open = false;
                             this.transcript_search_matches.clear();
-                            if !this.search_auto_expanded_groups.is_empty() {
-                                this.search_auto_expanded_groups.clear();
+                            if !this.search_auto_expanded_runs.is_empty()
+                                || !this.search_auto_expanded_steps.is_empty()
+                            {
+                                this.search_auto_expanded_runs.clear();
+                                this.search_auto_expanded_steps.clear();
                                 this.work_group_toggle_gen =
                                     this.work_group_toggle_gen.wrapping_add(1);
                             }
@@ -5731,139 +5559,139 @@ impl AgentPaneView {
             .into_any_element()
     }
 
-    /// Collapsed work-cluster summary pill OR flat-expanded header row.
-    /// Expanding splices virtualized `WorkGroupItem` rows directly beneath this header,
-    /// keeping the header pixel-locked under the cursor with zero scroll jump.
-    fn render_work_group_header(
+    /// Work run header row (`Working` shimmer while live, `Worked for Xs` / `Worked` when settled).
+    /// Shows red `× N failed` badge when any step failed, clickable `+add −del` diff stat chip
+    /// (opens diff review without unfolding), and expand/collapse chevron.
+    #[allow(clippy::too_many_arguments)]
+    fn render_work_run_head(
         &self,
-        group_key: &str,
-        run: &[AgentTranscriptItem],
-        is_open: bool,
+        run_key: &str,
+        start_idx: usize,
+        end_idx: usize,
+        working: bool,
+        all_open: bool,
+        held_count: usize,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut total_ms: u64 = 0;
+        let Some(run) = self.snapshot.items.get(start_idx..end_idx) else {
+            return div().into_any_element();
+        };
         let mut failed_count = 0usize;
         let mut total_added = 0usize;
         let mut total_removed = 0usize;
         let mut first_edit_path: Option<String> = None;
-        let mut has_thinking = false;
-        let mut icons: Vec<(IconName, Hsla)> = Vec::new();
 
         for it in run {
-            match it {
-                AgentTranscriptItem::Thinking { .. } => {
-                    if !has_thinking {
-                        has_thinking = true;
-                        icons.push((IconName::Brain, tokens.warning));
+            if let AgentTranscriptItem::Tool(tc) = it {
+                if tc.status == AgentToolStatus::Failed || tc.exit_code.is_some_and(|c| c != 0) {
+                    failed_count += 1;
+                }
+                if let Some(diff) = &tc.diff {
+                    let (a, r) = diff.line_stats();
+                    total_added += a;
+                    total_removed += r;
+                    if first_edit_path.is_none() {
+                        first_edit_path = Some(diff.path.clone());
                     }
                 }
-                AgentTranscriptItem::Tool(tc) => {
-                    if let Some(d) = tc.duration_ms {
-                        total_ms += d;
-                    }
-                    if tc.status == AgentToolStatus::Failed || tc.exit_code.is_some_and(|c| c != 0)
-                    {
-                        failed_count += 1;
-                    }
-                    if let Some(diff) = &tc.diff {
-                        let (a, r) = diff.line_stats();
-                        total_added += a;
-                        total_removed += r;
-                        if first_edit_path.is_none() {
-                            first_edit_path = Some(diff.path.clone());
-                        }
-                    }
-                    for extra in &tc.extra_diffs {
-                        let (a, r) = extra.line_stats();
-                        total_added += a;
-                        total_removed += r;
-                        if first_edit_path.is_none() {
-                            first_edit_path = Some(extra.path.clone());
-                        }
-                    }
-                    let vis = tool_category_visual(tc.category);
-                    if !icons.iter().any(|(ic, _)| *ic == vis.0) && icons.len() < 4 {
-                        icons.push(vis);
+                for extra in &tc.extra_diffs {
+                    let (a, r) = extra.line_stats();
+                    total_added += a;
+                    total_removed += r;
+                    if first_edit_path.is_none() {
+                        first_edit_path = Some(extra.path.clone());
                     }
                 }
-                _ => {}
             }
         }
 
-        let step_count = run.len();
-        let show_timings = cx.global::<AppThemeState>().settings.agent_show_tool_timings;
-        let semantic = summarize_work_group(run);
-        let heading = if show_timings && total_ms >= 300 {
-            format!("{semantic} · {}", format_duration_ms(total_ms))
+        let elapsed_ms = compute_work_run_elapsed_ms(&self.snapshot.items, start_idx, end_idx);
+        let heading = if working {
+            "Working".to_string()
+        } else if let Some(ms) = elapsed_ms {
+            format!("Worked for {}", format_duration_ms(ms))
         } else {
-            semantic
+            "Worked".to_string()
         };
+        let summary_tip = summarize_work_group(run);
         let has_diff_stats = total_added > 0 || total_removed > 0;
-        let key_click = group_key.to_string();
+        let can_toggle = held_count > 0 || all_open;
+        let key_click = run_key.to_string();
         let hover_bg = tokens.hover_bg;
+        let reduce_motion = cx.reduce_motion();
+        let shimmer_cycle = (self.anim_phase / (1.4 * 2.4)).rem_euclid(1.0);
 
         div()
-            .id(SharedString::from(format!("work-grp-hdr-{group_key}")))
-            .cursor_pointer()
+            .id(SharedString::from(format!("work-run-head-{run_key}")))
             .w_full()
-            .px(px(6.0))
-            .py(px(3.5))
+            .px(px(4.0))
+            .py(px(3.0))
             .rounded(px(6.0))
-            .hover(move |s| s.bg(hover_bg))
+            .tooltip(move |w, cx| Tooltip::new(summary_tip.clone()).build(w, cx))
+            .when(can_toggle, |d| {
+                d.cursor_pointer()
+                    .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_work_run_show_all(&key_click, all_open, cx);
+                    }))
+            })
             .flex()
             .items_center()
             .justify_between()
             .gap(px(8.0))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.pause_transcript_tail_follow();
-                let next_open = !is_open;
-                this.work_group_pins.insert(key_click.clone(), next_open);
-                if !next_open {
-                    this.search_auto_expanded_groups.remove(&key_click);
-                }
-                this.work_group_toggle_gen = this.work_group_toggle_gen.wrapping_add(1);
-                cx.notify();
-            }))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .gap(px(6.5))
                     .text_size(px(12.0))
-                    .text_color(if is_open {
+                    .text_color(if working || all_open {
                         tokens.text
                     } else {
                         tokens.text_muted
                     })
-                    .child(
-                        Icon::new(if is_open {
+                    .child(if working {
+                        render_working_ring(self.anim_phase, 11.5, tokens)
+                    } else if can_toggle {
+                        Icon::new(if all_open {
                             IconName::ChevronDown
                         } else {
                             IconName::ChevronRight
                         })
                         .size(px(11.0))
                         .text_color(tokens.text_faint)
-                        .flex_shrink_0(),
-                    )
-                    .child(
+                        .flex_shrink_0()
+                        .into_any_element()
+                    } else {
                         div()
+                            .w(px(5.5))
+                            .h(px(5.5))
+                            .mx(px(2.5))
+                            .rounded_full()
+                            .bg(tokens.text_faint.opacity(0.65))
                             .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .children(icons.into_iter().map(|(ic, col)| {
-                                Icon::new(ic).size(px(11.5)).text_color(col.opacity(0.85))
-                            })),
-                    )
+                            .into_any_element()
+                    })
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
-                            .child(heading),
+                            .child(if working {
+                                render_vanta_shimmer_text(
+                                    heading,
+                                    shimmer_cycle,
+                                    tokens.text_muted,
+                                    tokens.text,
+                                    reduce_motion,
+                                )
+                            } else {
+                                heading.into_any_element()
+                            }),
                     )
                     .when(failed_count > 0, |row| {
                         row.child(
@@ -5881,71 +5709,1157 @@ impl AgentPaneView {
                         )
                     })
                     .when(has_diff_stats, |row| {
+                        let gid = run_key.to_string();
+                        let focus_path = first_edit_path.clone();
                         row.child(
                             div()
+                                .id(SharedString::from(format!("work-run-diff-{gid}")))
+                                .cursor_pointer()
                                 .flex_shrink_0()
+                                .px(px(5.5))
+                                .py(px(1.0))
+                                .rounded(px(4.5))
+                                .bg(tokens.surface_raised.opacity(if tokens.is_dark { 0.72 } else { 0.85 }))
+                                .border_1()
+                                .border_color(tokens.border_subtle)
+                                .hover(|s| s.border_color(tokens.accent.opacity(0.55)))
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
                                 .font_family(tokens.ui_mono.clone())
-                                .text_size(px(10.4))
+                                .text_size(px(10.2))
                                 .font_weight(FontWeight::MEDIUM)
+                                .tooltip(|w, cx| {
+                                    Tooltip::new("Open changes in Diff Review").build(w, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_diff_review(focus_path.clone(), true, cx);
+                                }))
                                 .when(total_added > 0, |d| {
                                     d.child(
                                         div()
-                                            .text_color(tokens.success)
+                                            .text_color(tokens.diff_add_fg)
                                             .child(format!("+{total_added}")),
                                     )
                                 })
                                 .when(total_removed > 0, |d| {
                                     d.child(
                                         div()
-                                            .text_color(tokens.danger)
-                                            .child(format!("-{total_removed}")),
+                                            .text_color(tokens.diff_del_fg)
+                                            .child(format!("−{total_removed}")),
                                     )
                                 }),
                         )
                     }),
             )
+            .when(working && can_toggle, |row| {
+                row.child(
+                    Icon::new(if all_open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(px(11.0))
+                    .text_color(tokens.text_faint)
+                    .flex_shrink_0(),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Quiet `+N` expansion bar showing up to 4 unique category icons of held steps.
+    #[allow(clippy::too_many_arguments)]
+    fn render_work_run_more(
+        &self,
+        run_key: &str,
+        start_idx: usize,
+        end_idx: usize,
+        held_count: usize,
+        is_last_row: bool,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut icons: Vec<(IconName, Hsla)> = Vec::new();
+        if let Some(run) = self.snapshot.items.get(start_idx..end_idx) {
+            for it in run {
+                if icons.len() >= 4 {
+                    break;
+                }
+                match it {
+                    AgentTranscriptItem::Thinking { .. } => {
+                        if !icons.iter().any(|(ic, _)| *ic == IconName::Brain) {
+                            icons.push((IconName::Brain, tokens.warning));
+                        }
+                    }
+                    AgentTranscriptItem::Tool(tc) => {
+                        let vis = tool_category_visual(tc.category, tokens);
+                        if !icons.iter().any(|(ic, _)| *ic == vis.0) {
+                            icons.push(vis);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let key_click = run_key.to_string();
+        let hover_bg = tokens.hover_bg;
+        let rail_col = tokens.border_subtle.opacity(0.68);
+
+        div()
+            .pl(px(12.0))
+            .ml(px(9.0))
+            .border_l_1()
+            .border_color(rail_col)
+            .when(is_last_row, |d| d.pb(px(2.0)))
             .child(
                 div()
-                    .flex_shrink_0()
+                    .id(SharedString::from(format!("work-run-more-{run_key}")))
+                    .cursor_pointer()
+                    .w_full()
+                    .px(px(6.0))
+                    .py(px(2.5))
+                    .rounded(px(5.5))
+                    .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .when_some(first_edit_path, |row, focus_path| {
-                        let gid = group_key.to_string();
-                        row.child(
-                            div()
-                                .id(SharedString::from(format!("work-grp-diff-{gid}")))
-                                .cursor_pointer()
-                                .px(px(5.5))
-                                .py(px(1.5))
-                                .rounded(px(4.5))
-                                .bg(tokens.accent.opacity(if tokens.is_dark { 0.14 } else { 0.10 }))
-                                .hover(|s| s.bg(tokens.accent.opacity(0.24)))
-                                .text_size(px(10.2))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(tokens.accent)
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_diff_review(Some(focus_path.clone()), true, cx);
-                                }))
-                                .child("Diff"),
-                        )
-                    })
+                    .gap(px(6.5))
+                    .text_size(px(11.2))
+                    .text_color(tokens.text_faint)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_work_run_all(&key_click, cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(icons.into_iter().map(|(ic, col)| {
+                                Icon::new(ic).size(px(11.0)).text_color(col.opacity(0.80))
+                            })),
+                    )
                     .child(
                         div()
                             .font_family(tokens.ui_mono.clone())
-                            .text_size(px(10.2))
-                            .text_color(tokens.text_faint)
-                            .child(format!(
-                                "{step_count} step{}",
-                                if step_count == 1 { "" } else { "s" }
-                            )),
+                            .text_size(px(10.6))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("+{held_count}")),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// Virtualized work step rendered with strict two-sibling Header / Body isolation:
+    /// - Outer `div`: plain container with vertical rail ONLY (no `on_click` / `on_mouse_down`).
+    /// - Child 1 (Header): owns click toggle (`toggle_work_step`).
+    /// - Child 2 (Body, when `Open` / `Now` / `Inline`): zero click interception so `SelectableText`
+    ///   drag-to-copy works cleanly without collapsing the step, and `hide_header = true` prevents
+    ///   duplicate tool headers.
+    #[allow(clippy::too_many_arguments)]
+    fn render_work_run_step(
+        &self,
+        run_key: &str,
+        step_key: &str,
+        item_start: usize,
+        item_end: usize,
+        show: WorkStepShow,
+        is_last_in_run: bool,
+        tokens: &ThemeTokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(slice) = self.snapshot.items.get(item_start..item_end) else {
+            return div().into_any_element();
+        };
+        let settings = cx.global::<AppThemeState>().settings.clone();
+        let show_timings = settings.agent_show_tool_timings;
+        let hover_bg = tokens.hover_bg;
+        let rail_col = tokens.border_subtle.opacity(0.68);
+        let reduce_motion = cx.reduce_motion();
+        let shimmer_cycle = (self.anim_phase / (1.4 * 2.4)).rem_euclid(1.0);
+
+        let is_thinking_step = slice
+            .iter()
+            .any(|it| matches!(it, AgentTranscriptItem::Thinking { .. }))
+            && !slice
+                .iter()
+                .any(|it| matches!(it, AgentTranscriptItem::Tool(_)));
+        let read_tools: Vec<&AgentToolCall> = slice
+            .iter()
+            .filter_map(|it| match it {
+                AgentTranscriptItem::Tool(t) if t.category == AgentToolCategory::Read => Some(t),
+                _ => None,
+            })
+            .collect();
+        let is_read_group = read_tools.len() >= 2;
+        let single_tool: Option<&AgentToolCall> = if !is_thinking_step && !is_read_group {
+            slice.iter().find_map(|it| match it {
+                AgentTranscriptItem::Tool(t) => Some(t),
+                _ => None,
+            })
+        } else {
+            None
+        };
+
+        let rk_click = run_key.to_string();
+        let sk_click = step_key.to_string();
+
+        let (header_el, body_el): (AnyElement, Option<AnyElement>) = if is_thinking_step {
+            let mut total_dur_ms: u64 = 0;
+            let mut has_dur = false;
+            let mut is_live = false;
+            let mut combined = String::new();
+            for it in slice {
+                if let AgentTranscriptItem::Thinking {
+                    id,
+                    text,
+                    started_ms,
+                    duration_ms,
+                    ..
+                } = it
+                {
+                    let (vis, catching_up) = self.visible_stream_text(id, text);
+                    if !vis.trim().is_empty() {
+                        if !combined.is_empty() {
+                            combined.push_str("\n\n");
+                        }
+                        combined.push_str(vis.trim());
+                    }
+                    if let Some(d) = duration_ms {
+                        total_dur_ms = total_dur_ms.saturating_add(*d);
+                        has_dur = true;
+                    } else if started_ms.is_some() && self.snapshot.status.is_busy() {
+                        is_live = true;
+                    }
+                    if catching_up {
+                        is_live = true;
+                    }
+                }
+            }
+            if show == WorkStepShow::Now && self.snapshot.status.is_busy() {
+                is_live = true;
+            }
+            let (heading_opt, _) = split_thinking_heading(&combined);
+            let label = if is_live {
+                match heading_opt {
+                    Some(h) => format!("Thinking · {h}"),
+                    None => "Thinking…".to_string(),
+                }
+            } else if has_dur && total_dur_ms >= 100 {
+                format!("Thought for {}", format_duration_ms(total_dur_ms))
+            } else {
+                match heading_opt {
+                    Some(h) => format!("Thought · {h}"),
+                    None => "Thought".to_string(),
+                }
+            };
+
+            let hdr = div()
+                .id(SharedString::from(format!("wstep-hdr-{run_key}-{step_key}")))
+                .cursor_pointer()
+                .w_full()
+                .px(px(6.0))
+                .py(px(2.5))
+                .rounded(px(5.5))
+                .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_work_step(&rk_click, &sk_click, show, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.5))
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if is_live {
+                                    render_working_ring(self.anim_phase, 11.0, tokens)
+                                } else {
+                                    Icon::new(IconName::Brain)
+                                        .size(px(11.5))
+                                        .text_color(tokens.warning.opacity(0.85))
+                                        .into_any_element()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.6))
+                                .italic()
+                                .text_color(tokens.text_muted)
+                                .child(if is_live {
+                                    render_vanta_shimmer_text(
+                                        label,
+                                        shimmer_cycle,
+                                        tokens.text_muted,
+                                        tokens.text,
+                                        reduce_motion,
+                                    )
+                                } else {
+                                    label.into_any_element()
+                                }),
+                        ),
+                )
+                .when(show == WorkStepShow::Open, |d| {
+                    d.child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(px(10.5))
+                            .text_color(tokens.text_faint)
+                            .flex_shrink_0(),
+                    )
+                })
+                .into_any_element();
+
+            let body = matches!(
+                show,
+                WorkStepShow::Open | WorkStepShow::Now | WorkStepShow::Inline
+            )
+            .then(|| {
+                self.render_thinking_step_body(
+                    step_key,
+                    &combined,
+                    is_live,
+                    settings.agent_thinking_style,
+                    tokens,
+                    cx,
+                )
+            })
+            .flatten();
+            (hdr, body)
+        } else if is_read_group {
+            let mut total_ms: u64 = 0;
+            let mut dir_count = 0usize;
+            let mut previews: Vec<String> = Vec::new();
+            for tc in &read_tools {
+                if let Some(d) = tc.duration_ms {
+                    total_ms = total_ms.saturating_add(d);
+                }
+                let target = self.tool_preview_target(tc);
+                if target.as_ref().is_some_and(|(_, is_d)| *is_d) {
+                    dir_count += 1;
+                }
+                if previews.len() < 2 {
+                    let raw = tc.file_path.as_deref().unwrap_or(&tc.title);
+                    let rel = self.relative_display_path(raw);
+                    let fname = rel.rsplit('/').next().unwrap_or(&rel);
+                    if !fname.is_empty() {
+                        previews.push(fname.to_string());
+                    }
+                }
+            }
+            let file_count = read_tools.len().saturating_sub(dir_count);
+            let summary = match (file_count, dir_count) {
+                (0, d) => format!("Read {d} folder{}", if d == 1 { "" } else { "s" }),
+                (f, 0) => format!("Read {f} file{}", if f == 1 { "" } else { "s" }),
+                (f, d) => format!(
+                    "Read {f} file{} & {d} folder{}",
+                    if f == 1 { "" } else { "s" },
+                    if d == 1 { "" } else { "s" }
+                ),
+            };
+            let preview_hint = if !previews.is_empty() {
+                let mut s = previews.join(", ");
+                if read_tools.len() > previews.len() {
+                    s.push_str(", …");
+                }
+                Some(s)
+            } else {
+                None
+            };
+
+            let hdr = div()
+                .id(SharedString::from(format!("wstep-hdr-{run_key}-{step_key}")))
+                .cursor_pointer()
+                .w_full()
+                .px(px(6.0))
+                .py(px(2.5))
+                .rounded(px(5.5))
+                .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_work_step(&rk_click, &sk_click, show, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.5))
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(IconName::FileText)
+                                        .size(px(11.5))
+                                        .text_color(tokens.text_muted),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text_muted)
+                                .child(summary),
+                        )
+                        .when_some(preview_hint, |r, hint| {
+                            r.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.6))
+                                    .text_color(tokens.text_faint)
+                                    .child(hint),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when(show_timings && total_ms >= 100, |r| {
+                            r.child(
+                                div()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.0))
+                                    .text_color(tokens.text_faint)
+                                    .child(format_duration_ms(total_ms)),
+                            )
+                        })
+                        .when(show == WorkStepShow::Open, |r| {
+                            r.child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(px(10.5))
+                                    .text_color(tokens.text_faint),
+                            )
+                        }),
+                )
+                .into_any_element();
+
+            let body = matches!(show, WorkStepShow::Open | WorkStepShow::Now)
+                .then(|| self.render_read_group_step_body(step_key, &read_tools, tokens, cx));
+            (hdr, body)
+        } else if let Some(tc) = single_tool {
+            let is_running = tc.status == AgentToolStatus::Running
+                || self
+                    .rich_ui_ref()
+                    .is_script_running(&format!("tool-script-{}", tc.call_id));
+            let is_failed =
+                tc.status == AgentToolStatus::Failed || tc.exit_code.is_some_and(|c| c != 0);
+            let (mut icon, mut icon_col) = tool_category_visual(tc.category, tokens);
+            if is_failed {
+                icon_col = tokens.danger;
+            } else {
+                icon_col = icon_col.opacity(0.88);
+            }
+            let preview_target = self.tool_preview_target(tc);
+            if preview_target.as_ref().is_some_and(|(_, d)| *d) {
+                icon = IconName::Folder;
+                if !is_failed {
+                    icon_col = tokens.warning;
+                }
+            }
+
+            let (verb, detail, diff_stats) = self.work_step_tool_summary(tc);
+            let subagent_first_wid = (tc.category == AgentToolCategory::Subagent).then(|| {
+                self.snapshot
+                    .subagents
+                    .iter()
+                    .find(|w| w.parent_call_id == tc.call_id)
+                    .map(|w| w.id.clone())
+            }).flatten();
+
+            let hdr = div()
+                .id(SharedString::from(format!("wstep-hdr-{run_key}-{step_key}")))
+                .cursor_pointer()
+                .w_full()
+                .px(px(6.0))
+                .py(px(2.5))
+                .rounded(px(5.5))
+                .hover(move |s| s.bg(hover_bg))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_work_step(&rk_click, &sk_click, show, cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.5))
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if is_running {
+                                    render_working_ring(self.anim_phase, 11.0, tokens)
+                                } else {
+                                    Icon::new(icon)
+                                        .size(px(11.5))
+                                        .text_color(icon_col)
+                                        .into_any_element()
+                                }),
+                        )
+                        .when(!verb.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_failed {
+                                        tokens.danger
+                                    } else {
+                                        tokens.text_muted
+                                    })
+                                    .child(verb),
+                            )
+                        })
+                        .when(!detail.is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.8))
+                                    .text_color(if is_failed {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_muted
+                                    })
+                                    .child(detail),
+                            )
+                        })
+                        .when_some(diff_stats, |r, (added, removed)| {
+                            r.when(added > 0, |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.2))
+                                        .text_color(tokens.diff_add_fg)
+                                        .child(format!("+{added}")),
+                                )
+                            })
+                            .when(removed > 0, |d| {
+                                d.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.2))
+                                        .text_color(tokens.diff_del_fg)
+                                        .child(format!("−{removed}")),
+                                )
+                            })
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.5))
+                        .when_some(subagent_first_wid, |r, wid| {
+                            let cid = tc.call_id.clone();
+                            r.child(
+                                div()
+                                    .id(SharedString::from(format!("wstep-inspect-{cid}")))
+                                    .cursor_pointer()
+                                    .px(px(5.5))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(tokens.accent.opacity(if tokens.is_dark { 0.14 } else { 0.10 }))
+                                    .hover(|s| s.bg(tokens.accent.opacity(0.24)))
+                                    .text_size(px(9.8))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.accent)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.inspecting_worker_id = Some(wid.clone());
+                                        cx.notify();
+                                    }))
+                                    .child("Inspect"),
+                            )
+                        })
+                        .when(is_failed, |r| {
+                            let badge = tc
+                                .exit_code
+                                .map(|c| format!("exit {c}"))
+                                .unwrap_or_else(|| "failed".to_string());
+                            r.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(tokens.danger.opacity(if tokens.is_dark { 0.16 } else { 0.12 }))
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(9.8))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(tokens.danger)
+                                    .child(div().w(px(5.0)).h(px(5.0)).rounded_full().bg(tokens.danger))
+                                    .child(badge),
+                            )
+                        })
+                        .when_some(show_timings.then_some(tc.duration_ms).flatten(), |r, d| {
+                            r.child(
+                                div()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.0))
+                                    .text_color(tokens.text_faint)
+                                    .child(format_duration_ms(d)),
+                            )
+                        })
+                        .when(show == WorkStepShow::Open, |r| {
+                            r.child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(px(10.5))
+                                    .text_color(tokens.text_faint),
+                            )
+                        }),
+                )
+                .into_any_element();
+
+            let body = matches!(show, WorkStepShow::Open | WorkStepShow::Now)
+                .then(|| self.render_work_step_tool_body(tc, show, tokens, cx))
+                .flatten();
+            (hdr, body)
+        } else {
+            return div().into_any_element();
+        };
+
+        let body_wrapper = body_el.map(|b| {
+            let enter_opacity = if show == WorkStepShow::Open && !reduce_motion {
+                let t = sample_enter(
+                    SharedString::from(format!("wstep-open-{run_key}-{step_key}")),
+                    140,
+                    window,
+                    cx,
+                )
+                .clamp(0.0, 1.0);
+                (0.25 + 0.75 * t).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            // Pure sibling body container: ZERO on_click / ZERO on_mouse_down interception so
+            // SelectableText drag-to-copy works cleanly without ever collapsing the step.
+            div()
+                .w_full()
+                .pl(px(20.0))
+                .pt(px(3.0))
+                .pb(px(4.0))
+                .opacity(enter_opacity)
+                .child(b)
+        });
+
+        // Plain outer container: ZERO on_click / ZERO on_mouse_down!
+        div()
+            .pl(px(12.0))
+            .ml(px(9.0))
+            .border_l_1()
+            .border_color(rail_col)
+            .when(is_last_in_run, |d| d.pb(px(2.0)))
+            .flex()
+            .flex_col()
+            .child(header_el)
+            .when_some(body_wrapper, |d, b| d.child(b))
+            .into_any_element()
+    }
+
+    fn work_step_tool_summary(
+        &self,
+        tc: &AgentToolCall,
+    ) -> (String, String, Option<(usize, usize)>) {
+        match tc.category {
+            AgentToolCategory::Shell => {
+                let tool_label = match tc.name.to_ascii_lowercase().as_str() {
+                    "python" | "python3" => "Python",
+                    "eval" => "Eval",
+                    _ => "Bash",
+                };
+                let cmd = extract_command_preview(&tc.input_json, &tc.title);
+                let summary = summarize_shell_command(&cmd, tc.intent.as_deref(), &tc.title);
+                (tool_label.to_string(), summary, None)
+            }
+            AgentToolCategory::Edit => {
+                if let Some(diff) = tc.diff.as_ref() {
+                    let (mut added, mut removed) = diff.line_stats();
+                    for extra in &tc.extra_diffs {
+                        let (a, r) = extra.line_stats();
+                        added += a;
+                        removed += r;
+                    }
+                    let rel = self.relative_display_path(&diff.path);
+                    let detail = if tc.extra_diffs.is_empty() {
+                        rel
+                    } else {
+                        format!("{rel} (+{} more)", tc.extra_diffs.len())
+                    };
+                    ("Edited".to_string(), detail, Some((added, removed)))
+                } else {
+                    let detail = tc
+                        .file_path
+                        .as_ref()
+                        .map(|p| self.relative_display_path(p))
+                        .or_else(|| tc.intent.clone())
+                        .unwrap_or_else(|| tc.title.clone());
+                    ("Edit".to_string(), detail, None)
+                }
+            }
+            AgentToolCategory::Read => {
+                let raw = tc.file_path.as_deref().unwrap_or(&tc.title);
+                let rel = self.relative_display_path(raw);
+                ("Read".to_string(), rel, None)
+            }
+            AgentToolCategory::Search => {
+                let pattern = serde_json::from_str::<serde_json::Value>(&tc.input_json)
+                    .ok()
+                    .and_then(|v| {
+                        ["pattern", "query", "regex", "search", "text"]
+                            .iter()
+                            .find_map(|k| v.get(*k).and_then(|val| val.as_str()).map(str::to_string))
+                    })
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| tc.title.clone());
+                let detail = if let Some(mc) = tc.match_count {
+                    format!("{pattern} · {mc} match{}", if mc == 1 { "" } else { "es" })
+                } else {
+                    pattern
+                };
+                ("Grep".to_string(), detail, None)
+            }
+            AgentToolCategory::Subagent => {
+                let workers: Vec<&AgentSubagentWorker> = self
+                    .snapshot
+                    .subagents
+                    .iter()
+                    .filter(|w| w.parent_call_id == tc.call_id)
+                    .collect();
+                let detail = if workers.is_empty() {
+                    tc.title.clone()
+                } else {
+                    let running = workers
+                        .iter()
+                        .filter(|w| w.status == AgentToolStatus::Running)
+                        .count();
+                    if running > 0 {
+                        format!(
+                            "{running}/{} agent{}",
+                            workers.len(),
+                            if workers.len() == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        format!(
+                            "{} agent{}",
+                            workers.len(),
+                            if workers.len() == 1 { "" } else { "s" }
+                        )
+                    }
+                };
+                ("Task".to_string(), detail, None)
+            }
+            AgentToolCategory::Mcp => {
+                let server = tc.mcp_server.as_deref().unwrap_or("mcp");
+                let tool = tc.mcp_tool.as_deref().unwrap_or(&tc.name);
+                (server.to_string(), tool.to_string(), None)
+            }
+            _ => {
+                let detail = tc
+                    .intent
+                    .clone()
+                    .or_else(|| tc.file_path.as_ref().map(|p| self.relative_display_path(p)))
+                    .unwrap_or_else(|| tc.title.clone());
+                let verb = if tc.name.trim().is_empty()
+                    || tc.name.eq_ignore_ascii_case(&detail)
+                {
+                    String::new()
+                } else {
+                    tc.name.clone()
+                };
+                (verb, detail, None)
+            }
+        }
+    }
+
+    fn render_work_step_tool_body(
+        &self,
+        tc: &AgentToolCall,
+        show: WorkStepShow,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let is_open = show == WorkStepShow::Open;
+        let is_failed =
+            tc.status == AgentToolStatus::Failed || tc.exit_code.is_some_and(|c| c != 0);
+        let has_output = !tc.output_text.trim().is_empty() || !tc.terminal_output.trim().is_empty();
+        let tool_vis = cx.global::<AppThemeState>().settings.agent_tool_visual_style;
+        let force_framed = tool_vis == AgentToolVisualStyle::FramedCards;
+
+        match tc.category {
+            AgentToolCategory::Shell => {
+                let cmd = extract_command_preview(&tc.input_json, &tc.title);
+                Some(render_tool_script_card(self, tc, &cmd, true, tokens, cx))
+            }
+            AgentToolCategory::Edit if tc.diff.is_some() => {
+                Some(self.render_diff_card(tc, true, tokens, cx))
+            }
+            AgentToolCategory::Search if is_open || has_output || is_failed => {
+                Some(render_rich_grep_card(self, tc, true, force_framed, tokens, cx))
+            }
+            AgentToolCategory::Read if is_open || has_output || is_failed => {
+                Some(render_rich_read_card(self, tc, true, force_framed, tokens, cx))
+            }
+            AgentToolCategory::Web if is_open || !tc.sources.is_empty() || is_failed => {
+                let mut col = div().w_full().flex().flex_col().gap(px(5.0));
+                if !tc.sources.is_empty() {
+                    let hover_bg = tokens.hover_bg;
+                    col = col.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .children(tc.sources.iter().take(6).enumerate().map(
+                                |(i, (title, url))| {
+                                    let short: String = title.chars().take(40).collect();
+                                    let open_url = url.clone();
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "wstep-web-src-{}-{i}",
+                                            tc.call_id
+                                        )))
+                                        .cursor_pointer()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(tokens.surface_raised)
+                                        .border_1()
+                                        .border_color(tokens.border_subtle)
+                                        .hover(move |s| {
+                                            s.bg(hover_bg)
+                                                .border_color(tokens.accent.opacity(0.45))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(px(10.4))
+                                        .text_color(tokens.text_muted)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            if open_url.starts_with("http://")
+                                                || open_url.starts_with("https://")
+                                            {
+                                                cx.open_url(&open_url);
+                                            }
+                                        })
+                                        .child(Icon::new(IconName::ExternalLink).size(px(9.5)))
+                                        .child(if short.is_empty() { url.clone() } else { short })
+                                },
+                            )),
+                    );
+                }
+                if is_open || is_failed {
+                    col = col.child(self.render_tool_io_drawer(tc, tokens, cx));
+                }
+                Some(col.into_any_element())
+            }
+            _ => (is_open || is_failed || has_output)
+                .then(|| self.render_tool_io_drawer(tc, tokens, cx)),
+        }
+    }
+
+    fn render_thinking_step_body(
+        &self,
+        step_key: &str,
+        text: &str,
+        is_live: bool,
+        thinking_style: AgentThinkingStyle,
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let settings = cx.global::<AppThemeState>().settings.clone();
+        let use_mono = settings.agent_font_style.uses_mono(settings.agent_chat_style);
+        let line_h_mult = settings.agent_density.line_height();
+        let font_sz = (settings.agent_font_size - 1.0).max(11.0);
+        let line_h = font_sz * line_h_mult;
+
+        if thinking_style == AgentThinkingStyle::Timeline {
+            let milestones = parse_thinking_milestones(trimmed);
+            if milestones.is_empty() {
+                return None;
+            }
+            let total_steps = milestones.len();
+            let spine_col = tokens.border_subtle.opacity(0.68);
+            let mut step_els: Vec<AnyElement> = Vec::with_capacity(total_steps);
+            for (idx, (title, body)) in milestones.into_iter().enumerate() {
+                let is_last = idx + 1 == total_steps;
+                let dot_col = if is_live && is_last {
+                    tokens.accent
+                } else {
+                    tokens.warning.opacity(0.85)
+                };
+                let clean_body = strip_markdown_emphasis(&body);
+                let stream_step = is_live && is_last;
+                let body_view = (!clean_body.is_empty()).then(|| {
+                    let tv = self.rich_ui.cached_text_view(
+                        &format!("wstep-think-tl-{step_key}-{idx}"),
+                        &clean_body,
+                        cx,
+                    );
+                    div()
+                        .text_size(px(font_sz))
+                        .line_height(px(line_h))
+                        .italic()
+                        .text_color(tokens.text_muted)
+                        .child(
+                            TextView::new(&tv)
+                                .selectable(true)
+                                .stream_fade(stream_step),
+                        )
+                        .into_any_element()
+                });
+                step_els.push(
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .when(total_steps > 1, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left(px(-13.5))
+                                    .top(px(5.5))
+                                    .w(px(5.5))
+                                    .h(px(5.5))
+                                    .rounded_full()
+                                    .bg(dot_col),
+                            )
+                        })
+                        .when_some(title, |d, t| {
+                            d.child(
+                                div()
+                                    .text_size(px(font_sz))
+                                    .line_height(px(line_h))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text)
+                                    .child(t),
+                            )
+                        })
+                        .when_some(body_view, |d, bv| d.child(bv))
+                        .into_any_element(),
+                );
+            }
+            return Some(
+                div()
+                    .relative()
+                    .when(total_steps > 1, |d| d.pl(px(14.0)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
+                    .when(total_steps > 1, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(2.5))
+                                .top(px(7.0))
+                                .bottom(px(7.0))
+                                .w(px(1.0))
+                                .bg(spine_col),
+                        )
+                    })
+                    .children(step_els)
+                    .into_any_element(),
+            );
+        }
+
+        let clean = strip_markdown_emphasis(trimmed);
+        let tv = self
+            .rich_ui
+            .cached_text_view(&format!("wstep-think-md-{step_key}"), &clean, cx);
+        Some(
+            div()
+                .w_full()
+                .when(use_mono, |d| d.font_family(tokens.ui_mono.clone()))
+                .text_size(px(font_sz))
+                .line_height(px(line_h))
+                .italic()
+                .text_color(tokens.text_muted)
+                .child(TextView::new(&tv).selectable(true).stream_fade(is_live))
+                .into_any_element(),
+        )
+    }
+
+    fn render_read_group_step_body(
+        &self,
+        step_key: &str,
+        calls: &[&AgentToolCall],
+        tokens: &ThemeTokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hover_bg = tokens.hover_bg;
+        div()
+            .w_full()
+            .rounded(px(7.0))
+            .bg(tokens.surface_sunken.opacity(if tokens.is_dark { 0.72 } else { 0.85 }))
+            .border_1()
+            .border_color(tokens.border_subtle.opacity(0.75))
+            .p(px(5.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(calls.iter().enumerate().map(|(i, tc)| {
+                let target = self.tool_preview_target(tc);
+                let is_dir = target.as_ref().is_some_and(|(_, d)| *d);
+                let path_for_click = target.map(|(p, _)| p);
+                let raw = tc.file_path.as_deref().unwrap_or(&tc.title);
+                let rel = self.relative_display_path(raw);
+                let is_err =
+                    tc.status == AgentToolStatus::Failed || tc.exit_code.is_some_and(|c| c != 0);
+                let line_count = if tc.output_text.trim().is_empty() {
+                    None
+                } else {
+                    Some(tc.output_text.trim().lines().count())
+                };
+                let range_meta = serde_json::from_str::<serde_json::Value>(&tc.input_json)
+                    .ok()
+                    .and_then(|v| {
+                        let off = v.get("offset").and_then(|x| x.as_u64());
+                        let lim = v.get("limit").and_then(|x| x.as_u64());
+                        match (off, lim) {
+                            (Some(o), Some(l)) => Some(format!("L{o}–{}", o.saturating_add(l))),
+                            (Some(o), None) => Some(format!("from L{o}")),
+                            (None, Some(l)) => Some(format!("L1–{l}")),
+                            (None, None) => None,
+                        }
+                    })
+                    .or_else(|| {
+                        line_count.map(|n| format!("{n} line{}", if n == 1 { "" } else { "s" }))
+                    });
+
+                div()
+                    .id(SharedString::from(format!("wstep-rg-{step_key}-{i}")))
+                    .when(path_for_click.is_some(), |r| {
+                        r.cursor_pointer()
+                            .rounded(px(4.5))
+                            .hover(move |s| s.bg(hover_bg).text_color(tokens.text))
+                    })
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .text_size(px(11.0))
+                    .text_color(if is_err { tokens.danger } else { tokens.text_muted })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(p) = &path_for_click {
+                            cx.emit(AgentPaneEvent::OpenFile { path: p.clone() });
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                Icon::new(if is_dir {
+                                    IconName::Folder
+                                } else {
+                                    IconName::FileText
+                                })
+                                .size(px(11.0))
+                                .text_color(if is_err {
+                                    tokens.danger
+                                } else if is_dir {
+                                    tokens.warning
+                                } else {
+                                    tokens.accent.opacity(0.85)
+                                })
+                                .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .child(rel),
+                            ),
+                    )
+                    .when(is_err, |r| {
+                        r.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(tokens.ui_mono.clone())
+                                .text_size(px(9.8))
+                                .text_color(tokens.danger)
+                                .child("failed"),
+                        )
+                    })
+                    .when(!is_err, |r| {
+                        r.when_some(range_meta, |r2, meta| {
+                            r2.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(9.8))
+                                    .text_color(tokens.text_faint)
+                                    .child(meta),
+                            )
+                        })
+                    })
+            }))
             .into_any_element()
     }
 
@@ -5978,11 +6892,7 @@ impl AgentPaneView {
         .clamp(0.0, 1.0);
         let is_open = self.overlay == ActiveOverlay::TodoPane;
 
-        let done_col = if is_dark {
-            rgb_hex(0x67DF9F)
-        } else {
-            rgb_hex(0x16A34A)
-        };
+        let done_col = tokens.success;
         let hover_bg = if is_dark {
             Hsla::white().opacity(0.08)
         } else {
@@ -6135,7 +7045,7 @@ impl AgentPaneView {
                     .child(
                         Icon::new(IconName::Check)
                             .size(px(10.0))
-                            .text_color(legible_on(done_col, rgb_hex(0x0B0D10), Hsla::white())),
+                            .text_color(legible_on(done_col, dark_ink(tokens), Hsla::white())),
                     )
                     .into_any_element()
             } else if is_skip {
@@ -6354,26 +7264,10 @@ impl AgentPaneView {
         }
         if let Some(inv) = parse_skill_invocation_message(text) {
             let is_dark = tokens.is_dark;
-            let skill_ink = if is_dark {
-                rgb_hex(0x6EE7B7)
-            } else {
-                rgb_hex(0x047857)
-            };
-            let pill_bg = if is_dark {
-                rgb_hex(0x6EE7B7).opacity(0.13)
-            } else {
-                rgb_hex(0x10B981).opacity(0.12)
-            };
-            let pill_hover_bg = if is_dark {
-                rgb_hex(0x6EE7B7).opacity(0.22)
-            } else {
-                rgb_hex(0x10B981).opacity(0.20)
-            };
-            let pill_border = if is_dark {
-                rgb_hex(0x6EE7B7).opacity(0.30)
-            } else {
-                rgb_hex(0x059669).opacity(0.34)
-            };
+            let skill_ink = tokens.success;
+            let pill_bg = tokens.success.opacity(if is_dark { 0.13 } else { 0.12 });
+            let pill_hover_bg = tokens.success.opacity(if is_dark { 0.22 } else { 0.20 });
+            let pill_border = tokens.success.opacity(if is_dark { 0.30 } else { 0.34 });
             let doc_path = self.resolve_skill_doc_path(&inv.name, inv.path.as_deref());
             let tip = if doc_path.is_some() {
                 format!("Skill: {} · Click to inspect SKILL.md", inv.name)
@@ -6509,7 +7403,7 @@ impl AgentPaneView {
                             .border_1()
                             .border_color(border)
                             .bg(bg)
-                            .hover(|s| s.border_color(rgb_hex(0x8AC5BD).opacity(0.65)))
+                            .hover(|s| s.border_color(tokens.accent.opacity(0.65)))
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -6693,8 +7587,7 @@ impl AgentPaneView {
 
     /// Upgraded reasoning renderer supporting `Timeline` (milestone dots + vertical spine),
     /// `CompactRow` (single quiet collapsible row), `Narrative` (classic warm italic prose),
-    /// and `Hidden` — honoring `agent_fold_thinking`, `agent_thought_lines`, `agent_font_style`,
-    /// and `agent_line_height` with zero scroll-yank on toggle!
+    /// and `Hidden` — honoring `agent_font_style` and `agent_density` with zero scroll-yank on toggle!
     fn render_thinking_narrative(
         &self,
         id: &str,
@@ -7386,7 +8279,6 @@ impl AgentPaneView {
             .global::<AppThemeState>()
             .settings
             .agent_tool_visual_style;
-        let in_grace = self.is_tool_in_spotlight_grace(&tc.call_id);
         let force_framed = tool_vis == AgentToolVisualStyle::FramedCards;
         if tool_vis == AgentToolVisualStyle::Minimal {
             if tc.category == AgentToolCategory::Subagent {
@@ -7404,22 +8296,22 @@ impl AgentPaneView {
                         || tc.status == AgentToolStatus::Running
                         || tc.expanded =>
                 {
-                    return render_rich_grep_card(self, tc, in_grace, force_framed, tokens, cx);
+                    return render_rich_grep_card(self, tc, false, force_framed, tokens, cx);
                 }
                 AgentToolCategory::Read
                     if !tc.output_text.trim().is_empty()
                         || tc.status == AgentToolStatus::Running
                         || tc.expanded =>
                 {
-                    return render_rich_read_card(self, tc, in_grace, force_framed, tokens, cx);
+                    return render_rich_read_card(self, tc, false, force_framed, tokens, cx);
                 }
                 _ => {}
             }
         }
         match tc.category {
-            AgentToolCategory::Shell => self.render_shell_block(tc, in_grace, tokens, cx),
+            AgentToolCategory::Shell => self.render_shell_block(tc, false, tokens, cx),
             AgentToolCategory::Edit if tc.diff.is_some() => {
-                self.render_diff_card(tc, tokens, cx)
+                self.render_diff_card(tc, false, tokens, cx)
             }
             AgentToolCategory::Subagent => self.render_subagent_inline_row(tc, tokens, cx),
             AgentToolCategory::Mcp => self.render_mcp_tool_row(tc, tokens, cx),
@@ -7453,7 +8345,7 @@ impl AgentPaneView {
         let status_col = match tc.status {
             AgentToolStatus::Running => tokens.accent,
             AgentToolStatus::Completed => tokens.text_faint,
-            AgentToolStatus::Failed => rgb_hex(0xF27983),
+            AgentToolStatus::Failed => tokens.danger,
         };
         let label_name = if tc.name.trim().is_empty() {
             "tool".to_string()
@@ -7542,7 +8434,7 @@ impl AgentPaneView {
     fn render_shell_block(
         &self,
         tc: &AgentToolCall,
-        in_grace: bool,
+        hide_header: bool,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -7553,9 +8445,9 @@ impl AgentPaneView {
         let command_preview = extract_command_preview(&tc.input_json, &tc.title);
         let block_id = format!("tool-script-{}", tc.call_id);
         let has_active_local_run = self.rich_ui_ref().is_script_running(&block_id);
-        let show_card = tc.status == AgentToolStatus::Running
+        let show_card = hide_header
+            || tc.status == AgentToolStatus::Running
             || tc.expanded
-            || in_grace
             || detailed_cards
             || has_active_local_run;
 
@@ -7704,12 +8596,13 @@ impl AgentPaneView {
                 .into_any_element();
         }
 
-        render_tool_script_card(self, tc, &command_preview, tokens, cx)
+        render_tool_script_card(self, tc, &command_preview, hide_header, tokens, cx)
     }
 
     fn render_diff_card(
         &self,
         tc: &AgentToolCall,
+        hide_header: bool,
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -7726,17 +8619,11 @@ impl AgentPaneView {
         let extra_files = tc.extra_diffs.len();
         let rel_path = self.relative_display_path(&diff.path);
         let open_path = self.resolve_path(&diff.path);
-        let is_dark = tokens.is_dark;
-        let in_grace = self.is_tool_in_spotlight_grace(&tc.call_id);
         let fold_work = cx.global::<AppThemeState>().settings.agent_fold_work;
-        let show_body = tc.expanded
-            || in_grace
+        let show_body = hide_header
+            || tc.expanded
             || (!fold_work && style != AgentDiffViewStyle::Compact);
-        let card_bg = if is_dark {
-            mix_hsla(tokens.term_bg, Hsla::black(), 0.22).opacity(0.88)
-        } else {
-            Hsla::black().opacity(0.032)
-        };
+        let card_bg = tokens.code_bg;
         let border_c = tokens.border_subtle;
         let hover_bg = tokens.hover_bg;
         let call_id = tc.call_id.clone();
@@ -7845,6 +8732,111 @@ impl AgentPaneView {
                                 .text_color(tokens.text_faint),
                         ),
                 )
+                .into_any_element();
+        }
+
+        if hide_header {
+            let pane_rel = self.relative_display_path(&diff.path);
+            return div()
+                .id(SharedString::from(format!("diff-{}", tc.call_id)))
+                .rounded(px(8.0))
+                .bg(card_bg)
+                .border_1()
+                .border_color(border_c)
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(px(9.0))
+                        .py(px(4.5))
+                        .border_b_1()
+                        .border_color(border_c.opacity(0.60))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("diff-open-{}", tc.call_id)))
+                                .cursor_pointer()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(10.2))
+                                .text_color(tokens.text_faint)
+                                .hover(|s| s.text_color(tokens.text))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(AgentPaneEvent::OpenFile {
+                                        path: open_path.clone(),
+                                    });
+                                }))
+                                .child("Open file"),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .children(AgentDiffViewStyle::ALL.iter().copied().map(|st| {
+                                    let active = st == style;
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "diff-mode-{}-{}",
+                                            tc.call_id,
+                                            st.label()
+                                        )))
+                                        .cursor_pointer()
+                                        .px(px(5.5))
+                                        .py(px(1.5))
+                                        .rounded(px(4.5))
+                                        .bg(if active {
+                                            tokens.active_bg
+                                        } else {
+                                            Hsla::transparent_black()
+                                        })
+                                        .text_size(px(9.8))
+                                        .text_color(if active {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_muted
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.pause_transcript_tail_follow();
+                                            this.diff_style_override = Some(st);
+                                            cx.notify();
+                                        }))
+                                        .child(st.label())
+                                }))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("diff-pane-{}", tc.call_id)))
+                                        .cursor_pointer()
+                                        .px(px(5.5))
+                                        .py(px(1.5))
+                                        .rounded(px(4.5))
+                                        .hover(move |s| s.bg(hover_bg))
+                                        .text_size(px(9.8))
+                                        .text_color(tokens.text_muted)
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_diff_review(
+                                                Some(pane_rel.clone()),
+                                                false,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Diff Pane"),
+                                ),
+                        ),
+                )
+                .child(render_inline_diff_body(&tc.call_id, diff, style, true, tokens))
                 .into_any_element();
         }
 
@@ -7989,7 +8981,7 @@ impl AgentPaneView {
                             ),
                     ),
             )
-            .child(render_inline_diff_body(diff, style, tc.expanded, tokens))
+            .child(render_inline_diff_body(&tc.call_id, diff, style, tc.expanded, tokens))
             .into_any_element()
     }
 
@@ -8363,7 +9355,7 @@ impl AgentPaneView {
         tokens: &ThemeTokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (mut icon, mut accent) = tool_category_visual(tc.category);
+        let (mut icon, mut accent) = tool_category_visual(tc.category, tokens);
         let call_id_row = tc.call_id.clone();
         let settings = &cx.global::<AppThemeState>().settings;
         let show_timings = settings.agent_show_tool_timings;
@@ -9144,16 +10136,8 @@ impl AgentPaneView {
         } else {
             Hsla::black().opacity(0.10)
         };
-        let ok_col = if is_dark {
-            rgb_hex(0x67DF9F)
-        } else {
-            rgb_hex(0x16A34A)
-        };
-        let err_col = if is_dark {
-            rgb_hex(0xF87171)
-        } else {
-            rgb_hex(0xDC2626)
-        };
+        let ok_col = tokens.success;
+        let err_col = tokens.danger;
 
         // Compact resolved card inside the scrollable transcript.
         if let Some(res_label) = &e.resolved {
@@ -9798,10 +10782,10 @@ impl AgentPaneView {
                                         .px(px(5.5))
                                         .py(px(1.0))
                                         .rounded(px(4.0))
-                                        .bg(rgb_hex(0xEAB308).opacity(0.18))
+                                        .bg(tokens.warning.opacity(0.18))
                                         .text_size(px(10.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb_hex(0xEAB308))
+                                        .text_color(tokens.warning)
                                         .child("Edited"),
                                 )
                             }),
@@ -10443,7 +11427,7 @@ impl AgentPaneView {
                                                     .size(px(10.0))
                                                     .text_color(legible_on(
                                                         accent,
-                                                        rgb_hex(0x0B0D10),
+                                                        dark_ink(tokens),
                                                         Hsla::white(),
                                                     )),
                                             )
@@ -10550,7 +11534,7 @@ impl AgentPaneView {
                                                             .size(px(10.0))
                                                             .text_color(legible_on(
                                                                 accent,
-                                                                rgb_hex(0x0B0D10),
+                                                                dark_ink(tokens),
                                                                 Hsla::white(),
                                                             )),
                                                     )
@@ -10736,7 +11720,7 @@ impl AgentPaneView {
                             .flex_1()
                             .min_w_0()
                             .text_size(px(11.0))
-                            .text_color(rgb_hex(0xF27983))
+                            .text_color(tokens.danger)
                             .when_some(validation_err, |d, err| d.child(err)),
                     )
                     .child(
@@ -11418,24 +12402,20 @@ impl AgentPaneView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (dot_color, role_bg) = subagent_role_colors(&worker.agent_role, worker.status);
+        let (dot_color, role_bg) = subagent_role_colors(&worker.agent_role, worker.status, tokens);
         let is_running = worker.status == AgentToolStatus::Running;
         let is_failed = worker.status == AgentToolStatus::Failed;
         let is_dark = tokens.is_dark;
         let reduce_motion = cx.reduce_motion();
-        let card_bg = if is_dark {
-            rgb_hex(0x131518).opacity(0.86)
-        } else {
-            cx.theme().popover
-        };
+        let card_bg = tokens.surface_raised;
         let border_c = tokens.border_subtle;
         let hover_bg = tokens.hover_bg;
         let status_col = if is_failed {
-            rgb_hex(0xF27983)
+            tokens.danger
         } else if is_running {
-            rgb_hex(0xE8B968)
+            tokens.warning
         } else {
-            rgb_hex(0x5EB878)
+            tokens.success
         };
         let status_label = if is_failed {
             "Failed"
@@ -11793,19 +12773,19 @@ impl AgentPaneView {
                                                         .px(px(8.0))
                                                         .py(px(5.0))
                                                         .rounded(px(6.0))
-                                                        .bg(rgb_hex(0xE8B968).opacity(0.08))
+                                                        .bg(tokens.warning.opacity(0.08))
                                                         .flex()
                                                         .items_center()
                                                         .gap(px(7.0))
                                                         .font_family(tokens.ui_mono.clone())
                                                         .text_size(px(11.2))
-                                                        .text_color(rgb_hex(0xE8B968))
+                                                        .text_color(tokens.warning)
                                                         .child(
                                                             div()
                                                                 .w(px(6.0))
                                                                 .h(px(6.0))
                                                                 .rounded_full()
-                                                                .bg(rgb_hex(0xE8B968)
+                                                                .bg(tokens.warning
                                                                     .opacity(pulse_alpha)),
                                                         )
                                                         .child(ct)
@@ -11834,7 +12814,7 @@ impl AgentPaneView {
                                                             Icon::new(IconName::Check)
                                                                 .size(px(10.0))
                                                                 .text_color(
-                                                                    rgb_hex(0x5EB878).opacity(0.85),
+                                                                    tokens.success.opacity(0.85),
                                                                 ),
                                                         )
                                                         .child(rt.tool.clone())
@@ -11853,14 +12833,10 @@ impl AgentPaneView {
                             )
                             // Worker IRC feed
                             .when(!worker_irc_messages.is_empty(), |el| {
-                                let emerald = if is_dark {
-                                    rgb_hex(0x22C55E)
-                                } else {
-                                    rgb_hex(0x16A34A)
-                                };
-                                let fail_red = rgb_hex(0xF27983);
-                                let amber = rgb_hex(0xE8B968);
-                                let peer_green = rgb_hex(0x5EB878);
+                                let emerald = tokens.success;
+                                let fail_red = tokens.danger;
+                                let amber = tokens.warning;
+                                let peer_green = tokens.success;
                                 let item_bg = if is_dark {
                                     Hsla::white().opacity(0.03)
                                 } else {
@@ -12150,7 +13126,7 @@ impl AgentPaneView {
         } else {
             0.25 + 0.75 * stage_t
         };
-        let status_col = tool_status_color(job.status);
+        let status_col = tool_status_color(job.status, tokens);
         let cmd_preview = extract_command_preview(&job.input_json, &job.title);
         let output_body = if !job.terminal_output.trim().is_empty() {
             job.terminal_output.clone()
@@ -12560,7 +13536,7 @@ impl AgentPaneView {
                         .when(is_chat_bubble, |b| b.shadow(bubble_composer_shadows(is_dark)))
                 })
                 .bg(composer_bg)
-                .hover(move |s| s.border_color(rgb_hex(0x8AC5BD).opacity(0.42)))
+                .hover(move |s| s.border_color(tokens.accent.opacity(0.42)))
                 .flex()
                 .items_center()
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -12624,6 +13600,9 @@ impl AgentPaneView {
             let text_muted_q = tokens.text_muted;
             let text_q = tokens.text;
             let border_q = tokens.border_subtle;
+            let warning_q = tokens.warning;
+            let accent_q = tokens.accent;
+            let is_cancelling_q = self.snapshot.cancelling_turn;
             smooth_reveal(
                 ("agent-queue-reveal", pane_key),
                 self.queue_expanded,
@@ -12660,18 +13639,24 @@ impl AgentPaneView {
                                                 .py(px(1.0))
                                                 .rounded(px(4.0))
                                                 .bg(if is_steering {
-                                                    rgb_hex(0xE8B968).opacity(0.14)
+                                                    warning_q.opacity(0.14)
                                                 } else {
-                                                    rgb_hex(0x8AC5BD).opacity(0.14)
+                                                    accent_q.opacity(0.14)
                                                 })
                                                 .text_size(px(10.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(if is_steering {
-                                                    rgb_hex(0xE8B968)
+                                                    warning_q
                                                 } else {
-                                                    rgb_hex(0x8AC5BD)
+                                                    accent_q
                                                 })
-                                                .child(if is_steering { "Sent" } else { "Queued" }),
+                                                .child(if is_steering {
+                                                    "Sent"
+                                                } else if is_cancelling_q {
+                                                    "Queued · stopping"
+                                                } else {
+                                                    "Queued"
+                                                }),
                                         )
                                         .when(!q.images.is_empty(), |row| {
                                             let img_label = if q.images.len() == 1 {
@@ -12752,13 +13737,13 @@ impl AgentPaneView {
                                                 .px(px(6.5))
                                                 .py(px(1.5))
                                                 .rounded(px(4.5))
-                                                .bg(rgb_hex(0xE8B968).opacity(0.14))
+                                                .bg(warning_q.opacity(0.14))
                                                 .border_1()
-                                                .border_color(rgb_hex(0xE8B968).opacity(0.35))
+                                                .border_color(warning_q.opacity(0.35))
                                                 .text_size(px(10.0))
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb_hex(0xE8B968))
-                                                .hover(move |s| s.bg(rgb_hex(0xE8B968).opacity(0.24)))
+                                                .text_color(warning_q)
+                                                .hover(move |s| s.bg(warning_q.opacity(0.24)))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(sess) = &this.session {
                                                         this.last_queued_msg = None;
@@ -12825,16 +13810,9 @@ impl AgentPaneView {
             && !is_inspecting_sub;
         let has_ctx_window =
             !hero_mode && !is_inspecting_sub && self.snapshot.usage.context_window > 0;
-        let show_ctx_progress_bar = has_ctx_window
-            && matches!(
-                ctx_bar_style,
-                AgentContextBarStyle::ProgressBar | AgentContextBarStyle::Both
-            );
-        let show_ctx_chip = has_ctx_window
-            && matches!(
-                ctx_bar_style,
-                AgentContextBarStyle::RingChip | AgentContextBarStyle::Both
-            );
+        let show_ctx_progress_bar =
+            has_ctx_window && ctx_bar_style == AgentContextBarStyle::ProgressBar;
+        let show_ctx_chip = has_ctx_window && ctx_bar_style == AgentContextBarStyle::RingChip;
         let show_status_row = !hero_mode
             && ((is_streaming && !show_activity_ticker)
                 || pending_perms > 0
@@ -12852,7 +13830,7 @@ impl AgentPaneView {
         let ctx_tip = format!(
             "{ctx_pct_str} context ({ctx_used_str} / {ctx_window_label}{ctx_cost_part}) — click for breakdown"
         );
-        let ring_col = context_ring_color(ratio);
+        let ring_col = context_ring_color(ratio, tokens);
         let ctx_track_col = if is_dark {
             Hsla::white().opacity(0.12)
         } else {
@@ -13103,7 +14081,7 @@ impl AgentPaneView {
                         .when(show_ctx_progress_bar, |row| {
                             row.child(
                                 div()
-                                    .id("composer-context-progress-bar")
+                                    .id("composer-context-progress-readout")
                                     .cursor_pointer()
                                     .flex_shrink_0()
                                     .px(px(5.0))
@@ -13112,7 +14090,7 @@ impl AgentPaneView {
                                     .hover(move |s| s.bg(hover_bg))
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.5))
+                                    .gap(px(4.0))
                                     .font_family(tokens.ui_mono.clone())
                                     .text_size(px(10.5))
                                     .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
@@ -13128,13 +14106,6 @@ impl AgentPaneView {
                                             };
                                         cx.notify();
                                     }))
-                                    .child(render_progress_ring(
-                                        smooth_ctx_ratio,
-                                        11.0,
-                                        1.8,
-                                        ring_col,
-                                        ctx_track_col,
-                                    ))
                                     .child(div().text_color(pct_col).child(pct_label))
                                     .child(div().text_color(tokens.text_faint).child("·"))
                                     .child(div().text_color(tokens.text_faint).child(win_label)),
@@ -13205,13 +14176,13 @@ impl AgentPaneView {
                                             .h(px(20.0))
                                             .px(px(7.5))
                                             .rounded_full()
-                                            .bg(rgb_hex(0xEAB308).opacity(0.14))
+                                            .bg(tokens.warning.opacity(0.14))
                                             .flex()
                                             .items_center()
                                             .gap(px(4.5))
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb_hex(0xFACC15))
+                                            .text_color(tokens.warning)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.jump_to_latest(cx);
                                             }))
@@ -13227,13 +14198,13 @@ impl AgentPaneView {
                                             .h(px(20.0))
                                             .px(px(7.5))
                                             .rounded_full()
-                                            .bg(rgb_hex(0x60A5FA).opacity(0.14))
+                                            .bg(tokens.info.opacity(0.14))
                                             .flex()
                                             .items_center()
                                             .gap(px(4.5))
                                             .text_size(px(10.5))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb_hex(0x93C5FD))
+                                            .text_color(tokens.info)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.jump_to_latest(cx);
                                             }))
@@ -13246,11 +14217,11 @@ impl AgentPaneView {
                                             .h(px(20.0))
                                             .px(px(7.0))
                                             .rounded_full()
-                                            .bg(rgb_hex(0x4C847E).opacity(0.16))
+                                            .bg(tokens.accent.opacity(0.16))
                                             .flex()
                                             .items_center()
                                             .text_size(px(10.2))
-                                            .text_color(rgb_hex(0xA6DDD5))
+                                            .text_color(tokens.accent)
                                             .child(if c.active {
                                                 "Compacting…"
                                             } else {
@@ -13264,11 +14235,11 @@ impl AgentPaneView {
                                             .h(px(20.0))
                                             .px(px(7.0))
                                             .rounded_full()
-                                            .bg(rgb_hex(0xF59E0B).opacity(0.15))
+                                            .bg(tokens.warning.opacity(0.15))
                                             .flex()
                                             .items_center()
                                             .text_size(px(10.2))
-                                            .text_color(rgb_hex(0xFCD34D))
+                                            .text_color(tokens.warning)
                                             .child(format!(
                                                 "Retry {}/{}",
                                                 rt.attempt, rt.max_attempts
@@ -13294,15 +14265,18 @@ impl AgentPaneView {
                 };
                 let dock_bg = if is_structured_form {
                     translucent_theme_surface(tokens, 0.04, 0.96)
-                } else if is_dark {
-                    rgb_hex(0x1C1810).opacity(0.92)
                 } else {
-                    rgb_hex(0xFFFBEB)
+                    mix_hsla(
+                        tokens.surface_raised,
+                        tokens.warning,
+                        if is_dark { 0.08 } else { 0.07 },
+                    )
+                    .opacity(0.95)
                 };
                 let dock_border = if is_structured_form {
                     tokens.accent.opacity(0.42)
                 } else {
-                    rgb_hex(0xEAB308).opacity(0.45)
+                    tokens.warning.opacity(0.45)
                 };
                 let approval_max_h = {
                     let base_cap = if is_structured_form { 520.0 } else { 220.0 };
@@ -13380,9 +14354,9 @@ impl AgentPaneView {
                 el.child(
                     div()
                         .rounded(px(9.0))
-                        .bg(rgb_hex(0xE8B968).opacity(0.12))
+                        .bg(tokens.warning.opacity(0.12))
                         .border_1()
-                        .border_color(rgb_hex(0xE8B968).opacity(0.40))
+                        .border_color(tokens.warning.opacity(0.40))
                         .px(px(10.0))
                         .py(px(7.0))
                         .flex()
@@ -13700,11 +14674,17 @@ impl AgentPaneView {
                                                 .text_size(px(10.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(if first_steering {
-                                                    rgb_hex(0xE8B968)
+                                                    tokens.warning
                                                 } else {
                                                     tokens.accent
                                                 })
-                                                .child(if first_steering { "↳ Sent" } else { "↳ Queued" }),
+                                                .child(if first_steering {
+                                                    "↳ Sent"
+                                                } else if self.snapshot.cancelling_turn {
+                                                    "↳ Queued · stopping…"
+                                                } else {
+                                                    "↳ Queued"
+                                                }),
                                         )
                                         .child(
                                             div()
@@ -13810,11 +14790,7 @@ impl AgentPaneView {
         } else {
             Hsla::black().opacity(0.12)
         };
-        let att_rm_bg = if is_dark {
-            rgb_hex(0x161719).opacity(0.92)
-        } else {
-            Hsla::white().opacity(0.94)
-        };
+        let att_rm_bg = tokens.surface_raised.opacity(0.94);
         let attach_btn_bg = if is_dark {
             Hsla::white().opacity(0.07)
         } else {
@@ -13862,7 +14838,7 @@ impl AgentPaneView {
                                 .border_1()
                                 .border_color(att_border)
                                 .bg(attach_btn_bg)
-                                .hover(|s| s.border_color(rgb_hex(0x8AC5BD).opacity(0.70)))
+                                .hover(|s| s.border_color(tokens.accent.opacity(0.70)))
                                 .tooltip(move |window, cx| {
                                     Tooltip::new(tip.clone()).build(window, cx)
                                 })
@@ -13893,7 +14869,7 @@ impl AgentPaneView {
                                 .text_color(tokens.text_muted)
                                 .hover(|s| {
                                     s.text_color(tokens.text)
-                                        .border_color(rgb_hex(0xEF4444).opacity(0.65))
+                                        .border_color(tokens.danger.opacity(0.65))
                                 })
                                 .tooltip(|window, cx| Tooltip::new("Remove image").build(window, cx))
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -13912,9 +14888,9 @@ impl AgentPaneView {
                 .px(px(9.0))
                 .py(px(5.0))
                 .rounded(px(7.0))
-                .bg(rgb_hex(0xEF4444).opacity(0.12))
+                .bg(tokens.danger.opacity(0.12))
                 .border_1()
-                .border_color(rgb_hex(0xEF4444).opacity(0.32))
+                .border_color(tokens.danger.opacity(0.32))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -14161,16 +15137,16 @@ impl AgentPaneView {
                             .h(px(26.0))
                             .px(px(9.0))
                             .rounded_full()
-                            .bg(rgb_hex(0x8AC5BD).opacity(0.16))
+                            .bg(tokens.accent.opacity(0.16))
                             .border_1()
-                            .border_color(rgb_hex(0x8AC5BD).opacity(0.35))
+                            .border_color(tokens.accent.opacity(0.35))
                             .hover(|s| s.opacity(0.88))
                             .flex()
                             .items_center()
                             .gap(px(4.0))
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb_hex(0x8AC5BD))
+                            .text_color(tokens.accent)
                             .tooltip({
                                 let sub_running = self.snapshot.active_subagent_count() > 0;
                                 move |window, cx| {
@@ -14200,11 +15176,7 @@ impl AgentPaneView {
                     .w(px(28.0))
                     .h(px(28.0))
                     .rounded_full()
-                    .bg(if is_dark {
-                        rgb_hex(0xEDEDEB)
-                    } else {
-                        rgb_hex(0x181A1C)
-                    })
+                    .bg(tokens.text)
                     .hover(|s| s.opacity(0.88))
                     .flex()
                     .items_center()
@@ -14218,11 +15190,7 @@ impl AgentPaneView {
                     .child(
                         Icon::new(IconName::Square)
                             .size(px(11.0))
-                            .text_color(if is_dark {
-                                rgb_hex(0x141517)
-                            } else {
-                                Hsla::white()
-                            }),
+                            .text_color(tokens.term_bg),
                     )
                     .into_any_element()
             } else {
@@ -14232,11 +15200,7 @@ impl AgentPaneView {
                     .w(px(28.0))
                     .h(px(28.0))
                     .rounded_full()
-                    .bg(if is_dark {
-                        rgb_hex(0xEDEDEB)
-                    } else {
-                        rgb_hex(0x181A1C)
-                    })
+                    .bg(tokens.text)
                     .hover(|s| s.opacity(0.88))
                     .flex()
                     .items_center()
@@ -14247,11 +15211,7 @@ impl AgentPaneView {
                     .child(
                         Icon::new(IconName::ArrowUp)
                             .size(px(13.5))
-                            .text_color(if is_dark {
-                                rgb_hex(0x141517)
-                            } else {
-                                Hsla::white()
-                            }),
+                            .text_color(tokens.term_bg),
                     )
                     .into_any_element()
             });
@@ -14439,7 +15399,7 @@ impl AgentPaneView {
                                 })
                                 .size(px(11.5))
                                 .text_color(if self.layerfs_workspace.is_some() {
-                                    rgb_hex(0x8AC5BD)
+                                    tokens.accent
                                 } else {
                                     tokens.text_muted
                                 }),
@@ -14470,11 +15430,11 @@ impl AgentPaneView {
                                             .w(px(5.5))
                                             .h(px(5.5))
                                             .rounded_full()
-                                            .bg(rgb_hex(0xEAB308)),
+                                            .bg(tokens.warning),
                                     )
                                     .child(
                                         div()
-                                            .text_color(rgb_hex(0xEAB308))
+                                            .text_color(tokens.warning)
                                             .child(format!("{}", self.git_dirty_count)),
                                     )
                                 }),
@@ -14627,75 +15587,248 @@ impl AgentPaneView {
         let (composer_body, bubble_footer_model): (AnyElement, Option<AnyElement>) =
             if status_bar_style == AgentStatusBarStyle::DockedFooter {
                 let _ = model_and_mode_controls;
-                (
+                let prompt_prefix = || {
                     div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .when_some(attachments_tray, |el, tray| el.child(tray))
-                        .when_some(attachment_notice_el, |el, note| el.child(note))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_end()
-                                .gap(px(8.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .pb(px(5.0))
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(tokens.accent)
-                                        .child(">"),
-                                )
-                                .child(div().flex_1().min_w_0().child(textarea_el))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .when_some(bubble_status_pills, |el, pills| el.child(pills))
-                                        .child(attach_btn)
-                                        .child(queue_and_send_controls),
-                                ),
-                        )
-                        .into_any_element(),
-                    None,
-                )
+                        .flex_shrink_0()
+                        .pb(px(5.0))
+                        .font_family(tokens.ui_mono.clone())
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(tokens.accent)
+                        .child(">")
+                };
+                match composer_layout {
+                    AgentComposerLayout::Standard => (
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .when_some(attachments_tray, |el, tray| el.child(tray))
+                            .when_some(attachment_notice_el, |el, note| el.child(note))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.0))
+                                    .child(prompt_prefix().pt(px(4.0)))
+                                    .child(div().flex_1().min_w_0().child(textarea_el)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(attach_btn)
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when_some(bubble_status_pills, |el, pills| {
+                                                el.child(pills)
+                                            })
+                                            .child(queue_and_send_controls),
+                                    ),
+                            )
+                            .into_any_element(),
+                        None,
+                    ),
+                    AgentComposerLayout::BubbleInline => (
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .when_some(attachments_tray, |el, tray| el.child(tray))
+                            .when_some(attachment_notice_el, |el, note| el.child(note))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_end()
+                                    .gap(px(8.0))
+                                    .child(prompt_prefix())
+                                    .child(div().flex_1().min_w_0().child(textarea_el))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when_some(bubble_status_pills, |el, pills| {
+                                                el.child(pills)
+                                            })
+                                            .child(attach_btn)
+                                            .child(queue_and_send_controls),
+                                    ),
+                            )
+                            .into_any_element(),
+                        None,
+                    ),
+                    AgentComposerLayout::TopToolbar => (
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .pb(px(6.0))
+                                    .border_b_1()
+                                    .border_color(tokens.border_subtle.opacity(0.65))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(attach_btn)
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when_some(bubble_status_pills, |el, pills| {
+                                                el.child(pills)
+                                            }),
+                                    ),
+                            )
+                            .when_some(attachments_tray, |el, tray| el.child(tray))
+                            .when_some(attachment_notice_el, |el, note| el.child(note))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_end()
+                                    .gap(px(8.0))
+                                    .child(prompt_prefix())
+                                    .child(div().flex_1().min_w_0().child(textarea_el))
+                                    .child(queue_and_send_controls),
+                            )
+                            .into_any_element(),
+                        None,
+                    ),
+                }
             } else if status_bar_style == AgentStatusBarStyle::Minimal {
-                (
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .when_some(attachments_tray, |el, tray| el.child(tray))
-                        .when_some(attachment_notice_el, |el, note| el.child(note))
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_end()
-                                .gap(px(8.0))
-                                .child(attach_btn)
-                                .child(div().flex_1().min_w_0().child(textarea_el))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .when_some(bubble_status_pills, |el, pills| el.child(pills))
-                                        .child(queue_and_send_controls),
-                                ),
-                        )
-                        .into_any_element(),
-                    Some(model_and_mode_controls.into_any_element()),
-                )
+                match composer_layout {
+                    AgentComposerLayout::Standard => (
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .when_some(attachments_tray, |el, tray| el.child(tray))
+                            .when_some(attachment_notice_el, |el, note| el.child(note))
+                            .child(textarea_el)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .child(attach_btn)
+                                            .child(model_and_mode_controls),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when_some(bubble_status_pills, |el, pills| {
+                                                el.child(pills)
+                                            })
+                                            .child(queue_and_send_controls),
+                                    ),
+                            )
+                            .into_any_element(),
+                        None,
+                    ),
+                    AgentComposerLayout::BubbleInline => (
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .when_some(attachments_tray, |el, tray| el.child(tray))
+                            .when_some(attachment_notice_el, |el, note| el.child(note))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_end()
+                                    .gap(px(8.0))
+                                    .child(attach_btn)
+                                    .child(div().flex_1().min_w_0().child(textarea_el))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when_some(bubble_status_pills, |el, pills| {
+                                                el.child(pills)
+                                            })
+                                            .child(queue_and_send_controls),
+                                    ),
+                            )
+                            .into_any_element(),
+                        Some(model_and_mode_controls.into_any_element()),
+                    ),
+                    AgentComposerLayout::TopToolbar => (
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .pb(px(7.0))
+                                    .border_b_1()
+                                    .border_color(tokens.border_subtle.opacity(0.65))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().min_w_0().child(model_and_mode_controls))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .when_some(bubble_status_pills, |el, pills| {
+                                                el.child(pills)
+                                            }),
+                                    ),
+                            )
+                            .when_some(attachments_tray, |el, tray| el.child(tray))
+                            .when_some(attachment_notice_el, |el, note| el.child(note))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_end()
+                                    .gap(px(8.0))
+                                    .child(attach_btn)
+                                    .child(div().flex_1().min_w_0().child(textarea_el))
+                                    .child(queue_and_send_controls),
+                            )
+                            .into_any_element(),
+                        None,
+                    ),
+                }
             } else {
                 match composer_layout {
                     AgentComposerLayout::Standard => (
@@ -14961,11 +16094,11 @@ impl AgentPaneView {
             let (role_icon, role_col, subject_title, status_badge_label, status_col, is_live_task) =
                 if let Some(wid) = self.inspecting_worker_id.as_deref() {
                     if let Some(w) = self.snapshot.subagents.iter().find(|w| w.id == wid) {
-                        let (r_col, _) = subagent_role_colors(&w.agent_role, w.status);
+                        let (r_col, _) = subagent_role_colors(&w.agent_role, w.status, tokens);
                         let (s_lbl, s_col, live) = match w.status {
-                            AgentToolStatus::Running => ("Live", rgb_hex(0xE8B968), true),
-                            AgentToolStatus::Completed => ("Done", rgb_hex(0x5EB878), false),
-                            AgentToolStatus::Failed => ("Failed", rgb_hex(0xF27983), false),
+                            AgentToolStatus::Running => ("Live", tokens.warning, true),
+                            AgentToolStatus::Completed => ("Done", tokens.success, false),
+                            AgentToolStatus::Failed => ("Failed", tokens.danger, false),
                         };
                         (
                             subagent_role_icon(&w.agent_role),
@@ -14981,7 +16114,7 @@ impl AgentPaneView {
                             tokens.accent,
                             "Subagent".to_string(),
                             "Done",
-                            rgb_hex(0x5EB878),
+                            tokens.success,
                             false,
                         )
                     }
@@ -14996,7 +16129,7 @@ impl AgentPaneView {
                             tokens.accent,
                             tc.title.clone(),
                             if live { "Live" } else { "Done" },
-                            tool_status_color(tc.status),
+                            tool_status_color(tc.status, tokens),
                             live,
                         )
                     } else {
@@ -15005,7 +16138,7 @@ impl AgentPaneView {
                             tokens.accent,
                             "Background Job".to_string(),
                             "Live",
-                            rgb_hex(0xE8B968),
+                            tokens.warning,
                             true,
                         )
                     }
@@ -15015,7 +16148,7 @@ impl AgentPaneView {
                         tokens.accent,
                         "Task".to_string(),
                         "Done",
-                        rgb_hex(0x5EB878),
+                        tokens.success,
                         false,
                     )
                 };
@@ -15225,6 +16358,65 @@ impl AgentPaneView {
                 .into_any_element()
         };
 
+        let ctx_hairline_edge = (show_ctx_progress_bar && !is_inspecting_sub).then(|| {
+            let bar_col = context_progress_edge_color(smooth_ctx_ratio, tokens);
+            let reduce_motion = cx.reduce_motion();
+            let fill_frac = smooth_ctx_ratio.clamp(0.012, 1.0);
+            let shimmer_pos = (self.anim_phase * 0.55).rem_euclid(1.36) - 0.30;
+            let inset_x = if full_bleed_dock {
+                0.0
+            } else {
+                (chassis_radius * 0.55).clamp(4.0, 14.0)
+            };
+            let tip = ctx_tip.clone();
+            div()
+                .id("composer-context-hairline-edge")
+                .cursor_pointer()
+                .w_full()
+                .px(px(inset_x))
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.overlay = if this.overlay == ActiveOverlay::ContextBreakdown {
+                        ActiveOverlay::None
+                    } else {
+                        ActiveOverlay::ContextBreakdown
+                    };
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .h(px(1.5))
+                        .rounded_full()
+                        .bg(tokens.border_subtle.opacity(0.42))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .relative()
+                                .h_full()
+                                .w(relative(fill_frac))
+                                .rounded_full()
+                                .bg(bar_col)
+                                .overflow_hidden()
+                                .when(is_working && !reduce_motion, |fill| {
+                                    fill.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .left(relative(shimmer_pos))
+                                            .w(relative(0.30))
+                                            .bg(mix_hsla(bar_col, Hsla::white(), 0.55)
+                                                .opacity(0.75)),
+                                    )
+                                }),
+                        ),
+                )
+        });
+
+        let drag_border_col = tokens.accent.opacity(0.85);
         let composer_box = div()
             .key_context("AgentComposer")
             .on_mouse_down(
@@ -15254,11 +16446,12 @@ impl AgentPaneView {
             .relative()
             .w_full()
             .bg(composer_bg)
+            .when_some(ctx_hairline_edge, |d, edge| d.child(edge))
             .when_some(bash_preview_mode, |d, (label, local_only)| {
                 let badge_col = if local_only {
-                    rgb_hex(0xE8B968)
+                    tokens.warning
                 } else {
-                    rgb_hex(0x8AC5BD)
+                    tokens.accent
                 };
                 d.child(
                     div()
@@ -15290,9 +16483,7 @@ impl AgentPaneView {
                         ),
                 )
             })
-            .drag_over::<ExternalPaths>(|style, _, _, _| {
-                style.border_color(rgb_hex(0x8AC5BD).opacity(0.85))
-            })
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_color(drag_border_col))
             .when(full_bleed_dock, |d| {
                 d.border_t_1()
                     .border_color(border_c)
@@ -17814,10 +19005,10 @@ impl AgentPaneView {
                 .into_any_element()
         };
 
-        // 1. Flagship styles (Reader | Console | Zen) — orthogonal to Fold work
-        let style_seg = build_segmented(
-            "style",
-            AgentChatStyle::FLAGSHIPS
+        // 1. All 8 chat styles in two crisp 4-column rows — orthogonal to Fold work
+        let style_row_1 = build_segmented(
+            "style-a",
+            AgentChatStyle::ALL[..4]
                 .iter()
                 .copied()
                 .map(|preset| {
@@ -17831,6 +19022,30 @@ impl AgentPaneView {
                 .collect(),
             cx,
         );
+        let style_row_2 = build_segmented(
+            "style-b",
+            AgentChatStyle::ALL[4..]
+                .iter()
+                .copied()
+                .map(|preset| {
+                    (
+                        preset.label(),
+                        settings.agent_chat_style == preset,
+                        Box::new(move |s: &mut AppSettings| preset.apply_preset_to(s))
+                            as Box<dyn Fn(&mut AppSettings)>,
+                    )
+                })
+                .collect(),
+            cx,
+        );
+        let style_seg = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(style_row_1)
+            .child(style_row_2)
+            .into_any_element();
 
         // 2. Prominent Fold Work toggle
         let fold_on = settings.agent_fold_work;
@@ -17885,7 +19100,7 @@ impl AgentPaneView {
                         div()
                             .text_size(px(10.2))
                             .text_color(muted_col)
-                            .child("Show tools briefly, then fold"),
+                            .child("Keep recent work quiet under one header"),
                     ),
             )
             .child(
@@ -18067,7 +19282,6 @@ impl AgentPaneView {
                         settings.agent_density == v,
                         Box::new(move |s: &mut AppSettings| {
                             s.agent_density = v;
-                            s.agent_line_height = v.line_height();
                         }) as Box<dyn Fn(&mut AppSettings)>,
                     )
                 })
@@ -18075,7 +19289,7 @@ impl AgentPaneView {
             cx,
         );
 
-        // 6. Composer (syncing native radius) & 7. Backdrop
+        // 6. Composer & 7. Backdrop
         let composer_shape_label = |v: AgentComposerShape| match v {
             AgentComposerShape::FloatingCard => "Floating",
             AgentComposerShape::FullExtended => "Extended",
@@ -18093,7 +19307,6 @@ impl AgentPaneView {
                         settings.agent_composer_shape == v,
                         Box::new(move |s: &mut AppSettings| {
                             s.agent_composer_shape = v;
-                            s.agent_composer_radius = v.native_radius_px();
                         }) as Box<dyn Fn(&mut AppSettings)>,
                     )
                 })
@@ -18321,13 +19534,14 @@ impl AgentPaneView {
             Hsla::black().opacity(0.024)
         };
 
+        let pal = tokens.chart_palette();
         let slice_color = |role: ContextSliceRole| -> Hsla {
             match role {
-                ContextSliceRole::SystemAndCache => rgb_hex(0x38BDF8),
-                ContextSliceRole::Conversation => rgb_hex(0x4ADE80),
-                ContextSliceRole::Reasoning => rgb_hex(0xC084FC),
-                ContextSliceRole::Tools => rgb_hex(0xF59E0B),
-                ContextSliceRole::CompactionReserve => rgb_hex(0xFB7185).opacity(0.80),
+                ContextSliceRole::SystemAndCache => tokens.info,
+                ContextSliceRole::Conversation => tokens.success,
+                ContextSliceRole::Reasoning => pal[4],
+                ContextSliceRole::Tools => tokens.warning,
+                ContextSliceRole::CompactionReserve => tokens.danger.opacity(0.80),
                 ContextSliceRole::FreeSpace => {
                     if is_dark {
                         Hsla::white().opacity(0.14)
@@ -18415,25 +19629,13 @@ impl AgentPaneView {
             telemetry_cells.push(("OUTPUT", format_tokens(u.output_tokens), tokens.text));
         }
         if u.cache_read_tokens > 0 {
-            telemetry_cells.push((
-                "CACHED",
-                format_tokens(u.cache_read_tokens),
-                rgb_hex(0x38BDF8),
-            ));
+            telemetry_cells.push(("CACHED", format_tokens(u.cache_read_tokens), tokens.info));
         }
         if subagent_tokens > 0 {
-            telemetry_cells.push((
-                "SUBAGENTS",
-                format_tokens(subagent_tokens),
-                rgb_hex(0xC084FC),
-            ));
+            telemetry_cells.push(("SUBAGENTS", format_tokens(subagent_tokens), pal[4]));
         }
         if u.cost_usd > 0.0 {
-            telemetry_cells.push((
-                "COST",
-                format!("${:.4}", u.cost_usd),
-                rgb_hex(0x8AC5BD),
-            ));
+            telemetry_cells.push(("COST", format!("${:.4}", u.cost_usd), tokens.accent));
         }
 
         let col_max_w = cx
@@ -18917,11 +20119,11 @@ impl AgentPaneView {
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if is_skill {
-                                        rgb_hex(0x6EE7B7)
+                                        tokens.success
                                     } else if is_local {
                                         tokens.accent
                                     } else {
-                                        rgb_hex(0x8AC5BD)
+                                        tokens.info
                                     })
                                     .child(slash_line),
                             )
@@ -18941,9 +20143,9 @@ impl AgentPaneView {
                                         .px(px(5.0))
                                         .py(px(1.0))
                                         .rounded(px(4.0))
-                                        .bg(rgb_hex(0x6EE7B7).opacity(0.14))
+                                        .bg(tokens.success.opacity(0.14))
                                         .text_size(px(9.5))
-                                        .text_color(rgb_hex(0x6EE7B7))
+                                        .text_color(tokens.success)
                                         .child("Skill"),
                                 )
                             })
@@ -19075,7 +20277,7 @@ impl AgentPaneView {
                             .gap(px(5.0))
                             .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(
                                 if installed {
-                                    rgb_hex(0x5EB878)
+                                    tokens.success
                                 } else {
                                     tokens.text_faint.opacity(0.45)
                                 },
@@ -19205,8 +20407,8 @@ impl AgentPaneView {
         };
         let key_status = agent_api_key_status(active_env);
         let (status_label, status_color) = match key_status {
-            AgentApiKeyStatus::SavedInVault => ("Vault key active", rgb_hex(0x5EB878)),
-            AgentApiKeyStatus::FromEnvironment => ("Env key active", rgb_hex(0xE8B968)),
+            AgentApiKeyStatus::SavedInVault => ("Vault key active", tokens.success),
+            AgentApiKeyStatus::FromEnvironment => ("Env key active", tokens.warning),
             AgentApiKeyStatus::Unset => ("CLI OAuth", tokens.text_faint),
         };
         let login_cmd = agent.login_command();
@@ -19224,8 +20426,8 @@ impl AgentPaneView {
                     let selected = env_name == active_env;
                     let st = agent_api_key_status(env_name);
                     let dot_color = match st {
-                        AgentApiKeyStatus::SavedInVault => Some(rgb_hex(0x5EB878)),
-                        AgentApiKeyStatus::FromEnvironment => Some(rgb_hex(0xE8B968)),
+                        AgentApiKeyStatus::SavedInVault => Some(tokens.success),
+                        AgentApiKeyStatus::FromEnvironment => Some(tokens.warning),
                         AgentApiKeyStatus::Unset => None,
                     };
                     div()
@@ -20142,7 +21344,7 @@ impl AgentPaneView {
                             .child(
                                 Icon::new(IconName::Layers)
                                     .size(px(13.5))
-                                    .text_color(rgb_hex(0x8AC5BD)),
+                                    .text_color(tokens.accent),
                             )
                             .child("LayerFS & Ephemeral Sandbox"),
                     )
@@ -20328,9 +21530,9 @@ impl AgentPaneView {
                     div()
                         .text_size(px(11.0))
                         .text_color(if is_err {
-                            rgb_hex(0xFCA5A5)
+                            tokens.danger
                         } else {
-                            rgb_hex(0x8AC5BD)
+                            tokens.accent
                         })
                         .child(msg),
                 )
@@ -20464,7 +21666,7 @@ impl AgentPaneView {
                             .child(
                                 Icon::new(IconName::Plug)
                                     .size(px(13.5))
-                                    .text_color(rgb_hex(0x8AC5BD)),
+                                    .text_color(tokens.accent),
                             )
                             .child(format!("MCP Servers ({})", servers.len())),
                     )
@@ -20507,11 +21709,11 @@ impl AgentPaneView {
                     div()
                         .p(px(8.0))
                         .rounded(px(8.0))
-                        .bg(rgb_hex(0xF59E0B).opacity(0.14))
+                        .bg(tokens.warning.opacity(0.14))
                         .border_1()
-                        .border_color(rgb_hex(0xF59E0B).opacity(0.35))
+                        .border_color(tokens.warning.opacity(0.35))
                         .text_size(px(10.5))
-                        .text_color(rgb_hex(0xFCD34D))
+                        .text_color(tokens.warning)
                         .child(first),
                 )
             })
@@ -21373,11 +22575,7 @@ impl Render for AgentPaneView {
                         .max_w(relative(0.90))
                         .max_h(relative(0.88))
                         .rounded(px(14.0))
-                        .bg(if is_dark {
-                            rgb_hex(0x161719)
-                        } else {
-                            Hsla::white()
-                        })
+                        .bg(tokens.surface_raised)
                         .border_1()
                         .border_color(tokens.border_strong)
                         .shadow(popover_shadows(is_dark))
@@ -21644,9 +22842,9 @@ fn render_infra_status_row(
                 .items_center()
                 .gap(px(6.0))
                 .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(if installed {
-                    rgb_hex(0x5EB878)
+                    tokens.success
                 } else {
-                    rgb_hex(0xF59E0B)
+                    tokens.warning
                 }))
                 .child(
                     div()
@@ -21679,7 +22877,86 @@ fn render_infra_status_row(
         .into_any_element()
 }
 
+fn build_diff_line_highlights(
+    lang: &str,
+    line: &str,
+    word_spans: Option<&[term_core::WordDiffSpan]>,
+    word_bg: Hsla,
+    tokens: &ThemeTokens,
+) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    let syntax_spans = if lang != "text" && !line.is_empty() {
+        let (capped, spans) = highlight_line_memoized(lang, line);
+        let cap_len = capped.len().min(line.len());
+        spans
+            .iter()
+            .filter_map(|(r, kind)| {
+                (r.start < r.end && r.end <= cap_len).then_some((r.clone(), *kind))
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+
+    let mut changed_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    if let Some(spans) = word_spans {
+        let mut byte_pos = 0usize;
+        for sp in spans {
+            let next = (byte_pos + sp.text.len()).min(line.len());
+            if sp.changed && next > byte_pos {
+                changed_ranges.push(byte_pos..next);
+            }
+            byte_pos = next;
+        }
+    }
+
+    if syntax_spans.is_empty() && changed_ranges.is_empty() {
+        return Vec::new();
+    }
+
+    let mut cuts: Vec<usize> = Vec::with_capacity(syntax_spans.len() * 2 + changed_ranges.len() * 2 + 2);
+    cuts.push(0);
+    cuts.push(line.len());
+    for (r, _) in &syntax_spans {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    for r in &changed_ranges {
+        cuts.push(r.start);
+        cuts.push(r.end);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut out = Vec::with_capacity(cuts.len());
+    for win in cuts.windows(2) {
+        let (a, b) = (win[0], win[1]);
+        if a >= b || !line.is_char_boundary(a) || !line.is_char_boundary(b) {
+            continue;
+        }
+        let fg = syntax_spans
+            .iter()
+            .find(|(r, _)| r.start <= a && b <= r.end)
+            .map(|(_, kind)| tokens.syntax_color_for_kind(kind));
+        let bg = changed_ranges
+            .iter()
+            .any(|r| r.start <= a && b <= r.end)
+            .then_some(word_bg);
+        if fg.is_some() || bg.is_some() {
+            out.push((
+                a..b,
+                HighlightStyle {
+                    color: fg,
+                    background_color: bg,
+                    ..Default::default()
+                },
+            ));
+        }
+    }
+    out
+}
+
 fn render_inline_diff_body(
+    id_prefix: &str,
     diff: &AgentInlineDiff,
     style: AgentDiffViewStyle,
     expanded: bool,
@@ -21688,13 +22965,16 @@ fn render_inline_diff_body(
     let old_lines: Vec<&str> = diff.old_text.lines().collect();
     let new_lines: Vec<&str> = diff.new_text.lines().collect();
     let cap = if expanded { 80 } else { 14 };
+    let lang = infer_lang_from_filename(&diff.path);
 
-    let del_fg = tokens.danger;
-    let add_fg = tokens.success;
-    let del_bg = del_fg.opacity(0.11);
-    let del_word_bg = del_fg.opacity(0.26);
-    let add_bg = add_fg.opacity(0.11);
-    let add_word_bg = add_fg.opacity(0.26);
+    let del_fg = tokens.diff_del_fg;
+    let add_fg = tokens.diff_add_fg;
+    let del_bg = tokens.diff_del_bg;
+    let add_bg = tokens.diff_add_bg;
+    let del_word_bg = del_fg.opacity(if tokens.is_dark { 0.28 } else { 0.22 });
+    let add_word_bg = add_fg.opacity(if tokens.is_dark { 0.28 } else { 0.22 });
+    let code_fg = tokens.text;
+    let ctx_fg = tokens.text_muted;
 
     if style == AgentDiffViewStyle::Split {
         let total_rows = old_lines.len().max(new_lines.len());
@@ -21717,6 +22997,20 @@ fn render_inline_diff_body(
                 } else {
                     compute_word_diff(l, r)
                 };
+                let l_hl = build_diff_line_highlights(
+                    lang,
+                    l,
+                    (!same).then_some(l_spans.as_slice()),
+                    del_word_bg,
+                    tokens,
+                );
+                let r_hl = build_diff_line_highlights(
+                    lang,
+                    r,
+                    (!same).then_some(r_spans.as_slice()),
+                    add_word_bg,
+                    tokens,
+                );
                 div()
                     .w_full()
                     .flex()
@@ -21725,6 +23019,8 @@ fn render_inline_diff_body(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .px(px(6.0))
                             .rounded(px(3.0))
                             .bg(if same || l.is_empty() {
@@ -21732,17 +23028,22 @@ fn render_inline_diff_body(
                             } else {
                                 del_bg
                             })
-                            .text_color(if same { tokens.text_muted } else { del_fg })
-                            .child(if same {
-                                div().truncate().child(l.to_string())
-                            } else {
-                                render_word_spans(&l_spans, del_word_bg)
-                            }),
+                            .text_color(if same { ctx_fg } else { code_fg })
+                            .child(
+                                SelectableText::new(
+                                    SharedString::from(format!("idiff-s-l-{id_prefix}-{i}")),
+                                    if l.is_empty() { " ".to_string() } else { l.to_string() },
+                                )
+                                .highlights(l_hl)
+                                .in_paint_order(),
+                            ),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .px(px(6.0))
                             .rounded(px(3.0))
                             .bg(if same || r.is_empty() {
@@ -21750,12 +23051,15 @@ fn render_inline_diff_body(
                             } else {
                                 add_bg
                             })
-                            .text_color(if same { tokens.text_muted } else { add_fg })
-                            .child(if same {
-                                div().truncate().child(r.to_string())
-                            } else {
-                                render_word_spans(&r_spans, add_word_bg)
-                            }),
+                            .text_color(if same { ctx_fg } else { code_fg })
+                            .child(
+                                SelectableText::new(
+                                    SharedString::from(format!("idiff-s-r-{id_prefix}-{i}")),
+                                    if r.is_empty() { " ".to_string() } else { r.to_string() },
+                                )
+                                .highlights(r_hl)
+                                .in_paint_order(),
+                            ),
                     )
             }))
             .when(hidden > 0, |d| {
@@ -21791,7 +23095,8 @@ fn render_inline_diff_body(
         Vec::new()
     };
     for (i, line) in old_lines.iter().take(max_old).enumerate() {
-        let spans = paired_diffs.get(i).map(|(old_sp, _)| old_sp);
+        let spans = paired_diffs.get(i).map(|(old_sp, _)| old_sp.as_slice());
+        let hl = build_diff_line_highlights(lang, line, spans, del_word_bg, tokens);
         rows.push(
             div()
                 .w_full()
@@ -21800,18 +23105,33 @@ fn render_inline_diff_body(
                 .bg(del_bg)
                 .flex()
                 .gap(px(6.0))
-                .text_color(del_fg)
-                .child("−")
-                .child(if let Some(sp) = spans {
-                    render_word_spans(sp, del_word_bg)
-                } else {
-                    div().child((*line).to_string())
-                })
+                .child(div().flex_shrink_0().text_color(del_fg).child("−"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(code_fg)
+                        .child(
+                            SelectableText::new(
+                                SharedString::from(format!("idiff-u-d-{id_prefix}-{i}")),
+                                if line.is_empty() {
+                                    " ".to_string()
+                                } else {
+                                    (*line).to_string()
+                                },
+                            )
+                            .highlights(hl)
+                            .in_paint_order(),
+                        ),
+                )
                 .into_any_element(),
         );
     }
     for (i, line) in new_lines.iter().take(max_new).enumerate() {
-        let spans = paired_diffs.get(i).map(|(_, new_sp)| new_sp);
+        let spans = paired_diffs.get(i).map(|(_, new_sp)| new_sp.as_slice());
+        let hl = build_diff_line_highlights(lang, line, spans, add_word_bg, tokens);
         rows.push(
             div()
                 .w_full()
@@ -21820,13 +23140,27 @@ fn render_inline_diff_body(
                 .bg(add_bg)
                 .flex()
                 .gap(px(6.0))
-                .text_color(add_fg)
-                .child("+")
-                .child(if let Some(sp) = spans {
-                    render_word_spans(sp, add_word_bg)
-                } else {
-                    div().child((*line).to_string())
-                })
+                .child(div().flex_shrink_0().text_color(add_fg).child("+"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_color(code_fg)
+                        .child(
+                            SelectableText::new(
+                                SharedString::from(format!("idiff-u-a-{id_prefix}-{i}")),
+                                if line.is_empty() {
+                                    " ".to_string()
+                                } else {
+                                    (*line).to_string()
+                                },
+                            )
+                            .highlights(hl)
+                            .in_paint_order(),
+                        ),
+                )
                 .into_any_element(),
         );
     }
@@ -21850,17 +23184,6 @@ fn render_inline_diff_body(
             )
         })
         .into_any_element()
-}
-
-fn render_word_spans(spans: &[term_core::WordDiffSpan], highlight_bg: Hsla) -> gpui_kit::Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .children(spans.iter().map(|s| {
-            div()
-                .when(s.changed, |el| el.px(px(2.0)).rounded(px(3.0)).bg(highlight_bg))
-                .child(s.text.clone())
-        }))
 }
 
 fn compute_user_turns_index(items: &[AgentTranscriptItem]) -> (Vec<(usize, String)>, Vec<f32>) {
@@ -21959,11 +23282,25 @@ struct TranscriptRowDiffPlan {
 fn same_surviving_group_row(a: &TranscriptRowSpec, b: &TranscriptRowSpec) -> bool {
     match (a, b) {
         (
-            TranscriptRowSpec::FoldedWorkGroup { group_key: ka, .. }
-            | TranscriptRowSpec::ExpandedWorkGroupHeader { group_key: ka, .. },
-            TranscriptRowSpec::FoldedWorkGroup { group_key: kb, .. }
-            | TranscriptRowSpec::ExpandedWorkGroupHeader { group_key: kb, .. },
+            TranscriptRowSpec::WorkRunHead { run_key: ka, .. },
+            TranscriptRowSpec::WorkRunHead { run_key: kb, .. },
         ) => ka == kb,
+        (
+            TranscriptRowSpec::WorkRunMore { run_key: ka, .. },
+            TranscriptRowSpec::WorkRunMore { run_key: kb, .. },
+        ) => ka == kb,
+        (
+            TranscriptRowSpec::WorkRunStep {
+                run_key: rka,
+                step_key: ska,
+                ..
+            },
+            TranscriptRowSpec::WorkRunStep {
+                run_key: rkb,
+                step_key: skb,
+                ..
+            },
+        ) => rka == rkb && ska == skb,
         (
             TranscriptRowSpec::GroupedReads { group_key: ka, .. },
             TranscriptRowSpec::GroupedReads { group_key: kb, .. },
@@ -21974,10 +23311,10 @@ fn same_surviving_group_row(a: &TranscriptRowSpec, b: &TranscriptRowSpec) -> boo
 
 fn transcript_row_anchor_item(spec: &TranscriptRowSpec) -> Option<usize> {
     match spec {
-        TranscriptRowSpec::Item { item_idx, .. }
-        | TranscriptRowSpec::WorkGroupItem { item_idx, .. } => Some(*item_idx),
-        TranscriptRowSpec::FoldedWorkGroup { start_idx, .. }
-        | TranscriptRowSpec::ExpandedWorkGroupHeader { start_idx, .. }
+        TranscriptRowSpec::Item { item_idx, .. } => Some(*item_idx),
+        TranscriptRowSpec::WorkRunStep { item_start, .. } => Some(*item_start),
+        TranscriptRowSpec::WorkRunHead { start_idx, .. }
+        | TranscriptRowSpec::WorkRunMore { start_idx, .. }
         | TranscriptRowSpec::GroupedReads { start_idx, .. } => Some(*start_idx),
         TranscriptRowSpec::BottomPad => None,
     }
@@ -21985,18 +23322,47 @@ fn transcript_row_anchor_item(spec: &TranscriptRowSpec) -> Option<usize> {
 
 fn transcript_row_contains_item(spec: &TranscriptRowSpec, idx: usize) -> bool {
     match spec {
-        TranscriptRowSpec::Item { item_idx, .. }
-        | TranscriptRowSpec::WorkGroupItem { item_idx, .. } => *item_idx == idx,
-        TranscriptRowSpec::FoldedWorkGroup {
+        TranscriptRowSpec::Item { item_idx, .. } => *item_idx == idx,
+        TranscriptRowSpec::WorkRunStep {
+            item_start,
+            item_end,
+            ..
+        } => idx >= *item_start && idx < *item_end,
+        TranscriptRowSpec::WorkRunHead {
             start_idx, end_idx, ..
         }
-        | TranscriptRowSpec::ExpandedWorkGroupHeader {
+        | TranscriptRowSpec::WorkRunMore {
             start_idx, end_idx, ..
         }
         | TranscriptRowSpec::GroupedReads {
             start_idx, end_idx, ..
         } => idx >= *start_idx && idx < *end_idx,
         TranscriptRowSpec::BottomPad => false,
+    }
+}
+
+/// Clamps `offset_in_item` to `0` when semantic restore collapses a tall item/step into
+/// a compact `WorkRunHead`, `WorkRunMore`, or a different row kind / step show mode.
+fn compute_semantic_restore_offset(
+    old_spec: &TranscriptRowSpec,
+    new_spec: &TranscriptRowSpec,
+    old_offset_in_item: Pixels,
+) -> Pixels {
+    let should_clamp = matches!(
+        new_spec,
+        TranscriptRowSpec::WorkRunHead { .. } | TranscriptRowSpec::WorkRunMore { .. }
+    ) || std::mem::discriminant(old_spec) != std::mem::discriminant(new_spec)
+        || match (old_spec, new_spec) {
+            (
+                TranscriptRowSpec::WorkRunStep { show: old_show, .. },
+                TranscriptRowSpec::WorkRunStep { show: new_show, .. },
+            ) => *old_show != *new_show,
+            _ => false,
+        };
+    if should_clamp {
+        px(0.0)
+    } else {
+        old_offset_in_item
     }
 }
 
@@ -22030,8 +23396,8 @@ fn plan_transcript_row_diff(
         };
     }
 
-    // Row count changed, but any leading `FoldedWorkGroup` / `ExpandedWorkGroupHeader` /
-    // `GroupedReads` with the same `group_key` survives in-place (pixel-locked under cursor).
+    // Row count changed, but any leading `WorkRunHead` / `WorkRunMore` / `WorkRunStep` /
+    // `GroupedReads` with the same identity survives in-place (pixel-locked under cursor).
     let mut splice_start = prefix;
     while splice_start < old_end
         && splice_start < new_end
@@ -22056,23 +23422,59 @@ fn plan_transcript_row_diff(
     }
 }
 
+#[derive(Clone, Copy)]
 struct BuildRowsFoldContext<'a> {
     fold_work: bool,
-    hide_thinking: bool,
+    thinking_style: AgentThinkingStyle,
     is_session_busy: bool,
-    grace_call_ids: &'a HashSet<&'a str>,
-    pinned_open_tools: &'a HashSet<String>,
     active_subagent_parents: &'a HashSet<&'a str>,
     running_script_call_ids: &'a HashSet<&'a str>,
-    work_group_pins: &'a HashMap<String, bool>,
-    search_auto_expanded: &'a HashSet<String>,
+    work_runs_ui: &'a HashMap<String, WorkRunUiState>,
+    search_auto_expanded_runs: &'a HashSet<String>,
+    search_auto_expanded_steps: &'a HashSet<String>,
 }
 
-fn work_group_key_for_run(start_idx: usize, run: &[AgentTranscriptItem]) -> String {
-    match run.first() {
-        Some(AgentTranscriptItem::Thinking { id, .. }) => format!("wg-{id}"),
-        Some(AgentTranscriptItem::Tool(tc)) => format!("wg-{}", tc.call_id),
-        _ => format!("wg-{start_idx}"),
+#[derive(Debug, Clone)]
+enum WorkStep {
+    Thinking {
+        key: String,
+        item_start: usize,
+        item_end: usize,
+    },
+    ReadGroup {
+        key: String,
+        item_start: usize,
+        item_end: usize,
+    },
+    Tool {
+        key: String,
+        item_idx: usize,
+    },
+}
+
+impl WorkStep {
+    fn key(&self) -> &str {
+        match self {
+            Self::Thinking { key, .. }
+            | Self::ReadGroup { key, .. }
+            | Self::Tool { key, .. } => key.as_str(),
+        }
+    }
+
+    fn item_range(&self) -> (usize, usize) {
+        match self {
+            Self::Thinking {
+                item_start,
+                item_end,
+                ..
+            }
+            | Self::ReadGroup {
+                item_start,
+                item_end,
+                ..
+            } => (*item_start, *item_end),
+            Self::Tool { item_idx, .. } => (*item_idx, *item_idx + 1),
+        }
     }
 }
 
@@ -22083,53 +23485,255 @@ fn read_group_key_for_run(start_idx: usize, run: &[AgentTranscriptItem]) -> Stri
     }
 }
 
-fn item_is_foldable_now(
-    item: &AgentTranscriptItem,
-    is_tail_item: bool,
-    ctx: &BuildRowsFoldContext<'_>,
-) -> bool {
+fn item_can_start_work_run(item: &AgentTranscriptItem, hide_thinking: bool) -> bool {
     match item {
-        AgentTranscriptItem::Thinking { .. } => {
-            if ctx.hide_thinking {
-                return false;
-            }
-            !(ctx.is_session_busy && is_tail_item)
-        }
+        AgentTranscriptItem::Thinking { .. } => !hide_thinking,
         AgentTranscriptItem::Tool(tc) => {
-            if is_irc_write_tool(tc) {
-                return false;
-            }
-            if tc.status == AgentToolStatus::Running {
-                return false;
-            }
-            if tc.status == AgentToolStatus::Failed || tc.exit_code.is_some_and(|c| c != 0) {
-                return false;
-            }
-            if tc.call_id.starts_with("local-bash-") {
-                return false;
-            }
-            if tc.expanded || ctx.pinned_open_tools.contains(&tc.call_id) {
-                return false;
-            }
-            if ctx.grace_call_ids.contains(tc.call_id.as_str()) {
-                return false;
-            }
-            if ctx.active_subagent_parents.contains(tc.call_id.as_str()) {
-                return false;
-            }
-            if ctx.running_script_call_ids.contains(tc.call_id.as_str()) {
-                return false;
-            }
-            true
+            !is_irc_write_tool(tc) && !tc.call_id.starts_with("local-bash-")
         }
         _ => false,
     }
 }
 
+fn item_can_continue_work_run(item: &AgentTranscriptItem) -> bool {
+    match item {
+        AgentTranscriptItem::Thinking { .. } => true,
+        AgentTranscriptItem::Tool(tc) => {
+            !is_irc_write_tool(tc) && !tc.call_id.starts_with("local-bash-")
+        }
+        AgentTranscriptItem::Notice { is_error: false, .. } => true,
+        _ => false,
+    }
+}
+
+fn is_coalesceable_completed_read(item: &AgentTranscriptItem) -> bool {
+    matches!(
+        item,
+        AgentTranscriptItem::Tool(tc)
+            if tc.category == AgentToolCategory::Read
+                && tc.status == AgentToolStatus::Completed
+                && tc.exit_code.unwrap_or(0) == 0
+                && !is_irc_write_tool(tc)
+                && !tc.call_id.starts_with("local-bash-")
+    )
+}
+
+fn build_work_steps(
+    items: &[AgentTranscriptItem],
+    start: usize,
+    end: usize,
+    hide_thinking: bool,
+) -> Vec<WorkStep> {
+    let mut steps = Vec::new();
+    let mut i = start;
+    while i < end {
+        match &items[i] {
+            AgentTranscriptItem::Notice { is_error: false, .. } => {
+                i += 1;
+            }
+            AgentTranscriptItem::Thinking { id, .. } => {
+                if hide_thinking {
+                    i += 1;
+                    continue;
+                }
+                let step_start = i;
+                let key = id.clone();
+                i += 1;
+                while i < end && matches!(items[i], AgentTranscriptItem::Thinking { .. }) {
+                    i += 1;
+                }
+                steps.push(WorkStep::Thinking {
+                    key,
+                    item_start: step_start,
+                    item_end: i,
+                });
+            }
+            AgentTranscriptItem::Tool(tc) => {
+                if is_coalesceable_completed_read(&items[i]) {
+                    let step_start = i;
+                    let key = tc.call_id.clone();
+                    i += 1;
+                    while i < end && is_coalesceable_completed_read(&items[i]) {
+                        i += 1;
+                    }
+                    if i - step_start >= 2 {
+                        steps.push(WorkStep::ReadGroup {
+                            key,
+                            item_start: step_start,
+                            item_end: i,
+                        });
+                    } else {
+                        steps.push(WorkStep::Tool {
+                            key,
+                            item_idx: step_start,
+                        });
+                    }
+                } else {
+                    steps.push(WorkStep::Tool {
+                        key: tc.call_id.clone(),
+                        item_idx: i,
+                    });
+                    i += 1;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    steps
+}
+
+fn count_work_run_failures(
+    items: &[AgentTranscriptItem],
+    start_idx: usize,
+    end_idx: usize,
+) -> usize {
+    items
+        .get(start_idx..end_idx)
+        .map(|slice| {
+            slice
+                .iter()
+                .filter(|it| {
+                    matches!(
+                        it,
+                        AgentTranscriptItem::Tool(tc)
+                            if tc.status == AgentToolStatus::Failed
+                                || tc.exit_code.is_some_and(|c| c != 0)
+                    )
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Computes wall-clock elapsed ms for a finished work run:
+/// `max(last_step_end_ms, following_assistant_started_ms) - first_step_start_ms` when
+/// timestamps exist (fallback: summed step `duration_ms`), clamped to `>= 100ms` so
+/// historical runs with no timestamps return `None` (`"Worked"`).
+fn compute_work_run_elapsed_ms(
+    items: &[AgentTranscriptItem],
+    start_idx: usize,
+    end_idx: usize,
+) -> Option<u64> {
+    let slice = items.get(start_idx..end_idx)?;
+    let mut first_start_ms: Option<u64> = None;
+    let mut last_end_ms: Option<u64> = None;
+    let mut summed_dur_ms: u64 = 0;
+
+    for it in slice {
+        match it {
+            AgentTranscriptItem::Thinking {
+                started_ms,
+                duration_ms,
+                ..
+            } => {
+                if let Some(d) = duration_ms {
+                    summed_dur_ms = summed_dur_ms.saturating_add(*d);
+                }
+                if let Some(s) = started_ms.filter(|&v| v > 0) {
+                    first_start_ms = Some(first_start_ms.map_or(s, |cur| cur.min(s)));
+                    let end = s.saturating_add(duration_ms.unwrap_or(0));
+                    last_end_ms = Some(last_end_ms.map_or(end, |cur| cur.max(end)));
+                }
+            }
+            AgentTranscriptItem::Tool(tc) => {
+                if let Some(d) = tc.duration_ms {
+                    summed_dur_ms = summed_dur_ms.saturating_add(d);
+                }
+                if tc.started_ms > 0 {
+                    first_start_ms = Some(first_start_ms.map_or(tc.started_ms, |cur| cur.min(tc.started_ms)));
+                    let end = tc.started_ms.saturating_add(tc.duration_ms.unwrap_or(0));
+                    last_end_ms = Some(last_end_ms.map_or(end, |cur| cur.max(end)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let following_asst_start = items.get(end_idx..).and_then(|tail| {
+        for it in tail {
+            match it {
+                AgentTranscriptItem::Notice { is_error: false, .. } => continue,
+                AgentTranscriptItem::Assistant { started_ms, .. } => {
+                    return started_ms.filter(|&v| v > 0);
+                }
+                _ => return None,
+            }
+        }
+        None
+    });
+
+    if let Some(first_s) = first_start_ms {
+        let mut eff_end = last_end_ms.unwrap_or(first_s);
+        if let Some(asst_s) = following_asst_start
+            && asst_s >= first_s
+            && asst_s.saturating_sub(first_s) <= 2 * 3_600_000
+        {
+            eff_end = eff_end.max(asst_s);
+        }
+        let wall = eff_end.saturating_sub(first_s);
+        if wall > 0 || summed_dur_ms > 0 {
+            return Some(wall.max(summed_dur_ms).max(100));
+        }
+        return Some(100);
+    }
+
+    (summed_dur_ms >= 100).then_some(summed_dur_ms)
+}
+
+fn collect_matching_work_run_keys(
+    items: &[AgentTranscriptItem],
+    hide_thinking: bool,
+    query: &str,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut matched_runs = HashSet::new();
+    let mut matched_steps = HashSet::new();
+    let mut idx = 0usize;
+    let total_len = items.len();
+
+    while idx < total_len {
+        if item_can_start_work_run(&items[idx], hide_thinking) {
+            let start = idx;
+            while idx < total_len && item_can_continue_work_run(&items[idx]) {
+                idx += 1;
+            }
+            let mut end = idx;
+            while end > start && !item_can_start_work_run(&items[end - 1], hide_thinking) {
+                end -= 1;
+            }
+            let steps = build_work_steps(items, start, end, hide_thinking);
+            let has_tool = steps
+                .iter()
+                .any(|s| matches!(s, WorkStep::Tool { .. } | WorkStep::ReadGroup { .. }));
+            if has_tool && !steps.is_empty() {
+                let run_key = format!("wg-{}", steps[0].key());
+                for step in &steps {
+                    let (s_start, s_end) = step.item_range();
+                    if items
+                        .get(s_start..s_end)
+                        .is_some_and(|sl| sl.iter().any(|it| transcript_item_contains(it, query)))
+                    {
+                        matched_runs.insert(run_key.clone());
+                        matched_steps.insert(step.key().to_string());
+                    }
+                }
+                idx = end;
+                continue;
+            }
+            idx = start + 1;
+            continue;
+        }
+        idx += 1;
+    }
+
+    (matched_runs, matched_steps)
+}
+
 /// Builds virtualized `ListState` row specifications from `snapshot.items`.
-/// When `fold_work` is enabled, consecutive settled tool/work steps collapse by default
-/// into a single `FoldedWorkGroup` pill while running, failed, spotlight-grace, and
-/// user-pinned tools stay visible; expanding a group emits flat virtualized `WorkGroupItem` rows.
+/// When `fold_work` is enabled, contiguous slices of `Thinking` + `Tool` (+ absorbed non-error
+/// `Notice` items) project deterministically into non-splitting `WorkRunHead` / `WorkRunMore` /
+/// `WorkRunStep` rows with stable `run_key` identity regardless of failed, running, or expanded steps.
 fn build_transcript_row_specs(
     items: &[AgentTranscriptItem],
     ctx: &BuildRowsFoldContext<'_>,
@@ -22139,68 +23743,187 @@ fn build_transcript_row_specs(
     let mut cur_user_turn_idx = 0usize;
     let mut idx = 0usize;
     let total_len = items.len();
+    let hide_thinking = ctx.thinking_style == AgentThinkingStyle::Hidden;
+    let inline_thinking_mode = matches!(
+        ctx.thinking_style,
+        AgentThinkingStyle::Timeline | AgentThinkingStyle::Narrative
+    );
 
     while idx < total_len {
-        if ctx.hide_thinking && matches!(items[idx], AgentTranscriptItem::Thinking { .. }) {
+        if hide_thinking && matches!(items[idx], AgentTranscriptItem::Thinking { .. }) {
             idx += 1;
             continue;
         }
 
-        if ctx.fold_work && item_is_foldable_now(&items[idx], idx + 1 == total_len, ctx) {
+        if ctx.fold_work && item_can_start_work_run(&items[idx], hide_thinking) {
             let start = idx;
-            while idx < total_len && item_is_foldable_now(&items[idx], idx + 1 == total_len, ctx) {
+            while idx < total_len && item_can_continue_work_run(&items[idx]) {
                 idx += 1;
             }
-            let run = &items[start..idx];
-            let has_tool = run.iter().any(|it| matches!(it, AgentTranscriptItem::Tool(_)));
-            if run.len() >= 2 && has_tool {
-                let group_key = work_group_key_for_run(start, run);
-                // Inherit an explicit open pin if a newly completed outer tool merged a pinned inner group.
-                let inherited_open = run.iter().any(|it| match it {
-                    AgentTranscriptItem::Tool(t) => {
-                        let k = format!("wg-{}", t.call_id);
-                        ctx.work_group_pins.get(&k).copied() == Some(true)
-                            || ctx.search_auto_expanded.contains(&k)
+            // Trim trailing absorbed notices / hidden thinking back out of the run.
+            let mut end = idx;
+            while end > start && !item_can_start_work_run(&items[end - 1], hide_thinking) {
+                end -= 1;
+            }
+            let steps = build_work_steps(items, start, end, hide_thinking);
+            let has_tool = steps
+                .iter()
+                .any(|s| matches!(s, WorkStep::Tool { .. } | WorkStep::ReadGroup { .. }));
+            if has_tool && !steps.is_empty() {
+                let run_key = format!("wg-{}", steps[0].key());
+                let ui = ctx.work_runs_ui.get(&run_key);
+                let show_all = ui.is_some_and(|u| u.show_all)
+                    || ctx.search_auto_expanded_runs.contains(&run_key);
+
+                let has_live_item = items[start..end].iter().any(|it| match it {
+                    AgentTranscriptItem::Tool(tc) => {
+                        tc.status == AgentToolStatus::Running
+                            || ctx.active_subagent_parents.contains(tc.call_id.as_str())
+                            || ctx.running_script_call_ids.contains(tc.call_id.as_str())
                     }
-                    AgentTranscriptItem::Thinking { id, .. } => {
-                        let k = format!("wg-{id}");
-                        ctx.work_group_pins.get(&k).copied() == Some(true)
-                            || ctx.search_auto_expanded.contains(&k)
-                    }
+                    AgentTranscriptItem::Thinking {
+                        started_ms,
+                        duration_ms,
+                        ..
+                    } => !hide_thinking && started_ms.is_some() && duration_ms.is_none(),
                     _ => false,
                 });
-                let is_open = match ctx.work_group_pins.get(&group_key).copied() {
-                    Some(explicit) => explicit,
-                    None => ctx.search_auto_expanded.contains(&group_key) || inherited_open,
-                };
-                if is_open {
-                    rows.push(TranscriptRowSpec::ExpandedWorkGroupHeader {
-                        group_key: group_key.clone(),
-                        start_idx: start,
-                        end_idx: idx,
-                        turn_idx: cur_user_turn_idx,
-                    });
-                    for item_i in start..idx {
-                        if ctx.hide_thinking
-                            && matches!(items[item_i], AgentTranscriptItem::Thinking { .. })
-                        {
-                            continue;
+                let has_following_turn_or_reply = items[end..].iter().any(|it| match it {
+                    AgentTranscriptItem::User { .. } => true,
+                    AgentTranscriptItem::Assistant { text, .. } => !text.trim().is_empty(),
+                    _ => item_can_start_work_run(it, hide_thinking),
+                });
+                let working =
+                    ctx.is_session_busy && (has_live_item || !has_following_turn_or_reply);
+
+                let n = steps.len();
+                let mut is_now = vec![false; n];
+                let mut is_open = vec![false; n];
+                let mut is_inline = vec![false; n];
+
+                for (i, step) in steps.iter().enumerate() {
+                    let key = step.key();
+                    let user_collapsed = ui.is_some_and(|u| u.collapsed_steps.contains(key));
+                    let step_opened = ui.is_some_and(|u| u.opened_steps.contains(key))
+                        || ctx.search_auto_expanded_steps.contains(key);
+                    is_open[i] = step_opened;
+
+                    let step_is_live = match step {
+                        WorkStep::Tool { item_idx, .. } => match &items[*item_idx] {
+                            AgentTranscriptItem::Tool(tc) => {
+                                tc.status == AgentToolStatus::Running
+                                    || ctx.active_subagent_parents.contains(tc.call_id.as_str())
+                                    || ctx.running_script_call_ids.contains(tc.call_id.as_str())
+                            }
+                            _ => false,
+                        },
+                        WorkStep::Thinking {
+                            item_start,
+                            item_end,
+                            ..
+                        } => {
+                            ctx.is_session_busy
+                                && items[*item_start..*item_end].iter().any(|it| {
+                                    matches!(
+                                        it,
+                                        AgentTranscriptItem::Thinking {
+                                            started_ms: Some(_),
+                                            duration_ms: None,
+                                            ..
+                                        }
+                                    )
+                                })
                         }
-                        rows.push(TranscriptRowSpec::WorkGroupItem {
-                            group_key: group_key.clone(),
-                            item_idx: item_i,
-                            turn_idx: cur_user_turn_idx,
-                            is_last: item_i + 1 == idx,
-                        });
-                    }
+                        WorkStep::ReadGroup { .. } => false,
+                    };
+                    let step_is_failed_final = i + 1 == n
+                        && matches!(
+                            step,
+                            WorkStep::Tool { item_idx, .. }
+                                if matches!(
+                                    &items[*item_idx],
+                                    AgentTranscriptItem::Tool(tc)
+                                        if tc.status == AgentToolStatus::Failed
+                                            || tc.exit_code.is_some_and(|c| c != 0)
+                                )
+                        );
+
+                    is_now[i] = !user_collapsed
+                        && ((working && i + 1 == n) || step_is_live || step_is_failed_final);
+                    is_inline[i] = matches!(step, WorkStep::Thinking { .. })
+                        && inline_thinking_mode
+                        && !user_collapsed;
+                }
+
+                let hold_candidate_end = if show_all {
+                    0
+                } else if working {
+                    n.saturating_sub(WORK_RUN_RECENT + 1)
                 } else {
-                    rows.push(TranscriptRowSpec::FoldedWorkGroup {
-                        group_key,
+                    n
+                };
+                let holdable_count = (0..hold_candidate_end)
+                    .filter(|&i| !is_now[i] && !is_open[i])
+                    .count();
+                let do_hold = holdable_count >= 2;
+
+                let mut shows = Vec::with_capacity(n);
+                let mut held_count = 0usize;
+                for i in 0..n {
+                    let sh = if is_now[i] {
+                        WorkStepShow::Now
+                    } else if do_hold && i < hold_candidate_end && !is_open[i] {
+                        held_count += 1;
+                        WorkStepShow::Gone
+                    } else if is_open[i] {
+                        WorkStepShow::Open
+                    } else if is_inline[i] {
+                        WorkStepShow::Inline
+                    } else {
+                        WorkStepShow::Line
+                    };
+                    shows.push(sh);
+                }
+
+                rows.push(TranscriptRowSpec::WorkRunHead {
+                    run_key: run_key.clone(),
+                    start_idx: start,
+                    end_idx: end,
+                    turn_idx: cur_user_turn_idx,
+                    working,
+                    all_open: show_all,
+                    held_count,
+                });
+                if held_count > 0 {
+                    rows.push(TranscriptRowSpec::WorkRunMore {
+                        run_key: run_key.clone(),
                         start_idx: start,
-                        end_idx: idx,
+                        end_idx: end,
+                        held_count,
                         turn_idx: cur_user_turn_idx,
                     });
                 }
+
+                let last_visible_step_i = shows
+                    .iter()
+                    .rposition(|&sh| sh != WorkStepShow::Gone);
+                for (i, (step, show)) in steps.into_iter().zip(shows).enumerate() {
+                    if show == WorkStepShow::Gone {
+                        continue;
+                    }
+                    let (item_start, item_end) = step.item_range();
+                    rows.push(TranscriptRowSpec::WorkRunStep {
+                        run_key: run_key.clone(),
+                        step_key: step.key().to_string(),
+                        item_start,
+                        item_end,
+                        show,
+                        is_last_in_run: last_visible_step_i == Some(i),
+                        turn_idx: cur_user_turn_idx,
+                    });
+                }
+
+                idx = end;
                 continue;
             }
             idx = start;
@@ -22212,7 +23935,6 @@ fn build_transcript_row_specs(
             && tc.category == AgentToolCategory::Read
             && tc.status == AgentToolStatus::Completed
             && !tc.expanded
-            && !ctx.grace_call_ids.contains(tc.call_id.as_str())
         {
             let start = idx;
             while idx < total_len {
@@ -22220,7 +23942,6 @@ fn build_transcript_row_specs(
                     && t.category == AgentToolCategory::Read
                     && t.status == AgentToolStatus::Completed
                     && !t.expanded
-                    && !ctx.grace_call_ids.contains(t.call_id.as_str())
                 {
                     idx += 1;
                 } else {
@@ -22929,6 +24650,12 @@ pub fn infer_provider_meta(model_id: &str) -> (String, String, &'static str, Hsl
                     "L",
                     rgb_hex(0xA78BFA),
                 ),
+                "fermion" => (
+                    prefix.to_string(),
+                    "Fermion".to_string(),
+                    "F",
+                    rgb_hex(0x38BDF8),
+                ),
                 "mistral" => (
                     prefix.to_string(),
                     "Mistral".to_string(),
@@ -23611,54 +25338,84 @@ fn matching_slash_commands(
     scored.into_iter().map(|(_, _, cmd)| cmd).collect()
 }
 
-fn tool_category_visual(cat: AgentToolCategory) -> (IconName, Hsla) {
+/// Theme-derived dark ink guaranteed dark in both Dark and Light appearance modes.
+fn dark_ink(tokens: &ThemeTokens) -> Hsla {
+    if tokens.is_dark {
+        tokens.term_bg
+    } else {
+        tokens.text
+    }
+}
+
+fn tool_category_visual(cat: AgentToolCategory, tokens: &ThemeTokens) -> (IconName, Hsla) {
+    let pal = tokens.chart_palette();
     match cat {
-        AgentToolCategory::Read => (IconName::FileText, rgb_hex(0x8AC5BD)),
-        AgentToolCategory::Edit => (IconName::FilePen, rgb_hex(0xE8B968)),
-        AgentToolCategory::Shell => (IconName::SquareTerminal, rgb_hex(0x8AC5BD)),
-        AgentToolCategory::Search => (IconName::FileSearch, rgb_hex(0x93C5FD)),
-        AgentToolCategory::Web => (IconName::Globe, rgb_hex(0x7DD3FC)),
-        AgentToolCategory::Lsp => (IconName::SquareCode, rgb_hex(0xC4B5FD)),
-        AgentToolCategory::Debug => (IconName::Bug, rgb_hex(0xFBBF24)),
-        AgentToolCategory::Todo => (IconName::ListTodo, rgb_hex(0x6EE7B7)),
-        AgentToolCategory::Ask => (IconName::MessageCircle, rgb_hex(0xE8B968)),
-        AgentToolCategory::GitHub => (IconName::GitPullRequest, rgb_hex(0xA5B4FC)),
-        AgentToolCategory::Checkpoint => (IconName::Flag, rgb_hex(0x9AD2CA)),
-        AgentToolCategory::Memory => (IconName::Database, rgb_hex(0xDDD6FE)),
-        AgentToolCategory::Security => (IconName::Shield, rgb_hex(0xFCA5A5)),
-        AgentToolCategory::Browser => (IconName::Compass, rgb_hex(0x67E8F9)),
-        AgentToolCategory::Mcp => (IconName::Blocks, rgb_hex(0x6BB5AC)),
-        AgentToolCategory::Subagent => (IconName::Workflow, rgb_hex(0x8AC5BD)),
-        AgentToolCategory::Other => (IconName::Wrench, rgb_hex(0xADA69F)),
+        AgentToolCategory::Read => (IconName::FileText, tokens.accent),
+        AgentToolCategory::Edit => (IconName::FilePen, tokens.warning),
+        AgentToolCategory::Shell => (IconName::SquareTerminal, tokens.accent),
+        AgentToolCategory::Search => (IconName::FileSearch, tokens.info),
+        AgentToolCategory::Web => (IconName::Globe, pal[1]),
+        AgentToolCategory::Lsp => (IconName::SquareCode, pal[4]),
+        AgentToolCategory::Debug => (IconName::Bug, tokens.warning),
+        AgentToolCategory::Todo => (IconName::ListTodo, tokens.success),
+        AgentToolCategory::Ask => (IconName::MessageCircle, tokens.warning),
+        AgentToolCategory::GitHub => (IconName::GitPullRequest, pal[4]),
+        AgentToolCategory::Checkpoint => (IconName::Flag, pal[1]),
+        AgentToolCategory::Memory => (IconName::Database, pal[4]),
+        AgentToolCategory::Security => (IconName::Shield, tokens.danger),
+        AgentToolCategory::Browser => (IconName::Compass, tokens.info),
+        AgentToolCategory::Mcp => (IconName::Blocks, tokens.accent),
+        AgentToolCategory::Subagent => (IconName::Workflow, tokens.accent),
+        AgentToolCategory::Other => (IconName::Wrench, tokens.text_muted),
     }
 }
 
-fn tool_status_color(status: AgentToolStatus) -> Hsla {
+fn tool_status_color(status: AgentToolStatus, tokens: &ThemeTokens) -> Hsla {
     match status {
-        AgentToolStatus::Running => rgb_hex(0xE8B968),
-        AgentToolStatus::Completed => rgb_hex(0x5EB878),
-        AgentToolStatus::Failed => rgb_hex(0xF27983),
+        AgentToolStatus::Running => tokens.warning,
+        AgentToolStatus::Completed => tokens.success,
+        AgentToolStatus::Failed => tokens.danger,
     }
 }
 
-fn subagent_role_colors(role: &str, status: AgentToolStatus) -> (Hsla, Hsla) {
-    let dot = tool_status_color(status);
+fn subagent_role_colors(
+    role: &str,
+    status: AgentToolStatus,
+    tokens: &ThemeTokens,
+) -> (Hsla, Hsla) {
+    let dot = tool_status_color(status, tokens);
+    let pal = tokens.chart_palette();
+    let alpha = if tokens.is_dark { 0.20 } else { 0.14 };
     let bg = match role.to_ascii_lowercase().as_str() {
-        "scout" => rgb_hex(0x60A5FA).opacity(0.20),
-        "reviewer" | "security-reviewer" => rgb_hex(0xF59E0B).opacity(0.22),
-        "sonic" => rgb_hex(0xA78BFA).opacity(0.22),
-        _ => rgb_hex(0x4C847E).opacity(0.26),
+        "scout" => tokens.info.opacity(alpha),
+        "reviewer" | "security-reviewer" => tokens.warning.opacity(alpha),
+        "sonic" => pal[4].opacity(alpha),
+        _ => tokens.accent.opacity(alpha),
     };
     (dot, bg)
 }
 
-fn context_ring_color(ratio: f32) -> Hsla {
+fn context_ring_color(ratio: f32, tokens: &ThemeTokens) -> Hsla {
     if ratio >= 0.88 {
-        rgb_hex(0xF27983)
+        tokens.danger
     } else if ratio >= 0.68 {
-        rgb_hex(0xF59E0B)
+        tokens.warning
     } else {
-        rgb_hex(0x8AC5BD)
+        tokens.accent
+    }
+}
+
+fn context_progress_edge_color(ratio: f32, tokens: &ThemeTokens) -> Hsla {
+    let r = ratio.clamp(0.0, 1.0);
+    if r < 0.65 {
+        let t = (r / 0.65).clamp(0.0, 1.0);
+        mix_hsla(tokens.accent, tokens.warning, t * 0.22)
+    } else if r < 0.85 {
+        let t = ((r - 0.65) / 0.20).clamp(0.0, 1.0);
+        mix_hsla(mix_hsla(tokens.accent, tokens.warning, 0.22), tokens.warning, t)
+    } else {
+        let t = ((r - 0.85) / 0.15).clamp(0.0, 1.0);
+        mix_hsla(tokens.warning, tokens.danger, t)
     }
 }
 
@@ -24431,213 +26188,542 @@ mod tests {
         );
     }
 
+    fn mk_test_tool(
+        id: &str,
+        cat: AgentToolCategory,
+        status: AgentToolStatus,
+    ) -> AgentTranscriptItem {
+        AgentTranscriptItem::Tool(AgentToolCall {
+            call_id: id.into(),
+            name: "t".into(),
+            mcp_server: None,
+            mcp_tool: None,
+            category: cat,
+            title: id.into(),
+            intent: None,
+            status,
+            input_json: String::new(),
+            output_text: String::new(),
+            terminal_output: String::new(),
+            exit_code: None,
+            language: None,
+            file_path: None,
+            diff: None,
+            extra_diffs: Vec::new(),
+            sources: Vec::new(),
+            match_count: None,
+            started_ms: 0,
+            duration_ms: None,
+            expanded: false,
+        })
+    }
+
     #[test]
-    fn build_transcript_row_specs_keeps_trailing_running_tool_unfolded() {
-        let mk = |id: &str, cat: AgentToolCategory, status: AgentToolStatus| {
-            AgentTranscriptItem::Tool(AgentToolCall {
-                call_id: id.into(),
-                name: "t".into(),
-                mcp_server: None,
-                mcp_tool: None,
-                category: cat,
-                title: id.into(),
-                intent: None,
-                status,
-                input_json: String::new(),
-                output_text: String::new(),
-                terminal_output: String::new(),
-                exit_code: None,
-                language: None,
-                file_path: None,
-                diff: None,
-                extra_diffs: Vec::new(),
-                sources: Vec::new(),
-                match_count: None,
-                started_ms: 0,
-                duration_ms: None,
-                expanded: false,
-            })
-        };
-        let items = vec![
-            AgentTranscriptItem::User {
+    fn work_run_recent_window_holds_only_when_extra_ge_2() {
+        let empty_str_set: HashSet<&str> = HashSet::new();
+        let ui_map: HashMap<String, WorkRunUiState> = HashMap::new();
+        let empty_runs: HashSet<String> = HashSet::new();
+        let empty_steps: HashSet<String> = HashSet::new();
+
+        let make_live = |count: usize| {
+            let mut items = vec![AgentTranscriptItem::User {
                 id: "u1".into(),
-                text: "fix bug".into(),
+                text: "build".into(),
                 images: Vec::new(),
                 timestamp_ms: 1,
-            },
-            mk("r1", AgentToolCategory::Read, AgentToolStatus::Completed),
-            mk("r2", AgentToolCategory::Edit, AgentToolStatus::Completed),
-            mk("r3", AgentToolCategory::Shell, AgentToolStatus::Running),
-        ];
-        let grace: HashSet<&str> = HashSet::new();
-        let pinned = HashSet::new();
-        let empty_str_set: HashSet<&str> = HashSet::new();
-        let gpins = HashMap::new();
-        let search_exp = HashSet::new();
+            }];
+            for i in 0..count {
+                let status = if i + 1 == count {
+                    AgentToolStatus::Running
+                } else {
+                    AgentToolStatus::Completed
+                };
+                let cat = if i % 2 == 0 {
+                    AgentToolCategory::Search
+                } else {
+                    AgentToolCategory::Shell
+                };
+                items.push(mk_test_tool(&format!("s{i}"), cat, status));
+            }
+            items
+        };
+
         let ctx = BuildRowsFoldContext {
             fold_work: true,
-            hide_thinking: false,
+            thinking_style: AgentThinkingStyle::CompactRow,
             is_session_busy: true,
-            grace_call_ids: &grace,
-            pinned_open_tools: &pinned,
             active_subagent_parents: &empty_str_set,
             running_script_call_ids: &empty_str_set,
-            work_group_pins: &gpins,
-            search_auto_expanded: &search_exp,
+            work_runs_ui: &ui_map,
+            search_auto_expanded_runs: &empty_runs,
+            search_auto_expanded_steps: &empty_steps,
         };
-        let (rows, turns) = build_transcript_row_specs(&items, &ctx);
-        assert_eq!(turns.get(&0).copied(), Some(0));
+
+        // 5 steps: no More bar; 4 Line + 1 Now.
+        let (rows5, _) = build_transcript_row_specs(&make_live(5), &ctx);
         assert!(matches!(
-            rows.get(1),
-            Some(TranscriptRowSpec::FoldedWorkGroup {
-                start_idx: 1,
-                end_idx: 3,
+            rows5.get(1),
+            Some(TranscriptRowSpec::WorkRunHead {
+                working: true,
+                held_count: 0,
+                ..
+            })
+        ));
+        assert!(!rows5
+            .iter()
+            .any(|r| matches!(r, TranscriptRowSpec::WorkRunMore { .. })));
+        let shows5: Vec<WorkStepShow> = rows5
+            .iter()
+            .filter_map(|r| match r {
+                TranscriptRowSpec::WorkRunStep { show, .. } => Some(*show),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shows5,
+            vec![
+                WorkStepShow::Line,
+                WorkStepShow::Line,
+                WorkStepShow::Line,
+                WorkStepShow::Line,
+                WorkStepShow::Now,
+            ]
+        );
+
+        // 6 steps: extra == 1 (< 2) -> STILL no More bar (never show "+1").
+        let (rows6, _) = build_transcript_row_specs(&make_live(6), &ctx);
+        assert!(matches!(
+            rows6.get(1),
+            Some(TranscriptRowSpec::WorkRunHead {
+                working: true,
+                held_count: 0,
+                ..
+            })
+        ));
+        assert!(!rows6
+            .iter()
+            .any(|r| matches!(r, TranscriptRowSpec::WorkRunMore { .. })));
+        let shows6: Vec<WorkStepShow> = rows6
+            .iter()
+            .filter_map(|r| match r {
+                TranscriptRowSpec::WorkRunStep { show, .. } => Some(*show),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shows6.len(), 6);
+        assert_eq!(*shows6.last().unwrap(), WorkStepShow::Now);
+
+        // 7 steps: extra == 2 (>= 2) -> More(+2) + 4 Line + 1 Now.
+        let (rows7, _) = build_transcript_row_specs(&make_live(7), &ctx);
+        assert!(matches!(
+            rows7.get(1),
+            Some(TranscriptRowSpec::WorkRunHead {
+                working: true,
+                held_count: 2,
                 ..
             })
         ));
         assert!(matches!(
+            rows7.get(2),
+            Some(TranscriptRowSpec::WorkRunMore { held_count: 2, .. })
+        ));
+        let shows7: Vec<WorkStepShow> = rows7
+            .iter()
+            .filter_map(|r| match r {
+                TranscriptRowSpec::WorkRunStep { show, .. } => Some(*show),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shows7,
+            vec![
+                WorkStepShow::Line,
+                WorkStepShow::Line,
+                WorkStepShow::Line,
+                WorkStepShow::Line,
+                WorkStepShow::Now,
+            ]
+        );
+    }
+
+    #[test]
+    fn opening_any_step_including_first_never_splits_or_collapses_run() {
+        let items = vec![
+            mk_test_tool("t0", AgentToolCategory::Search, AgentToolStatus::Completed),
+            mk_test_tool("t1", AgentToolCategory::Edit, AgentToolStatus::Completed),
+            mk_test_tool("t2", AgentToolCategory::Shell, AgentToolStatus::Completed),
+            mk_test_tool("t3", AgentToolCategory::Edit, AgentToolStatus::Completed),
+        ];
+        let empty_str_set: HashSet<&str> = HashSet::new();
+        let empty_runs: HashSet<String> = HashSet::new();
+        let empty_steps: HashSet<String> = HashSet::new();
+
+        // Start with run expanded (`show_all = true`), then open the FIRST step `t0`.
+        let mut ui_map: HashMap<String, WorkRunUiState> = HashMap::new();
+        let mut st = WorkRunUiState {
+            show_all: true,
+            ..Default::default()
+        };
+        st.opened_steps.insert("t0".to_string());
+        ui_map.insert("wg-t0".to_string(), st);
+
+        let ctx = BuildRowsFoldContext {
+            fold_work: true,
+            thinking_style: AgentThinkingStyle::CompactRow,
+            is_session_busy: false,
+            active_subagent_parents: &empty_str_set,
+            running_script_call_ids: &empty_str_set,
+            work_runs_ui: &ui_map,
+            search_auto_expanded_runs: &empty_runs,
+            search_auto_expanded_steps: &empty_steps,
+        };
+        let (rows, _) = build_transcript_row_specs(&items, &ctx);
+
+        // Exactly ONE WorkRunHead with stable key "wg-t0", zero fragmentation, all 4 steps present.
+        let heads: Vec<_> = rows
+            .iter()
+            .filter(|r| matches!(r, TranscriptRowSpec::WorkRunHead { .. }))
+            .collect();
+        assert_eq!(heads.len(), 1);
+        assert!(matches!(
+            heads[0],
+            TranscriptRowSpec::WorkRunHead {
+                run_key,
+                all_open: true,
+                held_count: 0,
+                ..
+            } if run_key == "wg-t0"
+        ));
+        let steps: Vec<(&str, &str, WorkStepShow)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                TranscriptRowSpec::WorkRunStep {
+                    run_key,
+                    step_key,
+                    show,
+                    ..
+                } => Some((run_key.as_str(), step_key.as_str(), *show)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            steps,
+            vec![
+                ("wg-t0", "t0", WorkStepShow::Open),
+                ("wg-t0", "t1", WorkStepShow::Line),
+                ("wg-t0", "t2", WorkStepShow::Line),
+                ("wg-t0", "t3", WorkStepShow::Line),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_tool_stays_inside_work_run_without_fragmenting() {
+        let items = vec![
+            mk_test_tool("t1", AgentToolCategory::Search, AgentToolStatus::Completed),
+            mk_test_tool("t2", AgentToolCategory::Shell, AgentToolStatus::Failed),
+            mk_test_tool("t3", AgentToolCategory::Edit, AgentToolStatus::Completed),
+        ];
+        let empty_str_set: HashSet<&str> = HashSet::new();
+        let mut ui_map: HashMap<String, WorkRunUiState> = HashMap::new();
+        ui_map.insert(
+            "wg-t1".to_string(),
+            WorkRunUiState {
+                show_all: true,
+                ..Default::default()
+            },
+        );
+        let empty_runs: HashSet<String> = HashSet::new();
+        let empty_steps: HashSet<String> = HashSet::new();
+
+        let ctx = BuildRowsFoldContext {
+            fold_work: true,
+            thinking_style: AgentThinkingStyle::CompactRow,
+            is_session_busy: false,
+            active_subagent_parents: &empty_str_set,
+            running_script_call_ids: &empty_str_set,
+            work_runs_ui: &ui_map,
+            search_auto_expanded_runs: &empty_runs,
+            search_auto_expanded_steps: &empty_steps,
+        };
+        let (rows, _) = build_transcript_row_specs(&items, &ctx);
+
+        // Single non-fragmented work run spanning 0..3 with failed_count == 1.
+        let (start_idx, end_idx, run_key) = match rows.first() {
+            Some(TranscriptRowSpec::WorkRunHead {
+                run_key,
+                start_idx,
+                end_idx,
+                ..
+            }) => (*start_idx, *end_idx, run_key.clone()),
+            other => panic!("expected WorkRunHead, got {other:?}"),
+        };
+        assert_eq!(run_key, "wg-t1");
+        assert_eq!((start_idx, end_idx), (0, 3));
+        assert_eq!(count_work_run_failures(&items, start_idx, end_idx), 1);
+        assert!(!rows
+            .iter()
+            .any(|r| matches!(r, TranscriptRowSpec::Item { .. })));
+        // Mid-run failure stays quiet as Show::Line (does not explode transcript).
+        assert!(matches!(
             rows.get(2),
-            Some(TranscriptRowSpec::Item { item_idx: 3, .. })
+            Some(TranscriptRowSpec::WorkRunStep {
+                step_key,
+                show: WorkStepShow::Line,
+                ..
+            }) if step_key == "t2"
         ));
     }
 
     #[test]
-    fn fold_work_spotlight_grace_failed_and_expanded_flat_rows() {
-        let mk = |id: &str, cat: AgentToolCategory, status: AgentToolStatus| {
-            AgentTranscriptItem::Tool(AgentToolCall {
-                call_id: id.into(),
-                name: "t".into(),
-                mcp_server: None,
-                mcp_tool: None,
-                category: cat,
-                title: id.into(),
-                intent: None,
-                status,
-                input_json: String::new(),
-                output_text: String::new(),
-                terminal_output: String::new(),
-                exit_code: None,
-                language: None,
-                file_path: None,
-                diff: None,
-                extra_diffs: Vec::new(),
-                sources: Vec::new(),
-                match_count: None,
-                started_ms: 0,
-                duration_ms: None,
-                expanded: false,
-            })
-        };
+    fn finished_work_run_folds_all_except_user_opened_steps() {
         let items = vec![
-            mk("t1", AgentToolCategory::Read, AgentToolStatus::Completed),
-            mk("t2", AgentToolCategory::Search, AgentToolStatus::Completed),
-            mk("t3", AgentToolCategory::Shell, AgentToolStatus::Completed),
-            mk("t4", AgentToolCategory::Shell, AgentToolStatus::Failed),
+            AgentTranscriptItem::User {
+                id: "u1".into(),
+                text: "refactor".into(),
+                images: Vec::new(),
+                timestamp_ms: 1,
+            },
+            mk_test_tool("t1", AgentToolCategory::Search, AgentToolStatus::Completed),
+            mk_test_tool("t2", AgentToolCategory::Edit, AgentToolStatus::Completed),
+            mk_test_tool("t3", AgentToolCategory::Shell, AgentToolStatus::Completed),
+            mk_test_tool("t4", AgentToolCategory::Edit, AgentToolStatus::Completed),
+            AgentTranscriptItem::Assistant {
+                id: "a1".into(),
+                text: "All done.".into(),
+                started_ms: Some(5000),
+            },
         ];
-        let mut grace: HashSet<&str> = HashSet::new();
-        grace.insert("t3");
-        let pinned = HashSet::new();
         let empty_str_set: HashSet<&str> = HashSet::new();
-        let mut gpins = HashMap::new();
-        let search_exp = HashSet::new();
+        let empty_runs: HashSet<String> = HashSet::new();
+        let empty_steps: HashSet<String> = HashSet::new();
 
-        // 1. t3 in spotlight grace + t4 failed stay unfolded; t1..t2 fold into FoldedWorkGroup.
+        // 1. Default finished run folds all 4 steps under Head + More(+4).
+        let ui_empty: HashMap<String, WorkRunUiState> = HashMap::new();
+        let ctx_default = BuildRowsFoldContext {
+            fold_work: true,
+            thinking_style: AgentThinkingStyle::CompactRow,
+            is_session_busy: false,
+            active_subagent_parents: &empty_str_set,
+            running_script_call_ids: &empty_str_set,
+            work_runs_ui: &ui_empty,
+            search_auto_expanded_runs: &empty_runs,
+            search_auto_expanded_steps: &empty_steps,
+        };
+        let (rows_def, turns) = build_transcript_row_specs(&items, &ctx_default);
+        assert_eq!(turns.get(&0).copied(), Some(0));
+        assert!(matches!(
+            rows_def.get(1),
+            Some(TranscriptRowSpec::WorkRunHead {
+                working: false,
+                all_open: false,
+                held_count: 4,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rows_def.get(2),
+            Some(TranscriptRowSpec::WorkRunMore { held_count: 4, .. })
+        ));
+        assert!(!rows_def
+            .iter()
+            .any(|r| matches!(r, TranscriptRowSpec::WorkRunStep { .. })));
+
+        // 2. User-opened step t2 stays visible while the remaining 3 fold under More(+3).
+        let mut ui_opened: HashMap<String, WorkRunUiState> = HashMap::new();
+        let mut st = WorkRunUiState::default();
+        st.opened_steps.insert("t2".to_string());
+        ui_opened.insert("wg-t1".to_string(), st);
+        let ctx_opened = BuildRowsFoldContext {
+            work_runs_ui: &ui_opened,
+            ..ctx_default
+        };
+        let (rows_opened, _) = build_transcript_row_specs(&items, &ctx_opened);
+        assert!(matches!(
+            rows_opened.get(1),
+            Some(TranscriptRowSpec::WorkRunHead {
+                held_count: 3,
+                all_open: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rows_opened.get(2),
+            Some(TranscriptRowSpec::WorkRunMore { held_count: 3, .. })
+        ));
+        assert!(matches!(
+            rows_opened.get(3),
+            Some(TranscriptRowSpec::WorkRunStep {
+                step_key,
+                show: WorkStepShow::Open,
+                is_last_in_run: true,
+                ..
+            }) if step_key == "t2"
+        ));
+
+        // 3. `show_all = true` reveals all 4 steps and keeps t2 Open.
+        ui_opened.get_mut("wg-t1").unwrap().show_all = true;
+        let ctx_all = BuildRowsFoldContext {
+            work_runs_ui: &ui_opened,
+            ..ctx_default
+        };
+        let (rows_all, _) = build_transcript_row_specs(&items, &ctx_all);
+        assert!(matches!(
+            rows_all.get(1),
+            Some(TranscriptRowSpec::WorkRunHead {
+                all_open: true,
+                held_count: 0,
+                ..
+            })
+        ));
+        assert!(!rows_all
+            .iter()
+            .any(|r| matches!(r, TranscriptRowSpec::WorkRunMore { .. })));
+        let step_shows: Vec<(&str, WorkStepShow)> = rows_all
+            .iter()
+            .filter_map(|r| match r {
+                TranscriptRowSpec::WorkRunStep { step_key, show, .. } => {
+                    Some((step_key.as_str(), *show))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            step_shows,
+            vec![
+                ("t1", WorkStepShow::Line),
+                ("t2", WorkStepShow::Open),
+                ("t3", WorkStepShow::Line),
+                ("t4", WorkStepShow::Line),
+            ]
+        );
+    }
+
+    #[test]
+    fn semantic_restore_clamps_offset_when_collapsing_tall_item_into_head() {
+        let tall_open = TranscriptRowSpec::WorkRunStep {
+            run_key: "wg-t1".into(),
+            step_key: "t1".into(),
+            item_start: 1,
+            item_end: 2,
+            show: WorkStepShow::Open,
+            is_last_in_run: false,
+            turn_idx: 0,
+        };
+        let collapsed_head = TranscriptRowSpec::WorkRunHead {
+            run_key: "wg-t1".into(),
+            start_idx: 1,
+            end_idx: 5,
+            turn_idx: 0,
+            working: false,
+            all_open: false,
+            held_count: 4,
+        };
+        let collapsed_more = TranscriptRowSpec::WorkRunMore {
+            run_key: "wg-t1".into(),
+            start_idx: 1,
+            end_idx: 5,
+            held_count: 4,
+            turn_idx: 0,
+        };
+        let collapsed_line = TranscriptRowSpec::WorkRunStep {
+            run_key: "wg-t1".into(),
+            step_key: "t1".into(),
+            item_start: 1,
+            item_end: 2,
+            show: WorkStepShow::Line,
+            is_last_in_run: false,
+            turn_idx: 0,
+        };
+
+        // Collapsing a tall scrolled step into Head, More, or Line clamps offset to 0px.
+        assert_eq!(
+            compute_semantic_restore_offset(&tall_open, &collapsed_head, px(320.0)),
+            px(0.0)
+        );
+        assert_eq!(
+            compute_semantic_restore_offset(&tall_open, &collapsed_more, px(320.0)),
+            px(0.0)
+        );
+        assert_eq!(
+            compute_semantic_restore_offset(&tall_open, &collapsed_line, px(320.0)),
+            px(0.0)
+        );
+        // Same step remaining Open preserves its pixel scroll offset.
+        assert_eq!(
+            compute_semantic_restore_offset(&tall_open, &tall_open, px(140.0)),
+            px(140.0)
+        );
+    }
+
+    #[test]
+    fn consecutive_reads_coalesce_and_consecutive_thinking_chains_inside_work_run() {
+        let items = vec![
+            AgentTranscriptItem::Thinking {
+                id: "th1".into(),
+                text: "First thought".into(),
+                collapsed: false,
+                started_ms: Some(1000),
+                duration_ms: Some(400),
+            },
+            AgentTranscriptItem::Thinking {
+                id: "th2".into(),
+                text: "Second thought".into(),
+                collapsed: false,
+                started_ms: Some(1400),
+                duration_ms: Some(600),
+            },
+            mk_test_tool("r1", AgentToolCategory::Read, AgentToolStatus::Completed),
+            mk_test_tool("r2", AgentToolCategory::Read, AgentToolStatus::Completed),
+            mk_test_tool("r3", AgentToolCategory::Read, AgentToolStatus::Completed),
+            mk_test_tool("e1", AgentToolCategory::Edit, AgentToolStatus::Completed),
+        ];
+        let empty_str_set: HashSet<&str> = HashSet::new();
+        let mut ui_map: HashMap<String, WorkRunUiState> = HashMap::new();
+        ui_map.insert(
+            "wg-th1".to_string(),
+            WorkRunUiState {
+                show_all: true,
+                ..Default::default()
+            },
+        );
+        let empty_runs: HashSet<String> = HashSet::new();
+        let empty_steps: HashSet<String> = HashSet::new();
+
         let ctx = BuildRowsFoldContext {
             fold_work: true,
-            hide_thinking: false,
+            thinking_style: AgentThinkingStyle::Timeline,
             is_session_busy: false,
-            grace_call_ids: &grace,
-            pinned_open_tools: &pinned,
             active_subagent_parents: &empty_str_set,
             running_script_call_ids: &empty_str_set,
-            work_group_pins: &gpins,
-            search_auto_expanded: &search_exp,
+            work_runs_ui: &ui_map,
+            search_auto_expanded_runs: &empty_runs,
+            search_auto_expanded_steps: &empty_steps,
         };
         let (rows, _) = build_transcript_row_specs(&items, &ctx);
-        let group_key = match rows.first() {
-            Some(TranscriptRowSpec::FoldedWorkGroup {
-                group_key,
-                start_idx: 0,
-                end_idx: 2,
-                ..
-            }) => group_key.clone(),
-            other => panic!("expected FoldedWorkGroup(0..2), got {other:?}"),
-        };
-        assert!(matches!(
-            rows.get(1),
-            Some(TranscriptRowSpec::Item { item_idx: 2, .. })
-        ));
-        assert!(matches!(
-            rows.get(2),
-            Some(TranscriptRowSpec::Item { item_idx: 3, .. })
-        ));
 
-        // 2. Pinning the group open emits flat virtualized ExpandedWorkGroupHeader + WorkGroupItem rows.
-        gpins.insert(group_key.clone(), true);
-        let ctx_open = BuildRowsFoldContext {
-            fold_work: true,
-            hide_thinking: false,
-            is_session_busy: false,
-            grace_call_ids: &grace,
-            pinned_open_tools: &pinned,
-            active_subagent_parents: &empty_str_set,
-            running_script_call_ids: &empty_str_set,
-            work_group_pins: &gpins,
-            search_auto_expanded: &search_exp,
-        };
-        let (rows_open, _) = build_transcript_row_specs(&items, &ctx_open);
-        assert!(matches!(
-            rows_open.first(),
-            Some(TranscriptRowSpec::ExpandedWorkGroupHeader {
-                start_idx: 0,
-                end_idx: 2,
-                ..
+        let steps: Vec<(&str, usize, usize, WorkStepShow)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                TranscriptRowSpec::WorkRunStep {
+                    step_key,
+                    item_start,
+                    item_end,
+                    show,
+                    ..
+                } => Some((step_key.as_str(), *item_start, *item_end, *show)),
+                _ => None,
             })
-        ));
-        assert!(matches!(
-            rows_open.get(1),
-            Some(TranscriptRowSpec::WorkGroupItem {
-                item_idx: 0,
-                is_last: false,
-                ..
-            })
-        ));
-        assert!(matches!(
-            rows_open.get(2),
-            Some(TranscriptRowSpec::WorkGroupItem {
-                item_idx: 1,
-                is_last: true,
-                ..
-            })
-        ));
-
-        // 3. After grace expires, t3 folds into 0..3 while failed t4 stays visible.
-        let grace_empty: HashSet<&str> = HashSet::new();
-        let gpins_empty = HashMap::new();
-        let ctx_later = BuildRowsFoldContext {
-            fold_work: true,
-            hide_thinking: false,
-            is_session_busy: false,
-            grace_call_ids: &grace_empty,
-            pinned_open_tools: &pinned,
-            active_subagent_parents: &empty_str_set,
-            running_script_call_ids: &empty_str_set,
-            work_group_pins: &gpins_empty,
-            search_auto_expanded: &search_exp,
-        };
-        let (rows_later, _) = build_transcript_row_specs(&items, &ctx_later);
-        assert!(matches!(
-            rows_later.first(),
-            Some(TranscriptRowSpec::FoldedWorkGroup {
-                start_idx: 0,
-                end_idx: 3,
-                ..
-            })
-        ));
-        assert!(matches!(
-            rows_later.get(1),
-            Some(TranscriptRowSpec::Item { item_idx: 3, .. })
-        ));
+            .collect();
+        // 2 Thinking items chained into 1 Inline step; 3 Reads coalesced into 1 ReadGroup; 1 Edit.
+        assert_eq!(
+            steps,
+            vec![
+                ("th1", 0, 2, WorkStepShow::Inline),
+                ("r1", 2, 5, WorkStepShow::Line),
+                ("e1", 5, 6, WorkStepShow::Line),
+            ]
+        );
     }
 
     #[test]
@@ -24674,24 +26760,30 @@ mod tests {
         };
         let pad = TranscriptRowSpec::BottomPad;
 
-        // 1. In-place FoldedWorkGroup growth (same row count): NO splice, remeasure in place.
+        // 1. In-place WorkRunHead growth (same row count): NO splice, remeasure in place.
         let old_grow = vec![
             user.clone(),
-            TranscriptRowSpec::FoldedWorkGroup {
-                group_key: "wg-t1".into(),
+            TranscriptRowSpec::WorkRunHead {
+                run_key: "wg-t1".into(),
                 start_idx: 1,
                 end_idx: 4,
                 turn_idx: 0,
+                working: false,
+                all_open: false,
+                held_count: 3,
             },
             pad.clone(),
         ];
         let new_grow = vec![
             user.clone(),
-            TranscriptRowSpec::FoldedWorkGroup {
-                group_key: "wg-t1".into(),
+            TranscriptRowSpec::WorkRunHead {
+                run_key: "wg-t1".into(),
                 start_idx: 1,
                 end_idx: 5,
                 turn_idx: 0,
+                working: false,
+                all_open: false,
+                held_count: 4,
             },
             pad.clone(),
         ];
@@ -24701,30 +26793,40 @@ mod tests {
         assert_eq!(plan_grow.splice, None);
         assert_eq!(plan_grow.remeasure_ranges, vec![1..2]);
 
-        // 2. Trailing live tool folds into existing FoldedWorkGroup:
-        //    [User, FWG(1..5), Item(5), BottomPad] -> [User, FWG(1..6), BottomPad]
-        //    Preserves row 1 in-place via remeasure and splices only the removed row 2.
+        // 2. Trailing step folds into WorkRunHead:
+        //    Preserves row 1 (WorkRunHead) in-place via remeasure and splices only row 2.
         let old_fold = vec![
             user.clone(),
-            TranscriptRowSpec::FoldedWorkGroup {
-                group_key: "wg-t1".into(),
+            TranscriptRowSpec::WorkRunHead {
+                run_key: "wg-t1".into(),
                 start_idx: 1,
                 end_idx: 5,
                 turn_idx: 0,
+                working: true,
+                all_open: false,
+                held_count: 0,
             },
-            TranscriptRowSpec::Item {
-                item_idx: 5,
+            TranscriptRowSpec::WorkRunStep {
+                run_key: "wg-t1".into(),
+                step_key: "t5".into(),
+                item_start: 4,
+                item_end: 5,
+                show: WorkStepShow::Now,
+                is_last_in_run: true,
                 turn_idx: 0,
             },
             pad.clone(),
         ];
         let new_fold = vec![
             user.clone(),
-            TranscriptRowSpec::FoldedWorkGroup {
-                group_key: "wg-t1".into(),
+            TranscriptRowSpec::WorkRunHead {
+                run_key: "wg-t1".into(),
                 start_idx: 1,
                 end_idx: 6,
                 turn_idx: 0,
+                working: false,
+                all_open: false,
+                held_count: 5,
             },
             pad.clone(),
         ];
@@ -24735,22 +26837,27 @@ mod tests {
         assert_eq!(plan_fold.remeasure_ranges, vec![1..2]);
 
         // 3. Fold-in plus newly appended trailing item:
-        //    [User, FWG(1..5), Item(5), BottomPad] -> [User, FWG(1..6), Item(6), Item(7), BottomPad]
-        //    Only surviving row 1 is remeasured; rows 2..4 are freshly spliced (measured by GPUI).
+        //    Only surviving row 1 is remeasured; rows 2..4 are freshly spliced.
         let new_fold_append = vec![
             user.clone(),
-            TranscriptRowSpec::FoldedWorkGroup {
-                group_key: "wg-t1".into(),
+            TranscriptRowSpec::WorkRunHead {
+                run_key: "wg-t1".into(),
                 start_idx: 1,
                 end_idx: 6,
+                turn_idx: 0,
+                working: false,
+                all_open: false,
+                held_count: 5,
+            },
+            TranscriptRowSpec::WorkRunMore {
+                run_key: "wg-t1".into(),
+                start_idx: 1,
+                end_idx: 6,
+                held_count: 5,
                 turn_idx: 0,
             },
             TranscriptRowSpec::Item {
                 item_idx: 6,
-                turn_idx: 0,
-            },
-            TranscriptRowSpec::Item {
-                item_idx: 7,
                 turn_idx: 0,
             },
             pad.clone(),
@@ -25008,47 +27115,28 @@ mod tests {
             })
         };
 
-        let grace: HashSet<&str> = HashSet::new();
-        let pinned = HashSet::new();
-        let empty_str_set: HashSet<&str> = HashSet::new();
-        let gpins = HashMap::new();
-        let search_exp = HashSet::new();
-        let ctx = BuildRowsFoldContext {
-            fold_work: true,
-            hide_thinking: true,
-            is_session_busy: false,
-            grace_call_ids: &grace,
-            pinned_open_tools: &pinned,
-            active_subagent_parents: &empty_str_set,
-            running_script_call_ids: &empty_str_set,
-            work_group_pins: &gpins,
-            search_auto_expanded: &search_exp,
-        };
-
-        assert!(!item_is_foldable_now(
+        assert!(!item_can_start_work_run(
             &make_tool("write", Some("agent://WorkerA")),
-            false,
-            &ctx
+            true,
         ));
-        assert!(!item_is_foldable_now(
+        assert!(!item_can_start_work_run(
             &make_tool("Write", Some("agent://WorkerA/effort")),
-            false,
-            &ctx
+            true,
         ));
-        assert!(item_is_foldable_now(
+        assert!(item_can_start_work_run(
             &make_tool("write", Some("src/main.rs")),
-            false,
-            &ctx
+            true,
         ));
-        // Hidden thinking is excluded from folded work counts too.
-        assert!(!item_is_foldable_now(
+        // Hidden thinking is excluded from starting work runs too.
+        assert!(!item_can_start_work_run(
             &AgentTranscriptItem::Thinking {
                 id: "th-1".into(),
                 text: "hidden".into(),
                 collapsed: true,
+                started_ms: None,
+                duration_ms: None,
             },
-            false,
-            &ctx
+            true,
         ));
     }
 

@@ -185,6 +185,7 @@ fn main() {
     app.run(move |cx: &mut App| {
         startup::launch_mark("app_run");
         gpui_kit::init(cx);
+        theme::init_system_font_cache(cx);
         actions::snapshot_base_keybindings(cx);
         let settings = load_initial_settings();
         startup::launch_mark("settings");
@@ -871,11 +872,7 @@ fn open_main_window(initial_command: Option<ShellCommand>, cx: &mut App) {
         .unwrap_or_else(|| PathBuf::from("/"));
 
     let settings_ref = &cx.global::<AppThemeState>().settings;
-    let window_background = if startup::prefers_opaque_backdrop(settings_ref) {
-        gpui_kit::WindowBackgroundAppearance::Opaque
-    } else {
-        theme::window_background_for_material(settings_ref.window_material)
-    };
+    let window_background = startup::effective_window_background(settings_ref);
     let bounds = Bounds::centered(None, size(px(1240.0), px(780.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),

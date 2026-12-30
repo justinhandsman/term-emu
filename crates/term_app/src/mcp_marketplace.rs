@@ -1,6 +1,6 @@
 use crate::motion::{modal_spring, spring_f32};
 use crate::shell::ShellView;
-use crate::theme::{AppThemeState, ThemeTokens, mix_hsla, modal_shadows, px, rgb_hex};
+use crate::theme::{AppThemeState, ThemeTokens, mix_hsla, modal_shadows, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -17,12 +17,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use term_core::{
-    AppearanceMode, InstalledMcpServer, LayoutMode, McpCategory, McpConfigField,
-    McpConfigFieldKind, McpConfigScope, McpMarketplaceEntry, McpTransport, McpTransportOption,
-    OmpMcpScope, WindowMaterial, featured_mcp_servers, fetch_mcp_registry_page,
-    format_mcp_config_preview, install_mcp_server_to_omp, load_cached_mcp_registry,
-    omp_global_mcp_config_path, omp_project_mcp_config_path, scan_installed_omp_mcp_servers,
-    search_mcp_registry, uninstall_mcp_server_from_file,
+    InstalledMcpServer, LayoutMode, McpCategory, McpConfigField, McpConfigFieldKind,
+    McpConfigScope, McpMarketplaceEntry, McpTransport, McpTransportOption, OmpMcpScope,
+    WindowMaterial, featured_mcp_servers, fetch_mcp_registry_page, format_mcp_config_preview,
+    install_mcp_server_to_omp, load_cached_mcp_registry, omp_global_mcp_config_path,
+    omp_project_mcp_config_path, scan_installed_omp_mcp_servers, search_mcp_registry,
+    uninstall_mcp_server_from_file,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1171,29 +1171,16 @@ pub fn render_mcp_marketplace(
 
     let settings = &cx.global::<AppThemeState>().settings;
     let is_dock = settings.layout == LayoutMode::Dock;
-    let is_dark = matches!(settings.appearance_mode, AppearanceMode::Dark);
     let is_solid = settings.window_material == WindowMaterial::Solid;
     let tokens = cx.global::<AppThemeState>().tokens.clone();
+    let is_dark = tokens.is_dark;
     let kt = cx.theme().clone();
 
-    let panel_bg = if is_dark {
-        mix_hsla(tokens.surface_dialog, rgb_hex(0x0D0D0F), 0.48)
-            .opacity(if is_solid { 1.0 } else { 0.95 })
-    } else {
-        tokens
-            .surface_dialog
-            .opacity(if is_solid { 1.0 } else { 0.96 })
-    };
-    let sidebar_bg = if is_dark {
-        mix_hsla(panel_bg, rgb_hex(0x09090B), 0.25)
-    } else {
-        mix_hsla(panel_bg, Hsla::black(), 0.02)
-    };
-    let inspector_bg = if is_dark {
-        mix_hsla(panel_bg, Hsla::white(), 0.015)
-    } else {
-        panel_bg
-    };
+    let panel_bg = tokens
+        .surface_dialog
+        .opacity(if is_solid { 1.0 } else { 0.96 });
+    let sidebar_bg = mix_hsla(panel_bg, tokens.surface_sunken, if is_dark { 0.35 } else { 0.45 });
+    let inspector_bg = mix_hsla(panel_bg, tokens.surface_raised, 0.35);
     let card_rim = if is_dark {
         Hsla::white().opacity(0.11)
     } else {

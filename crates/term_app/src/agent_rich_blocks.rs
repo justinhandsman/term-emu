@@ -5,7 +5,7 @@
 use crate::agent_canvas::render_working_ring;
 use crate::agent_pane::{AgentPaneEvent, AgentPaneView};
 use crate::provider_assets::render_brand_svg_path;
-use crate::theme::{AppThemeState, ThemeTokens, mix_hsla, px, rgb_hex};
+use crate::theme::{AppThemeState, ThemeTokens, mix_hsla, px};
 use gpui_kit::component::chart::{
     AreaChart, BarChart, LineChart, PieChart, RadarChart, SankeyChart,
 };
@@ -352,7 +352,7 @@ thread_local! {
         RefCell::new(HighlightLineMemo::new(MEMO_MAX_LINES));
 }
 
-fn highlight_line_memoized<'a>(
+pub(crate) fn highlight_line_memoized<'a>(
     lang: &str,
     line: &'a str,
 ) -> (Cow<'a, str>, Arc<[(Range<usize>, &'static str)]>) {
@@ -381,7 +381,7 @@ fn resolve_line_highlight_styles(
     out
 }
 
-fn infer_lang_from_filename(file_name: &str) -> &'static str {
+pub(crate) fn infer_lang_from_filename(file_name: &str) -> &'static str {
     let lower = file_name.to_ascii_lowercase();
     if lower == "dockerfile" {
         return "bash";
@@ -925,6 +925,11 @@ impl RichBlockUiState {
             ui_mono: tokens.ui_mono.clone(),
             is_dark: tokens.is_dark,
             accent: tokens.accent,
+            info: tokens.info,
+            success: tokens.success,
+            warning: tokens.warning,
+            text_muted: tokens.text_muted,
+            palette: tokens.chart_palette(),
         });
         *self.smart_link_ext_cache.borrow_mut() = Some((key, ext.clone()));
         ext
@@ -2203,30 +2208,19 @@ impl SmartLinkKind {
         }
     }
 
-    fn color(self, is_dark: bool, accent: Hsla) -> Hsla {
-        match (self, is_dark) {
-            (Self::Linear, true) => rgb_hex(0x8B95F9),
-            (Self::Linear, false) => rgb_hex(0x4F46E5),
-            (Self::GitHub, true) => rgb_hex(0x60A5FA),
-            (Self::GitHub, false) => rgb_hex(0x1D4ED8),
-            (Self::Commit, true) => rgb_hex(0x38BDF8),
-            (Self::Commit, false) => rgb_hex(0x0284C7),
-            (Self::Figma, true) => rgb_hex(0xF472B6),
-            (Self::Figma, false) => rgb_hex(0xDB2777),
-            (Self::Notion, true) => rgb_hex(0xE2DDD5),
-            (Self::Notion, false) => rgb_hex(0x57534E),
-            (Self::Slack, true) => rgb_hex(0xE879F9),
-            (Self::Slack, false) => rgb_hex(0xA21CAF),
-            (Self::Google, true) => rgb_hex(0x38BDF8),
-            (Self::Google, false) => rgb_hex(0x0284C7),
-            (Self::Localhost, true) => rgb_hex(0x4ADE80),
-            (Self::Localhost, false) => rgb_hex(0x15803D),
-            (Self::Directory, true) => rgb_hex(0xFBBF24),
-            (Self::Directory, false) => rgb_hex(0xB45309),
-            (Self::File, true) => rgb_hex(0x5EEAD4),
-            (Self::File, false) => rgb_hex(0x0F766E),
-            (Self::Web, true) => mix_hsla(accent, rgb_hex(0x38BDF8), 0.45),
-            (Self::Web, false) => mix_hsla(accent, rgb_hex(0x0369A1), 0.45),
+    fn color(self, plugin: &SmartLinkPlugin) -> Hsla {
+        match self {
+            Self::Linear => plugin.palette[4],
+            Self::GitHub => plugin.info,
+            Self::Commit => plugin.palette[1],
+            Self::Figma => plugin.palette[5],
+            Self::Notion => plugin.text_muted,
+            Self::Slack => plugin.palette[4],
+            Self::Google => plugin.info,
+            Self::Localhost => plugin.success,
+            Self::Directory => plugin.warning,
+            Self::File => plugin.accent,
+            Self::Web => mix_hsla(plugin.accent, plugin.info, 0.45),
         }
     }
 
@@ -2317,6 +2311,11 @@ struct SmartLinkPlugin {
     ui_mono: SharedString,
     is_dark: bool,
     accent: Hsla,
+    info: Hsla,
+    success: Hsla,
+    warning: Hsla,
+    text_muted: Hsla,
+    palette: [Hsla; 6],
 }
 
 impl MarkdownPlugin for SmartLinkPlugin {
@@ -2379,7 +2378,7 @@ impl MarkdownPlugin for SmartLinkPlugin {
         };
         let icon_sz = (font_sz * 0.84).clamp(10.5, 15.0);
         let inline_h = (font_sz * 1.24).clamp(16.0, 26.0);
-        let base_col = data.kind.color(self.is_dark, self.accent);
+        let base_col = data.kind.color(self);
         let text_col = if self.is_dark {
             mix_hsla(base_col, Hsla::white(), 0.10)
         } else {
@@ -4563,6 +4562,7 @@ pub fn render_tool_script_card(
     view: &AgentPaneView,
     tc: &AgentToolCall,
     code: &str,
+    hide_header: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<AgentPaneView>,
 ) -> AnyElement {
@@ -4626,7 +4626,7 @@ pub fn render_tool_script_card(
         exit_code: tc.exit_code,
         duration_ms: tc.duration_ms,
     };
-    if tool_visual_style != AgentToolVisualStyle::FramedCards {
+    if hide_header || tool_visual_style != AgentToolVisualStyle::FramedCards {
         return render_inline_bash_block(
             view,
             tc,
@@ -4634,6 +4634,7 @@ pub fn render_tool_script_card(
             &spec,
             &overlay,
             show_timings,
+            hide_header,
             tokens,
             cx,
         );
@@ -4641,6 +4642,7 @@ pub fn render_tool_script_card(
     render_code_script_card(view, &block_id, &spec, Some(&overlay), tokens, cx)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_inline_bash_block(
     view: &AgentPaneView,
     tc: &AgentToolCall,
@@ -4648,6 +4650,7 @@ fn render_inline_bash_block(
     spec: &CodeBlockSpec,
     overlay: &ToolOutputOverlay,
     show_timings: bool,
+    hide_header: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<AgentPaneView>,
 ) -> AnyElement {
@@ -4692,11 +4695,7 @@ fn render_inline_bash_block(
         tokens.success
     };
 
-    let panel_bg = if tokens.is_dark {
-        mix_hsla(tokens.term_bg, Hsla::black(), 0.24).opacity(0.92)
-    } else {
-        Hsla::black().opacity(0.032)
-    };
+    let panel_bg = tokens.code_bg;
     let panel_border = if tokens.is_dark {
         tokens.border_subtle.opacity(0.65)
     } else {
@@ -4774,187 +4773,192 @@ fn render_inline_bash_block(
         .flex()
         .flex_col()
         .gap(px(5.0))
-        // Clean top header row (no heavy card chrome)
-        .child(
-            div()
-                .w_full()
-                .px(px(2.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("bash-hdr-toggle-{}", tc.call_id)))
-                        .when(can_collapse_row, |d| {
-                            d.cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_tool_expanded_pub(&call_id_collapse, cx);
-                                }))
-                        })
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .when(can_collapse_row, |d| {
-                            d.child(
-                                Icon::new(IconName::ChevronDown)
-                                    .size(px(11.0))
-                                    .text_color(tokens.text_faint)
-                                    .flex_shrink_0(),
-                            )
-                        })
-                        .child(if is_running {
-                            render_working_ring(view.anim_phase_val(), 11.5, tokens)
-                        } else {
-                            Icon::new(IconName::SquareTerminal)
-                                .size(px(12.0))
-                                .text_color(stripe_color)
-                                .flex_shrink_0()
-                                .into_any_element()
-                        })
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(11.6))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.text)
-                                .child(spec.display_language.clone()),
-                        )
-                        .when_some(header_intent, |d, intent| {
-                            d.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.3))
-                                    .text_color(tokens.text_muted)
-                                    .child(intent),
-                            )
-                        }),
-                )
-                // Right subtle inline action triggers (hover-revealed when idle; Stop stays visible while running)
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.0))
-                        .when(!(is_running && is_local_run) && !copied, |d| {
-                            d.opacity(0.0).group_hover(bash_grp.clone(), |s| s.opacity(1.0))
-                        })
-                        .when_some(spec.runner, |el, runner| {
-                            if is_running && is_local_run {
-                                el.child(
-                                    tool_pill_button(
-                                        format!("bash-stop-{block_id}"),
-                                        IconName::Square,
-                                        "Stop",
-                                        true,
-                                        pal[5],
-                                        tokens,
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.rich_ui_mut().stop_script_run(&bid_stop);
-                                        cx.notify();
-                                    })),
-                                )
-                            } else {
-                                el.child(
-                                    tool_pill_button(
-                                        format!("bash-run-{block_id}"),
-                                        IconName::Play,
-                                        "Re-run",
-                                        false,
-                                        pal[2],
-                                        tokens,
-                                    )
-                                    .tooltip(move |w, cx| {
-                                        Tooltip::new(format!(
-                                            "{} inline and stream output underneath",
-                                            runner.run_label()
-                                        ))
-                                        .build(w, cx)
+        // Clean top header row (suppressed when nested inside a WorkRunStep header)
+        .when(!hide_header, |outer| {
+            outer.child(
+                div()
+                    .w_full()
+                    .px(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("bash-hdr-toggle-{}", tc.call_id)))
+                            .when(can_collapse_row, |d| {
+                                d.cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        let cwd = this.cwd.clone();
-                                        this.rich_ui_mut().start_script_run(
-                                            bid_run.clone(),
-                                            runner,
-                                            code_for_run.clone(),
-                                            cwd,
-                                        );
+                                        this.toggle_tool_expanded_pub(&call_id_collapse, cx);
+                                    }))
+                            })
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(can_collapse_row, |d| {
+                                d.child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(px(11.0))
+                                        .text_color(tokens.text_faint)
+                                        .flex_shrink_0(),
+                                )
+                            })
+                            .child(if is_running {
+                                render_working_ring(view.anim_phase_val(), 11.5, tokens)
+                            } else {
+                                Icon::new(IconName::SquareTerminal)
+                                    .size(px(12.0))
+                                    .text_color(stripe_color)
+                                    .flex_shrink_0()
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.6))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text)
+                                    .child(spec.display_language.clone()),
+                            )
+                            .when_some(header_intent, |d, intent| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.3))
+                                        .text_color(tokens.text_muted)
+                                        .child(intent),
+                                )
+                            }),
+                    )
+                    // Right subtle inline action triggers (hover-revealed when idle; Stop stays visible while running)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .when(!(is_running && is_local_run) && !copied, |d| {
+                                d.opacity(0.0).group_hover(bash_grp.clone(), |s| s.opacity(1.0))
+                            })
+                            .when_some(spec.runner, |el, runner| {
+                                if is_running && is_local_run {
+                                    el.child(
+                                        tool_pill_button(
+                                            format!("bash-stop-{block_id}"),
+                                            IconName::Square,
+                                            "Stop",
+                                            true,
+                                            pal[5],
+                                            tokens,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.rich_ui_mut().stop_script_run(&bid_stop);
+                                            cx.notify();
+                                        })),
+                                    )
+                                } else {
+                                    el.child(
+                                        tool_pill_button(
+                                            format!("bash-run-{block_id}"),
+                                            IconName::Play,
+                                            "Re-run",
+                                            false,
+                                            pal[2],
+                                            tokens,
+                                        )
+                                        .tooltip(move |w, cx| {
+                                            Tooltip::new(format!(
+                                                "{} inline and stream output underneath",
+                                                runner.run_label()
+                                            ))
+                                            .build(w, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let cwd = this.cwd.clone();
+                                            this.rich_ui_mut().start_script_run(
+                                                bid_run.clone(),
+                                                runner,
+                                                code_for_run.clone(),
+                                                cwd,
+                                            );
+                                            cx.notify();
+                                        })),
+                                    )
+                                }
+                            })
+                            .when_some(spec.runner, |el, runner| {
+                                let sug = suggested_file.clone();
+                                let bid_t = block_id.to_string();
+                                el.child(
+                                    tool_pill_button(
+                                        format!("bash-term-{block_id}"),
+                                        IconName::SquareTerminal,
+                                        "",
+                                        false,
+                                        pal[1],
+                                        tokens,
+                                    )
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("Run in TermEmu terminal").build(w, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if runner == ScriptRunner::Shell
+                                            && !code_for_term.contains('\n')
+                                        {
+                                            cx.emit(AgentPaneEvent::RunInTerminal {
+                                                command: code_for_term.trim().to_string(),
+                                            });
+                                        } else {
+                                            let cwd = this.cwd.clone();
+                                            if let Ok(saved) = this
+                                                .rich_ui_mut()
+                                                .save_script_to_workspace(
+                                                    &bid_t,
+                                                    &sug,
+                                                    &code_for_term,
+                                                    &cwd,
+                                                )
+                                            {
+                                                let rel = saved
+                                                    .strip_prefix(&cwd)
+                                                    .unwrap_or(&saved)
+                                                    .to_string_lossy()
+                                                    .into_owned();
+                                                cx.emit(AgentPaneEvent::RunInTerminal {
+                                                    command: runner.terminal_command_for_file(&rel),
+                                                });
+                                            }
+                                        }
                                         cx.notify();
                                     })),
                                 )
-                            }
-                        })
-                        .when_some(spec.runner, |el, runner| {
-                            let sug = suggested_file.clone();
-                            let bid_t = block_id.to_string();
-                            el.child(
+                            })
+                            .child(
                                 tool_pill_button(
-                                    format!("bash-term-{block_id}"),
-                                    IconName::SquareTerminal,
-                                    "",
-                                    false,
-                                    pal[1],
+                                    format!("bash-copy-{block_id}"),
+                                    if copied { IconName::Check } else { IconName::Copy },
+                                    if copied { "Copied" } else { "Copy" },
+                                    copied,
+                                    pal[2],
                                     tokens,
                                 )
-                                .tooltip(|w, cx| {
-                                    Tooltip::new("Run in TermEmu terminal").build(w, cx)
-                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if runner == ScriptRunner::Shell && !code_for_term.contains('\n')
-                                    {
-                                        cx.emit(AgentPaneEvent::RunInTerminal {
-                                            command: code_for_term.trim().to_string(),
-                                        });
-                                    } else {
-                                        let cwd = this.cwd.clone();
-                                        if let Ok(saved) = this
-                                            .rich_ui_mut()
-                                            .save_script_to_workspace(
-                                                &bid_t,
-                                                &sug,
-                                                &code_for_term,
-                                                &cwd,
-                                            )
-                                        {
-                                            let rel = saved
-                                                .strip_prefix(&cwd)
-                                                .unwrap_or(&saved)
-                                                .to_string_lossy()
-                                                .into_owned();
-                                            cx.emit(AgentPaneEvent::RunInTerminal {
-                                                command: runner.terminal_command_for_file(&rel),
-                                            });
-                                        }
-                                    }
-                                    cx.notify();
+                                    this.copy_text_with_feedback_pub(
+                                        copy_key.clone(),
+                                        code_for_copy.clone(),
+                                        cx,
+                                    );
                                 })),
-                            )
-                        })
-                        .child(
-                            tool_pill_button(
-                                format!("bash-copy-{block_id}"),
-                                if copied { IconName::Check } else { IconName::Copy },
-                                if copied { "Copied" } else { "Copy" },
-                                copied,
-                                pal[2],
-                                tokens,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.copy_text_with_feedback_pub(
-                                    copy_key.clone(),
-                                    code_for_copy.clone(),
-                                    cx,
-                                );
-                            })),
-                        ),
-                ),
-        )
+                            ),
+                    ),
+            )
+        })
         // Recessed dark panel with 2.5px status-colored left accent stripe
         .child(
             div()
@@ -6820,7 +6824,7 @@ fn compute_highlight_ranges(line: &str, query: &str) -> Vec<Range<usize>> {
 pub fn render_rich_grep_card(
     view: &AgentPaneView,
     tc: &AgentToolCall,
-    in_grace: bool,
+    hide_header: bool,
     force_framed: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<AgentPaneView>,
@@ -6829,8 +6833,8 @@ pub fn render_rich_grep_card(
     let is_running = tc.status == AgentToolStatus::Running;
     let is_failed = tc.status == AgentToolStatus::Failed;
 
-    // Completed Grep defaults to a crisp 1-line clickable row outside spotlight grace & FramedCards.
-    let show_body = is_running || tc.expanded || in_grace || force_framed;
+    // Completed Grep defaults to a crisp 1-line clickable row outside FramedCards and WorkRunStep bodies.
+    let show_body = hide_header || is_running || tc.expanded || force_framed;
     let row_hover_bg = tokens.hover_bg;
     let call_id_toggle = tc.call_id.clone();
 
@@ -7029,11 +7033,7 @@ pub fn render_rich_grep_card(
     let grep_key = format!("{}-grep", tc.call_id);
     let expanded_all = !view.rich_ui_ref().is_output_collapsed(&grep_key, true);
 
-    let recessed_bg = if tokens.is_dark {
-        mix_hsla(tokens.term_bg, Hsla::black(), 0.22).opacity(0.90)
-    } else {
-        Hsla::black().opacity(0.03)
-    };
+    let recessed_bg = tokens.code_bg;
     let card_border = if tokens.is_dark {
         tokens.border_subtle.opacity(0.75)
     } else {
@@ -7051,8 +7051,7 @@ pub fn render_rich_grep_card(
     };
     let match_tint = tokens.accent.opacity(if tokens.is_dark { 0.20 } else { 0.15 });
     let toggle_hover = tokens.hover_bg;
-    let can_collapse_header = !is_running && (tc.expanded || in_grace);
-    let call_id_pin_body = tc.call_id.clone();
+    let can_collapse_header = !is_running && tc.expanded;
 
     let mut root = div()
         .id(SharedString::from(format!("rich-grep-{}", tc.call_id)))
@@ -7060,134 +7059,139 @@ pub fn render_rich_grep_card(
         .flex()
         .flex_col()
         .gap(px(5.0))
-        // Clickable header row
-        .child(
-            div()
-                .id(SharedString::from(format!("grep-hdr-{}", tc.call_id)))
-                .w_full()
-                .px(px(4.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .when(can_collapse_header, |d| {
-                    d.cursor_pointer()
-                        .hover(move |s| s.bg(row_hover_bg))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_tool_expanded_pub(&call_id_toggle, cx);
-                        }))
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .when(can_collapse_header, |d| {
-                            d.child(
-                                Icon::new(IconName::ChevronDown)
-                                    .size(px(10.5))
-                                    .text_color(tokens.text_faint)
-                                    .flex_shrink_0(),
-                            )
-                        })
-                        .child(if is_running {
-                            render_working_ring(view.anim_phase_val(), 11.5, tokens)
-                        } else {
-                            Icon::new(IconName::Search)
-                                .size(px(12.0))
-                                .text_color(if is_failed {
-                                    tokens.danger
-                                } else {
-                                    tokens.accent
-                                })
-                                .flex_shrink_0()
-                                .into_any_element()
-                        })
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(11.6))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.text)
-                                .child("Grep"),
-                        )
-                        .when(!pattern.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .px(px(5.5))
-                                    .py(px(1.0))
-                                    .rounded(px(4.5))
-                                    .bg(tokens.accent.opacity(if tokens.is_dark { 0.13 } else { 0.10 }))
-                                    .font_family(tokens.ui_mono.clone())
-                                    .text_size(px(10.8))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(tokens.accent)
-                                    .child(pattern.clone()),
-                            )
-                        })
-                        .when_some(rel_scope, |d, scope| {
-                            d.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(tokens.text_faint)
-                                    .child(format!("in {scope}")),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .font_family(tokens.ui_mono.clone())
-                                .text_size(px(10.2))
-                                .text_color(tokens.text_faint)
-                                .child(summary_text),
-                        )
-                        .when(show_timings, |d| {
-                            d.when_some(tc.duration_ms, |r, ms| {
-                                r.child(
-                                    div()
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(10.0))
-                                        .text_color(tokens.text_faint.opacity(0.85))
-                                        .child(format!("· {}", format_ms(ms))),
+        .when(!hide_header, |outer| {
+            // Clickable header row (suppressed when nested inside a WorkRunStep)
+            outer.child(
+                div()
+                    .id(SharedString::from(format!("grep-hdr-{}", tc.call_id)))
+                    .w_full()
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .when(can_collapse_header, |d| {
+                        d.cursor_pointer()
+                            .hover(move |s| s.bg(row_hover_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_tool_expanded_pub(&call_id_toggle, cx);
+                            }))
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(can_collapse_header, |d| {
+                                d.child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(px(10.5))
+                                        .text_color(tokens.text_faint)
+                                        .flex_shrink_0(),
                                 )
                             })
-                        }),
-                ),
-        );
+                            .child(if is_running {
+                                render_working_ring(view.anim_phase_val(), 11.5, tokens)
+                            } else {
+                                Icon::new(IconName::Search)
+                                    .size(px(12.0))
+                                    .text_color(if is_failed {
+                                        tokens.danger
+                                    } else {
+                                        tokens.accent
+                                    })
+                                    .flex_shrink_0()
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.6))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text)
+                                    .child("Grep"),
+                            )
+                            .when(!pattern.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .px(px(5.5))
+                                        .py(px(1.0))
+                                        .rounded(px(4.5))
+                                        .bg(tokens.accent.opacity(if tokens.is_dark {
+                                            0.13
+                                        } else {
+                                            0.10
+                                        }))
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.8))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(tokens.accent)
+                                        .child(pattern.clone()),
+                                )
+                            })
+                            .when_some(rel_scope, |d, scope| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(tokens.text_faint)
+                                        .child(format!("in {scope}")),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .font_family(tokens.ui_mono.clone())
+                                    .text_size(px(10.2))
+                                    .text_color(tokens.text_faint)
+                                    .child(summary_text.clone()),
+                            )
+                            .when(show_timings, |d| {
+                                d.when_some(tc.duration_ms, |r, ms| {
+                                    r.child(
+                                        div()
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.0))
+                                            .text_color(tokens.text_faint.opacity(0.85))
+                                            .child(format!("· {}", format_ms(ms))),
+                                    )
+                                })
+                            }),
+                    ),
+            )
+        });
 
     if !groups.is_empty() {
-        // Spotlight/running cap: 2 files × 3 lines; expanded: up to 60 total match lines.
-        let is_spotlight = !tc.expanded && !expanded_all;
-        let file_cap = if is_spotlight {
+        let is_compact_preview = !hide_header && !tc.expanded && !expanded_all;
+        let file_cap = if is_compact_preview {
             2
         } else if expanded_all {
             groups.len().min(20)
         } else {
             3
         };
-        let total_line_budget = if is_spotlight {
+        let total_line_budget = if is_compact_preview {
             6
         } else if expanded_all {
             60
         } else {
             18
         };
-        let per_file_cap = if is_spotlight {
+        let per_file_cap = if is_compact_preview {
             3
         } else if expanded_all {
             16
@@ -7198,17 +7202,7 @@ pub fn render_rich_grep_card(
         let mut remaining_budget = total_line_budget;
         let mut shown_lines = 0usize;
         let mut shown_files = 0usize;
-        let mut cards_col = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(4.5))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.pin_tool_open_on_interaction(&call_id_pin_body, cx);
-                }),
-            );
+        let mut cards_col = div().w_full().flex().flex_col().gap(px(4.5));
 
         for (file_idx, group) in groups.iter().take(file_cap).enumerate() {
             if remaining_budget == 0 {
@@ -7410,7 +7404,6 @@ pub fn render_rich_grep_card(
         let can_toggle = hidden_lines > 0 || expanded_all;
         if can_toggle {
             let toggle_key = grep_key.clone();
-            let call_id_pin = tc.call_id.clone();
             let more_label = if !expanded_all {
                 if hidden_files > 0 {
                     format!(
@@ -7450,7 +7443,6 @@ pub fn render_rich_grep_card(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.pause_transcript_tail_follow();
-                        this.pin_tool_open_on_interaction(&call_id_pin, cx);
                         this.rich_ui_mut()
                             .toggle_output_collapsed(toggle_key.clone(), true);
                         cx.notify();
@@ -7470,7 +7462,7 @@ pub fn render_rich_grep_card(
         let total_raw_lines = parsed.raw_lines.len();
         let preview_cap = if expanded_all {
             60
-        } else if !tc.expanded {
+        } else if !hide_header && !tc.expanded {
             4
         } else {
             10
@@ -7484,7 +7476,6 @@ pub fn render_rich_grep_card(
         let hidden_raw = total_raw_lines.saturating_sub(shown);
         let can_toggle = hidden_raw > 0 || expanded_all;
         let toggle_key = grep_key.clone();
-        let call_id_pin = tc.call_id.clone();
 
         root = root.child(
             div()
@@ -7543,7 +7534,6 @@ pub fn render_rich_grep_card(
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.pause_transcript_tail_follow();
-                                this.pin_tool_open_on_interaction(&call_id_pin, cx);
                                 this.rich_ui_mut()
                                     .toggle_output_collapsed(toggle_key.clone(), true);
                                 cx.notify();
@@ -7567,6 +7557,18 @@ pub fn render_rich_grep_card(
                     )
                 }),
         );
+    } else if hide_header {
+        root = root.child(
+            div()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(recessed_bg)
+                .font_family(tokens.ui_mono.clone())
+                .text_size(px(10.5))
+                .text_color(tokens.text_faint)
+                .child(summary_text),
+        );
     }
 
     root.into_any_element()
@@ -7575,7 +7577,7 @@ pub fn render_rich_grep_card(
 pub fn render_rich_read_card(
     view: &AgentPaneView,
     tc: &AgentToolCall,
-    in_grace: bool,
+    hide_header: bool,
     force_framed: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<AgentPaneView>,
@@ -7588,8 +7590,8 @@ pub fn render_rich_read_card(
     let path_hover_bg = tokens.hover_bg;
     let call_id_toggle = tc.call_id.clone();
 
-    // Completed Read defaults to a crisp 1-line row outside spotlight grace & FramedCards.
-    let show_body = tc.expanded || in_grace || force_framed;
+    // Completed Read defaults to a crisp 1-line row outside FramedCards and WorkRunStep bodies.
+    let show_body = hide_header || tc.expanded || force_framed;
     if !show_body {
         // Skip parsing numbered read lines / stripping ANSI completely when collapsed!
         let cached = {
@@ -7859,15 +7861,11 @@ pub fn render_rich_read_card(
     let read_key = format!("{}-read", tc.call_id);
     let expanded_all = !view.rich_ui_ref().is_output_collapsed(&read_key, true);
 
-    let recessed_bg = if tokens.is_dark {
-        mix_hsla(tokens.term_bg, Hsla::black(), 0.22).opacity(0.88)
-    } else {
-        Hsla::black().opacity(0.03)
-    };
+    let recessed_bg = tokens.code_bg;
     let accent_stripe = tokens.accent.opacity(if tokens.is_dark { 0.55 } else { 0.48 });
     let toggle_hover = tokens.hover_bg;
     let divider_c = tokens.border_subtle;
-    let can_collapse_header = !is_running && (tc.expanded || in_grace);
+    let can_collapse_header = !is_running && tc.expanded;
     let raw_path_full = raw_path.clone();
 
     let mut root = div()
@@ -7876,141 +7874,148 @@ pub fn render_rich_read_card(
         .flex()
         .flex_col()
         .gap(px(4.5))
-        .child(
-            div()
-                .id(SharedString::from(format!("read-hdr-{}", tc.call_id)))
-                .w_full()
-                .px(px(4.0))
-                .py(px(2.0))
-                .rounded(px(5.0))
-                .when(can_collapse_header, |d| {
-                    d.cursor_pointer()
-                        .hover(move |s| s.bg(row_hover_bg))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_tool_expanded_pub(&call_id_toggle, cx);
-                        }))
-                })
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .when(can_collapse_header, |d| {
-                            d.child(
-                                Icon::new(IconName::ChevronDown)
-                                    .size(px(10.5))
-                                    .text_color(tokens.text_faint)
-                                    .flex_shrink_0(),
-                            )
-                        })
-                        .child(if is_running {
-                            render_working_ring(view.anim_phase_val(), 11.5, tokens)
-                        } else {
-                            Icon::new(file_icon)
-                                .size(px(12.0))
-                                .text_color(if is_failed {
-                                    tokens.danger
-                                } else {
-                                    tokens.accent
-                                })
-                                .flex_shrink_0()
-                                .into_any_element()
-                        })
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(11.6))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.text)
-                                .child("Read"),
-                        )
-                        .when(!rel_path.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .id(SharedString::from(format!("read-open-{}", tc.call_id)))
-                                    .cursor_pointer()
-                                    .min_w_0()
-                                    .truncate()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.5))
-                                    .hover(move |s| s.bg(path_hover_bg))
-                                    .flex()
-                                    .items_center()
-                                    .font_family(tokens.ui_mono.clone())
-                                    .text_size(px(11.0))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(resolved) =
-                                            resolve_workspace_path_smart(&this.cwd, &raw_path_click)
-                                        {
-                                            if let Some(line) = first_line_num.filter(|&n| n > 1) {
-                                                cx.emit(AgentPaneEvent::OpenFileAtLine {
-                                                    path: resolved,
-                                                    line,
-                                                });
-                                            } else {
-                                                cx.emit(AgentPaneEvent::OpenFile { path: resolved });
-                                            }
-                                        }
-                                    }))
-                                    .when(!dir_owned.is_empty(), |p| {
-                                        p.child(
-                                            div()
-                                                .text_color(tokens.text_faint)
-                                                .child(dir_owned),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(tokens.text)
-                                            .child(file_owned),
-                                    ),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .when(!meta_label.is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .font_family(tokens.ui_mono.clone())
-                                    .text_size(px(10.2))
-                                    .text_color(tokens.text_faint)
-                                    .child(meta_label),
-                            )
-                        })
-                        .when(show_timings, |d| {
-                            d.when_some(tc.duration_ms, |r, ms| {
-                                r.child(
-                                    div()
-                                        .font_family(tokens.ui_mono.clone())
-                                        .text_size(px(10.0))
-                                        .text_color(tokens.text_faint.opacity(0.85))
-                                        .child(format!("· {}", format_ms(ms))),
+        .when(!hide_header, |outer| {
+            outer.child(
+                div()
+                    .id(SharedString::from(format!("read-hdr-{}", tc.call_id)))
+                    .w_full()
+                    .px(px(4.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .when(can_collapse_header, |d| {
+                        d.cursor_pointer()
+                            .hover(move |s| s.bg(row_hover_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_tool_expanded_pub(&call_id_toggle, cx);
+                            }))
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(can_collapse_header, |d| {
+                                d.child(
+                                    Icon::new(IconName::ChevronDown)
+                                        .size(px(10.5))
+                                        .text_color(tokens.text_faint)
+                                        .flex_shrink_0(),
                                 )
                             })
-                        }),
-                ),
-        );
+                            .child(if is_running {
+                                render_working_ring(view.anim_phase_val(), 11.5, tokens)
+                            } else {
+                                Icon::new(file_icon)
+                                    .size(px(12.0))
+                                    .text_color(if is_failed {
+                                        tokens.danger
+                                    } else {
+                                        tokens.accent
+                                    })
+                                    .flex_shrink_0()
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.6))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(tokens.text)
+                                    .child("Read"),
+                            )
+                            .when(!rel_path.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id(SharedString::from(format!("read-open-{}", tc.call_id)))
+                                        .cursor_pointer()
+                                        .min_w_0()
+                                        .truncate()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.5))
+                                        .hover(move |s| s.bg(path_hover_bg))
+                                        .flex()
+                                        .items_center()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(11.0))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation()
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(resolved) = resolve_workspace_path_smart(
+                                                &this.cwd,
+                                                &raw_path_click,
+                                            ) {
+                                                if let Some(line) =
+                                                    first_line_num.filter(|&n| n > 1)
+                                                {
+                                                    cx.emit(AgentPaneEvent::OpenFileAtLine {
+                                                        path: resolved,
+                                                        line,
+                                                    });
+                                                } else {
+                                                    cx.emit(AgentPaneEvent::OpenFile {
+                                                        path: resolved,
+                                                    });
+                                                }
+                                            }
+                                        }))
+                                        .when(!dir_owned.is_empty(), |p| {
+                                            p.child(
+                                                div()
+                                                    .text_color(tokens.text_faint)
+                                                    .child(dir_owned),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(tokens.text)
+                                                .child(file_owned),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(!meta_label.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .font_family(tokens.ui_mono.clone())
+                                        .text_size(px(10.2))
+                                        .text_color(tokens.text_faint)
+                                        .child(meta_label.clone()),
+                                )
+                            })
+                            .when(show_timings, |d| {
+                                d.when_some(tc.duration_ms, |r, ms| {
+                                    r.child(
+                                        div()
+                                            .font_family(tokens.ui_mono.clone())
+                                            .text_size(px(10.0))
+                                            .text_color(tokens.text_faint.opacity(0.85))
+                                            .child(format!("· {}", format_ms(ms))),
+                                    )
+                                })
+                            }),
+                    ),
+            )
+        });
 
     if total_lines > 0 {
-        let preview_cap = if !tc.expanded && !expanded_all {
+        let preview_cap = if !hide_header && !tc.expanded && !expanded_all {
             3
         } else if expanded_all {
             120
@@ -8021,7 +8026,6 @@ pub fn render_rich_read_card(
         let hidden_lines = total_lines.saturating_sub(shown);
         let can_toggle = hidden_lines > 0 || expanded_all;
         let toggle_key = read_key.clone();
-        let call_id_pin = tc.call_id.clone();
         let hl_theme = cx.theme().highlight_theme.clone();
 
         root = root.child(
@@ -8148,7 +8152,6 @@ pub fn render_rich_read_card(
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.pause_transcript_tail_follow();
-                                                this.pin_tool_open_on_interaction(&call_id_pin, cx);
                                                 this.rich_ui_mut()
                                                     .toggle_output_collapsed(toggle_key.clone(), true);
                                                 cx.notify();
@@ -8205,6 +8208,24 @@ pub fn render_rich_read_card(
                             )
                         }),
                 ),
+        );
+    } else if hide_header {
+        root = root.child(
+            div()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(recessed_bg)
+                .font_family(tokens.ui_mono.clone())
+                .text_size(px(10.5))
+                .text_color(tokens.text_faint)
+                .child(if is_running {
+                    "Reading…".to_string()
+                } else if !meta_label.is_empty() {
+                    meta_label
+                } else {
+                    "No content".to_string()
+                }),
         );
     }
 

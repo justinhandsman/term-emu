@@ -978,16 +978,8 @@ impl UsageInsightsView {
             let rel_x = day_index_to_x(ix, n_days, CHART_LEFT_GUTTER, plot_w_est);
             let pill_w = 56.0_f32;
             let pill_left = (rel_x - pill_w * 0.5).clamp(CHART_LEFT_GUTTER - 8.0, measured_w - pill_w - 4.0);
-            let pill_bg = if is_dark {
-                Hsla::white().opacity(0.94)
-            } else {
-                rgb_hex(0x181B22)
-            };
-            let pill_fg = if is_dark {
-                rgb_hex(0x111318)
-            } else {
-                Hsla::white()
-            };
+            let pill_bg = tokens.text;
+            let pill_fg = tokens.term_bg;
             div()
                 .absolute()
                 .left(px(pill_left))
@@ -1100,11 +1092,7 @@ impl UsageInsightsView {
         tokens: &ThemeTokens,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
-        let tip_bg = if is_dark {
-            mix_hsla(tokens.surface_dialog, rgb_hex(0x0A0C10), 0.35)
-        } else {
-            tokens.surface_dialog
-        };
+        let tip_bg = tokens.surface_dialog;
 
         div()
             .absolute()
@@ -1486,16 +1474,8 @@ impl UsageInsightsView {
             let pill_w = 56.0_f32;
             let pill_left =
                 (cx_bar - pill_w * 0.5).clamp(CHART_LEFT_GUTTER - 8.0, measured_w - pill_w - 4.0);
-            let pill_bg = if is_dark {
-                Hsla::white().opacity(0.94)
-            } else {
-                rgb_hex(0x181B22)
-            };
-            let pill_fg = if is_dark {
-                rgb_hex(0x111318)
-            } else {
-                Hsla::white()
-            };
+            let pill_bg = tokens.text;
+            let pill_fg = tokens.term_bg;
             div()
                 .absolute()
                 .left(px(pill_left))
@@ -1617,11 +1597,7 @@ impl UsageInsightsView {
         tokens: &ThemeTokens,
     ) -> AnyElement {
         let is_dark = tokens.is_dark;
-        let tip_bg = if is_dark {
-            mix_hsla(tokens.surface_dialog, rgb_hex(0x0A0C10), 0.35)
-        } else {
-            tokens.surface_dialog
-        };
+        let tip_bg = tokens.surface_dialog;
 
         let mut rows: Vec<(String, Hsla, String, String)> = Vec::new();
         for (ix, series) in report.spend_series.iter().enumerate() {

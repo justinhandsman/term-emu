@@ -4,6 +4,7 @@
 //! policy, conversation style presets, reading typography, composer/status-bar/canvas
 //! customization, and agent binary paths.
 
+use super::SettingsCategory;
 use super::components::{
     choice_chip, collapsible_section, inline_reset_button, neutral_plate_bg, recessed_bg,
     row_hairline, section_footnote, section_group, segmented_control, setting_row_ex,
@@ -21,14 +22,14 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, Context, CursorStyle, FontWeight, Hsla, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    linear_color_stop, linear_gradient,
 };
 use term_core::{
     AgentBackdropStyle, AgentChatStyle, AgentComposerLayout, AgentComposerShape,
     AgentContextBarStyle, AgentDensity, AgentDiffViewStyle, AgentFontStyle, AgentHeroStyle,
-    AgentInterfaceMode, AgentKind, AgentOpenPlacement, AgentPermissionMode, AgentSandboxMode,
-    AgentStatusBarStyle, AgentSubagentDockStyle, AgentThinkingStyle, AgentToolVisualStyle,
-    AgentTranscriptWidth, AgentUserBubbleStyle, AppSettings, MAX_AGENT_FONT_SIZE,
-    MIN_AGENT_FONT_SIZE, resolve_agent_binary,
+    AgentInterfaceMode, AgentKind, AgentOpenPlacement, AgentStatusBarStyle, AgentSubagentDockStyle,
+    AgentThinkingStyle, AgentToolVisualStyle, AgentTranscriptWidth, AgentUserBubbleStyle,
+    AppSettings, MAX_AGENT_FONT_SIZE, MIN_AGENT_FONT_SIZE, resolve_agent_binary,
 };
 
 pub fn render(
@@ -55,15 +56,13 @@ pub fn render(
     // ── 1. Default Agent & Launch ────────────────────────────────────────────
     let default_agent_section = section_group(
         "Default Agent & Launch",
-        Some("Default coding agent, launch placement, approvals, and filesystem sandbox."),
+        Some("Default coding agent, launch placement, and interface mode."),
         Some(open_agent_btn),
         vec![
             render_default_agent_row(settings, &defaults, tokens, cx),
             render_interface_mode_row(settings, &defaults, tokens, cx),
             render_open_placement_row(settings, &defaults, tokens, cx),
-            render_permission_mode_row(settings, &defaults, tokens, cx),
-            render_sandbox_mode_row(settings, &defaults, tokens, cx),
-            render_sandbox_network_row(settings, &defaults, tokens, cx),
+            render_permissions_sandbox_link_row(settings, tokens, cx),
         ],
         tokens,
     );
@@ -406,142 +405,42 @@ fn render_open_placement_row(
     )
 }
 
-fn render_permission_mode_row(
+fn render_permissions_sandbox_link_row(
     settings: &AppSettings,
-    defaults: &AppSettings,
     tokens: &ThemeTokens,
     cx: &mut Context<ShellView>,
 ) -> AnyElement {
-    let modified = settings.agent_permission_mode != defaults.agent_permission_mode;
-    let default_val = defaults.agent_permission_mode;
-    let chips: Vec<AnyElement> = AgentPermissionMode::ALL
-        .iter()
-        .copied()
-        .map(|mode| {
-            choice_chip(
-                format!("agent-perm-{}", mode.wire_str()),
-                mode.label(),
-                settings.agent_permission_mode == mode,
-                tokens,
-                move |this, _, cx| {
-                    this.mutate_settings(|s| s.agent_permission_mode = mode, cx);
-                    this.sync_agent_sandbox_policies(cx);
-                },
-                cx,
-            )
-        })
-        .collect();
-
+    let summary = format!(
+        "{} · {}",
+        settings.agent_permission_mode.label(),
+        settings.agent_sandbox_mode.label()
+    );
     setting_row_ex(
-        "Default permission mode",
-        Some(settings.agent_permission_mode.description()),
-        modified,
-        modified.then(|| {
-            inline_reset_button(
-                "reset-agent-permission-mode",
-                move |this, _, cx| {
-                    this.mutate_settings(|s| s.agent_permission_mode = default_val, cx);
-                    this.sync_agent_sandbox_policies(cx);
-                },
-                cx,
-            )
-        }),
+        "Permissions & Sandbox",
+        Some("Manage tool approvals, filesystem write boundaries, and network access in Isolation & Tools."),
+        false,
+        None,
         tokens,
         div()
-            .max_w(px(360.0))
             .flex()
-            .flex_wrap()
             .items_center()
-            .justify_end()
-            .gap(px(5.0))
-            .children(chips)
-            .into_any_element(),
-    )
-}
-
-fn render_sandbox_mode_row(
-    settings: &AppSettings,
-    defaults: &AppSettings,
-    tokens: &ThemeTokens,
-    cx: &mut Context<ShellView>,
-) -> AnyElement {
-    let modified = settings.agent_sandbox_mode != defaults.agent_sandbox_mode;
-    let default_val = defaults.agent_sandbox_mode;
-    setting_row_ex(
-        "Default sandbox mode",
-        Some(settings.agent_sandbox_mode.description()),
-        modified,
-        modified.then(|| {
-            inline_reset_button(
-                "reset-agent-sandbox-mode",
-                move |this, _, cx| {
-                    this.mutate_settings(|s| s.agent_sandbox_mode = default_val, cx);
-                    this.sync_agent_sandbox_policies(cx);
-                },
-                cx,
+            .gap(px(8.0))
+            .child(
+                div()
+                    .font_family(tokens.ui_mono.clone())
+                    .text_size(px(10.8))
+                    .text_color(tokens.text_muted)
+                    .child(summary),
             )
-        }),
-        tokens,
-        segmented_control(
-            "agent-sandbox-mode",
-            [
-                (
-                    AgentSandboxMode::Off.label(),
-                    settings.agent_sandbox_mode == AgentSandboxMode::Off,
-                ),
-                (
-                    AgentSandboxMode::WorkspaceWrite.label(),
-                    settings.agent_sandbox_mode == AgentSandboxMode::WorkspaceWrite,
-                ),
-                (
-                    AgentSandboxMode::ReadOnly.label(),
-                    settings.agent_sandbox_mode == AgentSandboxMode::ReadOnly,
-                ),
-            ],
-            tokens,
-            |idx, this, _, cx| {
-                let mode = AgentSandboxMode::ALL
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(AgentSandboxMode::WorkspaceWrite);
-                this.mutate_settings(|s| s.agent_sandbox_mode = mode, cx);
-                this.sync_agent_sandbox_policies(cx);
-            },
-            cx,
-        ),
-    )
-}
-
-fn render_sandbox_network_row(
-    settings: &AppSettings,
-    defaults: &AppSettings,
-    tokens: &ThemeTokens,
-    cx: &mut Context<ShellView>,
-) -> AnyElement {
-    let modified = settings.agent_sandbox_network_access != defaults.agent_sandbox_network_access;
-    let default_val = defaults.agent_sandbox_network_access;
-    setting_row_ex(
-        "Network access in sandbox",
-        Some("Allow package registries, model APIs, and hosts you explicitly permit."),
-        modified,
-        modified.then(|| {
-            inline_reset_button(
-                "reset-agent-sandbox-network",
-                move |this, _, cx| {
-                    this.mutate_settings(|s| s.agent_sandbox_network_access = default_val, cx);
-                    this.sync_agent_sandbox_policies(cx);
-                },
-                cx,
+            .child(
+                Button::new("agents-open-isolation-sandbox")
+                    .label("Isolation & Tools →")
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_settings_category(SettingsCategory::IsolationAndTools, window, cx);
+                    })),
             )
-        }),
-        tokens,
-        Switch::new("agent-sandbox-network")
-            .checked(settings.agent_sandbox_network_access)
-            .on_click(cx.listener(|this, next: &bool, _, cx| {
-                let val = *next;
-                this.mutate_settings(|s| s.agent_sandbox_network_access = val, cx);
-                this.sync_agent_sandbox_policies(cx);
-            }))
             .into_any_element(),
     )
 }
@@ -738,7 +637,6 @@ fn render_density_row(
                     this.mutate_settings(
                         |s| {
                             s.agent_density = default_val;
-                            s.agent_line_height = default_val.line_height();
                         },
                         cx,
                     );
@@ -772,7 +670,6 @@ fn render_density_row(
                 this.mutate_settings(
                     |s| {
                         s.agent_density = d;
-                        s.agent_line_height = d.line_height();
                     },
                     cx,
                 );
@@ -1476,7 +1373,6 @@ fn render_composer_shape_row(
                     this.mutate_settings(
                         |s| {
                             s.agent_composer_shape = shape;
-                            s.agent_composer_radius = shape.native_radius_px();
                         },
                         cx,
                     );
@@ -1497,7 +1393,6 @@ fn render_composer_shape_row(
                     this.mutate_settings(
                         |s| {
                             s.agent_composer_shape = default_shape;
-                            s.agent_composer_radius = default_shape.native_radius_px();
                         },
                         cx,
                     );
@@ -1579,7 +1474,7 @@ fn render_keep_composer_open_row(
     let default_val = defaults.agent_keep_composer_open;
     setting_row_ex(
         "Keep composer open",
-        Some("Keep the composer expanded in full when focus moves to another pane."),
+        Some("Keep composer expanded when focus moves to another pane."),
         modified,
         modified.then(|| {
             inline_reset_button(
@@ -1662,7 +1557,7 @@ fn render_context_bar_row(
     let default_val = defaults.agent_context_bar_style;
     setting_row_ex(
         "Context bar style",
-        Some("Display context window usage as a progress bar, compact ring chip, both, or hidden."),
+        Some("Display context window usage as a top hairline progress bar, compact ring chip, or hidden."),
         modified,
         modified.then(|| {
             inline_reset_button(
@@ -1678,16 +1573,12 @@ fn render_context_bar_row(
             "agent-context-bar-style",
             [
                 (
-                    AgentContextBarStyle::ProgressBar.label(),
+                    "Top hairline",
                     settings.agent_context_bar_style == AgentContextBarStyle::ProgressBar,
                 ),
                 (
                     AgentContextBarStyle::RingChip.label(),
                     settings.agent_context_bar_style == AgentContextBarStyle::RingChip,
-                ),
-                (
-                    AgentContextBarStyle::Both.label(),
-                    settings.agent_context_bar_style == AgentContextBarStyle::Both,
                 ),
                 (
                     AgentContextBarStyle::Hidden.label(),
@@ -1758,6 +1649,82 @@ fn render_subagent_dock_row(
     )
 }
 
+fn render_backdrop_swatch(style: AgentBackdropStyle, tokens: &ThemeTokens) -> AnyElement {
+    let border = if tokens.is_dark {
+        Hsla::white().opacity(0.20)
+    } else {
+        Hsla::black().opacity(0.16)
+    };
+    let swatch = div()
+        .w(px(22.0))
+        .h(px(14.0))
+        .flex_none()
+        .rounded(px(3.5))
+        .border_1()
+        .border_color(border)
+        .overflow_hidden();
+
+    match style {
+        AgentBackdropStyle::ThemeMatch => swatch
+            .bg(linear_gradient(
+                135.0,
+                linear_color_stop(tokens.term_bg, 0.0),
+                linear_color_stop(mix_hsla(tokens.accent, tokens.term_bg, 0.25), 1.0),
+            ))
+            .into_any_element(),
+        AgentBackdropStyle::Riot => swatch
+            .bg(linear_gradient(
+                135.0,
+                linear_color_stop(rgb_hex(0xFA2C15), 0.0),
+                linear_color_stop(rgb_hex(0x172CED), 1.0),
+            ))
+            .child(
+                div()
+                    .size_full()
+                    .bg(linear_gradient(
+                        45.0,
+                        linear_color_stop(rgb_hex(0xF6E45E).opacity(0.55), 0.0),
+                        linear_color_stop(rgb_hex(0x130928).opacity(0.45), 1.0),
+                    )),
+            )
+            .into_any_element(),
+        AgentBackdropStyle::UnderGlow => swatch
+            .bg(linear_gradient(
+                180.0,
+                linear_color_stop(rgb_hex(0x09081A), 0.0),
+                linear_color_stop(rgb_hex(0x9C6D9F), 1.0),
+            ))
+            .child(
+                div()
+                    .size_full()
+                    .bg(linear_gradient(
+                        135.0,
+                        linear_color_stop(rgb_hex(0x402E66).opacity(0.35), 0.0),
+                        linear_color_stop(rgb_hex(0xF8CBD0).opacity(0.75), 1.0),
+                    )),
+            )
+            .into_any_element(),
+        AgentBackdropStyle::MinimalGlass => swatch
+            .bg(linear_gradient(
+                135.0,
+                linear_color_stop(tokens.pane_bg, 0.0),
+                linear_color_stop(
+                    mix_hsla(
+                        tokens.pane_bg,
+                        if tokens.is_dark {
+                            Hsla::white()
+                        } else {
+                            Hsla::black()
+                        },
+                        0.12,
+                    ),
+                    1.0,
+                ),
+            ))
+            .into_any_element(),
+    }
+}
+
 fn render_backdrop_style_row(
     settings: &AppSettings,
     defaults: &AppSettings,
@@ -1766,20 +1733,53 @@ fn render_backdrop_style_row(
 ) -> AnyElement {
     let modified = settings.agent_backdrop_style != defaults.agent_backdrop_style;
     let default_val = defaults.agent_backdrop_style;
+    let hover_bg = tokens.hover_bg;
+    let active_bg = neutral_plate_bg(tokens);
+
     let chips: Vec<AnyElement> = AgentBackdropStyle::ALL
         .iter()
         .copied()
         .map(|style| {
-            choice_chip(
-                format!("agent-backdrop-{style:?}"),
-                style.label(),
-                settings.agent_backdrop_style == style,
-                tokens,
-                move |this, _, cx| {
+            let active = settings.agent_backdrop_style == style;
+            let border_col = if active {
+                tokens.border_strong
+            } else {
+                tokens.border_subtle
+            };
+            div()
+                .id(SharedString::from(format!("agent-backdrop-{style:?}")))
+                .h(px(28.0))
+                .px(px(8.5))
+                .rounded(px(6.0))
+                .cursor(CursorStyle::PointingHand)
+                .bg(if active {
+                    active_bg
+                } else {
+                    Hsla::transparent_black()
+                })
+                .border_1()
+                .border_color(border_col)
+                .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+                .flex()
+                .items_center()
+                .gap(px(6.5))
+                .text_size(px(11.5))
+                .font_weight(if active {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    tokens.text
+                } else {
+                    tokens.text_muted
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
                     this.mutate_settings(|s| s.agent_backdrop_style = style, cx);
-                },
-                cx,
-            )
+                }))
+                .child(render_backdrop_swatch(style, tokens))
+                .child(style.label())
+                .into_any_element()
         })
         .collect();
 
@@ -1798,7 +1798,7 @@ fn render_backdrop_style_row(
         }),
         tokens,
         div()
-            .max_w(px(360.0))
+            .max_w(px(400.0))
             .flex()
             .flex_wrap()
             .items_center()

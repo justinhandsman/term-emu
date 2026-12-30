@@ -1,5 +1,5 @@
 use crate::file_preview_pane::language_icon_and_color;
-use crate::theme::{AppThemeState, ThemeTokens, px, rgb_hex};
+use crate::theme::{AppThemeState, ThemeTokens, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -1054,7 +1054,7 @@ impl GitPanelView {
                                         .flex_none()
                                         .font_family(tokens.ui_mono.clone())
                                         .text_size(px(9.5))
-                                        .text_color(rgb_hex(0x5EB878))
+                                        .text_color(tokens.success)
                                         .child(format!("↑{ahead}")),
                                 )
                             })
@@ -1064,7 +1064,7 @@ impl GitPanelView {
                                         .flex_none()
                                         .font_family(tokens.ui_mono.clone())
                                         .text_size(px(9.5))
-                                        .text_color(rgb_hex(0xE8B45A))
+                                        .text_color(tokens.warning)
                                         .child(format!("↓{behind}")),
                                 )
                             }),
@@ -1076,10 +1076,10 @@ impl GitPanelView {
                                 .px(px(5.0))
                                 .py(px(1.5))
                                 .rounded(px(4.0))
-                                .bg(rgb_hex(0xE06C75).opacity(0.18))
+                                .bg(tokens.danger.opacity(0.18))
                                 .text_size(px(9.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb_hex(0xE06C75))
+                                .text_color(tokens.danger)
                                 .child(if is_merging { "MERGING" } else { "REBASING" }),
                         )
                     }),
@@ -1272,9 +1272,9 @@ impl GitPanelView {
     fn render_status_banner(&self, tokens: &ThemeTokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (msg, is_error) = self.status_banner.as_ref()?;
         let tone = if *is_error {
-            rgb_hex(0xE06C75)
+            tokens.danger
         } else {
-            rgb_hex(0x5EB878)
+            tokens.success
         };
         let hover_bg = tokens.hover_bg;
 
@@ -1569,7 +1569,7 @@ impl GitPanelView {
                     .child(
                         Icon::new(IconName::Check)
                             .size(px(16.0))
-                            .text_color(rgb_hex(0x5EB878)),
+                            .text_color(tokens.success),
                     )
                     .child(
                         div()
@@ -1681,7 +1681,7 @@ impl GitPanelView {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if group == GitChangeGroup::Conflicted {
-                                rgb_hex(0xE06C75)
+                                tokens.danger
                             } else {
                                 tokens.text.opacity(0.68)
                             })
@@ -1766,7 +1766,7 @@ impl GitPanelView {
         let is_untracked = entry.group == GitChangeGroup::Untracked;
         let is_conflicted = entry.group == GitChangeGroup::Conflicted;
         let (file_name, parent_dir) = split_display_path(&entry.path);
-        let (badge_str, badge_color) = change_status_badge(entry.group, entry.status);
+        let (badge_str, badge_color) = change_status_badge(entry.group, entry.status, tokens);
         let (file_icon, file_icon_color) = language_icon_and_color(&file_name, tokens);
         let hover_bg = tokens.hover_bg;
 
@@ -1836,7 +1836,7 @@ impl GitPanelView {
                             .text_size(px(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if is_conflicted {
-                                rgb_hex(0xE06C75)
+                                tokens.danger
                             } else {
                                 tokens.text
                             })
@@ -1864,7 +1864,7 @@ impl GitPanelView {
                             div()
                                 .font_family(tokens.ui_mono.clone())
                                 .text_size(px(9.5))
-                                .text_color(rgb_hex(0x5EB878))
+                                .text_color(tokens.diff_add_fg)
                                 .child(format!("+{}", entry.additions)),
                         )
                     })
@@ -1873,7 +1873,7 @@ impl GitPanelView {
                             div()
                                 .font_family(tokens.ui_mono.clone())
                                 .text_size(px(9.5))
-                                .text_color(rgb_hex(0xE06C75))
+                                .text_color(tokens.diff_del_fg)
                                 .child(format!("−{}", entry.deletions)),
                         )
                     })
@@ -1902,7 +1902,7 @@ impl GitPanelView {
                             IconName::RotateCcw,
                             "Discard changes",
                             hover_bg,
-                            rgb_hex(0xE06C75),
+                            tokens.danger,
                             cx.listener(move |this, _, _, cx| {
                                 this.pending_discard =
                                     Some((path_for_discard.clone(), is_untracked));
@@ -1945,9 +1945,9 @@ impl GitPanelView {
                     .px(px(8.0))
                     .py(px(5.0))
                     .rounded(px(6.0))
-                    .bg(rgb_hex(0xE06C75).opacity(if tokens.is_dark { 0.14 } else { 0.10 }))
+                    .bg(tokens.diff_del_bg)
                     .border_1()
-                    .border_color(rgb_hex(0xE06C75).opacity(0.35))
+                    .border_color(tokens.danger.opacity(0.35))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1956,7 +1956,7 @@ impl GitPanelView {
                         div()
                             .text_size(px(10.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb_hex(0xE06C75))
+                            .text_color(tokens.danger)
                             .child("Confirm discard?"),
                     )
                     .child(
@@ -2262,7 +2262,7 @@ impl GitPanelView {
                                         .size(px(11.5))
                                         .flex_none()
                                         .text_color(if is_current {
-                                            rgb_hex(0x5EB878)
+                                            tokens.success
                                         } else {
                                             tokens.text_faint
                                         }),
@@ -2287,7 +2287,7 @@ impl GitPanelView {
                                                 .flex_none()
                                                 .font_family(tokens.ui_mono.clone())
                                                 .text_size(px(9.5))
-                                                .text_color(rgb_hex(0x5EB878))
+                                                .text_color(tokens.success)
                                                 .child(format!("↑{}", branch.ahead)),
                                         )
                                     })
@@ -2297,7 +2297,7 @@ impl GitPanelView {
                                                 .flex_none()
                                                 .font_family(tokens.ui_mono.clone())
                                                 .text_size(px(9.5))
-                                                .text_color(rgb_hex(0xE8B45A))
+                                                .text_color(tokens.warning)
                                                 .child(format!("↓{}", branch.behind)),
                                         )
                                     }),
@@ -2319,7 +2319,7 @@ impl GitPanelView {
                             IconName::Trash,
                             "Delete branch",
                             hover_bg,
-                            rgb_hex(0xE06C75),
+                            tokens.danger,
                             cx.listener(move |this, _, _, cx| {
                                 this.delete_branch(name_for_delete.clone(), cx);
                                 cx.stop_propagation();
@@ -2492,10 +2492,10 @@ impl GitPanelView {
                                                 .px(px(5.0))
                                                 .py(px(1.0))
                                                 .rounded(px(4.0))
-                                                .bg(rgb_hex(0x5EB878).opacity(0.16))
+                                                .bg(tokens.diff_add_bg)
                                                 .text_size(px(9.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb_hex(0x5EB878))
+                                                .text_color(tokens.diff_add_fg)
                                                 .child("main"),
                                         )
                                     })
@@ -2505,9 +2505,9 @@ impl GitPanelView {
                                                 .px(px(5.0))
                                                 .py(px(1.0))
                                                 .rounded(px(4.0))
-                                                .bg(rgb_hex(0xE8B45A).opacity(0.16))
+                                                .bg(tokens.warning.opacity(0.16))
                                                 .text_size(px(9.0))
-                                                .text_color(rgb_hex(0xE8B45A))
+                                                .text_color(tokens.warning)
                                                 .child("locked"),
                                         )
                                     })
@@ -2517,9 +2517,9 @@ impl GitPanelView {
                                                 .px(px(5.0))
                                                 .py(px(1.0))
                                                 .rounded(px(4.0))
-                                                .bg(rgb_hex(0xE06C75).opacity(0.16))
+                                                .bg(tokens.diff_del_bg)
                                                 .text_size(px(9.0))
-                                                .text_color(rgb_hex(0xE06C75))
+                                                .text_color(tokens.diff_del_fg)
                                                 .child("prunable"),
                                         )
                                     }),
@@ -2582,7 +2582,7 @@ impl GitPanelView {
                                     IconName::Trash,
                                     "Remove worktree",
                                     hover_bg,
-                                    rgb_hex(0xE06C75),
+                                    tokens.danger,
                                     cx.listener(move |this, _, _, cx| {
                                         this.remove_worktree(path_for_remove.clone(), cx);
                                         cx.stop_propagation();
@@ -2838,11 +2838,7 @@ impl Render for GitPanelView {
 }
 
 fn glass_fill(tokens: &ThemeTokens) -> Hsla {
-    if tokens.is_dark {
-        Hsla::white().opacity(0.04)
-    } else {
-        Hsla::black().opacity(0.035)
-    }
+    tokens.surface_raised.opacity(if tokens.is_dark { 0.65 } else { 0.80 })
 }
 
 fn header_icon_btn(
@@ -2925,16 +2921,20 @@ fn render_empty_card(icon: IconName, label: &'static str, tokens: &ThemeTokens) 
         .into_any_element()
 }
 
-fn change_status_badge(group: GitChangeGroup, status: GitFileStatus) -> (&'static str, Hsla) {
+fn change_status_badge(
+    group: GitChangeGroup,
+    status: GitFileStatus,
+    tokens: &ThemeTokens,
+) -> (&'static str, Hsla) {
     if group == GitChangeGroup::Conflicted {
-        return ("!", rgb_hex(0xE06C75));
+        return ("!", tokens.danger);
     }
     match status {
-        GitFileStatus::Added => ("A", rgb_hex(0x5EB878)),
-        GitFileStatus::Modified => ("M", rgb_hex(0xE8B45A)),
-        GitFileStatus::Deleted => ("D", rgb_hex(0xE06C75)),
-        GitFileStatus::Renamed => ("R", rgb_hex(0x61AFEF)),
-        GitFileStatus::Untracked => ("?", rgb_hex(0x5EB878)),
+        GitFileStatus::Added => ("A", tokens.success),
+        GitFileStatus::Modified => ("M", tokens.warning),
+        GitFileStatus::Deleted => ("D", tokens.danger),
+        GitFileStatus::Renamed => ("R", tokens.info),
+        GitFileStatus::Untracked => ("?", tokens.success),
     }
 }
 

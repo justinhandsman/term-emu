@@ -2,16 +2,15 @@ use crate::actions::{
     ChangeFolder, CheckForUpdates, ClearTerminal, ClosePane, CloseTab, CycleLayout, FocusPaneDown,
     FocusPaneLeft, FocusPaneRight, FocusPaneUp, JumpToLatestNotification, MovePaneDown,
     MovePaneLeft, MovePaneRight, MovePaneUp, NewTab, NextTab, OpenAgent, OpenAgentHistory,
-    OpenBrowser,
+    OpenBrowser, OpenThemePicker,
     PopOutPaneToPip, PrevTab, RebalancePanes, RenameTab, ResetZoom, SHORTCUT_DEFS, SaveFile,
     SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7,
     SelectTab8, SelectTab9, SplitDown, SplitRight, ToggleAgentInterface, ToggleAutomations,
     ToggleCommandPalette, ToggleDoNotDisturb, ToggleFilesPanel, ToggleFind, ToggleFoldWork,
-    ToggleGitPanel,
-    ToggleMaximizePane, ToggleMcpMarketplace, ToggleMemory, ToggleNotifications, ToggleSecretsVault,
-    ToggleSettings,
-    ToggleSkillsMarketplace, ToggleUsageInsights, ZoomIn, ZoomOut,
-    format_keystroke_display, keystroke_to_binding_spec, register_keybindings_with_overrides,
+    ToggleGitPanel, ToggleMaximizePane, ToggleMcpMarketplace, ToggleMemory, ToggleNotifications,
+    ToggleRail, ToggleSecretsVault, ToggleSettings, ToggleSkillsMarketplace, ToggleUsageInsights,
+    ZoomIn, ZoomOut, format_keystroke_display, keystroke_to_binding_spec,
+    register_keybindings_with_overrides,
 };
 use crate::agent_canvas::render_vanta_shimmer_text;
 use crate::agent_pane::{AgentPaneActivity, AgentPaneEvent, AgentPaneView};
@@ -25,7 +24,7 @@ use crate::git_panel::{GitPanelEvent, GitPanelView};
 use crate::memory_pane::{MemoryPaneEvent, MemoryPaneView};
 use crate::secrets_pane::{SecretsVaultEvent, SecretsVaultView};
 use crate::command_palette::{
-    CommandPaletteState, PaletteAction, PaletteFilter, build_palette_items,
+    CommandPaletteState, PaletteAction, PaletteFilter, build_palette_items, highlighted_theme_id,
     render_command_palette, visual_index_for_selection,
 };
 use crate::file_preview_pane::{FilePreviewEvent, FilePreviewPaneView, language_icon_and_color};
@@ -52,8 +51,9 @@ use crate::skills_marketplace::{SkillsMarketplaceState, render_skills_marketplac
 use crate::terminal_element::set_defer_pty_resize;
 use crate::terminal_pane::{TerminalPaneEvent, TerminalPaneView};
 use crate::theme::{
-    AppThemeState, DESIGN_SCHEMAS, ThemeTokens, app_zoom, floating_shadows, px, rgb_hex,
-    sync_kit_theme, theme_pack_by_id, window_background_for_material,
+    AppThemeState, DESIGN_SCHEMAS, DynamicThemePack, ThemeTokens, all_available_themes, app_zoom,
+    decode_wallpaper_render_image, floating_shadows, import_theme_file_to_disk, px,
+    reload_disk_themes, rgb_hex, sync_kit_theme_with_override, theme_pack_by_id,
 };
 use crate::usage_insights_view::{UsageInsightsEvent, UsageInsightsView};
 use gpui_kit::assets::IconName;
@@ -64,34 +64,34 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, CursorStyle, Div, DragMoveEvent, Entity,
     FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseMoveEvent, ParentElement, PathPromptOptions, Pixels, Render, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Subscription, Task, Window, WindowControlArea,
-    canvas, div, relative,
+    MouseButton, MouseMoveEvent, ObjectFit, ParentElement, PathPromptOptions, Pixels, Render,
+    RenderImage, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage as _,
+    Subscription, Task, Window, WindowAppearance, WindowBackgroundAppearance, WindowControlArea,
+    canvas, div, img, relative,
 };
 use term_core::{
     AgentHookKind, AgentHookStatus, AgentInterfaceMode, AgentKind, AgentOpenPlacement, AppSettings,
-    AppearanceMode, BellBehavior, BrowserCommand, BrowserIpcGuard, BrowserIpcRequest,
-    BrowserPaneSummary, BrowserPlacement, BrowserResponse, CURRENT_VERSION, CloseOnExit,
-    DEFAULT_TOAST_DURATION_MS, Direction, IncomingHookPayload, IncomingSocketMessage,
-    IsolationInfraStatus, LayoutMode, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, NotificationCenter,
-    NotificationFilter, NotificationId, NotificationKind, NotificationOrigin, NotifySocketGuard,
-    OmpLiveConfig, OmpProviderCategory, OmpProviderSnapshot, OmpValueType, OscUrgency,
-    CreateTabSpec, GitDiffScope, PaneDropZone, PaneId, PaneInfo, PaneKind, RailSide, ReleaseInfo,
-    ShellCommand, SplitAxis, SplitId, SplitNode, TabId, TerminalTab, WorkspaceCommand,
-    WorkspaceIpcGuard,
-    WorkspaceIpcRequest, WorkspaceResponse, WorkspaceState, build_agent_cli_command_with_mcp,
-    check_for_update, classify_notification_kind, default_automations_path,
-    default_browser_socket_path, default_notify_socket_path, default_session_path,
-    default_settings_path, default_workspace_socket_path,
-    detect_agent_name, detect_all_agent_hooks, detect_isolation_infra, detect_provider_snapshot,
+    AppearanceMode, BackgroundFit, BellBehavior, BrowserCommand, BrowserIpcGuard,
+    BrowserIpcRequest, BrowserPaneSummary, BrowserPlacement, BrowserResponse, CURRENT_VERSION,
+    CloseOnExit, CreateTabSpec, DEFAULT_TOAST_DURATION_MS, Direction, GitDiffScope,
+    IncomingHookPayload, IncomingSocketMessage, IsolationInfraStatus, LayoutMode, MAX_RAIL_WIDTH,
+    MAX_SPLIT_RATIO, MIN_RAIL_WIDTH, MIN_SPLIT_RATIO, NotificationCenter, NotificationFilter,
+    NotificationId, NotificationKind, NotificationOrigin, NotifySocketGuard, OmpLiveConfig,
+    OmpProviderCategory, OmpProviderSnapshot, OmpValueType, OscUrgency, PaneDropZone, PaneId,
+    PaneInfo, PaneKind, RailSide, ReleaseInfo, ShellCommand, SplitAxis, SplitId, SplitNode, TabId,
+    TerminalTab, WorkspaceCommand, WorkspaceIpcGuard, WorkspaceIpcRequest, WorkspaceResponse,
+    WorkspaceState, build_agent_cli_command_with_mcp, check_for_update, classify_notification_kind,
+    default_automations_path, default_browser_socket_path, default_notify_socket_path,
+    default_session_path, default_settings_path, default_workspace_socket_path, detect_agent_name,
+    detect_all_agent_hooks, detect_isolation_infra, detect_provider_snapshot,
     discover_mcp_servers_with_enabled, download_and_install_update, git_repo_root,
-    install_agent_hook,
-    is_generic_agent_title, load_omp_live_config, load_session, lookup_agent_session_title,
-    normalize_browser_url, now_unix_ms,
-    play_notification_sound, probe_omp_enum_options, reset_omp_config_value, resolve_agent_binary,
+    install_agent_hook, is_generic_agent_title, load_omp_live_config, load_session,
+    lookup_agent_session_title, normalize_browser_url, now_unix_ms, play_notification_sound,
+    probe_omp_enum_options, reset_omp_config_value, resolve_agent_binary,
     resolve_notify_binary_path, resolve_omp_binary, save_session, save_settings, schedule_relaunch,
     set_omp_config_value, start_browser_ipc_server, start_ipc_listener, start_workspace_ipc_server,
-    truncate_chars, uninstall_agent_hook,
+    truncate_chars, uninstall_agent_hook, write_native_prompt_config, write_native_prompt_env,
+    write_zero_fork_zsh_prompt_script_with_theme,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -134,6 +134,28 @@ struct ActiveSidePanelResize {
     target: SidePanelResizeTarget,
     start_x: f32,
     start_width: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveRailResize {
+    start_x: f32,
+    start_width: f32,
+    is_right: bool,
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
+    if trimmed == "~"
+        && let Some(home) = dirs::home_dir()
+    {
+        return home;
+    }
+    PathBuf::from(trimmed)
 }
 
 #[derive(Clone, Copy)]
@@ -335,6 +357,8 @@ pub struct ShellView {
     horizontal_tab_scroll: gpui_kit::ScrollHandle,
     _macos_notif_click_task: Task<()>,
     resizing_side_panel: Option<ActiveSidePanelResize>,
+    live_rail_width: Option<f32>,
+    resizing_rail: Option<ActiveRailResize>,
     resizing_split: Option<ActiveSplitResize>,
     split_bounds: Rc<RefCell<HashMap<SplitId, Bounds<Pixels>>>>,
     dragging_pane: Option<PaneId>,
@@ -360,6 +384,9 @@ pub struct ShellView {
     pub recently_closed: Vec<RecentlyClosedItem>,
     pub settings_category: SettingsCategory,
     pub settings_ui: SettingsUiState,
+    pub(crate) settings_peeking: bool,
+    pub(crate) theme_import_status: Option<String>,
+    preview_theme_id: Option<String>,
     pub settings_theme_filter: ThemeFilter,
     pub settings_search_query: String,
     pub settings_controls: SettingsControls,
@@ -402,7 +429,12 @@ pub struct ShellView {
     focus_handle: FocusHandle,
     pending_focus_active_pane: bool,
     _window_activation_sub: Subscription,
-    last_window_material: term_core::WindowMaterial,
+    _window_appearance_sub: Subscription,
+    last_window_background: WindowBackgroundAppearance,
+    wallpaper_image: Option<Arc<RenderImage>>,
+    wallpaper_loaded_path: String,
+    wallpaper_loading_gen: u64,
+    pending_drop_wallpapers: Vec<Arc<RenderImage>>,
     _toast_task: Option<Task<()>>,
     _title_hydrate_task: Option<Task<()>>,
     _settings_save_task: Option<Task<()>>,
@@ -457,6 +489,10 @@ impl ShellView {
             this.notify_active_tab_agents(cx);
             this.sync_sidebar_activity_clock(cx);
             if !active {
+                if this.settings_peeking {
+                    this.settings_peeking = false;
+                    cx.notify();
+                }
                 return;
             }
             let focused_is_browser = this
@@ -474,6 +510,9 @@ impl ShellView {
             if !occluded && window.focused(cx).is_none() {
                 this.focus_active_pane(window, cx);
             }
+        });
+        let window_appearance_sub = cx.observe_window_appearance(window, |this, _window, cx| {
+            this.on_system_appearance_changed(cx);
         });
         let agent_hook_statuses = detect_all_agent_hooks();
 
@@ -786,6 +825,8 @@ impl ShellView {
             horizontal_tab_scroll: gpui_kit::ScrollHandle::new(),
             _macos_notif_click_task: macos_notif_click_task,
             resizing_side_panel: None,
+            live_rail_width: None,
+            resizing_rail: None,
             resizing_split: None,
             split_bounds: Rc::new(RefCell::new(HashMap::new())),
             dragging_pane: None,
@@ -810,6 +851,9 @@ impl ShellView {
             recently_closed: Vec::new(),
             settings_category: SettingsCategory::Appearance,
             settings_ui: SettingsUiState::default(),
+            settings_peeking: false,
+            theme_import_status: None,
+            preview_theme_id: None,
             settings_theme_filter: ThemeFilter::All,
             settings_search_query: String::new(),
             settings_controls,
@@ -850,7 +894,12 @@ impl ShellView {
             focus_handle,
             pending_focus_active_pane: false,
             _window_activation_sub: window_activation_sub,
-            last_window_material: settings.window_material,
+            _window_appearance_sub: window_appearance_sub,
+            last_window_background: crate::startup::effective_window_background(&settings),
+            wallpaper_image: None,
+            wallpaper_loaded_path: String::new(),
+            wallpaper_loading_gen: 0,
+            pending_drop_wallpapers: Vec::new(),
             _toast_task: None,
             _title_hydrate_task: None,
             _settings_save_task: None,
@@ -922,13 +971,26 @@ impl ShellView {
             }
             view.focus_active_pane(window, cx);
         }
+        if !settings.background_image.path.trim().is_empty() {
+            view.sync_wallpaper_from_path(settings.background_image.path.clone(), cx);
+        }
         // Defer non-critical background hydration & update checks past Frame 1 so the
         // initial window paints and becomes interactive with minimal startup latency.
         if !is_driver {
             let auto_check_updates = settings.auto_check_updates;
+            let init_prompt = settings.prompt.clone();
+            let init_accents = cx.global::<AppThemeState>().tokens.prompt_theme_accents();
             let weak_view = cx.weak_entity();
             window.on_next_frame(move |_window, cx| {
                 crate::startup::launch_mark("first_frame");
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = write_zero_fork_zsh_prompt_script_with_theme(
+                            &init_prompt,
+                            Some(init_accents),
+                        );
+                    })
+                    .detach();
                 let _ = weak_view.update(cx, |view, cx| {
                     view.hydrate_restored_agent_titles(cx);
                     if auto_check_updates {
@@ -3114,10 +3176,6 @@ impl ShellView {
         let pip = self.pip_pane.clone()?;
         let is_dark = tokens.is_dark;
         let hover_bg = tokens.hover_bg;
-        let right_rail =
-            settings.layout == LayoutMode::Rail && settings.rail_side == RailSide::Right;
-        let left_rail =
-            settings.layout == LayoutMode::Rail && settings.rail_side == RailSide::Left;
 
         let bottom_inset = match settings.layout {
             LayoutMode::Dock => 60.0,
@@ -3129,8 +3187,8 @@ impl ShellView {
             LayoutMode::Studio => 46.0,
             _ => 16.0,
         };
-        let right_inset = if right_rail { 236.0 } else { 16.0 };
-        let left_inset = if left_rail { 236.0 } else { 16.0 };
+        let right_inset = self.effective_right_rail_inset_px(settings);
+        let left_inset = self.effective_left_rail_inset_px(settings);
 
         let title_str = pip.info.display_name();
         let (ico, ico_col) = match &pip.info.kind {
@@ -5635,41 +5693,48 @@ impl ShellView {
         let mut next = (*prev).clone();
         f(&mut next);
         next.clamp();
-        let theme_or_chrome_changed = prev.theme_id != next.theme_id
+        let theme_or_chrome_changed = next.visual_fingerprint_changed(&prev);
+        let prompt_or_theme_changed = prev.prompt != next.prompt
+            || prev.theme_id != next.theme_id
+            || prev.theme_dark != next.theme_dark
+            || prev.theme_light != next.theme_light
             || prev.appearance_mode != next.appearance_mode
+            || prev.follow_omp_theme != next.follow_omp_theme
             || prev.accent_preset != next.accent_preset
-            || prev.design_schema_id != next.design_schema_id
-            || prev.color_adjustments != next.color_adjustments
-            || prev.window_material != next.window_material
-            || prev.chrome_contrast != next.chrome_contrast
-            || prev.window_opacity != next.window_opacity
-            || prev.pane_opacity != next.pane_opacity
-            || prev.unfocused_pane_opacity != next.unfocused_pane_opacity
-            || prev.pane_radius != next.pane_radius
-            || prev.pane_padding != next.pane_padding
-            || prev.pane_padding_y != next.pane_padding_y
-            || prev.pane_margin != next.pane_margin
-            || prev.ui_density != next.ui_density
-            || prev.app_zoom != next.app_zoom
-            || prev.reduce_motion != next.reduce_motion
-            || prev.font_family != next.font_family
-            || prev.font_size != next.font_size
-            || prev.line_height_multiplier != next.line_height_multiplier
-            || prev.bold_is_bright != next.bold_is_bright;
+            || prev.color_adjustments != next.color_adjustments;
+        let wallpaper_path_changed = prev.background_image.path != next.background_image.path;
         let pty_opts_changed = prev.cursor_shape != next.cursor_shape
             || prev.cursor_blink != next.cursor_blink
             || prev.scrollback_lines != next.scrollback_lines
             || prev.semantic_escape_chars != next.semantic_escape_chars;
         if theme_or_chrome_changed {
-            sync_kit_theme(&next, cx);
+            sync_kit_theme_with_override(&next, self.preview_theme_id.as_deref(), true, cx);
         }
         let tokens = if theme_or_chrome_changed {
-            ThemeTokens::from_settings(&next, cx)
+            ThemeTokens::from_settings_with_override(&next, self.preview_theme_id.as_deref(), cx)
         } else {
             cx.global::<AppThemeState>().tokens.clone()
         };
+        let prompt_accents = tokens.prompt_theme_accents();
         let next_arc = Arc::new(next);
-        cx.global_mut::<AppThemeState>().set_state_arc(Arc::clone(&next_arc), tokens);
+        cx.global_mut::<AppThemeState>()
+            .set_state_arc(Arc::clone(&next_arc), tokens);
+        if prompt_or_theme_changed {
+            let prompt_cfg = next_arc.prompt.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = write_native_prompt_config(&prompt_cfg);
+                    let _ = write_native_prompt_env(&prompt_cfg);
+                    let _ = write_zero_fork_zsh_prompt_script_with_theme(
+                        &prompt_cfg,
+                        Some(prompt_accents),
+                    );
+                })
+                .detach();
+        }
+        if wallpaper_path_changed {
+            self.sync_wallpaper_from_path(next_arc.background_image.path.clone(), cx);
+        }
         if pty_opts_changed {
             for pane in self.panes.values() {
                 pane.read(cx).engine.update_runtime_options(
@@ -5694,6 +5759,10 @@ impl ShellView {
                 cx.background_executor()
                     .spawn(async move {
                         let _ = save_settings(&path, &to_save);
+                        let _ = write_zero_fork_zsh_prompt_script_with_theme(
+                            &to_save.prompt,
+                            Some(prompt_accents),
+                        );
                     })
                     .await;
             }));
@@ -5702,6 +5771,33 @@ impl ShellView {
         if theme_or_chrome_changed {
             cx.refresh_windows();
         }
+    }
+
+    fn on_system_appearance_changed(&mut self, cx: &mut Context<Self>) {
+        let settings = cx.global::<AppThemeState>().settings.clone();
+        if settings.appearance_mode != AppearanceMode::System {
+            return;
+        }
+        sync_kit_theme_with_override(&settings, self.preview_theme_id.as_deref(), false, cx);
+        let tokens = ThemeTokens::from_settings_with_override(
+            &settings,
+            self.preview_theme_id.as_deref(),
+            cx,
+        );
+        let prompt_accents = tokens.prompt_theme_accents();
+        cx.global_mut::<AppThemeState>()
+            .set_state_arc(Arc::clone(&settings), tokens);
+        let prompt_cfg = settings.prompt.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = write_zero_fork_zsh_prompt_script_with_theme(
+                    &prompt_cfg,
+                    Some(prompt_accents),
+                );
+            })
+            .detach();
+        cx.notify();
+        cx.refresh_windows();
     }
 
     pub fn toggle_agent_fold_work(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5730,21 +5826,314 @@ impl ShellView {
         self.open_settings_pane(window, cx);
     }
 
-    pub fn set_appearance_mode(&mut self, mode: AppearanceMode, cx: &mut Context<Self>) {
+    pub(crate) fn set_appearance_mode(&mut self, mode: AppearanceMode, cx: &mut Context<Self>) {
+        self.preview_theme_id = None;
+        let os_dark = matches!(
+            cx.window_appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
         self.mutate_settings(
             |s| {
                 s.appearance_mode = mode;
-                let current_pack = theme_pack_by_id(&s.theme_id);
-                if current_pack.appearance != mode {
-                    s.theme_id = match mode {
-                        AppearanceMode::Dark => "obsidian-liquid".to_string(),
-                        AppearanceMode::Light => "alabaster-paper".to_string(),
-                    };
-                }
-                s.design_schema_id.clear();
+                s.theme_id = s.active_theme_id(os_dark).to_string();
             },
             cx,
         );
+    }
+
+    pub(crate) fn set_preview_theme_id(
+        &mut self,
+        theme_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = theme_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if self.preview_theme_id == normalized {
+            return;
+        }
+        self.preview_theme_id = normalized;
+        let settings = cx.global::<AppThemeState>().settings.clone();
+        sync_kit_theme_with_override(&settings, self.preview_theme_id.as_deref(), false, cx);
+        let tokens = ThemeTokens::from_settings_with_override(
+            &settings,
+            self.preview_theme_id.as_deref(),
+            cx,
+        );
+        cx.global_mut::<AppThemeState>()
+            .set_state_arc(settings, tokens);
+        cx.notify();
+    }
+
+    pub(crate) fn clear_preview_theme_if_matches(
+        &mut self,
+        theme_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .preview_theme_id
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(theme_id))
+        {
+            self.set_preview_theme_id(None, cx);
+        }
+    }
+
+    pub(crate) fn sync_palette_theme_preview(&mut self, cx: &mut Context<Self>) {
+        if self.overlay != ActiveOverlay::CommandPalette {
+            return;
+        }
+        let target = highlighted_theme_id(self, cx);
+        self.set_preview_theme_id(target, cx);
+    }
+
+    pub(crate) fn end_palette_theme_hover(&mut self, theme_id: &str, cx: &mut Context<Self>) {
+        if self
+            .preview_theme_id
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(theme_id))
+        {
+            self.sync_palette_theme_preview(cx);
+        }
+    }
+
+    pub(crate) fn set_settings_peeking(&mut self, peeking: bool, cx: &mut Context<Self>) {
+        if self.settings_peeking != peeking {
+            self.settings_peeking = peeking;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_settings_maximize(&mut self, cx: &mut Context<Self>) {
+        let Some(pid) = self.active_tab_settings_pane() else {
+            return;
+        };
+        if let Some(tab) = self.workspace.active_tab_mut() {
+            if tab.maximized_pane == Some(pid) {
+                tab.maximized_pane = None;
+            } else {
+                tab.maximized_pane = Some(pid);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn is_settings_maximized(&self) -> bool {
+        self.workspace.active_tab().is_some_and(|tab| {
+            tab.maximized_pane.is_some_and(|pid| {
+                tab.panes
+                    .get(&pid)
+                    .is_some_and(|info| matches!(info.kind, PaneKind::Settings))
+            })
+        })
+    }
+
+    pub(crate) fn import_theme_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import Theme File (JSON, Ghostty, or Alacritty TOML)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = rx.await;
+            let Ok(Ok(Some(paths))) = picked else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { import_theme_file_to_disk(&path) })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(pack) => {
+                    view.theme_import_status = Some(format!("Imported \"{}\"", pack.name));
+                    view.apply_theme_pack(&pack.id, cx);
+                }
+                Err(err) => {
+                    view.theme_import_status = Some(format!("Import failed: {err}"));
+                    view.show_toast("Theme import failed".to_string(), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn reload_custom_themes(&mut self, cx: &mut Context<Self>) {
+        reload_disk_themes();
+        let settings = cx.global::<AppThemeState>().settings.clone();
+        sync_kit_theme_with_override(&settings, self.preview_theme_id.as_deref(), false, cx);
+        let tokens = ThemeTokens::from_settings_with_override(
+            &settings,
+            self.preview_theme_id.as_deref(),
+            cx,
+        );
+        let prompt_accents = tokens.prompt_theme_accents();
+        cx.global_mut::<AppThemeState>()
+            .set_state_arc(Arc::clone(&settings), tokens);
+        let prompt_cfg = settings.prompt.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = write_zero_fork_zsh_prompt_script_with_theme(
+                    &prompt_cfg,
+                    Some(prompt_accents),
+                );
+            })
+            .detach();
+        let count = all_available_themes().len();
+        self.theme_import_status = Some(format!("Reloaded themes ({count} available)"));
+        self.show_toast(format!("Themes reloaded ({count})"), cx);
+        cx.notify();
+        cx.refresh_windows();
+    }
+
+    fn sync_wallpaper_from_path(&mut self, raw_path: String, cx: &mut Context<Self>) {
+        let trimmed = raw_path.trim().to_string();
+        if trimmed == self.wallpaper_loaded_path
+            && (trimmed.is_empty() || self.wallpaper_image.is_some())
+        {
+            return;
+        }
+        self.wallpaper_loading_gen = self.wallpaper_loading_gen.wrapping_add(1);
+        let load_gen = self.wallpaper_loading_gen;
+        self.wallpaper_loaded_path = trimmed.clone();
+        if trimmed.is_empty() {
+            if let Some(old) = self.wallpaper_image.take() {
+                self.pending_drop_wallpapers.push(old);
+            }
+            cx.notify();
+            return;
+        }
+        let path_buf = expand_tilde_path(&trimmed);
+        cx.spawn(async move |this, cx| {
+            let decoded = cx
+                .background_executor()
+                .spawn(async move { decode_wallpaper_render_image(&path_buf) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.wallpaper_loading_gen != load_gen {
+                    if let Ok(stale) = decoded {
+                        view.pending_drop_wallpapers.push(stale);
+                    }
+                    return;
+                }
+                match decoded {
+                    Ok(img_arc) => {
+                        if let Some(old) = view.wallpaper_image.replace(img_arc) {
+                            view.pending_drop_wallpapers.push(old);
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        tracing::warn!("Failed to decode wallpaper image: {err:#}");
+                        if let Some(old) = view.wallpaper_image.take() {
+                            view.pending_drop_wallpapers.push(old);
+                        }
+                        view.show_toast(format!("Wallpaper load failed: {err}"), cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn pick_wallpaper_image_dialog(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose Wallpaper Image".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = rx.await;
+            let Ok(Ok(Some(paths))) = picked else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let path_str = path.to_string_lossy().to_string();
+            let _ = this.update(cx, |view, cx| {
+                view.mutate_settings(|s| s.background_image.path = path_str, cx);
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_wallpaper_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.wallpaper_loading_gen = self.wallpaper_loading_gen.wrapping_add(1);
+        self.wallpaper_loaded_path.clear();
+        if let Some(old) = self.wallpaper_image.take() {
+            let _ = window.drop_image(old);
+        }
+        self.mutate_settings(|s| s.background_image.path.clear(), cx);
+    }
+
+    pub(crate) fn toggle_rail_collapsed(&mut self, cx: &mut Context<Self>) {
+        let next = !cx.global::<AppThemeState>().settings.rail_collapsed;
+        self.mutate_settings(|s| s.rail_collapsed = next, cx);
+        self.show_toast(
+            if next {
+                "Rail collapsed".to_string()
+            } else {
+                "Rail expanded".to_string()
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn set_show_hidden_files(&mut self, show: bool, cx: &mut Context<Self>) {
+        self.mutate_settings(|s| s.show_hidden_files = show, cx);
+        self.refresh_files_panel(cx);
+    }
+
+    pub(crate) fn open_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dock_plus_menu_open = false;
+        self.pane_menu = None;
+        self.tab_menu = None;
+        self.overlay = ActiveOverlay::CommandPalette;
+        let root = self.files.root_dir.clone();
+        let show_hidden = cx.global::<AppThemeState>().settings.show_hidden_files;
+        self.command_palette
+            .prepare_open(&root, show_hidden, window, cx);
+        self.command_palette.open_with_query("Theme: ", window, cx);
+        self.sync_palette_theme_preview(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn effective_rail_width_px(&self, settings: &AppSettings) -> f32 {
+        if settings.layout != LayoutMode::Rail || settings.rail_collapsed {
+            return 0.0;
+        }
+        if settings.rail_side == RailSide::Left && self.files_open {
+            52.0
+        } else {
+            self.live_rail_width
+                .unwrap_or(settings.rail_width)
+                .clamp(MIN_RAIL_WIDTH, MAX_RAIL_WIDTH)
+        }
+    }
+
+    pub(crate) fn effective_left_rail_inset_px(&self, settings: &AppSettings) -> f32 {
+        if settings.layout == LayoutMode::Rail && settings.rail_side == RailSide::Left {
+            let w = self.effective_rail_width_px(settings);
+            if w > 0.0 { w + 8.0 } else { 16.0 }
+        } else {
+            16.0
+        }
+    }
+
+    pub(crate) fn effective_right_rail_inset_px(&self, settings: &AppSettings) -> f32 {
+        if settings.layout == LayoutMode::Rail && settings.rail_side == RailSide::Right {
+            let w = self.effective_rail_width_px(settings);
+            if w > 0.0 { w + 8.0 } else { 16.0 }
+        } else {
+            16.0
+        }
     }
 
     pub fn start_recording_shortcut(
@@ -5840,6 +6229,7 @@ impl ShellView {
     pub fn reset_settings_to_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let defaults = AppSettings::default();
         self.recording_shortcut_id = None;
+        self.preview_theme_id = None;
         self.mutate_settings(|s| *s = defaults.clone(), cx);
         register_keybindings_with_overrides(&defaults.keybinding_overrides, cx);
         self.settings_controls
@@ -5852,19 +6242,17 @@ impl ShellView {
         self.mutate_settings(
             |s| {
                 s.layout = mode;
-                s.design_schema_id.clear();
             },
             cx,
         );
         self.show_toast(format!("Layout · {}", mode.label()), cx);
     }
 
-    pub fn set_rail_side(&mut self, side: RailSide, cx: &mut Context<Self>) {
+    pub(crate) fn set_rail_side(&mut self, side: RailSide, cx: &mut Context<Self>) {
         self.mutate_settings(
             |s| {
                 s.layout = LayoutMode::Rail;
                 s.rail_side = side;
-                s.design_schema_id.clear();
             },
             cx,
         );
@@ -5883,6 +6271,7 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         if let Some(schema) = DESIGN_SCHEMAS.iter().find(|s| s.id == schema_id) {
+            self.preview_theme_id = None;
             self.mutate_settings(|s| schema.apply_to(s), cx);
             let next = cx.global::<AppThemeState>().settings.clone();
             self.settings_controls.sync_from_settings(&next, window, cx);
@@ -5890,17 +6279,49 @@ impl ShellView {
         }
     }
 
-    pub fn apply_theme_pack(&mut self, theme_id: &'static str, cx: &mut Context<Self>) {
-        let pack = theme_pack_by_id(theme_id);
+    pub(crate) fn apply_theme_pack(&mut self, theme_id: &str, cx: &mut Context<Self>) {
+        self.preview_theme_id = None;
+        let pack = all_available_themes()
+            .into_iter()
+            .find(|p| p.id.eq_ignore_ascii_case(theme_id))
+            .unwrap_or_else(|| DynamicThemePack::from_builtin(theme_pack_by_id(theme_id)));
+        let os_dark = matches!(
+            cx.window_appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let pack_id = pack.id.clone();
+        let pack_name = pack.name.clone();
+        let pack_appearance = pack.appearance;
         self.mutate_settings(
             |s| {
-                s.theme_id = pack.id.to_string();
-                s.appearance_mode = pack.appearance;
-                s.design_schema_id.clear();
+                s.follow_omp_theme = false;
+                match pack_appearance {
+                    AppearanceMode::Light => {
+                        s.theme_light = pack_id.clone();
+                        if s.appearance_mode == AppearanceMode::System {
+                            if os_dark {
+                                s.appearance_mode = AppearanceMode::Light;
+                            }
+                        } else {
+                            s.appearance_mode = AppearanceMode::Light;
+                        }
+                    }
+                    AppearanceMode::Dark | AppearanceMode::System => {
+                        s.theme_dark = pack_id.clone();
+                        if s.appearance_mode == AppearanceMode::System {
+                            if !os_dark {
+                                s.appearance_mode = AppearanceMode::Dark;
+                            }
+                        } else {
+                            s.appearance_mode = AppearanceMode::Dark;
+                        }
+                    }
+                }
+                s.theme_id = pack_id.clone();
             },
             cx,
         );
-        self.show_toast(format!("Theme · {}", pack.name), cx);
+        self.show_toast(format!("Theme · {pack_name}"), cx);
     }
 
     pub fn cycle_layout_mode(&mut self, cx: &mut Context<Self>) {
@@ -5963,6 +6384,7 @@ impl ShellView {
         }
 
         if let Some((tab_id, existing_id)) = self.workspace.find_settings_pane() {
+            self.settings_peeking = false;
             self.workspace.select_tab(tab_id);
             self.workspace.focus_pane(existing_id);
             window.focus(&self.focus_handle, cx);
@@ -5970,35 +6392,9 @@ impl ShellView {
             return;
         }
 
-        let single_empty_terminal = self.workspace.active_tab().is_some_and(|tab| {
-            if tab.root.pane_count() != 1 {
-                return false;
-            }
-            let Some(pid) = tab.root.pane_ids().into_iter().next() else {
-                return false;
-            };
-            let is_term = tab
-                .panes
-                .get(&pid)
-                .is_some_and(|info| matches!(info.kind, PaneKind::Terminal));
-            is_term
-                && self
-                    .panes
-                    .get(&pid)
-                    .is_none_or(|p| !p.read(cx).engine.has_user_input())
-        });
-
-        if single_empty_terminal
-            && let Some((old_id, _new_id)) = self.workspace.replace_single_pane_with_settings()
-        {
-            self.panes.remove(&old_id);
-            self.pane_subs.remove(&old_id);
-            window.focus(&self.focus_handle, cx);
-            self.schedule_session_save(cx);
-            cx.notify();
-            return;
-        }
-
+        // Always open Settings side-by-side next to the live workspace pane so appearance
+        // and terminal adjustments are visible in real time.
+        self.settings_peeking = false;
         if self.workspace.open_settings_pane(SplitAxis::Horizontal).is_some() {
             window.focus(&self.focus_handle, cx);
             self.schedule_session_save(cx);
@@ -6010,6 +6406,7 @@ impl ShellView {
         self.overlay = ActiveOverlay::None;
         self.dock_plus_menu_open = false;
         self.recording_shortcut_id = None;
+        self.set_preview_theme_id(None, cx);
         self.command_palette.reset(window, cx);
         self.focus_active_pane(window, cx);
         cx.notify();
@@ -6346,6 +6743,7 @@ impl ShellView {
     }
 
     pub fn close_pane_by_id(&mut self, pane_id: PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        let closing_settings = matches!(self.pane_kind(pane_id), PaneKind::Settings);
         let confirm_running = cx.global::<AppThemeState>().settings.confirm_close_running;
         if confirm_running
             && let Some(pane) = self.panes.get(&pane_id)
@@ -6386,6 +6784,10 @@ impl ShellView {
         }
         if let Some(pid) = spawned {
             self.ensure_pane_spawned(pid, window, cx);
+        }
+        if closing_settings {
+            self.settings_peeking = false;
+            self.set_preview_theme_id(None, cx);
         }
         self.focus_active_pane(window, cx);
         self.schedule_session_save(cx);
@@ -6702,6 +7104,19 @@ impl ShellView {
         cx.notify();
     }
 
+    fn begin_rail_resize(&mut self, start_x: f32, is_right: bool, cx: &mut Context<Self>) {
+        let start_width = self
+            .live_rail_width
+            .unwrap_or(cx.global::<AppThemeState>().settings.rail_width)
+            .clamp(MIN_RAIL_WIDTH, MAX_RAIL_WIDTH);
+        self.resizing_rail = Some(ActiveRailResize {
+            start_x,
+            start_width,
+            is_right,
+        });
+        cx.notify();
+    }
+
     fn handle_root_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
@@ -6751,6 +7166,18 @@ impl ShellView {
             return;
         }
 
+        if let Some(drag) = self.resizing_rail {
+            let dx = (f32::from(ev.position.x) - drag.start_x) / app_zoom().max(0.5);
+            let raw = if drag.is_right {
+                drag.start_width - dx
+            } else {
+                drag.start_width + dx
+            };
+            self.live_rail_width = Some(raw.clamp(MIN_RAIL_WIDTH, MAX_RAIL_WIDTH));
+            cx.notify();
+            return;
+        }
+
         if let Some(drag) = self.resizing_side_panel {
             let dx = (f32::from(ev.position.x) - drag.start_x) / app_zoom().max(0.5);
             match drag.target {
@@ -6785,6 +7212,16 @@ impl ShellView {
                     }
                 }
             }
+            dirty = true;
+        }
+        if self.resizing_rail.take().is_some() {
+            if let Some(w) = self.live_rail_width.take() {
+                self.mutate_settings(|s| s.rail_width = w, cx);
+            }
+            dirty = true;
+        }
+        if self.settings_peeking {
+            self.settings_peeking = false;
             dirty = true;
         }
         if self.dragging_pane.take().is_some() {
@@ -6876,12 +7313,23 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let PaletteAction::ApplyTheme(id) = action {
+            self.overlay = ActiveOverlay::None;
+            self.dock_plus_menu_open = false;
+            self.recording_shortcut_id = None;
+            self.command_palette.reset(window, cx);
+            self.apply_theme_pack(&id, cx);
+            self.focus_active_pane(window, cx);
+            cx.notify();
+            return;
+        }
         self.close_overlays(window, cx);
         match action {
             PaletteAction::SetLayout(mode) => self.set_layout_mode(mode, cx),
             PaletteAction::ToggleRailSide => self.toggle_rail_side(cx),
+            PaletteAction::ToggleRail => self.toggle_rail_collapsed(cx),
             PaletteAction::ApplyDesignSchema(id) => self.apply_design_schema(id, window, cx),
-            PaletteAction::ApplyTheme(id) => self.apply_theme_pack(id, cx),
+            PaletteAction::ApplyTheme(id) => self.apply_theme_pack(&id, cx),
             PaletteAction::SetAgentBackdrop(style) => {
                 self.mutate_settings(|s| s.agent_backdrop_style = style, cx);
                 self.show_toast(format!("Agent backdrop: {}", style.label()), cx);
@@ -7044,6 +7492,11 @@ impl ShellView {
             }
         }
         if ks.key == "escape" {
+            if self.settings_peeking {
+                self.set_settings_peeking(false, cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.pane_menu.is_some() || self.tab_menu.is_some() {
                 self.pane_menu = None;
                 self.tab_menu = None;
@@ -7097,6 +7550,7 @@ impl ShellView {
                     self.command_palette.selected = next;
                     let vis = visual_index_for_selection(&items, next, grouped);
                     self.command_palette.scroll.scroll_to_item(vis);
+                    self.sync_palette_theme_preview(cx);
                     cx.notify();
                 }
                 cx.stop_propagation();
@@ -7108,6 +7562,7 @@ impl ShellView {
                     self.command_palette.selected = next;
                     let vis = visual_index_for_selection(&items, next, grouped);
                     self.command_palette.scroll.scroll_to_item(vis);
+                    self.sync_palette_theme_preview(cx);
                     cx.notify();
                 }
                 cx.stop_propagation();
@@ -7207,14 +7662,8 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = cx.global::<AppThemeState>().tokens.clone();
-        let done_col = if matches!(
-            cx.global::<AppThemeState>().settings.appearance_mode,
-            term_core::AppearanceMode::Dark
-        ) {
-            rgb_hex(0x22C55E)
-        } else {
-            rgb_hex(0x16A34A)
-        };
+        let done_col = tokens.success;
+        let row_h = (f32::from(tokens.row_height) / app_zoom().max(0.5)).clamp(22.0, 36.0);
         let kt = cx.theme().clone();
         let hover_bg = tokens.hover_bg;
         let pane_title: SharedString = self.pane_title(pane_id).into();
@@ -7301,7 +7750,11 @@ impl ShellView {
 
         div()
             .id(SharedString::from(format!("pane-hdr-{}", pane_id.0)))
-            .h(px(if tall_top_row { 38.0 } else { 28.0 }))
+            .h(if tall_top_row {
+                px(row_h + 10.0)
+            } else {
+                tokens.row_height
+            })
             .pl(px(if traffic_light_inset { 78.0 } else { 10.0 }))
             .pr(px(10.0))
             .flex_none()
@@ -7606,13 +8059,15 @@ impl ShellView {
         pane_count: usize,
         is_maximized: bool,
         show_chrome: bool,
-        rounded_cards: bool,
+        has_radius: bool,
+        has_margin: bool,
         top_row_traffic_lights: bool,
         is_top_left_leaf: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let tokens = cx.global::<AppThemeState>().tokens.clone();
+        let is_carded = has_radius || has_margin;
         match node {
             SplitNode::Leaf { pane_id } => {
                 let pane_id = *pane_id;
@@ -7707,18 +8162,20 @@ impl ShellView {
                     }
                 };
                 let is_focused = focused_pane == Some(pane_id);
-                let focus_opacity = spring_f32(
-                    ("pane-focus-op", pane_id.0.as_u128() as u64),
-                    if is_focused || pane_count <= 1 {
-                        1.0
-                    } else {
-                        tokens.unfocused_pane_opacity
-                    },
+                let peeking_this_pane = is_settings_pane && self.settings_peeking;
+                let veil_target = if is_focused || pane_count <= 1 || peeking_this_pane {
+                    0.0
+                } else {
+                    (1.0 - tokens.unfocused_pane_opacity).clamp(0.0, 0.45)
+                };
+                let veil_alpha = spring_f32(
+                    ("pane-focus-veil", pane_id.0.as_u128() as u64),
+                    veil_target,
                     nav_spring(),
                     window,
                     cx,
                 )
-                .clamp(0.0, 1.0);
+                .clamp(0.0, 0.45);
                 let show_hdr = !is_settings_pane
                     && !is_usage_pane
                     && !is_automations_pane
@@ -7732,15 +8189,23 @@ impl ShellView {
                 let bounds_writer = Rc::clone(&bounds_cell);
                 let bounds_reader = Rc::clone(&bounds_cell);
 
-                let radius = if show_chrome && rounded_cards {
+                let radius = if has_radius {
                     tokens.pane_radius
                 } else {
                     px(0.0)
                 };
-                let border_color = if is_focused && pane_count > 1 {
+                let paint_card_bg = show_chrome || is_carded;
+                let border_color = if peeking_this_pane {
+                    tokens.pane_border.opacity(0.25)
+                } else if is_focused && pane_count > 1 {
                     tokens.border_strong
                 } else {
                     tokens.pane_border
+                };
+                let veil_color = if tokens.is_dark {
+                    gpui_kit::Hsla::black()
+                } else {
+                    tokens.term_bg
                 };
 
                 div()
@@ -7748,16 +8213,12 @@ impl ShellView {
                     .relative()
                     .size_full()
                     .rounded(radius)
-                    // In Float/Dock full-bleed mode the canvas itself paints `pane_bg`
-                    // edge-to-edge; give code editor panes a quiet tint to distinguish them.
-                    .when(show_chrome, |d| d.bg(tokens.pane_bg))
-                    .when(!show_chrome && is_file_preview, |d| {
+                    .when(paint_card_bg && !peeking_this_pane, |d| d.bg(tokens.pane_bg))
+                    .when(peeking_this_pane, |d| d.bg(tokens.pane_bg.opacity(0.06)))
+                    .when(!paint_card_bg && is_file_preview, |d| {
                         d.bg(tokens.term_bg.opacity(0.20))
                     })
-                    .when(show_chrome && rounded_cards, |d| {
-                        d.border_1().border_color(border_color)
-                    })
-                    .when(focus_opacity < 0.999, |d| d.opacity(focus_opacity))
+                    .when(is_carded, |d| d.border_1().border_color(border_color))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -7827,9 +8288,73 @@ impl ShellView {
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .opacity((0.35 + 0.65 * kind_t).clamp(0.0, 1.0))
+                            .opacity(if peeking_this_pane {
+                                0.06
+                            } else {
+                                (0.35 + 0.65 * kind_t).clamp(0.0, 1.0)
+                            })
                             .child(view_el),
                     )
+                    // Subtle active split focus accent hairline across top edge of focused pane.
+                    .when(is_focused && pane_count > 1 && !peeking_this_pane, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(1.5))
+                                .bg(tokens.accent.opacity(0.75)),
+                        )
+                    })
+                    // Contrast-preserving scrim veil on inactive split panes (never leaks desktop alpha).
+                    .when(veil_alpha > 0.004 && pane_count > 1 && !peeking_this_pane, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .bg(veil_color.opacity(veil_alpha)),
+                        )
+                    })
+                    // Legible Hold-to-Peek pill stays full opacity while Settings body fades to 6%.
+                    .when(peeking_this_pane, |d| {
+                        d.child(
+                            div()
+                                .id("settings-peeking-pill")
+                                .absolute()
+                                .top(px(14.0))
+                                .right(px(16.0))
+                                .h(px(28.0))
+                                .px(px(11.0))
+                                .rounded_full()
+                                .bg(tokens.pill_bg)
+                                .border_1()
+                                .border_color(tokens.accent.opacity(0.65))
+                                .shadow(floating_shadows(tokens.is_dark))
+                                .cursor(CursorStyle::PointingHand)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(tokens.text)
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.set_settings_peeking(false, cx);
+                                    }),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_settings_peeking(false, cx);
+                                }))
+                                .child(
+                                    Icon::new(IconName::Eye)
+                                        .size(px(12.0))
+                                        .text_color(tokens.accent),
+                                )
+                                .child("Peeking · Release or Esc"),
+                        )
+                    })
                     .when_some(drop_zone, |d, z| {
                         d.child(Self::render_drop_zone_preview(z, tokens.accent))
                     })
@@ -7851,7 +8376,8 @@ impl ShellView {
                     pane_count,
                     is_maximized,
                     show_chrome,
-                    rounded_cards,
+                    has_radius,
+                    has_margin,
                     top_row_traffic_lights,
                     is_top_left_leaf,
                     window,
@@ -7863,7 +8389,8 @@ impl ShellView {
                     pane_count,
                     is_maximized,
                     show_chrome,
-                    rounded_cards,
+                    has_radius,
+                    has_margin,
                     top_row_traffic_lights && axis == SplitAxis::Horizontal,
                     false,
                     window,
@@ -7873,17 +8400,34 @@ impl ShellView {
                 let is_resizing = self.resizing_split.is_some_and(|r| r.split_id == split_id);
                 let border_strong = tokens.border_strong;
                 let border_subtle = tokens.border_subtle;
-                let seamless_div = !show_chrome || !rounded_cards;
+                let seamless_div = !has_margin;
                 let split_gap = tokens.pane_margin.max(px(2.0));
+                let div_group = SharedString::from(format!("split-grp-{}", split_id.0));
 
-                let divider = match axis {
+                // Visual gap / 1px hairline slot in flex flow.
+                let spacer = match axis {
                     SplitAxis::Horizontal => div()
-                        .id(SharedString::from(format!("split-div-{}", split_id.0)))
                         .w(if seamless_div { px(1.0) } else { split_gap })
                         .h_full()
-                        .flex_none()
+                        .flex_none(),
+                    SplitAxis::Vertical => div()
+                        .h(if seamless_div { px(1.0) } else { split_gap })
+                        .w_full()
+                        .flex_none(),
+                };
+
+                // Generous 8px invisible hit zone centered directly over the split line (top z-order).
+                let grab_handle = match axis {
+                    SplitAxis::Horizontal => div()
+                        .id(SharedString::from(format!("split-div-{}", split_id.0)))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(ratio))
+                        .ml(px(-4.0))
+                        .w(px(8.0))
                         .cursor(CursorStyle::ResizeLeftRight)
-                        .group("split-h")
+                        .group(div_group.clone())
                         .flex()
                         .items_center()
                         .justify_center()
@@ -7900,15 +8444,18 @@ impl ShellView {
                                 .h_full()
                                 .when(seamless_div && !is_resizing, |d| d.bg(border_subtle))
                                 .when(is_resizing, |d| d.bg(border_strong))
-                                .group_hover("split-h", move |s| s.bg(border_strong)),
+                                .group_hover(div_group, move |s| s.bg(border_strong)),
                         ),
                     SplitAxis::Vertical => div()
                         .id(SharedString::from(format!("split-div-{}", split_id.0)))
-                        .h(if seamless_div { px(1.0) } else { split_gap })
-                        .w_full()
-                        .flex_none()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(relative(ratio))
+                        .mt(px(-4.0))
+                        .h(px(8.0))
                         .cursor(CursorStyle::ResizeUpDown)
-                        .group("split-v")
+                        .group(div_group.clone())
                         .flex()
                         .items_center()
                         .justify_center()
@@ -7925,7 +8472,7 @@ impl ShellView {
                                 .w_full()
                                 .when(seamless_div && !is_resizing, |d| d.bg(border_subtle))
                                 .when(is_resizing, |d| d.bg(border_strong))
-                                .group_hover("split-v", move |s| s.bg(border_strong)),
+                                .group_hover(div_group, move |s| s.bg(border_strong)),
                         ),
                 };
 
@@ -7948,7 +8495,7 @@ impl ShellView {
                         .size_full(),
                     )
                     .child(div().min_w_0().min_h_0().style_flex_grow(ratio).child(first_el))
-                    .child(divider)
+                    .child(spacer)
                     .child(
                         div()
                             .min_w_0()
@@ -7956,6 +8503,7 @@ impl ShellView {
                             .style_flex_grow(1.0 - ratio)
                             .child(second_el),
                     )
+                    .child(grab_handle)
                     .into_any_element()
             }
         }
@@ -8002,7 +8550,9 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let rounded_cards = cx.global::<AppThemeState>().settings.rounded_panes;
+        let settings = &cx.global::<AppThemeState>().settings;
+        let has_radius = settings.pane_radius > 0.5;
+        let has_margin = settings.pane_margin > 0.5;
         let pane_count = tab.root.pane_count();
         let focused = is_active_tab.then_some(tab.focused_pane);
 
@@ -8014,7 +8564,8 @@ impl ShellView {
                 pane_count,
                 true,
                 show_chrome,
-                rounded_cards,
+                has_radius,
+                has_margin,
                 top_row_traffic_lights,
                 true,
                 window,
@@ -8028,7 +8579,8 @@ impl ShellView {
             pane_count,
             false,
             show_chrome,
-            rounded_cards,
+            has_radius,
+            has_margin,
             top_row_traffic_lights,
             true,
             window,
@@ -8512,39 +9064,41 @@ impl ShellView {
         let active_tab_id = self.workspace.active_tab_id;
         let hover_bg = tokens.hover_bg;
         let active_bg = tokens.active_bg;
-        let is_dark = matches!(
-            cx.global::<AppThemeState>().settings.appearance_mode,
-            term_core::AppearanceMode::Dark
-        );
+        let is_dark = tokens.is_dark;
+        let row_h = (f32::from(tokens.row_height) / app_zoom().max(0.5)).clamp(22.0, 36.0);
         let selected_bg = if is_dark {
             gpui_kit::Hsla::white().opacity(0.09)
         } else {
             gpui_kit::Hsla::black().opacity(0.07)
         };
 
-
         let settings = cx.global::<AppThemeState>().settings.clone();
         let is_right = settings.rail_side == RailSide::Right;
+        let expanded_rail_w = self
+            .live_rail_width
+            .unwrap_or(settings.rail_width)
+            .clamp(MIN_RAIL_WIDTH, MAX_RAIL_WIDTH);
+        let dragging_rail = self.resizing_rail.is_some();
+        let target_rail_w = if settings.rail_collapsed {
+            0.0
+        } else if !is_right && self.files_open {
+            52.0
+        } else {
+            expanded_rail_w
+        };
         let rail_w = spring_f32(
             "rail-sidebar-w",
-            if !is_right && self.files_open {
-                52.0
-            } else {
-                228.0
-            },
-            panel_spring(false),
+            target_rail_w,
+            panel_spring(dragging_rail),
             window,
             cx,
         );
-        let compact_rail = !is_right && rail_w < 130.0;
+        let rail_hidden = settings.rail_collapsed && rail_w <= 1.0;
+        let compact_rail = !settings.rail_collapsed && !is_right && rail_w < 130.0;
 
         let kt = cx.theme().clone();
         let accent = tokens.accent;
-        let done_col = if is_dark {
-            rgb_hex(0x22C55E)
-        } else {
-            rgb_hex(0x16A34A)
-        };
+        let done_col = tokens.success;
         let sidebar_phase = self.sidebar_anim_phase;
         let reduce_motion = cx.reduce_motion();
 
@@ -8594,7 +9148,7 @@ impl ShellView {
                     .id(tab_grp.clone())
                     .group(tab_grp.clone())
                     .w_full()
-                    .h(px(28.0))
+                    .h(tokens.row_height)
                     .px(px(8.0))
                     .rounded(px(6.0))
                     .cursor(CursorStyle::PointingHand)
@@ -8916,7 +9470,7 @@ impl ShellView {
                         div()
                             .id(SharedString::from(format!("rail-pane-{}", pid.0)))
                             .w_full()
-                            .h(px(24.0))
+                            .h(px((row_h - 4.0).max(20.0)))
                             .pl(px(28.0))
                             .pr(px(8.0))
                             .rounded(px(5.0))
@@ -9442,7 +9996,7 @@ impl ShellView {
                 .into_any_element()
         } else {
             div()
-                .w(px(228.0))
+                .w(px(expanded_rail_w))
                 .flex_none()
                 .flex()
                 .flex_col()
@@ -9543,141 +10097,215 @@ impl ShellView {
         } else {
             gpui_kit::Hsla::black().opacity(0.09)
         };
-        let rail = div()
-            .relative()
-            .w(px(rail_w))
-            .h_full()
-            .flex_none()
-            .overflow_hidden()
-            .bg(tokens.rail_bg)
-            .when(!is_right, |d| d.border_r_1())
-            .when(is_right, |d| d.border_l_1())
-            .border_color(rail_border)
-            .flex()
-            .flex_col()
-            .child(rail_header)
-            .child(if compact_rail {
-                div()
-                    .id("rail-icons-col")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .w_full()
-                    .pb(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(5.0))
-                    .children(compact_tab_icons)
-                    .child(
-                        div()
-                            .w(px(20.0))
-                            .h(px(1.0))
-                            .my(px(4.0))
-                            .bg(tokens.border_subtle),
-                    )
-                    .child(compact_icon_btn(
-                        "rail-ico-new-tab-btn",
-                        IconName::Plus,
-                        "New tab (⌘T)",
-                        false,
-                        Box::new(|this, w, cx| this.new_tab(w, cx)),
-                    ))
-                    .child(compact_icon_btn(
-                        "rail-ico-files-btn",
-                        IconName::PanelLeft,
-                        "Hide Files (⌃⌘E)",
-                        true,
-                        Box::new(|this, _, cx| this.toggle_files_panel(cx)),
-                    ))
-                    .child(self.notif_trigger_btn("rail-ico-notif-btn", 32.0, 8.0, &tokens, cx))
-                    .child(compact_icon_btn(
-                        "rail-ico-settings-btn",
-                        IconName::Settings,
-                        "Settings (⌘,)",
-                        self.is_settings_open(),
-                        Box::new(|this, w, cx| this.toggle_settings(w, cx)),
-                    ))
-                    .into_any_element()
-            } else {
-                let has_groups = self.workspace.tabs.iter().any(|t| t.group.is_some());
-                let has_ungrouped = self.workspace.tabs.iter().any(|t| t.group.is_none());
-                div()
-                    .id("rail-tabs-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .w(px(228.0))
-                    .px(px(8.0))
-                    .pb(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .on_drop::<DraggedTab>(cx.listener(|this, dragged: &DraggedTab, _, cx| {
-                        this.set_tab_group_name(dragged.tab_id, None, cx);
-                    }))
-                    .when(has_groups && !has_ungrouped, |d| {
-                        d.child(
+        let border_strong = tokens.border_strong;
+        let rail_resize_handle = (!compact_rail && !settings.rail_collapsed).then(|| {
+            div()
+                .id("rail-resize-handle")
+                .group("rail-resize")
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .when(!is_right, |d| d.right_0())
+                .when(is_right, |d| d.left_0())
+                .w(px(4.0))
+                .cursor(CursorStyle::ResizeLeftRight)
+                .flex()
+                .when(!is_right, |d| d.justify_end())
+                .when(is_right, |d| d.justify_start())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                        this.begin_rail_resize(f32::from(ev.position.x), is_right, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(1.5))
+                        .h_full()
+                        .when(dragging_rail, |d| d.bg(accent.opacity(0.85)))
+                        .group_hover("rail-resize", move |s| s.bg(border_strong)),
+                )
+        });
+        let rail = (!rail_hidden).then(|| {
+            div()
+                .relative()
+                .w(px(rail_w.max(0.0)))
+                .h_full()
+                .flex_none()
+                .overflow_hidden()
+                .bg(tokens.rail_bg)
+                .when(!is_right, |d| d.border_r_1())
+                .when(is_right, |d| d.border_l_1())
+                .border_color(rail_border)
+                .flex()
+                .flex_col()
+                .child(rail_header)
+                .child(if compact_rail {
+                    div()
+                        .id("rail-icons-col")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .w_full()
+                        .pb(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(5.0))
+                        .children(compact_tab_icons)
+                        .child(
                             div()
-                                .id("rail-top-ungroup-zone")
-                                .w_full()
-                                .h(px(12.0))
-                                .rounded(px(6.0))
-                                .drag_over::<DraggedTab>(move |s, _, _, _| {
-                                    s.h(px(28.0))
-                                        .bg(accent.opacity(0.12))
-                                        .border_1()
-                                        .border_color(accent.opacity(0.45))
-                                })
-                                .on_drop::<DraggedTab>(cx.listener(
-                                    |this, dragged: &DraggedTab, _, cx| {
-                                        this.set_tab_group_name(dragged.tab_id, None, cx);
-                                        cx.stop_propagation();
-                                    },
-                                )),
+                                .w(px(20.0))
+                                .h(px(1.0))
+                                .my(px(4.0))
+                                .bg(tokens.border_subtle),
                         )
-                    })
-                    .children(tab_rows)
-                    .when(has_groups, |d| {
-                        d.child(
-                            div()
-                                .id("rail-bottom-ungroup-zone")
-                                .flex_1()
-                                .min_h(px(48.0))
-                                .w_full()
-                                .mt(px(6.0))
-                                .rounded(px(8.0))
-                                .drag_over::<DraggedTab>(move |s, _, _, _| {
-                                    s.bg(accent.opacity(0.10))
-                                        .border_1()
-                                        .border_color(accent.opacity(0.40))
-                                })
-                                .on_drop::<DraggedTab>(cx.listener(
-                                    |this, dragged: &DraggedTab, _, cx| {
-                                        this.set_tab_group_name(dragged.tab_id, None, cx);
-                                        cx.stop_propagation();
-                                    },
-                                )),
-                        )
-                    })
-                    .into_any_element()
-            });
+                        .child(compact_icon_btn(
+                            "rail-ico-new-tab-btn",
+                            IconName::Plus,
+                            "New tab (⌘T)",
+                            false,
+                            Box::new(|this, w, cx| this.new_tab(w, cx)),
+                        ))
+                        .child(compact_icon_btn(
+                            "rail-ico-files-btn",
+                            IconName::PanelLeft,
+                            "Hide Files (⌃⌘E)",
+                            true,
+                            Box::new(|this, _, cx| this.toggle_files_panel(cx)),
+                        ))
+                        .child(self.notif_trigger_btn(
+                            "rail-ico-notif-btn",
+                            32.0,
+                            8.0,
+                            &tokens,
+                            cx,
+                        ))
+                        .child(compact_icon_btn(
+                            "rail-ico-settings-btn",
+                            IconName::Settings,
+                            "Settings (⌘,)",
+                            self.is_settings_open(),
+                            Box::new(|this, w, cx| this.toggle_settings(w, cx)),
+                        ))
+                        .into_any_element()
+                } else {
+                    let has_groups = self.workspace.tabs.iter().any(|t| t.group.is_some());
+                    let has_ungrouped = self.workspace.tabs.iter().any(|t| t.group.is_none());
+                    div()
+                        .id("rail-tabs-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .w(px(expanded_rail_w))
+                        .px(px(8.0))
+                        .pb(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .on_drop::<DraggedTab>(cx.listener(|this, dragged: &DraggedTab, _, cx| {
+                            this.set_tab_group_name(dragged.tab_id, None, cx);
+                        }))
+                        .when(has_groups && !has_ungrouped, |d| {
+                            d.child(
+                                div()
+                                    .id("rail-top-ungroup-zone")
+                                    .w_full()
+                                    .h(px(12.0))
+                                    .rounded(px(6.0))
+                                    .drag_over::<DraggedTab>(move |s, _, _, _| {
+                                        s.h(px(28.0))
+                                            .bg(accent.opacity(0.12))
+                                            .border_1()
+                                            .border_color(accent.opacity(0.45))
+                                    })
+                                    .on_drop::<DraggedTab>(cx.listener(
+                                        |this, dragged: &DraggedTab, _, cx| {
+                                            this.set_tab_group_name(dragged.tab_id, None, cx);
+                                            cx.stop_propagation();
+                                        },
+                                    )),
+                            )
+                        })
+                        .children(tab_rows)
+                        .when(has_groups, |d| {
+                            d.child(
+                                div()
+                                    .id("rail-bottom-ungroup-zone")
+                                    .flex_1()
+                                    .min_h(px(48.0))
+                                    .w_full()
+                                    .mt(px(6.0))
+                                    .rounded(px(8.0))
+                                    .drag_over::<DraggedTab>(move |s, _, _, _| {
+                                        s.bg(accent.opacity(0.10))
+                                            .border_1()
+                                            .border_color(accent.opacity(0.40))
+                                    })
+                                    .on_drop::<DraggedTab>(cx.listener(
+                                        |this, dragged: &DraggedTab, _, cx| {
+                                            this.set_tab_group_name(dragged.tab_id, None, cx);
+                                            cx.stop_propagation();
+                                        },
+                                    )),
+                            )
+                        })
+                        .into_any_element()
+                })
+                .when_some(rail_resize_handle, |d, h| d.child(h))
+        });
 
-        let rounded_panes = settings.rounded_panes;
+        let has_margin = settings.pane_margin > 0.5;
+        let is_carded = has_margin || settings.pane_radius > 0.5;
         let has_headers = self.active_tab_has_pane_headers();
-        let right_header_traffic_lights = is_right && !self.files_open && has_headers;
-        let needs_top_drag = is_right && !self.files_open && !has_headers;
-        let files_sidebar = self.render_files_sidebar(38.0, rounded_panes, window, cx);
-        let companion_sidebar = self.render_companion_sidebar(38.0, rounded_panes, window, cx);
-        let stage =
-            self.render_terminal_stage(true, right_header_traffic_lights, window, cx);
+        let left_stage_needs_traffic_lights = (is_right || rail_hidden) && !self.files_open;
+        let right_header_traffic_lights = left_stage_needs_traffic_lights && has_headers;
+        let needs_top_drag = left_stage_needs_traffic_lights && !has_headers;
+        let files_sidebar = self.render_files_sidebar(38.0, is_carded, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(38.0, is_carded, window, cx);
+        let stage = self.render_terminal_stage(true, right_header_traffic_lights, window, cx);
+
+        let reveal_handle = rail_hidden.then(|| {
+            div()
+                .id("rail-reveal-handle")
+                .absolute()
+                .when(!is_right, |d| d.top(px(36.0)).left(px(8.0)))
+                .when(is_right, |d| d.top(px(10.0)).right(px(8.0)))
+                .w(px(24.0))
+                .h(px(24.0))
+                .rounded(px(6.0))
+                .bg(tokens.pill_bg)
+                .border_1()
+                .border_color(tokens.pill_border)
+                .shadow(floating_shadows(is_dark))
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |s| s.bg(active_bg))
+                .flex()
+                .items_center()
+                .justify_center()
+                .tooltip(|w, cx| Tooltip::new("Show Rail (⌘B)").build(w, cx))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_rail_collapsed(cx);
+                }))
+                .child(
+                    Icon::new(if is_right {
+                        IconName::PanelRight
+                    } else {
+                        IconName::PanelLeft
+                    })
+                    .size(px(12.5))
+                    .text_color(tokens.text_muted),
+                )
+        });
 
         let stage_container = div()
             .relative()
             .flex_1()
             .min_w_0()
             .h_full()
-            .when(rounded_panes, |d| d.p(tokens.pane_margin))
+            .when(has_margin, |d| d.p(tokens.pane_margin))
             .flex()
             .flex_row()
             .when_some(files_sidebar, |d, el| d.child(el))
@@ -9700,8 +10328,9 @@ impl ShellView {
                     }),
             )
             .when_some(companion_sidebar, |d, el| d.child(el))
+            .when_some(reveal_handle, |d, el| d.child(el))
             // Soft edge seam shadow onto the stage (never bleeds behind translucent Rail).
-            .when(!rounded_panes && !is_right, |d| {
+            .when(!is_carded && !rail_hidden && !is_right, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -9718,7 +10347,7 @@ impl ShellView {
                         .child(div().w(px(4.0)).h_full().bg(gpui_kit::Hsla::black().opacity(0.01))),
                 )
             })
-            .when(!rounded_panes && is_right, |d| {
+            .when(!is_carded && !rail_hidden && is_right, |d| {
                 d.child(
                     div()
                         .absolute()
@@ -9742,14 +10371,14 @@ impl ShellView {
                 .flex()
                 .flex_row()
                 .child(stage_container)
-                .child(rail)
+                .when_some(rail, |d, r| d.child(r))
                 .into_any_element()
         } else {
             div()
                 .size_full()
                 .flex()
                 .flex_row()
-                .child(rail)
+                .when_some(rail, |d, r| d.child(r))
                 .child(stage_container)
                 .into_any_element()
         }
@@ -9764,15 +10393,10 @@ impl ShellView {
     // ── Layout 3: Studio (unified top tab bar + inset rounded cards) ─────
 
     fn render_studio_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let settings = cx.global::<AppThemeState>().settings.clone();
         let tokens = cx.global::<AppThemeState>().tokens.clone();
-        let done_col = if matches!(
-            cx.global::<AppThemeState>().settings.appearance_mode,
-            term_core::AppearanceMode::Dark
-        ) {
-            rgb_hex(0x22C55E)
-        } else {
-            rgb_hex(0x16A34A)
-        };
+        let done_col = tokens.success;
+        let row_h = (f32::from(tokens.row_height) / app_zoom().max(0.5)).clamp(22.0, 36.0);
         let active_tab_id = self.workspace.active_tab_id;
         let hover_bg = tokens.hover_bg;
         let active_bg = tokens.active_bg;
@@ -9794,7 +10418,7 @@ impl ShellView {
                 div()
                     .id(SharedString::from(format!("studio-tab-{}", tid.0)))
                     .flex_none()
-                    .h(px(26.0))
+                    .h(px((row_h - 2.0).max(22.0)))
                     .px(px(11.0))
                     .rounded(px(6.0))
                     .when(selected, |d| {
@@ -9936,7 +10560,7 @@ impl ShellView {
 
         let studio_scroll = self.horizontal_tab_scroll.clone();
         let top_bar = div()
-            .h(px(38.0))
+            .h(px(row_h + 10.0))
             .pl(px(78.0))
             .pr(px(10.0))
             .flex_none()
@@ -10029,9 +10653,10 @@ impl ShellView {
                     )),
             );
 
-        let rounded_panes = cx.global::<AppThemeState>().settings.rounded_panes;
-        let files_sidebar = self.render_files_sidebar(0.0, rounded_panes, window, cx);
-        let companion_sidebar = self.render_companion_sidebar(0.0, rounded_panes, window, cx);
+        let has_margin = settings.pane_margin > 0.5;
+        let is_carded = has_margin || settings.pane_radius > 0.5;
+        let files_sidebar = self.render_files_sidebar(0.0, is_carded, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(0.0, is_carded, window, cx);
         let stage = self.render_terminal_stage(true, false, window, cx);
 
         div()
@@ -10044,7 +10669,7 @@ impl ShellView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when(rounded_panes, |d| d.p(tokens.pane_margin))
+                    .when(has_margin, |d| d.p(tokens.pane_margin))
                     .flex()
                     .flex_row()
                     .when_some(files_sidebar, |d, el| d.child(el))
@@ -10153,11 +10778,8 @@ impl ShellView {
     fn render_dock_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let settings = cx.global::<AppThemeState>().settings.clone();
         let tokens = cx.global::<AppThemeState>().tokens.clone();
-        let done_col = if matches!(settings.appearance_mode, term_core::AppearanceMode::Dark) {
-            rgb_hex(0x22C55E)
-        } else {
-            rgb_hex(0x16A34A)
-        };
+        let done_col = tokens.success;
+        let row_h = (f32::from(tokens.row_height) / app_zoom().max(0.5)).clamp(22.0, 36.0);
         let kt = cx.theme().clone();
         let active_tab_id = self.workspace.active_tab_id;
         let hover_bg = tokens.hover_bg;
@@ -10209,7 +10831,7 @@ impl ShellView {
                     .id(SharedString::from(format!("win-task-tab-{}", tid.0)))
                     .flex_none()
                     .relative()
-                    .h(px(34.0))
+                    .h(px(row_h + 6.0))
                     .px(px(10.0))
                     .rounded(px(7.0))
                     .when(selected, |d| {
@@ -10479,7 +11101,7 @@ impl ShellView {
         let taskbar = div()
             .id("win-taskbar")
             .w_full()
-            .h(px(46.0))
+            .h(px(row_h + 18.0))
             .px(px(10.0))
             .flex_none()
             .bg(tokens.taskbar_bg)
@@ -10569,6 +11191,8 @@ impl ShellView {
             );
 
         let has_headers = self.active_tab_has_pane_headers();
+        let has_margin = settings.pane_margin > 0.5;
+        let is_carded = has_margin || settings.pane_radius > 0.5;
         let files_w = self
             .live_files_width
             .unwrap_or(settings.files_panel_width);
@@ -10578,9 +11202,9 @@ impl ShellView {
         } else {
             32.0
         };
-        let files_sidebar = self.render_files_sidebar(38.0, false, window, cx);
-        let companion_sidebar = self.render_companion_sidebar(38.0, false, window, cx);
-        let stage = self.render_terminal_stage(false, dock_header_traffic_lights, window, cx);
+        let files_sidebar = self.render_files_sidebar(38.0, is_carded, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(38.0, is_carded, window, cx);
+        let stage = self.render_terminal_stage(is_carded, dock_header_traffic_lights, window, cx);
 
         div()
             .size_full()
@@ -10592,6 +11216,7 @@ impl ShellView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .when(has_margin, |d| d.p(tokens.pane_margin))
                     .flex()
                     .flex_row()
                     .when_some(files_sidebar, |d, el| d.child(el))
@@ -10601,7 +11226,7 @@ impl ShellView {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .bg(tokens.pane_bg)
+                            .when(!is_carded, |d| d.bg(tokens.pane_bg))
                             .child(
                                 div()
                                     .size_full()
@@ -10637,18 +11262,14 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let settings = cx.global::<AppThemeState>().settings.clone();
         let tokens = cx.global::<AppThemeState>().tokens.clone();
-        let done_col = if matches!(
-            cx.global::<AppThemeState>().settings.appearance_mode,
-            term_core::AppearanceMode::Dark
-        ) {
-            rgb_hex(0x22C55E)
-        } else {
-            rgb_hex(0x16A34A)
-        };
+        let done_col = tokens.success;
+        let row_h = (f32::from(tokens.row_height) / app_zoom().max(0.5)).clamp(22.0, 36.0);
         let active_tab_id = self.workspace.active_tab_id;
         let hover_bg = tokens.hover_bg;
         let active_bg = tokens.active_bg;
+        let can_close_tab = self.workspace.tabs.len() > 1;
 
         let kt = cx.theme().clone();
         let sidebar_phase = self.sidebar_anim_phase;
@@ -10664,11 +11285,14 @@ impl ShellView {
                 let (tab_unread, tab_unread_kind) =
                     self.notifications.unread_for_tab(tid, &pane_ids);
                 let (tab_activity, _) = self.tab_activity(&pane_ids, cx);
+                let chip_grp = SharedString::from(format!("float-tab-{}", tid.0));
                 div()
-                    .id(SharedString::from(format!("float-tab-{}", tid.0)))
+                    .id(chip_grp.clone())
+                    .group(chip_grp.clone())
                     .flex_none()
-                    .h(px(28.0))
-                    .px(px(11.0))
+                    .h(tokens.row_height)
+                    .pl(px(11.0))
+                    .pr(px(if can_close_tab { 6.0 } else { 11.0 }))
                     .rounded_full()
                     .when(selected, |d| d.bg(active_bg))
                     .when(!selected, |d| d.hover(move |s| s.bg(hover_bg)))
@@ -10780,6 +11404,36 @@ impl ShellView {
                                 .bg(c),
                         )
                     })
+                    .when(can_close_tab, |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("float-cls-{}", tid.0)))
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .flex_none()
+                                .rounded_full()
+                                .cursor(CursorStyle::PointingHand)
+                                .when(!selected, |c| {
+                                    c.opacity(0.0)
+                                        .group_hover(chip_grp.clone(), |s| s.opacity(1.0))
+                                })
+                                .hover(move |s| s.bg(hover_bg))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .tooltip(|w, cx| Tooltip::new("Close tab (⌘⇧W)").build(w, cx))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_tab_by_id(tid, window, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .child(
+                                    Icon::new(IconName::X)
+                                        .size(px(10.0))
+                                        .text_color(tokens.text_faint),
+                                ),
+                        )
+                    })
                     .into_any_element()
             })
             .collect();
@@ -10824,7 +11478,7 @@ impl ShellView {
         // True floating glass island pill hovering over a full-bleed canvas.
         let pill_bar = div()
             .id("float-fixed-bar")
-            .h(px(38.0))
+            .h(px(row_h + 10.0))
             .max_w(relative(0.92))
             .px(px(6.0))
             .rounded_full()
@@ -10888,17 +11542,41 @@ impl ShellView {
             ));
 
         let has_headers = self.active_tab_has_pane_headers();
-        // Full-bleed canvas behind the floating island! Only offset top-row split/file pane headers
-        // so single-pane Terminal, Agent pixel canvas, and Settings extend cleanly to y = 0.
-        let stage_top_pad = if has_headers { 54.0 } else { 0.0 };
-        let explorer_top = if has_headers { 54.0 } else { 38.0 };
-        let files_sidebar = self.render_files_sidebar(explorer_top, false, window, cx);
-        let companion_sidebar = self.render_companion_sidebar(explorer_top, false, window, cx);
-        let stage = self.render_terminal_stage(false, false, window, cx);
+        let has_margin = settings.pane_margin > 0.5;
+        let is_carded = has_margin || settings.pane_radius > 0.5;
+        let single_self_clearing_float = self.workspace.active_tab().is_some_and(|tab| {
+            let single_pid = tab.maximized_pane.or_else(|| {
+                (tab.root.pane_count() == 1)
+                    .then(|| tab.root.pane_ids().into_iter().next())
+                    .flatten()
+            });
+            single_pid.is_some_and(|pid| {
+                matches!(
+                    self.pane_kind(pid),
+                    PaneKind::Agent { .. }
+                        | PaneKind::Settings
+                        | PaneKind::UsageInsights
+                        | PaneKind::Automations
+                )
+            })
+        });
+        // Zoom-scaled top clearance matching pill height + drop shadow so row 0 is never clipped
+        // at high app_zoom (>= 1.20) or Spacious density.
+        let float_clearance_px = (row_h + 28.0).max(56.0);
+        let stage_top_pad = if has_headers || !single_self_clearing_float {
+            float_clearance_px
+        } else {
+            0.0
+        };
+        let explorer_top = float_clearance_px;
+        let files_sidebar = self.render_files_sidebar(explorer_top, is_carded, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(explorer_top, is_carded, window, cx);
+        let stage = self.render_terminal_stage(is_carded, false, window, cx);
 
         div()
             .relative()
             .size_full()
+            .when(has_margin, |d| d.p(tokens.pane_margin))
             .flex()
             .flex_row()
             .when_some(files_sidebar, |d, el| d.child(el))
@@ -10908,7 +11586,7 @@ impl ShellView {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .bg(tokens.pane_bg)
+                    .when(!is_carded, |d| d.bg(tokens.pane_bg))
                     .child(div().size_full().pt(px(stage_top_pad)).child(stage)),
             )
             .when_some(companion_sidebar, |d, el| d.child(el))
@@ -10918,7 +11596,7 @@ impl ShellView {
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px(48.0)),
+                    .h(px(float_clearance_px - 6.0)),
             )
             .child(
                 div()
@@ -10936,7 +11614,9 @@ impl ShellView {
     // ── Layout 7: Focus (Razor-thin 26px tmux-style bottom statusline) ───
 
     fn render_focus_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let settings = cx.global::<AppThemeState>().settings.clone();
         let tokens = cx.global::<AppThemeState>().tokens.clone();
+        let row_h = (f32::from(tokens.row_height) / app_zoom().max(0.5)).clamp(22.0, 36.0);
         let kt = cx.theme().clone();
         let active_tab_id = self.workspace.active_tab_id;
         let hover_bg = tokens.hover_bg;
@@ -11108,7 +11788,7 @@ impl ShellView {
         let status_bar = div()
             .id("focus-statusbar")
             .w_full()
-            .h(px(26.0))
+            .h(px((row_h - 2.0).max(22.0)))
             .flex_none()
             .bg(tokens.taskbar_bg)
             .border_t_1()
@@ -11245,15 +11925,17 @@ impl ShellView {
             );
 
         let has_headers = self.active_tab_has_pane_headers();
+        let has_margin = settings.pane_margin > 0.5;
+        let is_carded = has_margin || settings.pane_radius > 0.5;
         let header_traffic_lights = !self.files_open && has_headers;
         let stage_top_pad = if self.files_open || has_headers {
             0.0
         } else {
             32.0
         };
-        let files_sidebar = self.render_files_sidebar(38.0, false, window, cx);
-        let companion_sidebar = self.render_companion_sidebar(38.0, false, window, cx);
-        let stage = self.render_terminal_stage(false, header_traffic_lights, window, cx);
+        let files_sidebar = self.render_files_sidebar(38.0, is_carded, window, cx);
+        let companion_sidebar = self.render_companion_sidebar(38.0, is_carded, window, cx);
+        let stage = self.render_terminal_stage(is_carded, header_traffic_lights, window, cx);
 
         div()
             .relative()
@@ -11266,6 +11948,7 @@ impl ShellView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .when(has_margin, |d| d.p(tokens.pane_margin))
                     .flex()
                     .flex_row()
                     .when_some(files_sidebar, |d, el| d.child(el))
@@ -11275,7 +11958,7 @@ impl ShellView {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .bg(tokens.pane_bg)
+                            .when(!is_carded, |d| d.bg(tokens.pane_bg))
                             .child(div().size_full().pt(px(stage_top_pad)).child(stage)),
                     )
                     .when_some(companion_sidebar, |d, el| d.child(el))
@@ -11307,14 +11990,38 @@ impl Render for ShellView {
                 self.pending_focus_active_pane = true;
             }
         }
+        if !self.pending_drop_wallpapers.is_empty() {
+            for old_img in self.pending_drop_wallpapers.drain(..) {
+                let _ = window.drop_image(old_img);
+            }
+        }
         let settings = cx.global::<AppThemeState>().settings.clone();
-        if self.last_window_material != settings.window_material {
-            self.last_window_material = settings.window_material;
-            window.set_background_appearance(window_background_for_material(
-                settings.window_material,
-            ));
+        let next_bg = crate::startup::effective_window_background(&settings);
+        if self.last_window_background != next_bg {
+            self.last_window_background = next_bg;
+            cx.defer_in(window, move |_this, window, _cx| {
+                window.set_background_appearance(next_bg);
+            });
         }
         let tokens = cx.global::<AppThemeState>().tokens.clone();
+        let active_wallpaper = if !settings.background_image.path.trim().is_empty() {
+            self.wallpaper_image.clone()
+        } else {
+            None
+        };
+        let root_bg = if active_wallpaper.is_some()
+            && settings.window_material == term_core::WindowMaterial::Solid
+        {
+            tokens.term_bg
+        } else {
+            tokens.window_bg
+        };
+        let wallpaper_fit = match settings.background_image.fit {
+            BackgroundFit::Cover => ObjectFit::Cover,
+            BackgroundFit::Contain => ObjectFit::Contain,
+        };
+        let wallpaper_opacity = settings.background_image.opacity.clamp(0.0, 1.0);
+        let wallpaper_scrim = settings.background_image.scrim.clamp(0.0, 0.95);
 
         let body = match settings.layout {
             LayoutMode::Rail => self.render_rail_layout(window, cx),
@@ -11335,8 +12042,7 @@ impl Render for ShellView {
             self.pending_focus_active_pane = false;
             self.focus_active_pane(window, cx);
         }
-        let right_rail =
-            settings.layout == LayoutMode::Rail && settings.rail_side == RailSide::Right;
+        let right_inset_px = self.effective_right_rail_inset_px(&settings);
 
         let palette_overlay =
             render_command_palette(self, self.overlay == ActiveOverlay::CommandPalette, window, cx);
@@ -11397,7 +12103,7 @@ impl Render for ShellView {
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
-            .bg(tokens.window_bg)
+            .bg(root_bg)
             .font_family(tokens.ui_sans.clone())
             .text_color(tokens.text)
             .on_action(cx.listener(|this, _: &NewTab, w, cx| this.new_tab(w, cx)))
@@ -11503,6 +12209,10 @@ impl Render for ShellView {
             .on_action(cx.listener(|this, _: &SelectTab8, w, cx| this.select_tab_index(7, w, cx)))
             .on_action(cx.listener(|this, _: &SelectTab9, w, cx| this.select_tab_index(8, w, cx)))
             .on_action(cx.listener(|this, _: &CycleLayout, _, cx| this.cycle_layout_mode(cx)))
+            .on_action(cx.listener(|this, _: &ToggleRail, _, cx| this.toggle_rail_collapsed(cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenThemePicker, w, cx| this.open_theme_picker(w, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &ToggleFilesPanel, _, cx| this.toggle_files_panel(cx)),
             )
@@ -11649,6 +12359,26 @@ impl Render for ShellView {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.finish_mouse_resizes(cx)),
             )
+            .when_some(active_wallpaper, |d, img_arc| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .overflow_hidden()
+                        .child(
+                            img(img_arc)
+                                .size_full()
+                                .object_fit(wallpaper_fit)
+                                .opacity(wallpaper_opacity),
+                        ),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(tokens.term_bg.opacity(wallpaper_scrim)),
+                )
+            })
             .child(body)
             .when_some(
                 if toast_text.is_none() {
@@ -11676,7 +12406,7 @@ impl Render for ShellView {
                                 LayoutMode::Focus => 38.0,
                                 _ => 16.0,
                             }))
-                            .right(px(if right_rail { 236.0 } else { 16.0 }))
+                            .right(px(right_inset_px))
                             .px(px(12.0))
                             .h(px(30.0))
                             .rounded_full()
@@ -11718,7 +12448,7 @@ impl Render for ShellView {
                     div()
                         .absolute()
                         .bottom(px(base_bottom - (1.0 - t) * 8.0))
-                        .right(px(if right_rail { 236.0 } else { 16.0 }))
+                        .right(px(right_inset_px))
                         .opacity(t)
                         .px(px(11.0))
                         .h(px(28.0))

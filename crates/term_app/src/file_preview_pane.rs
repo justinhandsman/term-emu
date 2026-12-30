@@ -2132,7 +2132,7 @@ impl Render for FilePreviewPaneView {
         let kt = cx.theme().clone();
         let filename = self.filename();
         let (file_icon, file_icon_color) = language_icon_and_color(&filename, &tokens);
-        let is_dark = matches!(settings.appearance_mode, term_core::AppearanceMode::Dark);
+        let is_dark = tokens.is_dark;
         let status_bg = if is_dark {
             Hsla::black().opacity(0.18)
         } else {

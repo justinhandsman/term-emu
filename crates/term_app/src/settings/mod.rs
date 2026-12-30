@@ -35,13 +35,13 @@ use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, AppContext as _, Context, CursorStyle, Entity, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, div,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
 };
 use std::collections::HashSet;
 use term_core::{
-    AppSettings, DEFAULT_SEMANTIC_ESCAPE_CHARS, LayoutMode, MAX_AGENT_FONT_SIZE,
-    MIN_AGENT_FONT_SIZE, PaneId, RailSide,
+    AppSettings, DEFAULT_SEMANTIC_ESCAPE_CHARS, LayoutMode, MAX_AGENT_FONT_SIZE, MAX_RAIL_WIDTH,
+    MIN_AGENT_FONT_SIZE, MIN_RAIL_WIDTH, PaneId, RailSide,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +191,7 @@ pub enum ThemeFilter {
     #[default]
     All,
     Category(ThemeCategory),
+    Custom,
 }
 
 impl ThemeFilter {
@@ -201,6 +202,7 @@ impl ThemeFilter {
         Self::Category(ThemeCategory::WarmCraft),
         Self::Category(ThemeCategory::Vivid),
         Self::Category(ThemeCategory::Daylight),
+        Self::Custom,
     ];
 
     pub fn label(self) -> &'static str {
@@ -213,13 +215,25 @@ impl ThemeFilter {
                 ThemeCategory::Vivid => "Vivid",
                 ThemeCategory::Daylight => "Light",
             },
+            Self::Custom => "Custom",
         }
     }
 
-    pub fn matches(self, cat: ThemeCategory) -> bool {
+    pub fn matches_dynamic(self, pack: &crate::theme::DynamicThemePack) -> bool {
         match self {
             Self::All => true,
-            Self::Category(c) => c == cat,
+            Self::Custom => pack.source != crate::theme::ThemeSource::BuiltIn,
+            Self::Category(cat) => {
+                if pack.source == crate::theme::ThemeSource::BuiltIn {
+                    crate::theme::THEME_PACKS
+                        .iter()
+                        .find(|p| p.id == pack.id)
+                        .is_some_and(|p| p.category == cat)
+                } else {
+                    cat == ThemeCategory::Daylight
+                        && pack.appearance == term_core::AppearanceMode::Light
+                }
+            }
         }
     }
 }
@@ -282,6 +296,9 @@ pub struct SettingsControls {
     pub pane_padding: Entity<SliderState>,
     pub pane_padding_y: Entity<SliderState>,
     pub pane_margin: Entity<SliderState>,
+    pub bg_opacity_slider: Entity<SliderState>,
+    pub bg_scrim_slider: Entity<SliderState>,
+    pub rail_width_slider: Entity<SliderState>,
     pub brightness: Entity<SliderState>,
     pub contrast: Entity<SliderState>,
     pub gamma: Entity<SliderState>,
@@ -409,17 +426,21 @@ impl SettingsControls {
         let pane_opacity = make_slider(0.25, 1.0, 0.01, initial.pane_opacity, cx);
         let unfocused_opacity = make_slider(0.55, 1.0, 0.01, initial.unfocused_pane_opacity, cx);
         let chrome_contrast = make_slider(0.70, 1.40, 0.05, initial.chrome_contrast, cx);
-        let pane_radius = make_slider(0.0, 20.0, 1.0, initial.pane_radius, cx);
+        let pane_radius = make_slider(0.0, 24.0, 1.0, initial.pane_radius, cx);
         let pane_padding = make_slider(4.0, 24.0, 1.0, initial.pane_padding, cx);
         let pane_padding_y = make_slider(4.0, 24.0, 1.0, initial.pane_padding_y, cx);
-        let pane_margin = make_slider(0.0, 18.0, 1.0, initial.pane_margin, cx);
-        let brightness = make_slider(-0.20, 0.20, 0.01, initial.color_adjustments.brightness, cx);
-        let contrast = make_slider(-0.20, 0.30, 0.01, initial.color_adjustments.contrast, cx);
-        let gamma = make_slider(0.80, 1.25, 0.01, initial.color_adjustments.gamma, cx);
-        let saturation = make_slider(-0.40, 0.40, 0.01, initial.color_adjustments.saturation, cx);
-        let vibrance = make_slider(-0.30, 0.40, 0.01, initial.color_adjustments.vibrance, cx);
-        let warmth = make_slider(-0.30, 0.30, 0.01, initial.color_adjustments.warmth, cx);
-        let font_size = make_slider(10.0, 22.0, 0.5, initial.font_size, cx);
+        let pane_margin = make_slider(0.0, 24.0, 1.0, initial.pane_margin, cx);
+        let bg_opacity_slider = make_slider(0.0, 1.0, 0.01, initial.background_image.opacity, cx);
+        let bg_scrim_slider = make_slider(0.0, 0.95, 0.01, initial.background_image.scrim, cx);
+        let rail_width_slider =
+            make_slider(MIN_RAIL_WIDTH, MAX_RAIL_WIDTH, 4.0, initial.rail_width, cx);
+        let brightness = make_slider(-0.35, 0.35, 0.01, initial.color_adjustments.brightness, cx);
+        let contrast = make_slider(-0.35, 0.35, 0.01, initial.color_adjustments.contrast, cx);
+        let gamma = make_slider(0.70, 1.40, 0.01, initial.color_adjustments.gamma, cx);
+        let saturation = make_slider(-1.0, 0.60, 0.01, initial.color_adjustments.saturation, cx);
+        let vibrance = make_slider(-0.50, 0.50, 0.01, initial.color_adjustments.vibrance, cx);
+        let warmth = make_slider(-0.35, 0.35, 0.01, initial.color_adjustments.warmth, cx);
+        let font_size = make_slider(9.0, 26.0, 0.5, initial.font_size, cx);
         let line_height = make_slider(1.05, 1.70, 0.02, initial.line_height_multiplier, cx);
         let scroll_speed = make_slider(50.0, 250.0, 10.0, initial.scroll_speed_percent as f32, cx);
         let viewer_font_size = make_slider(10.0, 18.0, 0.5, initial.viewer_font_size, cx);
@@ -658,6 +679,15 @@ impl SettingsControls {
         bind_slider!(pane_padding, |s: &mut AppSettings, v| s.pane_padding = v);
         bind_slider!(pane_padding_y, |s: &mut AppSettings, v| s.pane_padding_y = v);
         bind_slider!(pane_margin, |s: &mut AppSettings, v| s.pane_margin = v);
+        bind_slider!(bg_opacity_slider, |s: &mut AppSettings, v| {
+            s.background_image.opacity = v;
+        });
+        bind_slider!(bg_scrim_slider, |s: &mut AppSettings, v| {
+            s.background_image.scrim = v;
+        });
+        bind_slider!(rail_width_slider, |s: &mut AppSettings, v| {
+            s.rail_width = v;
+        });
         bind_slider!(brightness, |s: &mut AppSettings, v| s.color_adjustments.brightness = v);
         bind_slider!(contrast, |s: &mut AppSettings, v| s.color_adjustments.contrast = v);
         bind_slider!(gamma, |s: &mut AppSettings, v| s.color_adjustments.gamma = v);
@@ -749,6 +779,9 @@ impl SettingsControls {
             pane_padding,
             pane_padding_y,
             pane_margin,
+            bg_opacity_slider,
+            bg_scrim_slider,
+            rail_width_slider,
             brightness,
             contrast,
             gamma,
@@ -813,6 +846,9 @@ impl SettingsControls {
         set_val!(self.pane_padding, settings.pane_padding);
         set_val!(self.pane_padding_y, settings.pane_padding_y);
         set_val!(self.pane_margin, settings.pane_margin);
+        set_val!(self.bg_opacity_slider, settings.background_image.opacity);
+        set_val!(self.bg_scrim_slider, settings.background_image.scrim);
+        set_val!(self.rail_width_slider, settings.rail_width);
         set_val!(self.brightness, settings.color_adjustments.brightness);
         set_val!(self.contrast, settings.color_adjustments.contrast);
         set_val!(self.gamma, settings.color_adjustments.gamma);
@@ -890,6 +926,43 @@ impl SettingsControls {
     }
 }
 
+/// Layered Escape dismissal inside Settings:
+/// 1. Cancel shortcut recording or inline OMP key edit
+/// 2. Clear active search query
+/// 3. Clear Modified-only filter
+/// 4. Close the Settings pane
+pub fn handle_settings_escape(
+    shell: &mut ShellView,
+    pane_id: PaneId,
+    window: &mut Window,
+    cx: &mut Context<ShellView>,
+) -> bool {
+    if shell.recording_shortcut_id.take().is_some() {
+        cx.notify();
+        return true;
+    }
+    if shell.omp_all_editing_key.take().is_some() {
+        cx.notify();
+        return true;
+    }
+    if !shell.settings_search_query.is_empty() {
+        shell.settings_search_query.clear();
+        shell
+            .settings_controls
+            .search_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+        cx.notify();
+        return true;
+    }
+    if shell.settings_ui.modified_only {
+        shell.settings_ui.modified_only = false;
+        cx.notify();
+        return true;
+    }
+    shell.close_pane_by_id(pane_id, window, cx);
+    true
+}
+
 /// Top-level Apple / Geist Editorial Settings view.
 pub fn render_settings_pane(
     shell: &ShellView,
@@ -906,7 +979,11 @@ pub fn render_settings_pane(
     let is_searching = !query.is_empty();
     let modified_only = !is_searching && shell.settings_ui.modified_only;
     let active_cat = shell.settings_category;
-    let modified_count = search::count_modified_settings(&settings);
+    let modified_count =
+        search::count_modified_settings_with_omp(&settings, &shell.omp_live_config);
+    let compact_split = !full_page;
+    let is_maximized = shell.is_settings_maximized();
+    let is_peeking = shell.settings_peeking;
 
     let page_key = SharedString::from(format!(
         "settings-page-{}-{}",
@@ -1207,13 +1284,106 @@ pub fn render_settings_pane(
         cx,
     );
 
+    // Hold-to-Peek control: mouse down reveals the live workspace underneath; releasing
+    // inside OR outside restores Settings cleanly.
+    let peek_control = div()
+        .id("settings-peek-btn")
+        .h(px(26.0))
+        .px(px(if compact_split { 7.5 } else { 9.0 }))
+        .rounded(px(6.0))
+        .cursor(CursorStyle::PointingHand)
+        .bg(if is_peeking {
+            plate_bg
+        } else {
+            Hsla::transparent_black()
+        })
+        .border_1()
+        .border_color(if is_peeking {
+            tokens.border_strong
+        } else {
+            border_subtle
+        })
+        .when(!is_peeking, |d| d.hover(move |s| s.bg(hover_bg)))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.set_settings_peeking(true, cx);
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.set_settings_peeking(false, cx);
+            }),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.set_settings_peeking(false, cx);
+            }),
+        )
+        .child(
+            Icon::new(IconName::Eye)
+                .size(px(12.5))
+                .text_color(if is_peeking {
+                    tokens.text
+                } else {
+                    tokens.text_muted
+                }),
+        )
+        .when(!compact_split, |el| {
+            el.child(
+                div()
+                    .text_size(px(11.3))
+                    .font_weight(if is_peeking {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if is_peeking {
+                        tokens.text
+                    } else {
+                        tokens.text_muted
+                    })
+                    .child("Peek"),
+            )
+        });
+
+    let split_full_toggle = Button::new("settings-split-full-toggle")
+        .icon(if is_maximized {
+            IconName::Columns2
+        } else {
+            IconName::Maximize2
+        })
+        .ghost()
+        .xsmall()
+        .when(!compact_split, |btn| {
+            btn.label(if is_maximized { "Split" } else { "Full" })
+        })
+        .accessibility_label(if is_maximized {
+            "Show live split preview"
+        } else {
+            "Expand Settings full width"
+        })
+        .tooltip(if is_maximized {
+            "Switch to side-by-side live preview"
+        } else {
+            "Expand Settings full width"
+        })
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.toggle_settings_maximize(cx);
+        }));
+
     // Quiet editorial header (zero rainbow gradient bar).
     let header = div()
         .w_full()
         .flex_none()
         .h(px(if in_float { 96.0 } else { 58.0 }))
         .pt(px(if in_float { 42.0 } else { 2.0 }))
-        .px(px(28.0))
+        .px(px(if compact_split { 18.0 } else { 28.0 }))
         .border_b_1()
         .border_color(border_subtle)
         .flex()
@@ -1258,7 +1428,9 @@ pub fn render_settings_pane(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(6.0))
+                .child(peek_control)
+                .child(split_full_toggle)
                 .child(modified_toggle)
                 .child(
                     Button::new("settings-close-btn")
@@ -1274,7 +1446,6 @@ pub fn render_settings_pane(
                 ),
         );
 
-    let compact_split = !full_page;
     let compact_nav_bar = compact_split.then(|| {
         div()
             .w_full()
@@ -1423,6 +1594,80 @@ pub fn render_settings_pane(
         )
         .vertical_scrollbar(&shell.settings_controls.content_scroll);
 
+    let compact_footer = compact_split.then(|| {
+        let reset_ctrl: AnyElement = if shell.settings_ui.confirm_global_reset {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.danger)
+                        .child("Reset all settings?"),
+                )
+                .child(
+                    Button::new("settings-compact-reset-confirm")
+                        .label("Reset all")
+                        .danger()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.settings_ui.confirm_global_reset = false;
+                            this.settings_ui.modified_only = false;
+                            this.reset_settings_to_default(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("settings-compact-reset-cancel")
+                        .label("Cancel")
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_ui.confirm_global_reset = false;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        } else {
+            Button::new("settings-compact-reset-btn")
+                .label("Reset defaults…")
+                .icon(IconName::RotateCcw)
+                .ghost()
+                .xsmall()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_ui.confirm_global_reset = true;
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .w_full()
+            .flex_none()
+            .px(px(16.0))
+            .py(px(7.0))
+            .bg(nav_rail_bg)
+            .border_t_1()
+            .border_color(border_subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                Button::new("settings-compact-open-json-btn")
+                    .label("Open settings.json")
+                    .icon(IconName::Braces)
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings_json_in_viewer(window, cx);
+                    })),
+            )
+            .child(reset_ctrl)
+            .into_any_element()
+    });
+
     let main_col = div()
         .flex_1()
         .min_w_0()
@@ -1431,7 +1676,8 @@ pub fn render_settings_pane(
         .flex_col()
         .child(header)
         .when_some(compact_nav_bar, |d, bar| d.child(bar))
-        .child(content_scroll);
+        .child(content_scroll)
+        .when_some(compact_footer, |d, bar| d.child(bar));
 
     div()
         .id("settings-pane-root")
@@ -1440,6 +1686,18 @@ pub fn render_settings_pane(
         .overflow_hidden()
         .flex()
         .flex_row()
+        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+            let ks = &ev.keystroke;
+            if ks.key == "escape"
+                && !ks.modifiers.platform
+                && !ks.modifiers.control
+                && !ks.modifiers.alt
+                && !ks.modifiers.shift
+                && handle_settings_escape(this, pane_id, window, cx)
+            {
+                cx.stop_propagation();
+            }
+        }))
         .when(!compact_split, |d| d.child(sidebar))
         .child(main_col)
         .into_any_element()

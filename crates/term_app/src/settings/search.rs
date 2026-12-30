@@ -22,7 +22,8 @@ use crate::settings::components::{
 };
 use crate::shell::ShellView;
 use crate::theme::{
-    AppThemeState, THEME_PACKS, ThemePack, ThemeTokens, px, rgb_hex, theme_pack_by_id,
+    AppThemeState, DynamicThemePack, ThemeSource, ThemeTokens, all_available_themes, px,
+    resolve_effective_theme_pack, rgb_hex,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -35,17 +36,18 @@ use gpui_kit::{
     AnyElement, Context, CursorStyle, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
     ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
 };
+use std::path::Path;
 use term_core::{
     AccentPreset, AgentApiKeyStatus, AgentBackdropStyle, AgentChatStyle, AgentComposerLayout,
     AgentComposerShape, AgentContextBarStyle, AgentDensity, AgentDiffViewStyle, AgentFontStyle,
     AgentHeroStyle, AgentInterfaceMode, AgentIsolationMode, AgentKind, AgentOpenPlacement,
     AgentPermissionMode, AgentSandboxMode, AgentStatusBarStyle, AgentSubagentDockStyle,
     AgentThinkingStyle, AgentToolVisualStyle, AgentTranscriptWidth, AgentUserBubbleStyle,
-    AppSettings, AppearanceMode, BellBehavior, CloseOnExit, CursorStyleSetting, EditorKeymap,
-    LayoutMode, NOTIFICATION_SOUNDS, OmpConfigEntry, PromptClockStyle, PromptColorScheme,
-    PromptDirectoryStyle, PromptFill, PromptFrame, PromptGitStyle, PromptPreset, PromptSeparator,
-    PromptShape, RailSide, ScrollbarVisibility, UiDensity, WindowMaterial, agent_api_key_status,
-    play_notification_sound,
+    AppSettings, AppearanceMode, BackgroundFit, BellBehavior, CloseOnExit, CursorStyleSetting,
+    EditorKeymap, LayoutMode, NOTIFICATION_SOUNDS, OmpConfigEntry, OmpLiveConfig, PointerShape,
+    PromptClockStyle, PromptColorScheme, PromptDirectoryStyle, PromptFill, PromptFrame,
+    PromptGitStyle, PromptPreset, PromptSeparator, PromptShape, RailSide, ScrollbarVisibility,
+    UiDensity, WindowMaterial, agent_api_key_status, play_notification_sound,
 };
 
 const FLOAT_TOLERANCE: f32 = 1e-4;
@@ -54,10 +56,10 @@ const MAX_OMP_SEARCH_HITS: usize = 15;
 
 const SCROLLBACK_PRESETS: &[(usize, &str)] = &[
     (2_000, "2k"),
+    (5_000, "5k"),
     (10_000, "10k"),
     (25_000, "25k"),
     (50_000, "50k"),
-    (100_000, "100k"),
 ];
 
 #[inline]
@@ -411,7 +413,7 @@ fn render_appearance_mode_row(
     });
     setting_row_ex(
         "Appearance mode",
-        Some("Switch between Dark and Light window and terminal palettes."),
+        Some("Switch between Dark, Light, and System appearance modes."),
         modified,
         reset_btn,
         tokens,
@@ -420,13 +422,14 @@ fn render_appearance_mode_row(
             [
                 ("Dark", s.appearance_mode == AppearanceMode::Dark),
                 ("Light", s.appearance_mode == AppearanceMode::Light),
+                ("System", s.appearance_mode == AppearanceMode::System),
             ],
             tokens,
             |idx, this, _, cx| {
-                let mode = if idx == 0 {
-                    AppearanceMode::Dark
-                } else {
-                    AppearanceMode::Light
+                let mode = match idx {
+                    0 => AppearanceMode::Dark,
+                    1 => AppearanceMode::Light,
+                    _ => AppearanceMode::System,
                 };
                 this.set_appearance_mode(mode, cx);
             },
@@ -442,13 +445,26 @@ fn render_theme_id_row(
     tokens: &ThemeTokens,
     cx: &mut Context<ShellView>,
 ) -> AnyElement {
-    let modified = s.theme_id != d.theme_id;
-    let pack = theme_pack_by_id(&s.theme_id);
+    let modified = !s.theme_dark.eq_ignore_ascii_case(&d.theme_dark)
+        || !s.theme_light.eq_ignore_ascii_case(&d.theme_light);
+    let pack = resolve_effective_theme_pack(s, None, tokens.is_dark);
+    let def_dark = d.theme_dark.clone();
+    let def_light = d.theme_light.clone();
+    let def_active = d.active_theme_id(tokens.is_dark).to_string();
     let reset_btn = modified.then(|| {
         inline_reset_button(
             "sr-rst-theme_id",
-            |this, _, cx| {
-                this.apply_theme_pack("obsidian-liquid", cx);
+            move |this, _, cx| {
+                let dd = def_dark.clone();
+                let dl = def_light.clone();
+                this.mutate_settings(
+                    move |cfg| {
+                        cfg.theme_dark = dd;
+                        cfg.theme_light = dl;
+                    },
+                    cx,
+                );
+                this.apply_theme_pack(&def_active, cx);
             },
             cx,
         )
@@ -476,7 +492,7 @@ fn render_theme_id_row(
                         .w(px(10.0))
                         .h(px(10.0))
                         .rounded_full()
-                        .bg(rgb_hex(pack.accent_rgb())),
+                        .bg(rgb_hex(pack.accent_rgb)),
                 )
                 .child(
                     div()
@@ -513,6 +529,420 @@ fn render_theme_id_row(
         reset_btn,
         tokens,
         swatch,
+    )
+}
+
+fn render_rail_side_row(
+    _shell: &ShellView,
+    s: &AppSettings,
+    d: &AppSettings,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let modified = s.rail_side != d.rail_side;
+    let default_side = d.rail_side;
+    let reset_btn = modified.then(|| {
+        inline_reset_button(
+            "sr-rst-rail_side",
+            move |this, _, cx| {
+                this.set_rail_side(default_side, cx);
+            },
+            cx,
+        )
+    });
+    setting_row_ex(
+        "Rail side",
+        Some("Anchor the translucent Rail tab sidebar to the left or right edge."),
+        modified,
+        reset_btn,
+        tokens,
+        segmented_control(
+            "sr-seg-rail-side",
+            [
+                ("Left", s.rail_side == RailSide::Left),
+                ("Right", s.rail_side == RailSide::Right),
+            ],
+            tokens,
+            |idx, this, _, cx| {
+                let side = if idx == 0 {
+                    RailSide::Left
+                } else {
+                    RailSide::Right
+                };
+                this.set_rail_side(side, cx);
+            },
+            cx,
+        ),
+    )
+}
+
+fn render_rail_collapsed_row(
+    _shell: &ShellView,
+    s: &AppSettings,
+    d: &AppSettings,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let modified = s.rail_collapsed != d.rail_collapsed;
+    let default_val = d.rail_collapsed;
+    let reset_btn = modified.then(|| {
+        inline_reset_button(
+            "sr-rst-rail_collapsed",
+            move |this, _, cx| {
+                if cx.global::<AppThemeState>().settings.rail_collapsed != default_val {
+                    this.toggle_rail_collapsed(cx);
+                }
+            },
+            cx,
+        )
+    });
+    setting_row_ex(
+        "Collapse rail (⌘B)",
+        Some("Collapse the vertical Rail sidebar into a slim edge toggle."),
+        modified,
+        reset_btn,
+        tokens,
+        Switch::new("sr-sw-rail_collapsed")
+            .checked(s.rail_collapsed)
+            .on_click(cx.listener(|this, next: &bool, _, cx| {
+                if cx.global::<AppThemeState>().settings.rail_collapsed != *next {
+                    this.toggle_rail_collapsed(cx);
+                }
+            }))
+            .into_any_element(),
+    )
+}
+
+fn render_wallpaper_image_row(
+    _shell: &ShellView,
+    s: &AppSettings,
+    d: &AppSettings,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let path = s.background_image.path.trim();
+    let has_wallpaper = !path.is_empty();
+    let modified = path != d.background_image.path.trim();
+    let filename = if has_wallpaper {
+        Path::new(path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(path)
+            .to_string()
+    } else {
+        "None".to_string()
+    };
+    let reset_btn = modified.then(|| {
+        inline_reset_button(
+            "sr-rst-background_image_path",
+            |this, window, cx| {
+                this.clear_wallpaper_image(window, cx);
+            },
+            cx,
+        )
+    });
+    let controls = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .child(
+            div()
+                .max_w(px(150.0))
+                .truncate()
+                .px(px(7.0))
+                .py(px(2.5))
+                .rounded(px(5.0))
+                .bg(recessed_bg(tokens))
+                .font_family(tokens.ui_mono.clone())
+                .text_size(px(10.8))
+                .text_color(if has_wallpaper {
+                    tokens.text
+                } else {
+                    tokens.text_faint
+                })
+                .child(filename),
+        )
+        .child(
+            Button::new("sr-wallpaper-choose")
+                .label("Choose…")
+                .ghost()
+                .xsmall()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.pick_wallpaper_image_dialog(cx);
+                })),
+        )
+        .when(has_wallpaper, |el| {
+            el.child(
+                Button::new("sr-wallpaper-clear")
+                    .label("Clear")
+                    .ghost()
+                    .xsmall()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clear_wallpaper_image(window, cx);
+                    })),
+            )
+        })
+        .into_any_element();
+
+    setting_row_ex(
+        "Background image",
+        Some("Optional wallpaper image rendered beneath translucent terminal panes."),
+        modified,
+        reset_btn,
+        tokens,
+        controls,
+    )
+}
+
+fn render_show_hidden_files_row(
+    _shell: &ShellView,
+    s: &AppSettings,
+    d: &AppSettings,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let modified = s.show_hidden_files != d.show_hidden_files;
+    let default_val = d.show_hidden_files;
+    let reset_btn = modified.then(|| {
+        inline_reset_button(
+            "sr-rst-show_hidden_files",
+            move |this, _, cx| {
+                this.set_show_hidden_files(default_val, cx);
+            },
+            cx,
+        )
+    });
+    setting_row_ex(
+        "Show hidden files",
+        Some("Display dotfiles and hidden directories in the Files explorer."),
+        modified,
+        reset_btn,
+        tokens,
+        Switch::new("sr-sw-show_hidden_files")
+            .checked(s.show_hidden_files)
+            .on_click(cx.listener(|this, next: &bool, _, cx| {
+                this.set_show_hidden_files(*next, cx);
+            }))
+            .into_any_element(),
+    )
+}
+
+fn render_agent_permission_mode_row(
+    _shell: &ShellView,
+    s: &AppSettings,
+    d: &AppSettings,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let modified = s.agent_permission_mode != d.agent_permission_mode;
+    let default_val = d.agent_permission_mode;
+    let reset_btn = modified.then(|| {
+        inline_reset_button(
+            "sr-rst-agent_permission_mode",
+            move |this, _, cx| {
+                this.mutate_settings(move |cfg| cfg.agent_permission_mode = default_val, cx);
+                this.sync_agent_sandbox_policies(cx);
+            },
+            cx,
+        )
+    });
+    let chips: Vec<AnyElement> = AgentPermissionMode::ALL
+        .iter()
+        .enumerate()
+        .map(|(idx, &mode)| {
+            choice_chip(
+                format!("sr-chip-agent_permission_mode-{idx}"),
+                mode.label(),
+                s.agent_permission_mode == mode,
+                tokens,
+                move |this, _, cx| {
+                    this.mutate_settings(move |cfg| cfg.agent_permission_mode = mode, cx);
+                    this.sync_agent_sandbox_policies(cx);
+                },
+                cx,
+            )
+        })
+        .collect();
+    setting_row_ex(
+        "Permission mode",
+        Some("Tool approval policy for commands and file edits during Agent runs."),
+        modified,
+        reset_btn,
+        tokens,
+        chip_wrap(chips, 360.0),
+    )
+}
+
+fn render_agent_sandbox_mode_row(
+    _shell: &ShellView,
+    s: &AppSettings,
+    d: &AppSettings,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let modified = s.agent_sandbox_mode != d.agent_sandbox_mode;
+    let default_val = d.agent_sandbox_mode;
+    let reset_btn = modified.then(|| {
+        inline_reset_button(
+            "sr-rst-agent_sandbox_mode",
+            move |this, _, cx| {
+                this.mutate_settings(move |cfg| cfg.agent_sandbox_mode = default_val, cx);
+                this.sync_agent_sandbox_policies(cx);
+            },
+            cx,
+        )
+    });
+    setting_row_ex(
+        "Sandbox mode",
+        Some("OS filesystem sandboxing enforced around spawned Agent sessions."),
+        modified,
+        reset_btn,
+        tokens,
+        segmented_control(
+            "sr-seg-agent-sandbox-mode",
+            [
+                ("Off", s.agent_sandbox_mode == AgentSandboxMode::Off),
+                (
+                    "Workspace write",
+                    s.agent_sandbox_mode == AgentSandboxMode::WorkspaceWrite,
+                ),
+                (
+                    "Read-only",
+                    s.agent_sandbox_mode == AgentSandboxMode::ReadOnly,
+                ),
+            ],
+            tokens,
+            |idx, this, _, cx| {
+                let mode = AgentSandboxMode::ALL
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(AgentSandboxMode::WorkspaceWrite);
+                this.mutate_settings(move |cfg| cfg.agent_sandbox_mode = mode, cx);
+                this.sync_agent_sandbox_policies(cx);
+            },
+            cx,
+        ),
+    )
+}
+
+fn render_agent_sandbox_network_row(
+    _shell: &ShellView,
+    s: &AppSettings,
+    d: &AppSettings,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let modified = s.agent_sandbox_network_access != d.agent_sandbox_network_access;
+    let default_val = d.agent_sandbox_network_access;
+    let reset_btn = modified.then(|| {
+        inline_reset_button(
+            "sr-rst-agent_sandbox_network_access",
+            move |this, _, cx| {
+                this.mutate_settings(
+                    move |cfg| cfg.agent_sandbox_network_access = default_val,
+                    cx,
+                );
+                this.sync_agent_sandbox_policies(cx);
+            },
+            cx,
+        )
+    });
+    setting_row_ex(
+        "Sandbox network access",
+        Some("Allow outbound network connections when OS sandboxing is active."),
+        modified,
+        reset_btn,
+        tokens,
+        Switch::new("sr-sw-agent_sandbox_network_access")
+            .checked(s.agent_sandbox_network_access)
+            .on_click(cx.listener(|this, next: &bool, _, cx| {
+                let val = *next;
+                this.mutate_settings(move |cfg| cfg.agent_sandbox_network_access = val, cx);
+                this.sync_agent_sandbox_policies(cx);
+            }))
+            .into_any_element(),
+    )
+}
+
+fn render_restore_session_row(
+    _shell: &ShellView,
+    s: &AppSettings,
+    d: &AppSettings,
+    tokens: &ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let modified = s.restore_session_on_launch != d.restore_session_on_launch;
+    let default_val = d.restore_session_on_launch;
+    let reset_btn = modified.then(|| {
+        inline_reset_button(
+            "sr-rst-restore_session_on_launch",
+            move |this, _, cx| {
+                this.mutate_settings(
+                    move |cfg| cfg.restore_session_on_launch = default_val,
+                    cx,
+                );
+                if default_val {
+                    this.schedule_session_save(cx);
+                }
+            },
+            cx,
+        )
+    });
+    setting_row_ex(
+        "Restore session on launch",
+        Some("Reopen previous tabs, split trees, and working directories on startup."),
+        modified,
+        reset_btn,
+        tokens,
+        Switch::new("sr-sw-restore_session_on_launch")
+            .checked(s.restore_session_on_launch)
+            .on_click(cx.listener(|this, next: &bool, _, cx| {
+                let val = *next;
+                this.mutate_settings(move |cfg| cfg.restore_session_on_launch = val, cx);
+                if val {
+                    this.schedule_session_save(cx);
+                }
+            }))
+            .into_any_element(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mcp_switch_row(
+    id: &'static str,
+    label: &'static str,
+    description: &'static str,
+    current: bool,
+    default: bool,
+    set: fn(&mut AppSettings, bool),
+    tokens: &ThemeTokens,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let modified = current != default;
+    let reset_btn = modified.then(|| {
+        inline_reset_button(
+            format!("sr-rst-{id}"),
+            move |this, _, cx| {
+                this.mutate_settings(move |s| set(s, default), cx);
+                this.sync_all_agent_mcp_servers(cx);
+            },
+            cx,
+        )
+    });
+    setting_row_ex(
+        label,
+        Some(description),
+        modified,
+        reset_btn,
+        tokens,
+        Switch::new(SharedString::from(format!("sr-sw-{id}")))
+            .checked(current)
+            .on_click(cx.listener(move |this, next: &bool, _, cx| {
+                let val = *next;
+                this.mutate_settings(move |s| set(s, val), cx);
+                this.sync_all_agent_mcp_servers(cx);
+            }))
+            .into_any_element(),
     )
 }
 
@@ -1012,14 +1442,30 @@ macro_rules! chips_desc {
     };
 }
 
+macro_rules! mcp_bool_desc {
+    ($id:expr, $label:expr, $desc:expr, $kw:expr, $cat:expr, $get:expr, $set:expr) => {
+        SettingDescriptor {
+            id: $id,
+            label: $label,
+            description: $desc,
+            keywords: $kw,
+            category: $cat,
+            is_modified: |s, d| ($get)(s) != ($get)(d),
+            render_row: |_shell, s, d, tokens, cx| {
+                mcp_switch_row($id, $label, $desc, ($get)(s), ($get)(d), $set, tokens, cx)
+            },
+        }
+    };
+}
+
 /// Complete declarative registry of live-editable TermEmu settings.
 pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
     // ── Appearance ───────────────────────────────────────────────────────────
     SettingDescriptor {
         id: "appearance_mode",
         label: "Appearance mode",
-        description: "Switch between Dark and Light window and terminal palettes.",
-        keywords: "dark light mode theme appearance surface",
+        description: "Switch between Dark, Light, and System appearance modes.",
+        keywords: "dark light system auto macos mode theme appearance surface",
         category: SettingsCategory::Appearance,
         is_modified: |s, d| s.appearance_mode != d.appearance_mode,
         render_row: render_appearance_mode_row,
@@ -1028,11 +1474,23 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         id: "theme_id",
         label: "Color scheme",
         description: "Active terminal and chrome color palette.",
-        keywords: "theme palette color scheme obsidian tokyo catppuccin nord vesper",
+        keywords: "theme palette color scheme obsidian tokyo catppuccin nord vesper custom import",
         category: SettingsCategory::Appearance,
-        is_modified: |s, d| s.theme_id != d.theme_id,
+        is_modified: |s, d| {
+            !s.theme_dark.eq_ignore_ascii_case(&d.theme_dark)
+                || !s.theme_light.eq_ignore_ascii_case(&d.theme_light)
+        },
         render_row: render_theme_id_row,
     },
+    bool_desc!(
+        "follow_omp_theme",
+        "Follow OMP theme",
+        "Sync active color scheme automatically with ~/.omp/agent/config.yml.",
+        "omp theme sync follow color scheme palette",
+        SettingsCategory::Appearance,
+        |s: &AppSettings| s.follow_omp_theme,
+        |s: &mut AppSettings, v| s.follow_omp_theme = v
+    ),
     seg_desc!(
         "window_material",
         "Window material",
@@ -1040,10 +1498,7 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         "glass liquid clear solid vibrancy blur translucent backdrop opacity",
         SettingsCategory::Appearance,
         |s: &AppSettings| s.window_material,
-        |s: &mut AppSettings, v| {
-            s.window_material = v;
-            s.design_schema_id.clear();
-        },
+        |s: &mut AppSettings, v| s.window_material = v,
         [
             ("Liquid Glass", WindowMaterial::LiquidGlass),
             ("Clear", WindowMaterial::Clear),
@@ -1059,19 +1514,35 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         is_modified: |s, d| s.layout != d.layout,
         render_row: render_layout_row,
     },
-    seg_desc!(
-        "rail_side",
-        "Rail side",
-        "Anchor the translucent Rail tab sidebar to the left or right edge.",
-        "rail sidebar edge left right position",
+    SettingDescriptor {
+        id: "rail_side",
+        label: "Rail side",
+        description: "Anchor the translucent Rail tab sidebar to the left or right edge.",
+        keywords: "rail sidebar edge left right position",
+        category: SettingsCategory::Appearance,
+        is_modified: |s, d| s.rail_side != d.rail_side,
+        render_row: render_rail_side_row,
+    },
+    slider_desc!(
+        "rail_width",
+        "Rail width",
+        "Width of the vertical workspace sidebar in Rail layout (160–380 px).",
+        "rail width sidebar size geometry",
         SettingsCategory::Appearance,
-        |s: &AppSettings| s.rail_side,
-        |s: &mut AppSettings, v| {
-            s.rail_side = v;
-            s.design_schema_id.clear();
-        },
-        [("Left", RailSide::Left), ("Right", RailSide::Right)]
+        rail_width_slider,
+        |s: &AppSettings| s.rail_width,
+        format_px,
+        |s: &mut AppSettings| s.rail_width = AppSettings::default().rail_width
     ),
+    SettingDescriptor {
+        id: "rail_collapsed",
+        label: "Collapse rail (⌘B)",
+        description: "Collapse the vertical Rail sidebar into a slim edge toggle.",
+        keywords: "rail collapsed hide sidebar toggle fold",
+        category: SettingsCategory::Appearance,
+        is_modified: |s, d| s.rail_collapsed != d.rail_collapsed,
+        render_row: render_rail_collapsed_row,
+    },
     SettingDescriptor {
         id: "accent_preset",
         label: "Accent preset",
@@ -1161,19 +1632,10 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         format_pct,
         |s: &mut AppSettings| s.chrome_contrast = AppSettings::default().chrome_contrast
     ),
-    bool_desc!(
-        "rounded_panes",
-        "Rounded panes",
-        "Apply rounded corners and outer separation around split panes.",
-        "rounded corners geometry panes border radius",
-        SettingsCategory::Appearance,
-        |s: &AppSettings| s.rounded_panes,
-        |s: &mut AppSettings, v| s.rounded_panes = v
-    ),
     slider_desc!(
         "pane_radius",
         "Pane corner radius",
-        "Corner curvature of workspace panes and cards.",
+        "Corner curvature of workspace panes and cards (0 px = square).",
         "radius corners geometry pane rounded",
         SettingsCategory::Appearance,
         pane_radius,
@@ -1206,13 +1668,61 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
     slider_desc!(
         "pane_margin",
         "Pane margin",
-        "Outer gap separating split panes in the workspace grid.",
+        "Outer gap separating split panes across all layouts (0 px = seamless).",
         "margin gap split spacing geometry pane",
         SettingsCategory::Appearance,
         pane_margin,
         |s: &AppSettings| s.pane_margin,
         format_px,
         |s: &mut AppSettings| s.pane_margin = AppSettings::default().pane_margin
+    ),
+    SettingDescriptor {
+        id: "background_image_path",
+        label: "Background image",
+        description: "Optional wallpaper image rendered beneath translucent terminal panes.",
+        keywords: "wallpaper background image photo picture cover contain",
+        category: SettingsCategory::Appearance,
+        is_modified: |s, d| s.background_image.path.trim() != d.background_image.path.trim(),
+        render_row: render_wallpaper_image_row,
+    },
+    seg_desc!(
+        "background_image_fit",
+        "Wallpaper fit",
+        "Scaling mode for the background wallpaper image (Cover or Contain).",
+        "wallpaper background image fit cover contain scale",
+        SettingsCategory::Appearance,
+        |s: &AppSettings| s.background_image.fit,
+        |s: &mut AppSettings, v| s.background_image.fit = v,
+        [
+            ("Cover", BackgroundFit::Cover),
+            ("Contain", BackgroundFit::Contain),
+        ]
+    ),
+    slider_desc!(
+        "background_image_opacity",
+        "Wallpaper opacity",
+        "Visibility of the background wallpaper image.",
+        "wallpaper background image opacity transparency alpha",
+        SettingsCategory::Appearance,
+        bg_opacity_slider,
+        |s: &AppSettings| s.background_image.opacity,
+        format_pct,
+        |s: &mut AppSettings| {
+            s.background_image.opacity = AppSettings::default().background_image.opacity
+        }
+    ),
+    slider_desc!(
+        "background_image_scrim",
+        "Wallpaper readability scrim",
+        "Theme-tinted veil over wallpaper to preserve terminal text legibility.",
+        "wallpaper background image scrim readability dim overlay",
+        SettingsCategory::Appearance,
+        bg_scrim_slider,
+        |s: &AppSettings| s.background_image.scrim,
+        format_pct,
+        |s: &mut AppSettings| {
+            s.background_image.scrim = AppSettings::default().background_image.scrim
+        }
     ),
     slider_desc!(
         "color_brightness",
@@ -1329,6 +1839,15 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         }
     ),
     bool_desc!(
+        "font_ligatures",
+        "Programming ligatures",
+        "Enable contextual operator ligatures when supported by the terminal font.",
+        "font ligatures arrows operators typography fira jetbrains",
+        SettingsCategory::Terminal,
+        |s: &AppSettings| s.font_ligatures,
+        |s: &mut AppSettings, v| s.font_ligatures = v
+    ),
+    bool_desc!(
         "bold_is_bright",
         "Bold is bright",
         "Promote ANSI standard colors 0–7 to bright variants when bold.",
@@ -1341,12 +1860,13 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         "cursor_shape",
         "Cursor shape",
         "Default terminal cursor style when not overridden by the shell.",
-        "cursor shape block beam underline bar caret",
+        "cursor shape block soft beam underline bar caret",
         SettingsCategory::Terminal,
         |s: &AppSettings| s.cursor_shape,
         |s: &mut AppSettings, v| s.cursor_shape = v,
         [
             ("Block", CursorStyleSetting::Block),
+            ("Soft", CursorStyleSetting::SoftBlock),
             ("Beam", CursorStyleSetting::Beam),
             ("Underline", CursorStyleSetting::Underline),
         ]
@@ -1359,6 +1879,46 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         SettingsCategory::Terminal,
         |s: &AppSettings| s.cursor_blink,
         |s: &mut AppSettings, v| s.cursor_blink = v
+    ),
+    bool_desc!(
+        "cursor_smooth_blink",
+        "Smooth fade blink",
+        "Fade cursor opacity smoothly instead of hard on/off stepping.",
+        "cursor smooth fade blink animate pulse",
+        SettingsCategory::Terminal,
+        |s: &AppSettings| s.cursor_smooth_blink,
+        |s: &mut AppSettings, v| s.cursor_smooth_blink = v
+    ),
+    bool_desc!(
+        "cursor_glide",
+        "Cursor glide",
+        "Smoothly animate cursor travel between cells while typing and navigating.",
+        "cursor glide motion smooth slide animate trail",
+        SettingsCategory::Terminal,
+        |s: &AppSettings| s.cursor_glide,
+        |s: &mut AppSettings, v| s.cursor_glide = v
+    ),
+    bool_desc!(
+        "cursor_programs_lock",
+        "Lock cursor shape",
+        "Prevent shells and TUI apps from overriding cursor shape via DECSCUSR.",
+        "cursor lock shape decscusr vim tui override",
+        SettingsCategory::Terminal,
+        |s: &AppSettings| s.cursor_programs_lock,
+        |s: &mut AppSettings, v| s.cursor_programs_lock = v
+    ),
+    seg_desc!(
+        "pointer_shape",
+        "Mouse pointer",
+        "Cursor icon displayed while hovering over terminal grids.",
+        "mouse pointer cursor ibeam arrow shape hover",
+        SettingsCategory::Terminal,
+        |s: &AppSettings| s.pointer_shape,
+        |s: &mut AppSettings, v| s.pointer_shape = v,
+        [
+            ("I-Beam", PointerShape::IBeam),
+            ("Arrow", PointerShape::Arrow),
+        ]
     ),
     bool_desc!(
         "option_as_meta",
@@ -1675,15 +2235,15 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
     },
 
     // ── Files & Editor ───────────────────────────────────────────────────────
-    bool_desc!(
-        "show_hidden_files",
-        "Show hidden files",
-        "Display dotfiles and hidden directories in the Files explorer.",
-        "hidden files dotfiles explorer sidebar tree",
-        SettingsCategory::FilesAndEditor,
-        |s: &AppSettings| s.show_hidden_files,
-        |s: &mut AppSettings, v| s.show_hidden_files = v
-    ),
+    SettingDescriptor {
+        id: "show_hidden_files",
+        label: "Show hidden files",
+        description: "Display dotfiles and hidden directories in the Files explorer.",
+        keywords: "hidden files dotfiles explorer sidebar tree",
+        category: SettingsCategory::FilesAndEditor,
+        is_modified: |s, d| s.show_hidden_files != d.show_hidden_files,
+        render_row: render_show_hidden_files_row,
+    },
     bool_desc!(
         "files_auto_hide_on_open",
         "Auto-hide Files on open",
@@ -1831,28 +2391,10 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         |s: &mut AppSettings, v| s.agent_fold_work = v
     ),
     bool_desc!(
-        "agent_fold_finished_work",
-        "Fold finished work",
-        "Auto-collapse completed tool runs once a turn finishes.",
-        "fold finished work collapse completed tools agent",
-        SettingsCategory::AgentsAndChat,
-        |s: &AppSettings| s.agent_fold_finished_work,
-        |s: &mut AppSettings, v| s.agent_fold_finished_work = v
-    ),
-    bool_desc!(
-        "agent_fold_thinking",
-        "Fold thinking blocks",
-        "Start reasoning and thinking sections collapsed by default.",
-        "fold thinking reasoning collapse thoughts agent",
-        SettingsCategory::AgentsAndChat,
-        |s: &AppSettings| s.agent_fold_thinking,
-        |s: &mut AppSettings, v| s.agent_fold_thinking = v
-    ),
-    bool_desc!(
         "agent_keep_composer_open",
         "Keep composer open",
-        "Keep the Agent prompt composer visible while a turn is streaming.",
-        "composer open input streaming queue agent",
+        "Keep composer expanded when focus moves to another pane.",
+        "composer open input focus expanded pane agent",
         SettingsCategory::AgentsAndChat,
         |s: &AppSettings| s.agent_keep_composer_open,
         |s: &mut AppSettings, v| s.agent_keep_composer_open = v
@@ -1889,10 +2431,7 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         "agent density compact comfortable spacious spacing rhythm",
         SettingsCategory::AgentsAndChat,
         |s: &AppSettings| s.agent_density,
-        |s: &mut AppSettings, v| {
-            s.agent_density = v;
-            s.agent_line_height = v.line_height();
-        },
+        |s: &mut AppSettings, v| s.agent_density = v,
         [
             ("Compact", AgentDensity::Compact),
             ("Comfortable", AgentDensity::Comfortable),
@@ -1957,10 +2496,7 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         "composer shape floating card full extended chat bubble docked bar",
         SettingsCategory::AgentsAndChat,
         |s: &AppSettings| s.agent_composer_shape,
-        |s: &mut AppSettings, v| {
-            s.agent_composer_shape = v;
-            s.agent_composer_radius = v.native_radius_px();
-        },
+        |s: &mut AppSettings, v| s.agent_composer_shape = v,
         AgentComposerShape::ALL,
         AgentComposerShape::label,
         360.0
@@ -1993,17 +2529,19 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
             ("Minimal", AgentStatusBarStyle::Minimal),
         ]
     ),
-    chips_desc!(
+    seg_desc!(
         "agent_context_bar_style",
         "Context bar style",
-        "Display context window usage as a progress bar, ring chip, both, or hidden.",
-        "context bar progress ring usage tokens window agent",
+        "Display context window usage as a top hairline progress bar, ring chip, or hidden.",
+        "context bar progress hairline ring usage tokens window agent",
         SettingsCategory::AgentsAndChat,
         |s: &AppSettings| s.agent_context_bar_style,
         |s: &mut AppSettings, v| s.agent_context_bar_style = v,
-        AgentContextBarStyle::ALL,
-        AgentContextBarStyle::label,
-        340.0
+        [
+            ("Top hairline", AgentContextBarStyle::ProgressBar),
+            ("Ring", AgentContextBarStyle::RingChip),
+            ("Hidden", AgentContextBarStyle::Hidden),
+        ]
     ),
     seg_desc!(
         "agent_subagent_dock_style",
@@ -2058,42 +2596,6 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         ]
     ),
     bool_desc!(
-        "agent_show_context_line",
-        "Show context line",
-        "Display active workspace folder and Git branch context in the Agent header.",
-        "context line header workspace branch agent",
-        SettingsCategory::AgentsAndChat,
-        |s: &AppSettings| s.agent_show_context_line,
-        |s: &mut AppSettings, v| s.agent_show_context_line = v
-    ),
-    bool_desc!(
-        "agent_show_provider_icon",
-        "Show provider icon",
-        "Display provider brand icons next to model names in the Agent pane.",
-        "provider icon brand logo model agent",
-        SettingsCategory::AgentsAndChat,
-        |s: &AppSettings| s.agent_show_provider_icon,
-        |s: &mut AppSettings, v| s.agent_show_provider_icon = v
-    ),
-    bool_desc!(
-        "agent_show_live_workers",
-        "Show live workers",
-        "Show active subagent workers as they execute tasks.",
-        "live workers subagents tasks dock agent",
-        SettingsCategory::AgentsAndChat,
-        |s: &AppSettings| s.agent_show_live_workers,
-        |s: &mut AppSettings, v| s.agent_show_live_workers = v
-    ),
-    bool_desc!(
-        "agent_group_file_reads",
-        "Group file reads",
-        "Combine consecutive file read tool calls into a single compact summary.",
-        "group file reads batch collapse tools agent",
-        SettingsCategory::AgentsAndChat,
-        |s: &AppSettings| s.agent_group_file_reads,
-        |s: &mut AppSettings, v| s.agent_group_file_reads = v
-    ),
-    bool_desc!(
         "agent_show_prompt_rail",
         "Show prompt rail",
         "Display quick jump markers for previous prompts along the transcript edge.",
@@ -2101,15 +2603,6 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         SettingsCategory::AgentsAndChat,
         |s: &AppSettings| s.agent_show_prompt_rail,
         |s: &mut AppSettings, v| s.agent_show_prompt_rail = v
-    ),
-    bool_desc!(
-        "agent_show_context_ring",
-        "Show context ring",
-        "Display the circular context-window fullness indicator.",
-        "context ring percentage usage indicator agent",
-        SettingsCategory::AgentsAndChat,
-        |s: &AppSettings| s.agent_show_context_ring,
-        |s: &mut AppSettings, v| s.agent_show_context_ring = v
     ),
     bool_desc!(
         "agent_show_token_counts",
@@ -2146,15 +2639,6 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         SettingsCategory::AgentsAndChat,
         |s: &AppSettings| s.agent_show_tool_timings,
         |s: &mut AppSettings, v| s.agent_show_tool_timings = v
-    ),
-    bool_desc!(
-        "agent_show_inline_git_chips",
-        "Show inline Git chips",
-        "Render clickable file diff chips next to edited paths in responses.",
-        "inline git chips diff files badges agent",
-        SettingsCategory::AgentsAndChat,
-        |s: &AppSettings| s.agent_show_inline_git_chips,
-        |s: &mut AppSettings, v| s.agent_show_inline_git_chips = v
     ),
     bool_desc!(
         "agent_show_heading_hashes",
@@ -2225,41 +2709,33 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
     ),
 
     // ── Isolation & Tools ────────────────────────────────────────────────────
-    chips_desc!(
-        "agent_permission_mode",
-        "Permission mode",
-        "Tool approval policy for commands and file edits during Agent runs.",
-        "permission approval supervised auto accept edits full access yolo safety",
-        SettingsCategory::IsolationAndTools,
-        |s: &AppSettings| s.agent_permission_mode,
-        |s: &mut AppSettings, v| s.agent_permission_mode = v,
-        AgentPermissionMode::ALL,
-        AgentPermissionMode::label,
-        360.0
-    ),
-    seg_desc!(
-        "agent_sandbox_mode",
-        "Sandbox mode",
-        "OS filesystem sandboxing enforced around spawned Agent sessions.",
-        "sandbox seatbelt filesystem security write read only off isolation",
-        SettingsCategory::IsolationAndTools,
-        |s: &AppSettings| s.agent_sandbox_mode,
-        |s: &mut AppSettings, v| s.agent_sandbox_mode = v,
-        [
-            ("Off", AgentSandboxMode::Off),
-            ("Workspace write", AgentSandboxMode::WorkspaceWrite),
-            ("Read-only", AgentSandboxMode::ReadOnly),
-        ]
-    ),
-    bool_desc!(
-        "agent_sandbox_network_access",
-        "Sandbox network access",
-        "Allow outbound network connections when OS sandboxing is active.",
-        "sandbox network outbound internet access isolation security",
-        SettingsCategory::IsolationAndTools,
-        |s: &AppSettings| s.agent_sandbox_network_access,
-        |s: &mut AppSettings, v| s.agent_sandbox_network_access = v
-    ),
+    SettingDescriptor {
+        id: "agent_permission_mode",
+        label: "Permission mode",
+        description: "Tool approval policy for commands and file edits during Agent runs.",
+        keywords: "permission approval supervised auto accept edits full access yolo safety",
+        category: SettingsCategory::IsolationAndTools,
+        is_modified: |s, d| s.agent_permission_mode != d.agent_permission_mode,
+        render_row: render_agent_permission_mode_row,
+    },
+    SettingDescriptor {
+        id: "agent_sandbox_mode",
+        label: "Sandbox mode",
+        description: "OS filesystem sandboxing enforced around spawned Agent sessions.",
+        keywords: "sandbox seatbelt filesystem security write read only off isolation",
+        category: SettingsCategory::IsolationAndTools,
+        is_modified: |s, d| s.agent_sandbox_mode != d.agent_sandbox_mode,
+        render_row: render_agent_sandbox_mode_row,
+    },
+    SettingDescriptor {
+        id: "agent_sandbox_network_access",
+        label: "Sandbox network access",
+        description: "Allow outbound network connections when OS sandboxing is active.",
+        keywords: "sandbox network outbound internet access isolation security",
+        category: SettingsCategory::IsolationAndTools,
+        is_modified: |s, d| s.agent_sandbox_network_access != d.agent_sandbox_network_access,
+        render_row: render_agent_sandbox_network_row,
+    },
     chips_desc!(
         "agent_isolation_mode",
         "Isolation mode",
@@ -2282,7 +2758,7 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         |s, d| s.agent_layerfs_store.trim() != d.agent_layerfs_store.trim(),
         |s: &mut AppSettings| s.agent_layerfs_store = AppSettings::default().agent_layerfs_store
     ),
-    bool_desc!(
+    mcp_bool_desc!(
         "agent_attach_layerfs_mcp",
         "Attach LayerFS MCP",
         "Expose LayerFS workspace snapshot and branch tools to Agent sessions.",
@@ -2291,7 +2767,7 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         |s: &AppSettings| s.agent_attach_layerfs_mcp,
         |s: &mut AppSettings, v| s.agent_attach_layerfs_mcp = v
     ),
-    bool_desc!(
+    mcp_bool_desc!(
         "agent_layerfs_mcp_admin",
         "LayerFS MCP admin tools",
         "Enable privileged LayerFS store administration tools over MCP.",
@@ -2300,7 +2776,7 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         |s: &AppSettings| s.agent_layerfs_mcp_admin,
         |s: &mut AppSettings, v| s.agent_layerfs_mcp_admin = v
     ),
-    bool_desc!(
+    mcp_bool_desc!(
         "agent_attach_sandbox_mgmt_mcp",
         "Sandbox management MCP",
         "Attach Ephemeral Sandbox lifecycle management tools over MCP.",
@@ -2309,7 +2785,7 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         |s: &AppSettings| s.agent_attach_sandbox_mgmt_mcp,
         |s: &mut AppSettings, v| s.agent_attach_sandbox_mgmt_mcp = v
     ),
-    bool_desc!(
+    mcp_bool_desc!(
         "agent_attach_sandbox_runtime_mcp",
         "Sandbox runtime MCP",
         "Attach Ephemeral Sandbox command execution runtime tools over MCP.",
@@ -2318,7 +2794,7 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         |s: &AppSettings| s.agent_attach_sandbox_runtime_mcp,
         |s: &mut AppSettings, v| s.agent_attach_sandbox_runtime_mcp = v
     ),
-    bool_desc!(
+    mcp_bool_desc!(
         "agent_attach_sandbox_obs_mcp",
         "Sandbox observability MCP",
         "Attach Ephemeral Sandbox logs and telemetry inspection tools over MCP.",
@@ -2421,15 +2897,15 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
     ),
 
     // ── Sessions & Perf ──────────────────────────────────────────────────────
-    bool_desc!(
-        "restore_session_on_launch",
-        "Restore session on launch",
-        "Reopen previous tabs, split trees, and working directories on startup.",
-        "restore session launch startup tabs splits workspace",
-        SettingsCategory::SessionsAndPerf,
-        |s: &AppSettings| s.restore_session_on_launch,
-        |s: &mut AppSettings, v| s.restore_session_on_launch = v
-    ),
+    SettingDescriptor {
+        id: "restore_session_on_launch",
+        label: "Restore session on launch",
+        description: "Reopen previous tabs, split trees, and working directories on startup.",
+        keywords: "restore session launch startup tabs splits workspace",
+        category: SettingsCategory::SessionsAndPerf,
+        is_modified: |s, d| s.restore_session_on_launch != d.restore_session_on_launch,
+        render_row: render_restore_session_row,
+    },
     bool_desc!(
         "auto_check_updates",
         "Auto-check updates",
@@ -2453,6 +2929,13 @@ pub fn count_modified_settings(settings: &AppSettings) -> usize {
         .filter(|desc| (desc.is_modified)(settings, &defaults))
         .count();
     registry_modified + settings.keybinding_overrides.len()
+}
+
+/// Counts all customized settings including overridden live OMP config keys so the
+/// header `Modified (N)` pill matches the items displayed on the Modified page.
+pub fn count_modified_settings_with_omp(settings: &AppSettings, omp: &OmpLiveConfig) -> usize {
+    let omp_modified = omp.entries.iter().filter(|e| e.is_overridden).count();
+    count_modified_settings(settings) + omp_modified
 }
 
 fn query_tokens(query: &str) -> Vec<String> {
@@ -2495,25 +2978,41 @@ fn matching_descriptors(tokens: &[String]) -> Vec<&'static SettingDescriptor> {
         .collect()
 }
 
-fn matching_themes(tokens: &[String]) -> Vec<&'static ThemePack> {
+fn matching_themes(tokens: &[String]) -> Vec<DynamicThemePack> {
     if tokens.is_empty() {
         return Vec::new();
     }
-    THEME_PACKS
-        .iter()
+    all_available_themes()
+        .into_iter()
         .filter(|pack| {
             let mode_kw = match pack.appearance {
                 AppearanceMode::Dark => "dark",
                 AppearanceMode::Light => "light daylight",
+                AppearanceMode::System => "system",
+            };
+            let source_kw = match pack.source {
+                ThemeSource::BuiltIn => "builtin",
+                ThemeSource::CustomJson | ThemeSource::Imported => "custom imported",
+                ThemeSource::Omp => "omp custom",
+            };
+            let category_kw = if pack.source == ThemeSource::BuiltIn {
+                crate::theme::THEME_PACKS
+                    .iter()
+                    .find(|p| p.id == pack.id)
+                    .map(|p| p.category.label())
+                    .unwrap_or("")
+            } else {
+                ""
             };
             tokens_match_fields(
                 tokens,
                 &[
-                    pack.name,
-                    pack.subtitle,
-                    pack.id,
-                    pack.category.label(),
+                    pack.name.as_str(),
+                    pack.subtitle.as_str(),
+                    pack.id.as_str(),
+                    category_kw,
                     mode_kw,
+                    source_kw,
                     "color scheme theme palette",
                 ],
             )
@@ -2615,7 +3114,7 @@ fn open_category_button(
 }
 
 fn render_theme_chip(
-    pack: &'static ThemePack,
+    pack: &DynamicThemePack,
     active: bool,
     tokens: &ThemeTokens,
     cx: &mut Context<ShellView>,
@@ -2627,10 +3126,16 @@ fn render_theme_chip(
     } else {
         tokens.border_subtle
     };
-    let pack_id = pack.id;
+    let id_hover = pack.id.clone();
+    let id_click = pack.id.clone();
+    let source_pill: Option<&'static str> = match pack.source {
+        ThemeSource::BuiltIn => None,
+        ThemeSource::Omp => Some("OMP"),
+        ThemeSource::CustomJson | ThemeSource::Imported => Some("Custom"),
+    };
 
     div()
-        .id(SharedString::from(format!("sr-theme-{pack_id}")))
+        .id(SharedString::from(format!("sr-theme-{}", pack.id)))
         .h(px(30.0))
         .px(px(10.0))
         .rounded(px(6.0))
@@ -2646,8 +3151,15 @@ fn render_theme_chip(
         .flex()
         .items_center()
         .gap(px(7.0))
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if *hovered {
+                this.set_preview_theme_id(Some(id_hover.clone()), cx);
+            } else {
+                this.clear_preview_theme_if_matches(&id_hover, cx);
+            }
+        }))
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.apply_theme_pack(pack_id, cx);
+            this.apply_theme_pack(&id_click, cx);
         }))
         .child(
             div()
@@ -2668,7 +3180,7 @@ fn render_theme_chip(
                         .w(px(9.0))
                         .h(px(9.0))
                         .rounded_full()
-                        .bg(rgb_hex(pack.accent_rgb())),
+                        .bg(rgb_hex(pack.accent_rgb)),
                 )
                 .child(
                     div()
@@ -2691,8 +3203,21 @@ fn render_theme_chip(
                 } else {
                     tokens.text_muted
                 })
-                .child(pack.name),
+                .child(pack.name.clone()),
         )
+        .when_some(source_pill, |el, tag| {
+            el.child(
+                div()
+                    .px(px(4.5))
+                    .py(px(0.5))
+                    .rounded(px(4.0))
+                    .bg(recessed_bg(tokens))
+                    .font_family(tokens.ui_mono.clone())
+                    .text_size(px(8.5))
+                    .text_color(tokens.text_faint)
+                    .child(tag),
+            )
+        })
         .when(active, |el| {
             el.child(
                 Icon::new(IconName::Check)
@@ -3040,16 +3565,24 @@ pub fn render_search_results_page(
         ));
     }
 
-    // 3. Matching Color Schemes (clickable swatch chips).
+    // 3. Matching Color Schemes (clickable swatch chips with live hover preview).
     if !theme_hits.is_empty() {
+        let active_pack = resolve_effective_theme_pack(settings, None, tokens.is_dark);
         let chips: Vec<AnyElement> = theme_hits
-            .into_iter()
-            .map(|pack| render_theme_chip(pack, settings.theme_id == pack.id, tokens, cx))
+            .iter()
+            .map(|pack| {
+                render_theme_chip(
+                    pack,
+                    active_pack.id.eq_ignore_ascii_case(&pack.id),
+                    tokens,
+                    cx,
+                )
+            })
             .collect();
         let open_btn = open_category_button("sr-open-themes", SettingsCategory::Appearance, cx);
         sections.push(section_panel(
             "Matching Color Schemes",
-            Some("Click any palette chip to apply immediately."),
+            Some("Hover to preview live; click any palette chip to apply immediately."),
             Some(open_btn),
             div()
                 .w_full()
@@ -3531,7 +4064,7 @@ mod tests {
     #[test]
     fn search_matches_themes_and_shortcuts() {
         let defaults = AppSettings::default();
-        let theme_hits: Vec<&str> = matching_themes(&query_tokens("tokyo"))
+        let theme_hits: Vec<String> = matching_themes(&query_tokens("tokyo"))
             .into_iter()
             .map(|p| p.id)
             .collect();
@@ -3548,6 +4081,57 @@ mod tests {
             sc_hits.contains(&"split_right"),
             "expected `split_right` in {sc_hits:?}"
         );
+    }
+
+    #[test]
+    fn search_matches_new_settings_and_counts_omp_overrides() {
+        let defaults = AppSettings::default();
+        for (query, expected_id) in [
+            ("follow omp theme", "follow_omp_theme"),
+            ("wallpaper opacity", "background_image_opacity"),
+            ("wallpaper scrim", "background_image_scrim"),
+            ("wallpaper fit", "background_image_fit"),
+            ("programming ligatures", "font_ligatures"),
+            ("smooth fade blink", "cursor_smooth_blink"),
+            ("cursor glide", "cursor_glide"),
+            ("lock cursor shape", "cursor_programs_lock"),
+            ("mouse pointer", "pointer_shape"),
+            ("rail width", "rail_width"),
+            ("collapse rail", "rail_collapsed"),
+        ] {
+            let hits: Vec<&str> = matching_descriptors(&query_tokens(query))
+                .into_iter()
+                .map(|d| d.id)
+                .collect();
+            assert!(
+                hits.contains(&expected_id),
+                "expected `{expected_id}` for query `{query}`, got {hits:?}"
+            );
+        }
+
+        let omp = OmpLiveConfig {
+            entries: vec![
+                OmpConfigEntry {
+                    key: "compaction.thresholdPercent".to_string(),
+                    namespace: "compaction".to_string(),
+                    value_type: term_core::OmpValueType::Number,
+                    value: serde_json::json!(65),
+                    description: String::new(),
+                    is_overridden: true,
+                },
+                OmpConfigEntry {
+                    key: "retry.enabled".to_string(),
+                    namespace: "retry".to_string(),
+                    value_type: term_core::OmpValueType::Boolean,
+                    value: serde_json::json!(true),
+                    description: String::new(),
+                    is_overridden: false,
+                },
+            ],
+            ..OmpLiveConfig::default()
+        };
+        assert_eq!(count_modified_settings(&defaults), 0);
+        assert_eq!(count_modified_settings_with_omp(&defaults, &omp), 1);
     }
 
     #[test]

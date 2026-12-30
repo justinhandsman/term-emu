@@ -653,16 +653,15 @@ impl WorkspaceState {
         None
     }
 
-    /// Opens Settings full-page in the active tab (maximizing it over any active splits
-    /// so closing Settings restores all terminal panes cleanly). Returns `(pane_id, created_new)`.
+    /// Opens Settings side-by-side in the active tab (splitting next to the focused pane
+    /// without maximizing so live terminal/agent panes stay visible for instant preview).
+    /// Returns `(pane_id, created_new)`.
     pub fn open_settings_pane(&mut self, axis: SplitAxis) -> Option<(PaneId, bool)> {
         if let Some((tab_id, existing_id)) = self.find_settings_pane() {
             self.select_tab(tab_id);
             if let Some(tab) = self.active_tab_mut() {
                 tab.focused_pane = existing_id;
-                if tab.panes.len() > 1 {
-                    tab.maximized_pane = Some(existing_id);
-                }
+                tab.maximized_pane = None;
             }
             return Some((existing_id, false));
         }
@@ -680,7 +679,7 @@ impl WorkspaceState {
                 },
             );
             tab.focused_pane = new_pane;
-            tab.maximized_pane = Some(new_pane);
+            tab.maximized_pane = None;
             Some((new_pane, true))
         } else {
             None
@@ -1597,5 +1596,47 @@ mod tests {
         let tab3 = ws.tabs.iter().find(|t| t.id == t3).unwrap();
         assert_eq!(tab3.custom_title.as_deref(), Some("AIR-1590 · Ask Aira"));
         assert_eq!(tab3.display_title(), "AIR-1590 · Ask Aira");
+    }
+
+    #[test]
+    fn open_settings_pane_splits_side_by_side_without_maximizing() {
+        let mut ws = WorkspaceState::new(PathBuf::from("/tmp"));
+        let term_pane = ws.focused_pane_id().unwrap();
+
+        let (settings_pane, created) = ws.open_settings_pane(SplitAxis::Horizontal).unwrap();
+        assert!(created);
+        assert_ne!(settings_pane, term_pane);
+        let tab = ws.active_tab().unwrap();
+        assert_eq!(tab.panes.len(), 2);
+        assert_eq!(tab.focused_pane, settings_pane);
+        assert_eq!(tab.maximized_pane, None);
+        assert!(matches!(
+            tab.panes.get(&settings_pane).unwrap().kind,
+            PaneKind::Settings
+        ));
+
+        // If another pane is maximized later, re-opening Settings clears maximized_pane
+        // and focuses the existing Settings pane side-by-side.
+        assert!(ws.focus_pane(term_pane));
+        assert_eq!(ws.toggle_maximize_focused(), Some(true));
+        assert_eq!(ws.active_tab().unwrap().maximized_pane, Some(term_pane));
+
+        let (reopened_pane, created_again) = ws.open_settings_pane(SplitAxis::Horizontal).unwrap();
+        assert!(!created_again);
+        assert_eq!(reopened_pane, settings_pane);
+        let tab = ws.active_tab().unwrap();
+        assert_eq!(tab.focused_pane, settings_pane);
+        assert_eq!(tab.maximized_pane, None);
+
+        // Opening Settings on a tab with a previously maximized pane also clears maximized_pane.
+        let (_, _) = ws.close_pane(settings_pane);
+        let (term_pane_2, _) = ws.split_focused(SplitAxis::Vertical).unwrap();
+        assert_eq!(ws.toggle_maximize_focused(), Some(true));
+        assert_eq!(ws.active_tab().unwrap().maximized_pane, Some(term_pane_2));
+        let (settings_pane_2, created_2) = ws.open_settings_pane(SplitAxis::Horizontal).unwrap();
+        assert!(created_2);
+        let tab = ws.active_tab().unwrap();
+        assert_eq!(tab.focused_pane, settings_pane_2);
+        assert_eq!(tab.maximized_pane, None);
     }
 }

@@ -1,5 +1,5 @@
 use crate::actions::{DiffKeepHunk, DiffNextHunk, DiffPrevHunk, DiffRejectHunk};
-use crate::theme::{AppThemeState, ThemeTokens, mix_hsla, px, rgb_hex};
+use crate::theme::{AppThemeState, ThemeTokens, mix_hsla, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::diff::{
@@ -1400,8 +1400,8 @@ impl DiffReviewPaneView {
         let unreviewed_files = self.unreviewed_file_count;
         let unreviewed_hunks = self.unreviewed_hunk_count;
 
-        let green = rgb_hex(0x4ADE80);
-        let red = rgb_hex(0xF87171);
+        let green = tokens.diff_add_fg;
+        let red = tokens.diff_del_fg;
 
         let mode_pill = |id: &'static str,
                          label: &'static str,
@@ -1724,7 +1724,7 @@ impl DiffReviewPaneView {
         };
 
         let tint = if is_error {
-            rgb_hex(0xF87171)
+            tokens.danger
         } else {
             tokens.accent
         };
@@ -2068,8 +2068,8 @@ impl Render for DiffReviewPaneView {
             .render_header_suffix(move |file, _window, _cx| {
                 let path_str = file.path().to_string();
                 let entity = entity_for_header.clone();
-                let green = rgb_hex(0x4ADE80);
-                let red = rgb_hex(0xF87171);
+                let green = tokens_for_header.diff_add_fg;
+                let red = tokens_for_header.diff_del_fg;
 
                 match &mode_for_header {
                     DiffReviewMode::Git(scope) => {
@@ -2257,8 +2257,8 @@ impl Render for DiffReviewPaneView {
                 };
                 let entity = entity_for_ann.clone();
                 let tokens = &tokens_for_ann;
-                let green = rgb_hex(0x4ADE80);
-                let red = rgb_hex(0xF87171);
+                let green = tokens.diff_add_fg;
+                let red = tokens.diff_del_fg;
 
                 match payload {
                     AnnotationPayload::GitHunk {

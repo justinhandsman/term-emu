@@ -7,22 +7,24 @@
 //! 4. **Shell & Lifecycle** — Default shell, startup directory with Browse, bell behavior, exit & close policy
 
 use crate::settings::components::{
-    choice_chip, inline_reset_button, section_footnote, section_group, segmented_control,
-    setting_row_ex, setting_slider_row,
+    choice_chip, dim_if, inline_reset_button, neutral_plate_bg, section_footnote, section_group,
+    segmented_control, setting_row_ex, setting_slider_row,
 };
 use crate::shell::ShellView;
-use crate::theme::{AppThemeState, ThemeTokens, px};
+use crate::theme::{AppThemeState, ThemeTokens, px, resolve_mono_font_family};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::Sizable as _;
+use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, Styled, div,
+    AnyElement, Context, CursorStyle, FontWeight, Hsla, InteractiveElement, IntoElement,
+    ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
 };
 use term_core::{
     AppSettings, BellBehavior, CloseOnExit, CursorStyleSetting, DEFAULT_SEMANTIC_ESCAPE_CHARS,
-    ScrollbarVisibility,
+    PointerShape, ScrollbarVisibility,
 };
 
 const CURATED_MONO_FONTS: &[&str] = &[
@@ -68,7 +70,10 @@ pub fn render(
         defaults.line_height_multiplier,
         0.005,
     );
+    let ligatures_mod = settings.font_ligatures != defaults.font_ligatures;
     let bold_mod = settings.bold_is_bright != defaults.bold_is_bright;
+    let hover_bg = tokens.hover_bg;
+    let plate_bg = neutral_plate_bg(tokens);
 
     let default_font_family = defaults.font_family.clone();
     let font_family_block = div()
@@ -109,18 +114,45 @@ pub fn render(
                 .gap(px(5.0))
                 .children(CURATED_MONO_FONTS.iter().map(|&fam| {
                     let active = active_font.eq_ignore_ascii_case(fam);
-                    choice_chip(
-                        format!("term-font-{fam}"),
-                        fam,
-                        active,
-                        tokens,
-                        move |this, window, cx| {
+                    let border_col = if active {
+                        tokens.border_strong
+                    } else {
+                        tokens.border_subtle
+                    };
+                    div()
+                        .id(SharedString::from(format!("term-font-{fam}")))
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .cursor(CursorStyle::PointingHand)
+                        .bg(if active {
+                            plate_bg
+                        } else {
+                            Hsla::transparent_black()
+                        })
+                        .border_1()
+                        .border_color(border_col)
+                        .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+                        .flex()
+                        .items_center()
+                        .font_family(resolve_mono_font_family(fam))
+                        .text_size(px(11.3))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active {
+                            tokens.text
+                        } else {
+                            tokens.text_muted
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.mutate_settings(|s| s.font_family = fam.to_string(), cx);
                             let next = cx.global::<AppThemeState>().settings.clone();
                             this.settings_controls.sync_from_settings(&next, window, cx);
-                        },
-                        cx,
-                    )
+                        }))
+                        .child(fam)
                 })),
         )
         .into_any_element();
@@ -133,7 +165,7 @@ pub fn render(
             font_family_block,
             setting_slider_row(
                 "Font size",
-                Some("Terminal grid font size (10–22 pt)."),
+                Some("Terminal grid font size (9–26 pt)."),
                 format!("{:.1} pt", settings.font_size),
                 &c.font_size,
                 size_mod,
@@ -175,6 +207,28 @@ pub fn render(
                 tokens,
             ),
             setting_row_ex(
+                "Programming ligatures",
+                Some("Enable contextual operator ligatures (->, !=, ===) when supported by the font."),
+                ligatures_mod,
+                ligatures_mod.then(|| {
+                    inline_reset_button(
+                        "reset-font-ligatures",
+                        move |this, _, cx| {
+                            this.mutate_settings(|s| s.font_ligatures = defaults.font_ligatures, cx);
+                        },
+                        cx,
+                    )
+                }),
+                tokens,
+                Switch::new("toggle-font-ligatures")
+                    .checked(settings.font_ligatures)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        let v = *checked;
+                        this.mutate_settings(|s| s.font_ligatures = v, cx);
+                    }))
+                    .into_any_element(),
+            ),
+            setting_row_ex(
                 "Bold uses bright colors",
                 Some("Map ANSI bold text onto the bright 8–15 palette variants."),
                 bold_mod,
@@ -203,6 +257,10 @@ pub fn render(
     // ── 2. Cursor, Input & Links ──────────────────────────────────────────
     let cursor_mod = settings.cursor_shape != defaults.cursor_shape;
     let blink_mod = settings.cursor_blink != defaults.cursor_blink;
+    let smooth_blink_mod = settings.cursor_smooth_blink != defaults.cursor_smooth_blink;
+    let glide_mod = settings.cursor_glide != defaults.cursor_glide;
+    let lock_cursor_mod = settings.cursor_programs_lock != defaults.cursor_programs_lock;
+    let pointer_mod = settings.pointer_shape != defaults.pointer_shape;
     let opt_alt_mod = settings.option_as_meta != defaults.option_as_meta;
     let copy_sel_mod = settings.copy_on_select != defaults.copy_on_select;
     let trim_mod = settings.trim_trailing_whitespace != defaults.trim_trailing_whitespace;
@@ -232,6 +290,7 @@ pub fn render(
                     "term-cursor-shape",
                     [
                         ("Block", settings.cursor_shape == CursorStyleSetting::Block),
+                        ("Soft", settings.cursor_shape == CursorStyleSetting::SoftBlock),
                         ("Beam", settings.cursor_shape == CursorStyleSetting::Beam),
                         (
                             "Underline",
@@ -242,7 +301,8 @@ pub fn render(
                     |idx, this, _, cx| {
                         let shape = match idx {
                             0 => CursorStyleSetting::Block,
-                            1 => CursorStyleSetting::Beam,
+                            1 => CursorStyleSetting::SoftBlock,
+                            2 => CursorStyleSetting::Beam,
                             _ => CursorStyleSetting::Underline,
                         };
                         this.mutate_settings(|s| s.cursor_shape = shape, cx);
@@ -271,6 +331,114 @@ pub fn render(
                         this.mutate_settings(|s| s.cursor_blink = v, cx);
                     }))
                     .into_any_element(),
+            ),
+            dim_if(
+                !settings.cursor_blink,
+                setting_row_ex(
+                    "Smooth fade blink",
+                    Some("Fade cursor opacity smoothly instead of hard on/off stepping."),
+                    settings.cursor_blink && smooth_blink_mod,
+                    (settings.cursor_blink && smooth_blink_mod).then(|| {
+                        inline_reset_button(
+                            "reset-cursor-smooth-blink",
+                            move |this, _, cx| {
+                                this.mutate_settings(
+                                    |s| s.cursor_smooth_blink = defaults.cursor_smooth_blink,
+                                    cx,
+                                );
+                            },
+                            cx,
+                        )
+                    }),
+                    tokens,
+                    Switch::new("toggle-cursor-smooth-blink")
+                        .checked(settings.cursor_smooth_blink)
+                        .disabled(!settings.cursor_blink)
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            let v = *checked;
+                            this.mutate_settings(|s| s.cursor_smooth_blink = v, cx);
+                        }))
+                        .into_any_element(),
+                ),
+            ),
+            setting_row_ex(
+                "Cursor glide",
+                Some("Smoothly animate cursor travel between cells while typing and navigating."),
+                glide_mod,
+                glide_mod.then(|| {
+                    inline_reset_button(
+                        "reset-cursor-glide",
+                        move |this, _, cx| {
+                            this.mutate_settings(|s| s.cursor_glide = defaults.cursor_glide, cx);
+                        },
+                        cx,
+                    )
+                }),
+                tokens,
+                Switch::new("toggle-cursor-glide")
+                    .checked(settings.cursor_glide)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        let v = *checked;
+                        this.mutate_settings(|s| s.cursor_glide = v, cx);
+                    }))
+                    .into_any_element(),
+            ),
+            setting_row_ex(
+                "Lock cursor shape",
+                Some("Block TUI applications and shells from overriding cursor shape via DECSCUSR."),
+                lock_cursor_mod,
+                lock_cursor_mod.then(|| {
+                    inline_reset_button(
+                        "reset-cursor-programs-lock",
+                        move |this, _, cx| {
+                            this.mutate_settings(
+                                |s| s.cursor_programs_lock = defaults.cursor_programs_lock,
+                                cx,
+                            );
+                        },
+                        cx,
+                    )
+                }),
+                tokens,
+                Switch::new("toggle-cursor-programs-lock")
+                    .checked(settings.cursor_programs_lock)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        let v = *checked;
+                        this.mutate_settings(|s| s.cursor_programs_lock = v, cx);
+                    }))
+                    .into_any_element(),
+            ),
+            setting_row_ex(
+                "Mouse pointer",
+                Some("Cursor icon shown when hovering over terminal grids."),
+                pointer_mod,
+                pointer_mod.then(|| {
+                    inline_reset_button(
+                        "reset-pointer-shape",
+                        move |this, _, cx| {
+                            this.mutate_settings(|s| s.pointer_shape = defaults.pointer_shape, cx);
+                        },
+                        cx,
+                    )
+                }),
+                tokens,
+                segmented_control(
+                    "term-pointer-shape",
+                    [
+                        ("I-Beam", settings.pointer_shape == PointerShape::IBeam),
+                        ("Arrow", settings.pointer_shape == PointerShape::Arrow),
+                    ],
+                    tokens,
+                    |idx, this, _, cx| {
+                        let shape = if idx == 0 {
+                            PointerShape::IBeam
+                        } else {
+                            PointerShape::Arrow
+                        };
+                        this.mutate_settings(|s| s.pointer_shape = shape, cx);
+                    },
+                    cx,
+                ),
             ),
             setting_row_ex(
                 "Option as Alt",

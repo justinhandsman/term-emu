@@ -1,4 +1,4 @@
-use crate::theme::{ThemeTokens, mix_hsla, px as zpx, rgb_hex};
+use crate::theme::{ThemeTokens, mix_hsla, px as zpx};
 use gpui_kit::{
     AnyElement, BorderStyle, Bounds, ContentMask, Corners, Edges, HighlightStyle, Hsla,
     Image as GpuiImage, ImageFormat, IntoElement, ObjectFit, ParentElement, PathBuilder, Pixels,
@@ -1126,6 +1126,7 @@ pub fn render_sailry_effort_track(
     .opacity((tokens.pane_bg.a * 0.55).clamp(0.18, 0.58));
     let idle_border = tokens.border_subtle;
     let gloss_tint = mix_hsla(Hsla::white(), tokens.accent, 0.22);
+    let thumb_dark_bg = mix_hsla(tokens.text, Hsla::white(), 0.55).opacity(0.94);
 
     canvas(
         move |_bounds, _window, _cx| (),
@@ -1362,7 +1363,7 @@ pub fn render_sailry_effort_track(
             let thumb_x = thumb_cx - thumb_sz * 0.5;
             let thumb_y = track_y + (track_h - thumb_sz) * 0.5;
             let thumb_bg = if is_dark {
-                rgb_hex(0xF4F4F2).opacity(0.94)
+                thumb_dark_bg
             } else {
                 Hsla::white().opacity(0.96)
             };
@@ -1769,6 +1770,7 @@ pub fn render_vanta_shimmer_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::rgb_hex;
 
     #[test]
     fn effort_slider_maps_pointer_x_and_indices_cleanly() {

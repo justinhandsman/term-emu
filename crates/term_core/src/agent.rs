@@ -2175,10 +2175,13 @@ pub enum AgentTranscriptItem {
         id: String,
         text: String,
         collapsed: bool,
+        started_ms: Option<u64>,
+        duration_ms: Option<u64>,
     },
     Assistant {
         id: String,
         text: String,
+        started_ms: Option<u64>,
     },
     Tool(AgentToolCall),
     Permission(AgentPermissionPrompt),
@@ -2259,6 +2262,12 @@ pub struct AgentTranscriptState {
     pub compaction: Option<AgentCompactionStatus>,
     pub retry: Option<AgentRetryStatus>,
     pub queued_messages: Vec<AgentQueuedMessage>,
+    /// True while an ACP `session/cancel` is unwinding on the backend so newly submitted
+    /// prompts queue cleanly in chat and drain automatically once cancellation completes.
+    pub cancelling_turn: bool,
+    /// True while replaying historical messages during `session/load` so replayed
+    /// `Thinking` items stay collapsed without synthetic timestamps.
+    pub replaying_history: bool,
     pub startup_warnings: Vec<String>,
     pub active_mcp_servers: Vec<McpServerEntry>,
     /// Output captured from user-initiated `!cmd` bash commands waiting to be
@@ -2297,6 +2306,8 @@ impl AgentTranscriptState {
             compaction: None,
             retry: None,
             queued_messages: Vec::new(),
+            cancelling_turn: false,
+            replaying_history: false,
             startup_warnings: Vec::new(),
             active_mcp_servers: mcp_servers,
             pending_bash_context: Vec::new(),
@@ -2624,23 +2635,60 @@ impl AgentTranscriptState {
         }
     }
 
+    /// Freezes elapsed thinking duration and auto-collapses an open live trailing
+    /// `Thinking` block when the turn moves on to assistant output, a tool call, a notice,
+    /// approval, or idle completion.
+    pub(crate) fn finalize_trailing_thinking(&mut self) {
+        if let Some(AgentTranscriptItem::Thinking {
+            started_ms: Some(started),
+            duration_ms: duration @ None,
+            collapsed,
+            ..
+        }) = self.items.last_mut()
+        {
+            *duration = Some(now_unix_ms().saturating_sub(*started));
+            *collapsed = true;
+        }
+    }
+
+    pub(crate) fn append_notice(&mut self, text: impl Into<String>, is_error: bool) {
+        self.finalize_trailing_thinking();
+        self.items.push(AgentTranscriptItem::Notice {
+            id: Uuid::new_v4().to_string(),
+            text: text.into(),
+            is_error,
+        });
+        self.bump();
+    }
+
     pub(crate) fn append_thinking(&mut self, delta: &str) {
         self.last_local_user_msg_id = None;
         self.echo_suppress_msg_id = None;
         self.compact_trailing_expanded_skill_user();
         if let Some(AgentTranscriptItem::Thinking { text, .. }) = self.items.last_mut() {
             text.push_str(delta);
-        } else {
+        } else if self.replaying_history {
             self.items.push(AgentTranscriptItem::Thinking {
                 id: Uuid::new_v4().to_string(),
                 text: delta.to_string(),
                 collapsed: true,
+                started_ms: None,
+                duration_ms: None,
+            });
+        } else {
+            self.items.push(AgentTranscriptItem::Thinking {
+                id: Uuid::new_v4().to_string(),
+                text: delta.to_string(),
+                collapsed: false,
+                started_ms: Some(now_unix_ms()),
+                duration_ms: None,
             });
         }
         self.bump();
     }
 
     pub(crate) fn append_assistant_text(&mut self, delta: &str) {
+        self.finalize_trailing_thinking();
         self.last_local_user_msg_id = None;
         self.echo_suppress_msg_id = None;
         self.compact_trailing_expanded_skill_user();
@@ -2667,6 +2715,7 @@ impl AgentTranscriptState {
             self.items.push(AgentTranscriptItem::Assistant {
                 id: Uuid::new_v4().to_string(),
                 text: delta.to_string(),
+                started_ms: (!self.replaying_history).then(now_unix_ms),
             });
         }
         self.bump();
@@ -2764,6 +2813,7 @@ impl AgentTranscriptState {
     }
 
     pub(crate) fn upsert_tool(&mut self, mut incoming: AgentToolCall) {
+        self.finalize_trailing_thinking();
         const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
         if incoming.output_text.len() > MAX_TOOL_OUTPUT_BYTES {
             let head_end = incoming.output_text.floor_char_boundary(160 * 1024);
@@ -3276,6 +3326,22 @@ impl AgentTranscriptState {
 
 // ── Live Multi-Agent Process Session (ACP / Claude stream-json / Codex / Pi) ──
 
+#[derive(Debug, Clone)]
+struct AcpInFlightPrompt {
+    local_user_id: String,
+    display_text: String,
+    wire_text: String,
+    images: Vec<AgentImageAttachment>,
+}
+
+fn is_prompt_cancelling_rpc_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("being cancelled")
+        || lower.contains("being canceled")
+        || lower.contains("prompt is cancelling")
+        || lower.contains("prompt is canceling")
+}
+
 struct AcpWire {
     agent_kind: AgentKind,
     stdin: ChildStdin,
@@ -3284,6 +3350,13 @@ struct AcpWire {
     session_req_id: Option<u64>,
     tried_load_session: bool,
     active_prompt_id: Option<u64>,
+    /// RPC id of a `session/prompt` currently unwinding after `session/cancel`.
+    cancelling_prompt_id: Option<u64>,
+    /// Metadata for the currently in-flight `session/prompt` so transient
+    /// "running prompt is being cancelled" RPC errors can re-queue cleanly in chat.
+    active_prompt_payload: Option<AcpInFlightPrompt>,
+    cancel_retry_active: bool,
+    cancel_retry_attempts: u8,
     pending_prompts: VecDeque<(String, Vec<AgentImageAttachment>)>,
     /// Tracks in-flight `session/set_config_option` RPC ids -> config key so stale
     /// responses from rapid slider drags never overwrite a newer selection.
@@ -3503,17 +3576,29 @@ fn items_same_fast(a: &AgentTranscriptItem, b: &AgentTranscriptItem) -> bool {
                 id: id_a,
                 text: ta,
                 collapsed: ca,
+                started_ms: sa,
+                duration_ms: da,
             },
             AgentTranscriptItem::Thinking {
                 id: id_b,
                 text: tb,
                 collapsed: cb,
+                started_ms: sb,
+                duration_ms: db,
             },
-        ) => id_a == id_b && ca == cb && ta.len() == tb.len(),
+        ) => id_a == id_b && ca == cb && sa == sb && da == db && ta.len() == tb.len(),
         (
-            AgentTranscriptItem::Assistant { id: id_a, text: ta },
-            AgentTranscriptItem::Assistant { id: id_b, text: tb },
-        ) => id_a == id_b && ta.len() == tb.len(),
+            AgentTranscriptItem::Assistant {
+                id: id_a,
+                text: ta,
+                started_ms: sa,
+            },
+            AgentTranscriptItem::Assistant {
+                id: id_b,
+                text: tb,
+                started_ms: sb,
+            },
+        ) => id_a == id_b && sa == sb && ta.len() == tb.len(),
         (AgentTranscriptItem::Tool(ta), AgentTranscriptItem::Tool(tb)) => {
             ta.call_id == tb.call_id
                 && ta.status == tb.status
@@ -3635,6 +3720,8 @@ fn sync_transcript_state_incremental(src: &AgentTranscriptState, dest: &mut Agen
     if dest.queued_messages != src.queued_messages {
         dest.queued_messages.clone_from(&src.queued_messages);
     }
+    dest.cancelling_turn = src.cancelling_turn;
+    dest.replaying_history = src.replaying_history;
     if dest.startup_warnings.len() != src.startup_warnings.len() {
         dest.startup_warnings.clone_from(&src.startup_warnings);
     }
@@ -3665,27 +3752,44 @@ fn sync_transcript_state_incremental(src: &AgentTranscriptState, dest: &mut Agen
             }
             match (&mut dest.items[i], &src.items[i]) {
                 (
-                    AgentTranscriptItem::Assistant { id: da, text: dt },
-                    AgentTranscriptItem::Assistant { id: sa, text: st },
-                ) if da == sa && st.len() > dt.len() && st.starts_with(dt.as_str()) => {
-                    dt.push_str(&st[dt.len()..]);
+                    AgentTranscriptItem::Assistant {
+                        id: da,
+                        text: dt,
+                        started_ms: dts,
+                    },
+                    AgentTranscriptItem::Assistant {
+                        id: sa,
+                        text: st,
+                        started_ms: sts,
+                    },
+                ) if da == sa && st.len() >= dt.len() && st.starts_with(dt.as_str()) => {
+                    if st.len() > dt.len() {
+                        dt.push_str(&st[dt.len()..]);
+                    }
+                    *dts = *sts;
                 }
                 (
                     AgentTranscriptItem::Thinking {
                         id: da,
                         text: dt,
                         collapsed: dc,
+                        started_ms: dstart,
+                        duration_ms: ddur,
                     },
                     AgentTranscriptItem::Thinking {
                         id: sa,
                         text: st,
                         collapsed: sc,
+                        started_ms: sstart,
+                        duration_ms: sdur,
                     },
                 ) if da == sa && st.len() >= dt.len() && st.starts_with(dt.as_str()) => {
                     if st.len() > dt.len() {
                         dt.push_str(&st[dt.len()..]);
                     }
                     *dc = *sc;
+                    *dstart = *sstart;
+                    *ddur = *sdur;
                 }
                 _ => {
                     dest.items[i].clone_from(&src.items[i]);
@@ -4118,8 +4222,18 @@ impl AgentSession {
         if display_text.is_empty() && wire_base.is_empty() && images.is_empty() {
             return;
         }
-        let (session_id, is_streaming, sel_model, sel_effort, sel_mode, effective_wire) = {
+        let (
+            session_id,
+            is_streaming,
+            sel_model,
+            sel_effort,
+            sel_mode,
+            effective_wire,
+            local_user_id,
+            clean_display_out,
+        ) = {
             let mut st = self.state.lock();
+            st.replaying_history = false;
             let effective_wire = if st.pending_bash_context.is_empty() {
                 wire_base.to_string()
             } else {
@@ -4130,25 +4244,44 @@ impl AgentSession {
                     format!("{prefix}\n\n{wire_base}")
                 }
             };
+            let clean_display = sanitize_user_message_for_display(display_text).into_owned();
+            if st.cancelling_turn {
+                // Previous turn is still unwinding cancellation on the ACP backend; queue
+                // in chat so it drains automatically the instant cancellation finishes.
+                st.enqueue_pending_message_with_display(
+                    &clean_display,
+                    Some(effective_wire),
+                    images,
+                );
+                return;
+            }
             let busy = matches!(st.status, AgentRunStatus::Streaming);
             let supports_mid_turn_steer = matches!(
                 self.agent_kind,
                 AgentKind::Omp | AgentKind::Codex | AgentKind::Pi
             );
-            let clean_display = sanitize_user_message_for_display(display_text).into_owned();
             if busy {
                 if supports_mid_turn_steer {
                     let distinct_wire =
                         (effective_wire != clean_display).then(|| effective_wire.clone());
                     st.queued_messages.push(AgentQueuedMessage {
                         id: Uuid::new_v4().to_string(),
-                        text: clean_display,
+                        text: clean_display.clone(),
                         wire_text: distinct_wire,
                         images: images.clone(),
                         is_steering: true,
                     });
                     st.bump();
-                    (st.session_id.clone(), true, None, None, None, effective_wire)
+                    (
+                        st.session_id.clone(),
+                        true,
+                        None,
+                        None,
+                        None,
+                        effective_wire,
+                        String::new(),
+                        clean_display,
+                    )
                 } else {
                     // Claude Code & Antigravity queue follow-ups locally and drain on turn end.
                     st.enqueue_pending_message_with_display(
@@ -4166,7 +4299,7 @@ impl AgentSession {
                     images: images.clone(),
                     timestamp_ms: now_unix_ms(),
                 });
-                st.last_local_user_msg_id = Some(local_id);
+                st.last_local_user_msg_id = Some(local_id.clone());
                 st.echo_suppress_msg_id = None;
                 st.ensure_session_title_from_prompt(&clean_display);
                 st.status = AgentRunStatus::Streaming;
@@ -4179,7 +4312,16 @@ impl AgentSession {
                     .map(|c| c.current_value.clone());
                 let md = st.config_option("mode").map(|c| c.current_value.clone());
                 st.bump();
-                (st.session_id.clone(), false, m, e, md, effective_wire)
+                (
+                    st.session_id.clone(),
+                    false,
+                    m,
+                    e,
+                    md,
+                    effective_wire,
+                    local_id,
+                    clean_display,
+                )
             }
         };
 
@@ -4194,8 +4336,42 @@ impl AgentSession {
                     if let Some(sid) = session_id {
                         let _ = wire.send_steering(&sid, wire_text, &images, true);
                     }
+                } else if wire.active_prompt_id.is_some() || wire.cancelling_prompt_id.is_some() {
+                    // Race guard: an earlier ACP prompt/cancel is still in-flight on the wire.
+                    // Roll back the optimistic user bubble and queue cleanly in chat instead of
+                    // overwriting `active_prompt_id` or hitting a "being cancelled" RPC error.
+                    let mut st = self.state.lock();
+                    if let Some(pos) = st.items.iter().rposition(|it| {
+                        matches!(it, AgentTranscriptItem::User { id, .. } if id == &local_user_id)
+                    }) {
+                        st.items.remove(pos);
+                    }
+                    if st.last_local_user_msg_id.as_deref() == Some(local_user_id.as_str()) {
+                        st.last_local_user_msg_id = None;
+                    }
+                    let distinct_wire = (effective_wire != clean_display_out).then_some(effective_wire);
+                    st.queued_messages.push(AgentQueuedMessage {
+                        id: local_user_id,
+                        text: clean_display_out,
+                        wire_text: distinct_wire,
+                        images,
+                        is_steering: false,
+                    });
+                    if wire.cancelling_prompt_id.is_some() {
+                        st.cancelling_turn = true;
+                        st.status = AgentRunStatus::Idle;
+                        st.usage.turn_started_ms = None;
+                    }
+                    st.bump();
                 } else if let Some(sid) = session_id {
+                    wire.active_prompt_payload = Some(AcpInFlightPrompt {
+                        local_user_id,
+                        display_text: clean_display_out,
+                        wire_text: effective_wire.clone(),
+                        images: images.clone(),
+                    });
                     if !wire.send_prompt(&sid, wire_text, &images) {
+                        wire.active_prompt_payload = None;
                         let mut st = self.state.lock();
                         st.status = AgentRunStatus::Error(format!(
                             "Failed to write prompt to {} ACP",
@@ -4254,13 +4430,7 @@ impl AgentSession {
     /// Appends an instant local informational or error notice into the transcript
     /// without invoking the LLM backend.
     pub fn push_notice(&self, text: impl Into<String>, is_error: bool) {
-        let mut st = self.state.lock();
-        st.items.push(AgentTranscriptItem::Notice {
-            id: Uuid::new_v4().to_string(),
-            text: text.into(),
-            is_error,
-        });
-        st.bump();
+        self.state.lock().append_notice(text, is_error);
     }
 
     /// Executes a shell command directly in the session workspace (`!cmd` / `!!cmd` / `/bash cmd`),
@@ -4308,10 +4478,12 @@ impl AgentSession {
             return None;
         }
         let mut st = self.state.lock();
-        if !matches!(
-            st.status,
-            AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
-        ) {
+        if !st.cancelling_turn
+            && !matches!(
+                st.status,
+                AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
+            )
+        {
             drop(st);
             self.send_prompt_with_display(display_text, wire_text, images);
             return None;
@@ -4328,6 +4500,21 @@ impl AgentSession {
     pub fn promote_queued_message(&self, target_id: Option<&str>) -> bool {
         let action = {
             let mut st = self.state.lock();
+            if st.cancelling_turn {
+                // Cancellation is unwinding on the ACP backend; prioritize this item at the front
+                // of the queue so it fires immediately when cancellation finishes.
+                if let Some(tid) = target_id
+                    && let Some(pos) = st
+                        .queued_messages
+                        .iter()
+                        .position(|q| !q.is_steering && q.id == tid)
+                {
+                    let item = st.queued_messages.remove(pos);
+                    st.queued_messages.insert(0, item);
+                    st.bump();
+                }
+                return false;
+            }
             if matches!(
                 st.status,
                 AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
@@ -4412,9 +4599,11 @@ impl AgentSession {
     /// Interrupts the active turn (if busy) and immediately moves a queued or steering
     /// message into the live session as the next user turn, preserving any other queued items.
     pub fn interrupt_and_send_queued(&self, target_id: Option<&str>) -> bool {
-        let (msg, was_busy, sid) = {
+        // Lock `backend` before `state` to match `process_acp_line` lock order.
+        let send_now = {
+            let mut guard = self.backend.lock();
             let mut st = self.state.lock();
-            let Some(msg) = st.take_message_for_session(target_id) else {
+            let Some(mut msg) = st.take_message_for_session(target_id) else {
                 return false;
             };
             let was_busy = matches!(
@@ -4422,38 +4611,56 @@ impl AgentSession {
                 AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
             );
             let sid = st.session_id.clone();
+
+            if let Some(SessionBackend::Acp(wire)) = guard.as_mut()
+                && (wire.active_prompt_id.is_some() || wire.cancelling_prompt_id.is_some())
+            {
+                // ACP rejects `session/prompt` while an earlier turn is still cancelling;
+                // issue cancel (if not already sent) and stage `msg` at the front of the
+                // chat queue so it drains automatically the instant cancellation completes.
+                if wire.cancelling_prompt_id.is_none() {
+                    if let Some(sid) = sid.as_deref() {
+                        wire.send_cancel(sid);
+                    }
+                    wire.cancelling_prompt_id = wire.active_prompt_id;
+                }
+                msg.is_steering = false;
+                st.queued_messages.insert(0, msg);
+                st.cancelling_turn = true;
+                st.status = AgentRunStatus::Idle;
+                st.usage.turn_started_ms = None;
+                st.bump();
+                return true;
+            }
+
             if was_busy {
                 st.status = AgentRunStatus::Idle;
                 st.usage.turn_started_ms = None;
                 st.bump();
-            }
-            (msg, was_busy, sid)
-        };
-
-        if was_busy {
-            let mut guard = self.backend.lock();
-            if let Some(backend) = guard.as_mut() {
-                match backend {
-                    SessionBackend::Acp(wire) => {
-                        if let Some(sid) = sid {
-                            wire.send_cancel(&sid);
+                if let Some(backend) = guard.as_mut() {
+                    match backend {
+                        SessionBackend::Acp(wire) => {
+                            if let Some(sid) = sid {
+                                wire.send_cancel(&sid);
+                            }
                         }
-                    }
-                    SessionBackend::Claude(wire) => {
-                        let _ = wire.send_interrupt();
-                    }
-                    SessionBackend::Codex(wire) => {
-                        let _ = wire.send_turn_interrupt();
-                    }
-                    SessionBackend::Pi(wire) => {
-                        wire.send_abort();
+                        SessionBackend::Claude(wire) => {
+                            let _ = wire.send_interrupt();
+                        }
+                        SessionBackend::Codex(wire) => {
+                            let _ = wire.send_turn_interrupt();
+                        }
+                        SessionBackend::Pi(wire) => {
+                            wire.send_abort();
+                        }
                     }
                 }
             }
-        }
+            msg
+        };
 
-        let wire = msg.wire_payload().to_string();
-        self.send_prompt_with_display(&msg.text, &wire, msg.images);
+        let wire = send_now.wire_payload().to_string();
+        self.send_prompt_with_display(&send_now.text, &wire, send_now.images);
         true
     }
 
@@ -4486,6 +4693,15 @@ impl AgentSession {
         }
         let sid = {
             let mut st = self.state.lock();
+            let clean_display = sanitize_user_message_for_display(display_text).into_owned();
+            if st.cancelling_turn {
+                st.enqueue_pending_message_with_display(
+                    &clean_display,
+                    Some(wire_text.to_string()),
+                    images,
+                );
+                return;
+            }
             if !matches!(
                 st.status,
                 AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
@@ -4494,9 +4710,10 @@ impl AgentSession {
                 self.send_prompt_with_display(display_text, wire_text, images);
                 return;
             }
-            let clean_display = sanitize_user_message_for_display(display_text).into_owned();
-            if matches!(self.agent_kind, AgentKind::Antigravity | AgentKind::ClaudeCode)
-                && !is_steering
+            // Antigravity ACP has no `_session/steering`, so always hold in the local follow-up
+            // queue (even when `is_steering` is requested) so messages are never dropped on turn end.
+            if self.agent_kind == AgentKind::Antigravity
+                || (self.agent_kind == AgentKind::ClaudeCode && !is_steering)
             {
                 st.enqueue_pending_message_with_display(
                     &clean_display,
@@ -4542,6 +4759,7 @@ impl AgentSession {
     pub fn cancel_turn(&self) {
         self.local_bash_cancel.store(true, Ordering::Release);
         let sid = self.state.lock().session_id.clone();
+        let mut acp_cancelling = false;
         {
             let mut guard = self.backend.lock();
             if let Some(backend) = guard.as_mut() {
@@ -4550,6 +4768,11 @@ impl AgentSession {
                         if let Some(sid) = sid {
                             wire.send_cancel(&sid);
                         }
+                        if wire.active_prompt_id.is_some() {
+                            wire.cancelling_prompt_id = wire.active_prompt_id;
+                        }
+                        wire.cancel_retry_attempts = 0;
+                        acp_cancelling = wire.cancelling_prompt_id.is_some();
                     }
                     SessionBackend::Claude(wire) => {
                         let _ = wire.send_interrupt();
@@ -4564,10 +4787,17 @@ impl AgentSession {
             }
         }
         let mut st = self.state.lock();
-        if matches!(st.status, AgentRunStatus::Streaming) {
+        st.cancelling_turn = acp_cancelling;
+        if matches!(
+            st.status,
+            AgentRunStatus::Streaming | AgentRunStatus::WaitingApproval
+        ) {
+            st.finalize_trailing_thinking();
             st.status = AgentRunStatus::Idle;
             st.usage.turn_started_ms = None;
             st.queued_messages.clear();
+            st.bump();
+        } else if acp_cancelling {
             st.bump();
         }
     }
@@ -4773,6 +5003,8 @@ impl AgentSession {
             st.plan_draft = AgentPlanDraft::default();
             st.subagents.clear();
             st.queued_messages.clear();
+            st.cancelling_turn = false;
+            st.replaying_history = false;
             st.startup_warnings.clear();
             st.compaction = None;
             st.retry = None;
@@ -4803,6 +5035,10 @@ impl AgentSession {
                     wire.mcp_servers = mcp_servers.clone();
                     wire.resume_session_id = None;
                     wire.active_prompt_id = None;
+                    wire.cancelling_prompt_id = None;
+                    wire.active_prompt_payload = None;
+                    wire.cancel_retry_active = false;
+                    wire.cancel_retry_attempts = 0;
                     let _ = wire.send_session_new();
                 }
                 Some(SessionBackend::Codex(wire)) => {
@@ -5016,6 +5252,7 @@ impl AgentSession {
             st.plan_draft = AgentPlanDraft::default();
             st.subagents.clear();
             st.queued_messages.clear();
+            st.cancelling_turn = false;
             st.startup_warnings.clear();
             st.compaction = None;
             st.retry = None;
@@ -5025,6 +5262,7 @@ impl AgentSession {
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty());
             st.active_mcp_servers = mcp_servers.clone();
+            st.replaying_history = true;
             st.status = AgentRunStatus::Connecting;
             st.bump();
             (busy, prev_sid)
@@ -5045,6 +5283,10 @@ impl AgentSession {
             wire.mcp_servers = mcp_servers;
             wire.resume_session_id = Some(target_sid.to_string());
             wire.active_prompt_id = None;
+            wire.cancelling_prompt_id = None;
+            wire.active_prompt_payload = None;
+            wire.cancel_retry_active = false;
+            wire.cancel_retry_attempts = 0;
             wire.pending_prompts.clear();
             if !wire.send_session_load(target_sid) {
                 let mut st = self.state.lock();
@@ -5416,6 +5658,10 @@ fn spawn_omp_acp_session(
         session_req_id: None,
         tried_load_session: false,
         active_prompt_id: None,
+        cancelling_prompt_id: None,
+        active_prompt_payload: None,
+        cancel_retry_active: false,
+        cancel_retry_attempts: 0,
         pending_prompts: VecDeque::new(),
         pending_config_reqs: HashMap::new(),
         latest_config_req_by_key: HashMap::new(),
@@ -5629,6 +5875,10 @@ fn spawn_antigravity_acp_session(
         session_req_id: None,
         tried_load_session: false,
         active_prompt_id: None,
+        cancelling_prompt_id: None,
+        active_prompt_payload: None,
+        cancel_retry_active: false,
+        cancel_retry_attempts: 0,
         pending_prompts: VecDeque::new(),
         pending_config_reqs: HashMap::new(),
         latest_config_req_by_key: HashMap::new(),
@@ -5890,6 +6140,85 @@ fn spawn_pi_reader(
     });
 }
 
+/// Retries draining the front locally-queued ACP prompt after a transient
+/// "the running prompt is being cancelled" RPC error, using short exponential backoff.
+fn spawn_acp_cancel_drain_retry(
+    state_lock: Arc<Mutex<AgentTranscriptState>>,
+    backend_lock: Arc<Mutex<Option<SessionBackend>>>,
+    attempt: u8,
+) {
+    let delay_ms: u64 = match attempt {
+        0 | 1 => 250,
+        2 => 450,
+        3 => 750,
+        4 => 1_100,
+        5 => 1_600,
+        _ => 2_200,
+    };
+    thread::spawn(move || {
+        thread::sleep(std::time::Duration::from_millis(delay_ms));
+        let mut guard = backend_lock.lock();
+        let Some(SessionBackend::Acp(wire)) = guard.as_mut() else {
+            return;
+        };
+        wire.cancel_retry_active = false;
+        // Another prompt or tracked cancel is already in-flight; let its response drain the queue.
+        if wire.active_prompt_id.is_some() || wire.cancelling_prompt_id.is_some() {
+            return;
+        }
+        let mut st = state_lock.lock();
+        if matches!(st.status, AgentRunStatus::Error(_)) {
+            st.cancelling_turn = false;
+            return;
+        }
+        let Some(sid) = st.session_id.clone() else {
+            st.cancelling_turn = false;
+            st.bump();
+            return;
+        };
+        let Some(next) = st.take_next_queued_after_turn() else {
+            st.cancelling_turn = false;
+            st.bump();
+            return;
+        };
+        let wire_text = next.wire_payload().to_string();
+        let local_id = next.id;
+        let display_text = next.text.clone();
+        let next_images = next.images.clone();
+        let agent_name = st.agent_kind.display_name();
+        st.cancelling_turn = false;
+        st.items.push(AgentTranscriptItem::User {
+            id: local_id.clone(),
+            text: display_text.clone(),
+            images: next_images.clone(),
+            timestamp_ms: now_unix_ms(),
+        });
+        st.last_local_user_msg_id = Some(local_id.clone());
+        st.echo_suppress_msg_id = None;
+        st.ensure_session_title_from_prompt(&display_text);
+        st.status = AgentRunStatus::Streaming;
+        st.usage.turn_started_ms = Some(now_unix_ms());
+        st.compaction = None;
+        st.retry = None;
+        st.bump();
+        drop(st);
+        wire.active_prompt_payload = Some(AcpInFlightPrompt {
+            local_user_id: local_id,
+            display_text,
+            wire_text: wire_text.clone(),
+            images: next_images.clone(),
+        });
+        if !wire.send_prompt(&sid, &wire_text, &next_images) {
+            wire.active_prompt_payload = None;
+            let mut st_err = state_lock.lock();
+            st_err.status = AgentRunStatus::Error(format!(
+                "Failed to write prompt to {agent_name} ACP"
+            ));
+            st_err.bump();
+        }
+    });
+}
+
 // ── ACP JSON-RPC Line Processor ──────────────────────────────────────────────
 
 fn process_acp_line(
@@ -5948,8 +6277,12 @@ fn process_acp_line(
             st.bump();
         }
         if let Some(resume_sid) = wire.resume_session_id.clone() {
-            let _ = wire.send_session_load(&resume_sid);
+            state_lock.lock().replaying_history = true;
+            if !wire.send_session_load(&resume_sid) {
+                state_lock.lock().replaying_history = false;
+            }
         } else {
+            state_lock.lock().replaying_history = false;
             let _ = wire.send_session_new();
         }
         return;
@@ -5968,6 +6301,7 @@ fn process_acp_line(
                 let _ = wire.send_session_new();
             } else {
                 let mut st = state_lock.lock();
+                st.replaying_history = false;
                 st.status = AgentRunStatus::Error(msg);
                 st.bump();
             }
@@ -6080,6 +6414,7 @@ fn process_acp_line(
         let next_prompt = wire.pending_prompts.pop_front();
         {
             let mut st = state_lock.lock();
+            st.replaying_history = false;
             if let Some(s) = sid.clone() {
                 st.session_id = Some(s);
             }
@@ -6118,9 +6453,22 @@ fn process_acp_line(
         return;
     }
 
-    if wire.active_prompt_id == Some(resp_id) {
-        wire.active_prompt_id = None;
+    if wire.active_prompt_id == Some(resp_id) || wire.cancelling_prompt_id == Some(resp_id) {
+        let was_cancelled = wire.cancelling_prompt_id == Some(resp_id);
+        if wire.active_prompt_id == Some(resp_id) {
+            wire.active_prompt_id = None;
+        }
+        if wire.cancelling_prompt_id == Some(resp_id) {
+            wire.cancelling_prompt_id = None;
+        }
+        let sent_payload = if was_cancelled {
+            wire.active_prompt_payload = None;
+            None
+        } else {
+            wire.active_prompt_payload.take()
+        };
         let mut st = state_lock.lock();
+        st.finalize_trailing_thinking();
         let agent_name = st.agent_kind.display_name();
         for item in &mut st.items {
             if let AgentTranscriptItem::Tool(tc) = item
@@ -6168,43 +6516,108 @@ fn process_acp_line(
         st.retry = None;
 
         if let Some(err) = json.get("error") {
-            st.queued_messages.retain(|q| !q.is_steering);
             let msg = extract_rpc_error(err);
-            st.items.push(AgentTranscriptItem::Notice {
-                id: Uuid::new_v4().to_string(),
-                text: msg.clone(),
-                is_error: true,
-            });
-            st.status = AgentRunStatus::Idle;
-            st.pending_alert = Some(AgentPendingAlert {
-                title: format!("{agent_name} error"),
-                body: msg,
-                needs_input: false,
-            });
-            st.bump();
-            return;
+            if was_cancelled {
+                // Expected cancellation response: clear cancelling flag and fall through to
+                // drain any prompt queued while cancellation was unwinding.
+                st.cancelling_turn = false;
+                wire.cancel_retry_attempts = 0;
+            } else if is_prompt_cancelling_rpc_error(&msg) && wire.cancel_retry_attempts < 10 {
+                // Server is still finishing cancellation of an earlier prompt: roll back the
+                // optimistic user bubble, queue it at the front of chat, and auto-drain cleanly.
+                if let Some(payload) = sent_payload {
+                    if let Some(pos) = st.items.iter().rposition(|it| {
+                        matches!(it, AgentTranscriptItem::User { id, .. } if id == &payload.local_user_id)
+                    }) {
+                        st.items.remove(pos);
+                    }
+                    if st.last_local_user_msg_id.as_deref() == Some(payload.local_user_id.as_str()) {
+                        st.last_local_user_msg_id = None;
+                    }
+                    let distinct_wire =
+                        (payload.wire_text != payload.display_text).then_some(payload.wire_text);
+                    st.queued_messages.insert(
+                        0,
+                        AgentQueuedMessage {
+                            id: payload.local_user_id,
+                            text: payload.display_text,
+                            wire_text: distinct_wire,
+                            images: payload.images,
+                            is_steering: false,
+                        },
+                    );
+                }
+                wire.cancel_retry_attempts = wire.cancel_retry_attempts.saturating_add(1);
+                let retry_attempt = wire.cancel_retry_attempts;
+                st.cancelling_turn = true;
+                st.status = AgentRunStatus::Idle;
+                st.bump();
+                let should_spawn = !wire.cancel_retry_active;
+                if should_spawn {
+                    wire.cancel_retry_active = true;
+                }
+                drop(st);
+                drop(guard);
+                if should_spawn {
+                    spawn_acp_cancel_drain_retry(
+                        Arc::clone(state_lock),
+                        Arc::clone(backend_lock),
+                        retry_attempt,
+                    );
+                }
+                return;
+            } else {
+                st.cancelling_turn = false;
+                wire.cancel_retry_attempts = 0;
+                st.queued_messages.retain(|q| !q.is_steering);
+                st.items.push(AgentTranscriptItem::Notice {
+                    id: Uuid::new_v4().to_string(),
+                    text: msg.clone(),
+                    is_error: true,
+                });
+                st.status = AgentRunStatus::Idle;
+                st.pending_alert = Some(AgentPendingAlert {
+                    title: format!("{agent_name} error"),
+                    body: msg,
+                    needs_input: false,
+                });
+                st.bump();
+                return;
+            }
+        } else {
+            st.cancelling_turn = false;
+            wire.cancel_retry_attempts = 0;
         }
 
         let next_queued = st.take_next_queued_after_turn();
         if let (Some(next), Some(sid)) = (next_queued, st.session_id.clone()) {
             let wire_text = next.wire_payload().to_string();
             let local_id = next.id;
+            let display_text = next.text.clone();
+            let next_images = next.images.clone();
             st.items.push(AgentTranscriptItem::User {
                 id: local_id.clone(),
-                text: next.text.clone(),
-                images: next.images.clone(),
+                text: display_text.clone(),
+                images: next_images.clone(),
                 timestamp_ms: now_unix_ms(),
             });
-            st.last_local_user_msg_id = Some(local_id);
+            st.last_local_user_msg_id = Some(local_id.clone());
             st.echo_suppress_msg_id = None;
-            st.ensure_session_title_from_prompt(&next.text);
+            st.ensure_session_title_from_prompt(&display_text);
             st.status = AgentRunStatus::Streaming;
             st.usage.turn_started_ms = Some(now_unix_ms());
             st.compaction = None;
             st.retry = None;
             st.bump();
             drop(st);
-            if !wire.send_prompt(&sid, &wire_text, &next.images) {
+            wire.active_prompt_payload = Some(AcpInFlightPrompt {
+                local_user_id: local_id,
+                display_text,
+                wire_text: wire_text.clone(),
+                images: next_images.clone(),
+            });
+            if !wire.send_prompt(&sid, &wire_text, &next_images) {
+                wire.active_prompt_payload = None;
                 let mut st_err = state_lock.lock();
                 st_err.status = AgentRunStatus::Error(format!(
                     "Failed to write prompt to {agent_name} ACP"
@@ -6215,22 +6628,24 @@ fn process_acp_line(
         }
 
         st.status = AgentRunStatus::Idle;
-        let preview = st
-            .items
-            .iter()
-            .rev()
-            .find_map(|item| match item {
-                AgentTranscriptItem::Assistant { text, .. } if !text.trim().is_empty() => {
-                    Some(text.trim().lines().next().unwrap_or("").chars().take(120).collect())
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| "Response ready".to_string());
-        st.pending_alert = Some(AgentPendingAlert {
-            title: format!("{agent_name} finished"),
-            body: preview,
-            needs_input: false,
-        });
+        if !was_cancelled {
+            let preview = st
+                .items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    AgentTranscriptItem::Assistant { text, .. } if !text.trim().is_empty() => {
+                        Some(text.trim().lines().next().unwrap_or("").chars().take(120).collect())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| "Response ready".to_string());
+            st.pending_alert = Some(AgentPendingAlert {
+                title: format!("{agent_name} finished"),
+                body: preview,
+                needs_input: false,
+            });
+        }
         st.bump();
         return;
     }
@@ -6387,6 +6802,7 @@ pub fn apply_acp_method(
             } else {
                 (format!("{agent_name} has a question"), prompt.message.clone())
             };
+            st.finalize_trailing_thinking();
             st.items.push(AgentTranscriptItem::Elicitation(prompt));
             st.status = AgentRunStatus::WaitingApproval;
             st.pending_alert = Some(AgentPendingAlert {
@@ -6468,6 +6884,7 @@ pub fn apply_acp_method(
                 resolved: None,
             };
             let agent_name = st.agent_kind.display_name();
+            st.finalize_trailing_thinking();
             st.items.push(AgentTranscriptItem::Permission(prompt));
             st.status = AgentRunStatus::WaitingApproval;
             st.pending_alert = Some(AgentPendingAlert {
@@ -8899,6 +9316,7 @@ pub(crate) fn handle_session_load_error(st: &mut AgentTranscriptState, err_msg: 
     } else {
         format!("Failed to load saved session: {clean}. Started a new session instead.")
     };
+    st.replaying_history = false;
     st.session_id = None;
     st.session_title = None;
     st.items.push(AgentTranscriptItem::Notice {
@@ -11543,6 +11961,7 @@ mod tests {
         st.items.push(AgentTranscriptItem::Assistant {
             id: "a1".into(),
             text: "Here is a complete overview of the crate modules.".repeat(80),
+            started_ms: None,
         });
 
         let bd = compute_context_breakdown(&st, true, 40, 16_384);
@@ -13193,5 +13612,252 @@ mod tests {
             }
             other => panic!("expected User item, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cancelling_rpc_error_detector_matches_antigravity_error() {
+        assert!(is_prompt_cancelling_rpc_error(
+            "Can't add this prompt to session fa038a51-98f5-400e-8bda-52be5c5731a8: the running prompt is being cancelled; wait for it to finish, then send this prompt again"
+        ));
+        assert!(is_prompt_cancelling_rpc_error("Running prompt is being canceled"));
+        assert!(!is_prompt_cancelling_rpc_error("Authentication failed: invalid API key"));
+    }
+
+    #[test]
+    fn acp_being_cancelled_error_queues_prompt_in_chat_without_error_notice() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn cat for dummy stdin");
+        let stdin = child.stdin.take().expect("stdin");
+
+        let mut st = AgentTranscriptState::new(AgentKind::Antigravity, PathBuf::from("/tmp"), vec![]);
+        st.session_id = Some("fa038a51-98f5-400e-8bda-52be5c5731a8".into());
+        st.status = AgentRunStatus::Streaming;
+        st.items.push(AgentTranscriptItem::User {
+            id: "u-99".into(),
+            text: "do the audit".into(),
+            images: vec![],
+            timestamp_ms: 1,
+        });
+        st.last_local_user_msg_id = Some("u-99".into());
+
+        let wire = AcpWire {
+            agent_kind: AgentKind::Antigravity,
+            stdin,
+            next_id: 20,
+            init_req_id: None,
+            session_req_id: None,
+            tried_load_session: false,
+            active_prompt_id: Some(19),
+            cancelling_prompt_id: None,
+            active_prompt_payload: Some(AcpInFlightPrompt {
+                local_user_id: "u-99".into(),
+                display_text: "do the audit".into(),
+                wire_text: "do the audit".into(),
+                images: vec![],
+            }),
+            // Keep retry flag true so test stays synchronous without spawning a timer thread.
+            cancel_retry_active: true,
+            cancel_retry_attempts: 0,
+            pending_prompts: VecDeque::new(),
+            pending_config_reqs: HashMap::new(),
+            latest_config_req_by_key: HashMap::new(),
+            allow_http_mcp: true,
+            allow_sse_mcp: false,
+            cwd: PathBuf::from("/tmp"),
+            mcp_servers: vec![],
+            resume_session_id: None,
+        };
+        let state_lock = Arc::new(Mutex::new(st));
+        let backend_lock = Arc::new(Mutex::new(Some(SessionBackend::Acp(wire))));
+
+        let rpc = r#"{"jsonrpc":"2.0","id":19,"error":{"code":-32000,"message":"Can't add this prompt to session fa038a51-98f5-400e-8bda-52be5c5731a8: the running prompt is being cancelled; wait for it to finish, then send this prompt again"}}"#;
+        process_acp_line(rpc, &state_lock, &backend_lock);
+
+        {
+            let st = state_lock.lock();
+            assert!(st.cancelling_turn, "cancelling_turn should be set");
+            assert!(st.items.is_empty(), "optimistic user bubble & error notice must not remain");
+            assert!(st.pending_alert.is_none(), "must not fire error desktop alert");
+            assert_eq!(st.queued_messages.len(), 1);
+            assert_eq!(st.queued_messages[0].text, "do the audit");
+            assert!(!st.queued_messages[0].is_steering);
+        }
+
+        // Now simulate the cancelled turn (id 18) completing with a cancel error -> drains queued prompt!
+        {
+            let mut guard = backend_lock.lock();
+            if let Some(SessionBackend::Acp(w)) = guard.as_mut() {
+                w.active_prompt_id = Some(18);
+                w.cancelling_prompt_id = Some(18);
+            }
+        }
+        let cancel_done = r#"{"jsonrpc":"2.0","id":18,"error":{"code":-32800,"message":"Request cancelled"}}"#;
+        process_acp_line(cancel_done, &state_lock, &backend_lock);
+
+        {
+            let st = state_lock.lock();
+            assert!(!st.cancelling_turn, "cancelling_turn should clear once drained");
+            assert!(st.queued_messages.is_empty(), "queued message should have drained");
+            assert!(matches!(st.status, AgentRunStatus::Streaming));
+            assert_eq!(st.items.len(), 1);
+            match &st.items[0] {
+                AgentTranscriptItem::User { text, .. } => assert_eq!(text, "do the audit"),
+                other => panic!("expected drained User item, got {other:?}"),
+            }
+        }
+
+        drop(backend_lock);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn live_thinking_starts_open_and_freezes_duration_on_assistant_or_tool() {
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), vec![]);
+        assert!(!st.replaying_history);
+        st.items.push(AgentTranscriptItem::User {
+            id: "u1".into(),
+            text: "analyze code".into(),
+            images: vec![],
+            timestamp_ms: 1,
+        });
+
+        st.append_thinking("Inspecting ");
+        st.append_thinking("module layout...");
+        match st.items.last() {
+            Some(AgentTranscriptItem::Thinking {
+                text,
+                collapsed,
+                started_ms,
+                duration_ms,
+                ..
+            }) => {
+                assert_eq!(text, "Inspecting module layout...");
+                assert!(!collapsed, "live thinking should start expanded");
+                assert!(started_ms.is_some(), "live thinking should stamp started_ms");
+                assert!(duration_ms.is_none(), "live thinking duration stays None while active");
+            }
+            other => panic!("expected Thinking item, got {other:?}"),
+        }
+
+        // Snapshot before finalizing, then append assistant text and verify incremental sync detects duration_ms freeze!
+        let mut snapshot = st.clone();
+        st.append_assistant_text("Here is the layout.");
+        match &st.items[1] {
+            AgentTranscriptItem::Thinking {
+                collapsed,
+                started_ms,
+                duration_ms,
+                ..
+            } => {
+                assert!(*collapsed, "thinking must auto-collapse once assistant text arrives");
+                assert!(started_ms.is_some());
+                assert!(duration_ms.is_some(), "thinking duration_ms must freeze on assistant arrival");
+            }
+            other => panic!("expected finalized Thinking item, got {other:?}"),
+        }
+        match &st.items[2] {
+            AgentTranscriptItem::Assistant { text, started_ms, .. } => {
+                assert_eq!(text, "Here is the layout.");
+                assert!(started_ms.is_some(), "live assistant message should stamp started_ms");
+            }
+            other => panic!("expected Assistant item, got {other:?}"),
+        }
+
+        assert!(
+            !items_same_fast(&snapshot.items[1], &st.items[1]),
+            "items_same_fast must detect Thinking duration_ms / collapsed updates"
+        );
+        sync_transcript_state_incremental(&st, &mut snapshot);
+        assert_eq!(snapshot.items[1], st.items[1]);
+        assert_eq!(snapshot.items[2], st.items[2]);
+
+        // Also verify tool arrival freezes live thinking.
+        st.append_thinking("Checking tests...");
+        assert!(matches!(
+            st.items.last(),
+            Some(AgentTranscriptItem::Thinking {
+                collapsed: false,
+                started_ms: Some(_),
+                duration_ms: None,
+                ..
+            })
+        ));
+        st.upsert_tool(AgentToolCall {
+            call_id: "call-1".into(),
+            name: "read".into(),
+            title: "Read file".into(),
+            category: AgentToolCategory::Read,
+            status: AgentToolStatus::Running,
+            input_json: "{}".into(),
+            output_text: String::new(),
+            terminal_output: String::new(),
+            exit_code: None,
+            language: None,
+            file_path: None,
+            diff: None,
+            extra_diffs: vec![],
+            sources: vec![],
+            match_count: None,
+            mcp_server: None,
+            mcp_tool: None,
+            intent: None,
+            started_ms: now_unix_ms(),
+            duration_ms: None,
+            expanded: false,
+        });
+        assert!(matches!(
+            &st.items[3],
+            AgentTranscriptItem::Thinking {
+                collapsed: true,
+                started_ms: Some(_),
+                duration_ms: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn replayed_history_thinking_stays_collapsed_without_timestamps() {
+        let mut st = AgentTranscriptState::new(AgentKind::Omp, PathBuf::from("/tmp"), vec![]);
+        st.replaying_history = true;
+        st.items.push(AgentTranscriptItem::User {
+            id: "u1".into(),
+            text: "old prompt".into(),
+            images: vec![],
+            timestamp_ms: 1,
+        });
+
+        st.append_thinking("Historical reasoning");
+        assert!(matches!(
+            st.items.last(),
+            Some(AgentTranscriptItem::Thinking {
+                collapsed: true,
+                started_ms: None,
+                duration_ms: None,
+                ..
+            })
+        ));
+
+        st.append_assistant_text("Historical answer");
+        assert!(matches!(
+            &st.items[1],
+            AgentTranscriptItem::Thinking {
+                collapsed: true,
+                started_ms: None,
+                duration_ms: None,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &st.items[2],
+            AgentTranscriptItem::Assistant {
+                started_ms: None,
+                ..
+            }
+        ));
     }
 }

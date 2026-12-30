@@ -14,7 +14,9 @@ use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{Config as TermConfig, Osc52, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, CursorShape, CursorStyle, Processor, Timeout};
+use alacritty_terminal::vte::ansi::{
+    Color, CursorShape, CursorStyle, NamedColor, Processor, Rgb, Timeout,
+};
 use anyhow::{Context, Result};
 use foldhash::fast::FixedState;
 use parking_lot::Mutex;
@@ -63,13 +65,18 @@ fn compute_row_stamp(cells: &[RenderCell]) -> u64 {
     hasher.write_usize(cells.len());
     for cell in cells {
         let has_zw = cell.zerowidth.as_ref().is_some_and(|zw| !zw.is_empty());
-        let attrs = ((has_zw as u32) << 19)
+        let has_ul = cell.underline_color.is_some();
+        let attrs = ((has_ul as u32) << 20)
+            | ((has_zw as u32) << 19)
             | ((cell.flags.bits() as u32) << 3)
             | ((cell.selected as u32) << 2)
             | ((cell.search_match as u32) << 1)
             | (cell.search_active as u32);
         hasher.write_u64(((cell.c as u64) << 32) | (attrs as u64));
         hasher.write_u64(((pack_color(cell.fg) as u64) << 32) | (pack_color(cell.bg) as u64));
+        if let Some(ul) = cell.underline_color {
+            hasher.write_u32(pack_color(ul));
+        }
         if let Some(zw) = &cell.zerowidth
             && !zw.is_empty()
         {
@@ -454,12 +461,88 @@ pub struct SearchMatch {
     pub end_col: usize,
 }
 
+/// Resolved RGB palette used to answer OSC 4 / 10 / 11 / 12 terminal color queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalQueryPalette {
+    pub fg: (u8, u8, u8),
+    pub bg: (u8, u8, u8),
+    pub cursor: (u8, u8, u8),
+    pub ansi: [(u8, u8, u8); 16],
+}
+
+impl Default for TerminalQueryPalette {
+    fn default() -> Self {
+        Self {
+            fg: (0xE6, 0xEC, 0xF5),
+            bg: (0x0C, 0x0F, 0x16),
+            cursor: (0xA7, 0x8B, 0xFA),
+            ansi: [
+                (0x18, 0x1C, 0x26),
+                (0xF8, 0x71, 0x71),
+                (0x34, 0xD3, 0x99),
+                (0xFB, 0xBF, 0x24),
+                (0x60, 0xA5, 0xFA),
+                (0xC0, 0x84, 0xFC),
+                (0x22, 0xD3, 0xEE),
+                (0xCB, 0xD5, 0xE1),
+                (0x47, 0x55, 0x69),
+                (0xFC, 0xA5, 0xA5),
+                (0x6E, 0xE7, 0xB7),
+                (0xFD, 0xE6, 0x8A),
+                (0x93, 0xC5, 0xFD),
+                (0xD8, 0xB4, 0xFE),
+                (0x67, 0xE8, 0xF9),
+                (0xF8, 0xFA, 0xFC),
+            ],
+        }
+    }
+}
+
+/// Resolves an Alacritty color table index (ANSI 0..=15, xterm-256 16..=255, or
+/// `NamedColor::{Foreground, Background, Cursor}`) into an `Rgb` value for OSC query replies.
+pub fn resolve_query_palette_rgb(palette: &TerminalQueryPalette, index: usize) -> Rgb {
+    let to_rgb = |(r, g, b): (u8, u8, u8)| Rgb { r, g, b };
+    match index {
+        0..=15 => to_rgb(palette.ansi[index]),
+        16..=231 => {
+            const CUBE: [u8; 6] = [0x00, 0x5F, 0x87, 0xAF, 0xD7, 0xFF];
+            let n = index - 16;
+            let r = CUBE[n / 36];
+            let g = CUBE[(n / 6) % 6];
+            let b = CUBE[n % 6];
+            Rgb { r, g, b }
+        }
+        232..=255 => {
+            let v = 8u8.saturating_add(((index - 232) as u8).saturating_mul(10));
+            Rgb { r: v, g: v, b: v }
+        }
+        idx if idx == NamedColor::Foreground as usize
+            || idx == NamedColor::BrightForeground as usize
+            || idx == NamedColor::DimForeground as usize =>
+        {
+            to_rgb(palette.fg)
+        }
+        idx if idx == NamedColor::Background as usize => to_rgb(palette.bg),
+        idx if idx == NamedColor::Cursor as usize => to_rgb(palette.cursor),
+        idx if idx >= NamedColor::DimBlack as usize && idx <= NamedColor::DimWhite as usize => {
+            let (r, g, b) = palette.ansi[idx - NamedColor::DimBlack as usize];
+            Rgb {
+                r: ((r as u16 * 2) / 3) as u8,
+                g: ((g as u16 * 2) / 3) as u8,
+                b: ((b as u16 * 2) / 3) as u8,
+            }
+        }
+        _ => to_rgb(palette.fg),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderCell {
     pub c: char,
     pub zerowidth: Option<Vec<char>>,
     pub fg: Color,
     pub bg: Color,
+    pub underline_color: Option<Color>,
     pub flags: Flags,
     pub selected: bool,
     pub search_match: bool,
@@ -518,6 +601,7 @@ struct TermEventProxy {
     wakeup_cb: Arc<dyn Fn() + Send + Sync>,
     wakeup_pending: Arc<AtomicBool>,
     live_title: Arc<Mutex<Option<String>>>,
+    query_palette: Arc<Mutex<TerminalQueryPalette>>,
 }
 
 impl TermEventProxy {
@@ -551,6 +635,15 @@ impl EventListener for TermEventProxy {
                     .push(TerminalNotification::ClipboardStore(data));
                 self.trigger_wakeup();
             }
+            Event::ColorRequest(index, formatter) => {
+                let palette = *self.query_palette.lock();
+                let rgb = resolve_query_palette_rgb(&palette, index);
+                let reply = formatter(rgb);
+                if let Some(writer) = self.pty_writer.lock().as_mut() {
+                    let _ = writer.write_all(reply.as_bytes());
+                    let _ = writer.flush();
+                }
+            }
             Event::PtyWrite(text) => {
                 if let Some(writer) = self.pty_writer.lock().as_mut() {
                     let _ = writer.write_all(text.as_bytes());
@@ -567,7 +660,7 @@ impl EventListener for TermEventProxy {
 
 fn to_cursor_shape(setting: CursorStyleSetting) -> CursorShape {
     match setting {
-        CursorStyleSetting::Block => CursorShape::Block,
+        CursorStyleSetting::Block | CursorStyleSetting::SoftBlock => CursorShape::Block,
         CursorStyleSetting::Beam => CursorShape::Beam,
         CursorStyleSetting::Underline => CursorShape::Underline,
     }
@@ -669,9 +762,17 @@ struct OutputPipeline {
     tracked_primary_history: Arc<Mutex<usize>>,
     live_scrollback_cap: Arc<AtomicUsize>,
     scrollback_archive: Arc<Mutex<ScrollbackArchive>>,
+    default_cursor_shape: Arc<Mutex<CursorShape>>,
+    cursor_programs_lock: Arc<AtomicBool>,
 }
 
 impl OutputPipeline {
+    fn locked_cursor_shape(&self) -> Option<CursorShape> {
+        self.cursor_programs_lock
+            .load(Ordering::Acquire)
+            .then(|| *self.default_cursor_shape.lock())
+    }
+
     fn trigger_wakeup(&self) {
         if !self.wakeup_pending.swap(true, Ordering::AcqRel) {
             (self.wakeup_cb)();
@@ -734,6 +835,7 @@ impl OutputPipeline {
                                         self.history_pushed_total.load(Ordering::Relaxed),
                                         &[],
                                         None,
+                                        self.locked_cursor_shape(),
                                     );
                                     *self.sync_frozen.lock() = Some((snap, Instant::now()));
                                     is_frozen = true;
@@ -935,6 +1037,7 @@ fn build_snapshot_from_term(
     history_pushed_total: u64,
     search_matches: &[SearchMatch],
     active_match: Option<usize>,
+    locked_cursor_shape: Option<CursorShape>,
 ) -> TerminalSnapshot {
     let content = term.renderable_content();
     let cols = term.columns();
@@ -947,14 +1050,21 @@ fn build_snapshot_from_term(
 
     let cursor_point = content.cursor.point;
     let cursor_row_i32 = cursor_point.line.0 + display_offset as i32;
-    let cursor_visible = content.cursor.shape != CursorShape::Hidden
+    let cursor_shape = if content.cursor.shape == CursorShape::Hidden {
+        CursorShape::Hidden
+    } else if let Some(locked) = locked_cursor_shape {
+        locked
+    } else {
+        content.cursor.shape
+    };
+    let cursor_visible = cursor_shape != CursorShape::Hidden
         && cursor_row_i32 >= 0
         && (cursor_row_i32 as usize) < rows;
 
     let cursor = RenderCursor {
         row: cursor_row_i32.clamp(0, rows.saturating_sub(1) as i32) as usize,
         col: cursor_point.column.0.min(cols.saturating_sub(1)),
-        shape: content.cursor.shape,
+        shape: cursor_shape,
         visible: cursor_visible,
     };
 
@@ -972,8 +1082,9 @@ fn build_snapshot_from_term(
                 RenderCell {
                     c: ' ',
                     zerowidth: None,
-                    fg: Color::Named(alacritty_terminal::vte::ansi::NamedColor::Foreground),
-                    bg: Color::Named(alacritty_terminal::vte::ansi::NamedColor::Background),
+                    fg: Color::Named(NamedColor::Foreground),
+                    bg: Color::Named(NamedColor::Background),
+                    underline_color: None,
                     flags: Flags::empty(),
                     selected: false,
                     search_match: false,
@@ -994,13 +1105,14 @@ fn build_snapshot_from_term(
             continue;
         }
         let selected = selection_range.is_some_and(|range| {
-            range.contains_cell(&indexed, cursor_point, content.cursor.shape)
+            range.contains_cell(&indexed, cursor_point, cursor_shape)
         });
         grid[screen_row as usize].cells[col] = RenderCell {
             c: indexed.cell.c,
             zerowidth: indexed.cell.zerowidth().map(|z| z.to_vec()),
             fg: indexed.cell.fg,
             bg: indexed.cell.bg,
+            underline_color: indexed.cell.underline_color(),
             flags: indexed.cell.flags,
             selected,
             search_match: false,
@@ -1054,6 +1166,8 @@ pub struct TerminalEngine {
     pty_writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
     live_title: Arc<Mutex<Option<String>>>,
+    query_palette: Arc<Mutex<TerminalQueryPalette>>,
+    cursor_programs_lock: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     last_input_ms: Arc<AtomicU64>,
     reader_cancelled: Arc<AtomicBool>,
@@ -1077,6 +1191,8 @@ impl TerminalEngine {
         let wakeup_pending = Arc::new(AtomicBool::new(false));
         let live_title = Arc::new(Mutex::new(None));
         let live_cwd = Arc::new(Mutex::new(PathBuf::from("/")));
+        let query_palette = Arc::new(Mutex::new(TerminalQueryPalette::default()));
+        let cursor_programs_lock = Arc::new(AtomicBool::new(false));
 
         let proxy = TermEventProxy {
             events: Arc::clone(&events),
@@ -1084,12 +1200,14 @@ impl TerminalEngine {
             wakeup_cb: Arc::clone(&wakeup_cb),
             wakeup_pending: Arc::clone(&wakeup_pending),
             live_title: Arc::clone(&live_title),
+            query_palette: Arc::clone(&query_palette),
         };
         let config = TermConfig {
             scrolling_history: alacritty_history_limit(scrollback_lines),
             osc52: Osc52::OnlyCopy,
             ..TermConfig::default()
         };
+        let default_shape = config.default_cursor_style.shape;
         let dims = TermDimensions {
             cols: cols.max(2),
             rows: rows.max(1),
@@ -1110,6 +1228,8 @@ impl TerminalEngine {
             tracked_primary_history: Arc::new(Mutex::new(0)),
             live_scrollback_cap: Arc::new(AtomicUsize::new(scrollback_lines)),
             scrollback_archive: Arc::new(Mutex::new(ScrollbackArchive::new())),
+            default_cursor_shape: Arc::new(Mutex::new(default_shape)),
+            cursor_programs_lock: Arc::clone(&cursor_programs_lock),
         };
         Self {
             pipeline,
@@ -1117,6 +1237,8 @@ impl TerminalEngine {
             pty_writer,
             child: Arc::new(Mutex::new(None)),
             live_title,
+            query_palette,
+            cursor_programs_lock,
             exited: Arc::new(AtomicBool::new(false)),
             last_input_ms: Arc::new(AtomicU64::new(0)),
             reader_cancelled: Arc::new(AtomicBool::new(false)),
@@ -1242,6 +1364,9 @@ impl TerminalEngine {
         let last_input_ms = Arc::new(AtomicU64::new(0));
         let grid_revision = Arc::new(AtomicU64::new(1));
         let reader_cancelled = Arc::new(AtomicBool::new(false));
+        let query_palette = Arc::new(Mutex::new(TerminalQueryPalette::default()));
+        let cursor_programs_lock = Arc::new(AtomicBool::new(false));
+        let default_shape = to_cursor_shape(cfg.cursor_shape);
 
         let proxy = TermEventProxy {
             events: Arc::clone(&events),
@@ -1249,11 +1374,12 @@ impl TerminalEngine {
             wakeup_cb: Arc::clone(&wakeup_cb),
             wakeup_pending: Arc::clone(&wakeup_pending),
             live_title: Arc::clone(&live_title),
+            query_palette: Arc::clone(&query_palette),
         };
         let term_config = TermConfig {
             scrolling_history: alacritty_history_limit(cfg.scrollback_lines),
             default_cursor_style: CursorStyle {
-                shape: to_cursor_shape(cfg.cursor_shape),
+                shape: default_shape,
                 blinking: cfg.cursor_blink,
             },
             semantic_escape_chars: if cfg.semantic_escape_chars.is_empty() {
@@ -1284,6 +1410,8 @@ impl TerminalEngine {
             tracked_primary_history: Arc::new(Mutex::new(0)),
             live_scrollback_cap: Arc::new(AtomicUsize::new(cfg.scrollback_lines)),
             scrollback_archive: Arc::new(Mutex::new(ScrollbackArchive::new())),
+            default_cursor_shape: Arc::new(Mutex::new(default_shape)),
+            cursor_programs_lock: Arc::clone(&cursor_programs_lock),
         };
         let child_arc: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>> =
             Arc::new(Mutex::new(Some(child)));
@@ -1389,12 +1517,29 @@ impl TerminalEngine {
             pty_writer,
             child: child_arc,
             live_title,
+            query_palette,
+            cursor_programs_lock,
             exited,
             last_input_ms,
             reader_cancelled,
             #[cfg(unix)]
             poller_token,
         })
+    }
+
+    /// Updates the RGB palette used to answer OSC 4 / 10 / 11 / 12 color queries.
+    pub fn set_query_palette(&self, palette: TerminalQueryPalette) {
+        *self.query_palette.lock() = palette;
+    }
+
+    /// When locked, ignores program `DECSCUSR` cursor-shape overrides and renders the user's
+    /// configured default cursor shape (while still respecting cursor visibility).
+    pub fn set_cursor_programs_lock(&self, locked: bool) {
+        let prev = self.cursor_programs_lock.swap(locked, Ordering::AcqRel);
+        if prev != locked {
+            self.pipeline.grid_revision.fetch_add(1, Ordering::Release);
+            self.pipeline.trigger_wakeup();
+        }
     }
 
     pub fn grid_revision(&self) -> u64 {
@@ -1784,6 +1929,8 @@ impl TerminalEngine {
         scrollback_lines: usize,
         semantic_escape_chars: &str,
     ) {
+        let default_shape = to_cursor_shape(shape);
+        *self.pipeline.default_cursor_shape.lock() = default_shape;
         self.pipeline
             .live_scrollback_cap
             .store(scrollback_lines, Ordering::Relaxed);
@@ -1791,7 +1938,7 @@ impl TerminalEngine {
         let config = TermConfig {
             scrolling_history: alacritty_history_limit(scrollback_lines),
             default_cursor_style: CursorStyle {
-                shape: to_cursor_shape(shape),
+                shape: default_shape,
                 blinking,
             },
             semantic_escape_chars: if semantic_escape_chars.is_empty() {
@@ -1836,6 +1983,7 @@ impl TerminalEngine {
                 self.pipeline.history_pushed_total.load(Ordering::Relaxed),
                 search_matches,
                 active_match,
+                self.pipeline.locked_cursor_shape(),
             );
             (snap, timed_out)
         };
@@ -1859,6 +2007,8 @@ impl TerminalEngine {
     }
 
     pub fn update_cursor_style(&self, shape: CursorStyleSetting, blink: bool, scrollback: usize) {
+        let default_shape = to_cursor_shape(shape);
+        *self.pipeline.default_cursor_shape.lock() = default_shape;
         self.pipeline
             .live_scrollback_cap
             .store(scrollback, Ordering::Relaxed);
@@ -1866,7 +2016,7 @@ impl TerminalEngine {
         let cfg = TermConfig {
             scrolling_history: alacritty_history_limit(scrollback),
             default_cursor_style: CursorStyle {
-                shape: to_cursor_shape(shape),
+                shape: default_shape,
                 blinking: blink,
             },
             osc52: Osc52::OnlyCopy,
@@ -2439,5 +2589,158 @@ mod tests {
             reply.starts_with("\x1b[") && reply.ends_with('R'),
             "expected immediate DSR cursor reply during BSU, got {reply:?}"
         );
+    }
+
+    #[test]
+    fn resolve_query_palette_rgb_covers_ansi_256_and_named_colors() {
+        let mut palette = TerminalQueryPalette::default();
+        palette.fg = (0x11, 0x22, 0x33);
+        palette.bg = (0x44, 0x55, 0x66);
+        palette.cursor = (0x77, 0x88, 0x99);
+        for i in 0..16 {
+            palette.ansi[i] = (i as u8 * 10, i as u8 * 11, i as u8 * 12);
+        }
+
+        // ANSI 0..=15
+        for i in 0..16 {
+            let rgb = resolve_query_palette_rgb(&palette, i);
+            assert_eq!((rgb.r, rgb.g, rgb.b), palette.ansi[i]);
+        }
+
+        // 256-color 6x6x6 cube (16..=231)
+        assert_eq!(
+            resolve_query_palette_rgb(&palette, 16),
+            Rgb { r: 0x00, g: 0x00, b: 0x00 }
+        );
+        assert_eq!(
+            resolve_query_palette_rgb(&palette, 196), // r=5, g=0, b=0
+            Rgb { r: 0xFF, g: 0x00, b: 0x00 }
+        );
+        assert_eq!(
+            resolve_query_palette_rgb(&palette, 21), // r=0, g=0, b=5
+            Rgb { r: 0x00, g: 0x00, b: 0xFF }
+        );
+        assert_eq!(
+            resolve_query_palette_rgb(&palette, 231), // r=5, g=5, b=5
+            Rgb { r: 0xFF, g: 0xFF, b: 0xFF }
+        );
+
+        // Grayscale ramp (232..=255)
+        assert_eq!(
+            resolve_query_palette_rgb(&palette, 232),
+            Rgb { r: 8, g: 8, b: 8 }
+        );
+        assert_eq!(
+            resolve_query_palette_rgb(&palette, 255),
+            Rgb { r: 238, g: 238, b: 238 }
+        );
+
+        // Named Foreground, Background, Cursor
+        assert_eq!(
+            resolve_query_palette_rgb(&palette, NamedColor::Foreground as usize),
+            Rgb { r: 0x11, g: 0x22, b: 0x33 }
+        );
+        assert_eq!(
+            resolve_query_palette_rgb(&palette, NamedColor::Background as usize),
+            Rgb { r: 0x44, g: 0x55, b: 0x66 }
+        );
+        assert_eq!(
+            resolve_query_palette_rgb(&palette, NamedColor::Cursor as usize),
+            Rgb { r: 0x77, g: 0x88, b: 0x99 }
+        );
+    }
+
+    #[test]
+    fn osc_color_queries_reply_with_live_palette() {
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let engine = TerminalEngine::new_headless(40, 6, 100);
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        *engine.pty_writer.lock() = Some(Box::new(CaptureWriter(Arc::clone(&captured))));
+
+        let mut palette = TerminalQueryPalette::default();
+        palette.fg = (0xAB, 0xCD, 0xEF);
+        palette.bg = (0x10, 0x20, 0x30);
+        palette.cursor = (0xFE, 0xDC, 0xBA);
+        palette.ansi[1] = (0xCC, 0x33, 0x11);
+        engine.set_query_palette(palette);
+
+        // Query OSC 10 (fg), OSC 11 (bg), OSC 12 (cursor), OSC 4;1 (ANSI red)
+        engine.advance_bytes(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07\x1b]4;1;?\x07");
+        let reply = String::from_utf8(captured.lock().clone()).unwrap();
+        assert!(reply.contains("\x1b]10;rgb:abab/cdcd/efef\x07"), "got {reply:?}");
+        assert!(reply.contains("\x1b]11;rgb:1010/2020/3030\x07"), "got {reply:?}");
+        assert!(reply.contains("\x1b]12;rgb:fefe/dcdc/baba\x07"), "got {reply:?}");
+        assert!(reply.contains("\x1b]4;1;rgb:cccc/3333/1111\x07"), "got {reply:?}");
+    }
+
+    #[test]
+    fn sgr_58_underline_color_populates_render_cell_and_row_stamp() {
+        let engine = TerminalEngine::new_headless(40, 4, 100);
+        engine.advance_bytes(b"\x1b[4:3;58:2::255:100:50mA\x1b[0m");
+        let snap1 = engine.snapshot(&[], None);
+        assert_eq!(snap1.grid[0].cells[0].c, 'A');
+        assert_eq!(
+            snap1.grid[0].cells[0].underline_color,
+            Some(Color::Spec(Rgb {
+                r: 255,
+                g: 100,
+                b: 50
+            }))
+        );
+        let stamp1 = snap1.grid[0].stamp;
+
+        // Changing underline color on the same character must change the row stamp.
+        engine.advance_bytes(b"\x1b[H\x1b[4:3;58:5:196mA\x1b[0m");
+        let snap2 = engine.snapshot(&[], None);
+        assert_eq!(
+            snap2.grid[0].cells[0].underline_color,
+            Some(Color::Indexed(196))
+        );
+        assert_ne!(snap2.grid[0].stamp, stamp1);
+    }
+
+    #[test]
+    fn cursor_programs_lock_ignores_decscusr_but_preserves_visibility() {
+        let engine = TerminalEngine::new_headless(40, 4, 100);
+        // Default shape is Block. Send DECSCUSR 5 (blinking beam).
+        engine.advance_bytes(b"\x1b[5 q");
+        assert_eq!(engine.snapshot(&[], None).cursor.shape, CursorShape::Beam);
+
+        // Lock cursor shape -> reverts to configured default (Block).
+        engine.set_cursor_programs_lock(true);
+        let locked_snap = engine.snapshot(&[], None);
+        assert_eq!(locked_snap.cursor.shape, CursorShape::Block);
+        assert!(locked_snap.cursor.visible);
+
+        // Hiding cursor via DECTCEM must still hide it even when locked.
+        engine.advance_bytes(b"\x1b[?25l");
+        let hidden_snap = engine.snapshot(&[], None);
+        assert_eq!(hidden_snap.cursor.shape, CursorShape::Hidden);
+        assert!(!hidden_snap.cursor.visible);
+
+        // Showing cursor again restores locked default shape.
+        engine.advance_bytes(b"\x1b[?25h");
+        assert_eq!(engine.snapshot(&[], None).cursor.shape, CursorShape::Block);
+
+        // Updating user cursor style updates the locked shape.
+        engine.update_cursor_style(CursorStyleSetting::Underline, false, 100);
+        assert_eq!(
+            engine.snapshot(&[], None).cursor.shape,
+            CursorShape::Underline
+        );
+
+        // Unlocking resumes DECSCUSR Beam override.
+        engine.set_cursor_programs_lock(false);
+        assert_eq!(engine.snapshot(&[], None).cursor.shape, CursorShape::Beam);
     }
 }

@@ -49,6 +49,8 @@ actions!(
         SelectTab8,
         SelectTab9,
         CycleLayout,
+        ToggleRail,
+        OpenThemePicker,
         ToggleFilesPanel,
         ToggleGitPanel,
         ToggleCommandPalette,
@@ -115,7 +117,9 @@ macro_rules! shortcut_def {
 }
 
 pub const SHORTCUT_DEFS: &[ShortcutDef] = &[
-    shortcut_def!("cycle_layout", "Cycle workspace layout (8 styles)", "Layouts", "ctrl-cmd-l", None, CycleLayout),
+    shortcut_def!("cycle_layout", "Cycle workspace layout (5 styles)", "Layouts", "ctrl-cmd-l", None, CycleLayout),
+    shortcut_def!("toggle_rail", "Toggle Rail sidebar", "Layouts", "cmd-b", None, ToggleRail),
+    shortcut_def!("open_theme_picker", "Open Theme Picker (live preview)", "Navigation", "ctrl-cmd-t", None, OpenThemePicker),
     shortcut_def!("toggle_files", "Toggle Files & code editor sidebar", "Layouts", "ctrl-cmd-e", None, ToggleFilesPanel),
     shortcut_def!("toggle_git", "Toggle Git & Changes companion panel", "Layouts", "ctrl-cmd-g", None, ToggleGitPanel),
     shortcut_def!("diff_keep_hunk", "Keep current agent diff hunk", "Diff Review", "cmd-y", Some("DiffReview"), DiffKeepHunk),
@@ -402,6 +406,8 @@ pub fn register_menus(cx: &mut App) {
             name: "View".into(),
             items: vec![
                 MenuItem::action("Cycle Layout", CycleLayout),
+                MenuItem::action("Toggle Rail Sidebar", ToggleRail),
+                MenuItem::action("Theme Picker…", OpenThemePicker),
                 MenuItem::action("Toggle Files & Viewer", ToggleFilesPanel),
                 MenuItem::action("Open Coding Agent", OpenAgent),
                 MenuItem::action("Agent Session History…", OpenAgentHistory),
