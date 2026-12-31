@@ -7,36 +7,30 @@
 //! 4. **Shell & Lifecycle** — Default shell, startup directory with Browse, bell behavior, exit & close policy
 
 use crate::settings::components::{
-    choice_chip, dim_if, inline_reset_button, neutral_plate_bg, section_footnote, section_group,
-    segmented_control, setting_row_ex, setting_slider_row,
+    choice_chip, dim_if, inline_reset_button, neutral_plate_bg, recessed_bg, section_footnote,
+    section_group, section_surface_bg, segmented_control, setting_row_ex, setting_slider_row,
 };
 use crate::shell::ShellView;
-use crate::theme::{AppThemeState, ThemeTokens, px, resolve_mono_font_family};
+use crate::theme::{
+    AppThemeState, FontPickerFilter, ThemeTokens, font_picker_entries,
+    installed_visible_font_count, is_font_installed, px, refresh_system_font_cache,
+    resolve_mono_font_family,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, Context, CursorStyle, FontWeight, Hsla, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
+    MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, div,
 };
 use term_core::{
     AppSettings, BellBehavior, CloseOnExit, CursorStyleSetting, DEFAULT_SEMANTIC_ESCAPE_CHARS,
     PointerShape, ScrollbarVisibility,
 };
-
-const CURATED_MONO_FONTS: &[&str] = &[
-    "Geist Mono",
-    "JetBrains Mono",
-    "SF Mono",
-    "Menlo",
-    "Fira Code",
-    "Cascadia Code",
-    "MesloLGS NF",
-    "Iosevka",
-];
 
 const SCROLLBACK_PRESETS: &[(&str, usize)] = &[
     ("2,000", 2_000),
@@ -45,6 +39,516 @@ const SCROLLBACK_PRESETS: &[(&str, usize)] = &[
     ("25,000", 25_000),
     ("50,000", 50_000),
 ];
+
+/// Reusable searchable Font Family dropdown used in Terminal settings and Settings Search.
+pub fn render_font_family_picker(
+    shell: &ShellView,
+    settings: &AppSettings,
+    defaults: &AppSettings,
+    tokens: &ThemeTokens,
+    id_prefix: &'static str,
+    cx: &mut Context<ShellView>,
+) -> AnyElement {
+    let active_font = settings.font_family.as_str();
+    let font_mod = !active_font.eq_ignore_ascii_case(&defaults.font_family);
+    let active_installed = is_font_installed(active_font);
+    let resolved_active = resolve_mono_font_family(active_font);
+    let is_open = shell.settings_ui.font_picker_open;
+    let active_filter = shell.settings_ui.font_picker_filter;
+    let query = shell.settings_ui.font_search_query.as_str();
+    let hover_bg = tokens.hover_bg;
+    let plate_bg = neutral_plate_bg(tokens);
+    let surface_bg = section_surface_bg(tokens);
+    let track_bg = recessed_bg(tokens);
+    let default_font_family = defaults.font_family.clone();
+
+    let trigger_btn = div()
+        .id(SharedString::from(format!("{id_prefix}-trigger")))
+        .w(px(268.0))
+        .h(px(30.0))
+        .px(px(10.0))
+        .rounded(px(7.0))
+        .cursor(CursorStyle::PointingHand)
+        .bg(if is_open { plate_bg } else { track_bg })
+        .border_1()
+        .border_color(if is_open {
+            tokens.border_strong
+        } else {
+            tokens.border_subtle
+        })
+        .hover(move |s| s.bg(hover_bg))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.settings_ui.font_picker_open = !this.settings_ui.font_picker_open;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(resolved_active.clone())
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.text)
+                        .child(active_font.to_string()),
+                )
+                .when(!active_installed, |el| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(tokens.warning.opacity(0.14))
+                            .text_size(px(9.5))
+                            .text_color(tokens.warning)
+                            .child(format!("→ {}", resolved_active)),
+                    )
+                }),
+        )
+        .child(
+            Icon::new(if is_open {
+                IconName::ChevronUp
+            } else {
+                IconName::ChevronDown
+            })
+            .size(px(12.0))
+            .text_color(tokens.text_faint),
+        );
+
+    let dropdown_panel: Option<AnyElement> = is_open.then(|| {
+        let entries = font_picker_entries(active_filter, query);
+        let all_installed_count = installed_visible_font_count();
+        let installed_count = entries.iter().filter(|e| e.installed).count();
+        let uninstalled_count = entries.len().saturating_sub(installed_count);
+        let trimmed_query = query.trim();
+        let exact_match = !trimmed_query.is_empty()
+            && entries
+                .iter()
+                .any(|e| e.family.eq_ignore_ascii_case(trimmed_query));
+
+        let mut list_items: Vec<AnyElement> = Vec::with_capacity(entries.len() + 4);
+        let mut emitted_installed_hdr = false;
+        let mut emitted_catalog_hdr = false;
+
+        for (idx, entry) in entries.into_iter().enumerate() {
+            if active_filter == FontPickerFilter::Monospace {
+                if entry.installed && !emitted_installed_hdr {
+                    emitted_installed_hdr = true;
+                    list_items.push(
+                        div()
+                            .px(px(10.0))
+                            .pt(px(6.0))
+                            .pb(px(3.0))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.text_faint)
+                            .child(format!("INSTALLED MONOSPACE ({installed_count})"))
+                            .into_any_element(),
+                    );
+                } else if !entry.installed && !emitted_catalog_hdr {
+                    emitted_catalog_hdr = true;
+                    list_items.push(
+                        div()
+                            .px(px(10.0))
+                            .pt(px(8.0))
+                            .pb(px(3.0))
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(tokens.text_faint)
+                            .child(format!(
+                                "MORE CODING FONTS · INSTALL VIA HOMEBREW ({uninstalled_count})"
+                            ))
+                            .into_any_element(),
+                    );
+                }
+            }
+
+            let is_selected = active_font.eq_ignore_ascii_case(&entry.family);
+            let fam_click = entry.family.clone();
+            let fam_label = entry.family.clone();
+            let preview_family: SharedString = if entry.installed {
+                SharedString::from(entry.family.clone())
+            } else {
+                tokens.ui_sans.clone()
+            };
+            let brew_cask = entry.brew_cask;
+
+            list_items.push(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-item-{idx}")))
+                    .w_full()
+                    .min_h(px(32.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .bg(if is_selected {
+                        plate_bg
+                    } else {
+                        Hsla::transparent_black()
+                    })
+                    .when(!is_selected, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let fam = fam_click.clone();
+                        this.mutate_settings(|s| s.font_family = fam, cx);
+                        this.settings_ui.font_picker_open = false;
+                        this.settings_ui.font_search_query.clear();
+                        this.settings_controls
+                            .font_search_input
+                            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(preview_family.clone())
+                                    .text_size(px(12.2))
+                                    .font_weight(if is_selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if entry.installed {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_muted
+                                    })
+                                    .child(fam_label),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(px(10.3))
+                                    .text_color(tokens.text_faint)
+                                    .child(entry.note),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(entry.installed, |el| {
+                                el.child(
+                                    div()
+                                        .font_family(preview_family)
+                                        .text_size(px(11.0))
+                                        .text_color(tokens.text_faint)
+                                        .child("fn -> != 0O"),
+                                )
+                            })
+                            .when(!entry.installed, |el| {
+                                el.when_some(brew_cask, |el2, cask| {
+                                    let fam_for_install = entry.family.clone();
+                                    el2.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "{id_prefix}-install-{idx}"
+                                            )))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(5.0))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .bg(tokens.accent.opacity(0.14))
+                                            .hover(|s| s.bg(tokens.accent.opacity(0.24)))
+                                            .text_size(px(10.2))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(tokens.accent)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                let target_fam = fam_for_install.clone();
+                                                this.mutate_settings(
+                                                    |s| s.font_family = target_fam,
+                                                    cx,
+                                                );
+                                                this.run_command_in_terminal(
+                                                    format!("brew install --cask {cask}"),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Install"),
+                                    )
+                                })
+                                .when(brew_cask.is_none(), |el2| {
+                                    el2.child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(tokens.text_faint)
+                                            .child("Not installed"),
+                                    )
+                                })
+                            })
+                            .when(is_selected, |el| {
+                                el.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(12.0))
+                                        .text_color(tokens.accent),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if list_items.is_empty() {
+            list_items.push(
+                div()
+                    .px(px(10.0))
+                    .py(px(14.0))
+                    .text_size(px(11.5))
+                    .text_color(tokens.text_faint)
+                    .child("No matching fonts found.")
+                    .into_any_element(),
+            );
+        }
+
+        if !trimmed_query.is_empty() && !exact_match {
+            let custom_name = trimmed_query.to_string();
+            let custom_label = format!("Use custom font \"{custom_name}\"");
+            list_items.push(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-custom")))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .hover(move |s| s.bg(hover_bg))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let fam = custom_name.clone();
+                        this.mutate_settings(|s| s.font_family = fam, cx);
+                        this.settings_ui.font_picker_open = false;
+                        this.settings_ui.font_search_query.clear();
+                        this.settings_controls
+                            .font_search_input
+                            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(IconName::Plus)
+                            .size(px(11.0))
+                            .text_color(tokens.accent),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(tokens.accent)
+                            .child(custom_label),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .w_full()
+            .mt(px(4.0))
+            .rounded(px(9.0))
+            .bg(surface_bg)
+            .border_1()
+            .border_color(tokens.border_strong)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            // Search + filter toolbar
+            .child(
+                div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .border_b_1()
+                    .border_color(tokens.border_subtle)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&shell.settings_controls.font_search_input)
+                                .small()
+                                .appearance(false)
+                                .cleanable(true)
+                                .prefix(
+                                    Icon::new(IconName::Search)
+                                        .size(px(12.0))
+                                        .text_color(tokens.text_faint),
+                                ),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(track_bg)
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_prefix}-tab-mono")))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.5))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if active_filter == FontPickerFilter::Monospace {
+                                        plate_bg
+                                    } else {
+                                        Hsla::transparent_black()
+                                    })
+                                    .text_size(px(10.8))
+                                    .font_weight(if active_filter == FontPickerFilter::Monospace {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active_filter == FontPickerFilter::Monospace {
+                                        tokens.text
+                                    } else {
+                                        tokens.text_muted
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_ui.font_picker_filter =
+                                            FontPickerFilter::Monospace;
+                                        cx.notify();
+                                    }))
+                                    .child("Monospace"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_prefix}-tab-all")))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.5))
+                                    .cursor(CursorStyle::PointingHand)
+                                    .bg(if active_filter == FontPickerFilter::AllInstalled {
+                                        plate_bg
+                                    } else {
+                                        Hsla::transparent_black()
+                                    })
+                                    .text_size(px(10.8))
+                                    .font_weight(
+                                        if active_filter == FontPickerFilter::AllInstalled {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        },
+                                    )
+                                    .text_color(
+                                        if active_filter == FontPickerFilter::AllInstalled {
+                                            tokens.text
+                                        } else {
+                                            tokens.text_muted
+                                        },
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_ui.font_picker_filter =
+                                            FontPickerFilter::AllInstalled;
+                                        cx.notify();
+                                    }))
+                                    .child(format!("All ({all_installed_count})")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-refresh")))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(move |s| s.bg(hover_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                refresh_system_font_cache(cx);
+                                this.show_toast(
+                                    "Refreshed installed system fonts".to_string(),
+                                    cx,
+                                );
+                                cx.notify();
+                            }))
+                            .child(
+                                Icon::new(IconName::RotateCcw)
+                                    .size(px(11.5))
+                                    .text_color(tokens.text_muted),
+                            ),
+                    ),
+            )
+            // Scrollable font list
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-list")))
+                    .w_full()
+                    .max_h(px(320.0))
+                    .p(px(4.0))
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .children(list_items),
+            )
+            .into_any_element()
+    });
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .pb(px(4.0))
+        .child(setting_row_ex(
+            "Font family",
+            Some("Choose from installed monospace, 50+ coding & Nerd Fonts, or any macOS font."),
+            font_mod,
+            font_mod.then(|| {
+                let def_font = default_font_family.clone();
+                inline_reset_button(
+                    SharedString::from(format!("{id_prefix}-reset")),
+                    move |this, window, cx| {
+                        let target = def_font.clone();
+                        this.mutate_settings(|s| s.font_family = target, cx);
+                        let next = cx.global::<AppThemeState>().settings.clone();
+                        this.settings_controls.sync_from_settings(&next, window, cx);
+                    },
+                    cx,
+                )
+            }),
+            tokens,
+            trigger_btn.into_any_element(),
+        ))
+        .when_some(dropdown_panel, |el, panel| el.child(panel))
+        .into_any_element()
+}
 
 fn approx_ne(a: f32, b: f32, eps: f32) -> bool {
     (a - b).abs() > eps
@@ -58,12 +562,8 @@ pub fn render(
 ) -> AnyElement {
     let defaults = AppSettings::default();
     let c = &shell.settings_controls;
-    let active_font = settings.font_family.as_str();
 
     // ── 1. Typography ─────────────────────────────────────────────────────
-    let font_mod = !settings
-        .font_family
-        .eq_ignore_ascii_case(&defaults.font_family);
     let size_mod = approx_ne(settings.font_size, defaults.font_size, 0.05);
     let lh_mod = approx_ne(
         settings.line_height_multiplier,
@@ -72,90 +572,9 @@ pub fn render(
     );
     let ligatures_mod = settings.font_ligatures != defaults.font_ligatures;
     let bold_mod = settings.bold_is_bright != defaults.bold_is_bright;
-    let hover_bg = tokens.hover_bg;
-    let plate_bg = neutral_plate_bg(tokens);
 
-    let default_font_family = defaults.font_family.clone();
-    let font_family_block = div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .pb(px(6.0))
-        .child(setting_row_ex(
-            "Font family",
-            Some("Enter any installed macOS monospace family or pick a curated font below."),
-            font_mod,
-            font_mod.then(|| {
-                let def_font = default_font_family.clone();
-                inline_reset_button(
-                    "reset-font-family",
-                    move |this, window, cx| {
-                        let target = def_font.clone();
-                        this.mutate_settings(|s| s.font_family = target, cx);
-                        let next = cx.global::<AppThemeState>().settings.clone();
-                        this.settings_controls.sync_from_settings(&next, window, cx);
-                    },
-                    cx,
-                )
-            }),
-            tokens,
-            div()
-                .w(px(220.0))
-                .child(Input::new(&c.font_family_input).small())
-                .into_any_element(),
-        ))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(5.0))
-                .children(CURATED_MONO_FONTS.iter().map(|&fam| {
-                    let active = active_font.eq_ignore_ascii_case(fam);
-                    let border_col = if active {
-                        tokens.border_strong
-                    } else {
-                        tokens.border_subtle
-                    };
-                    div()
-                        .id(SharedString::from(format!("term-font-{fam}")))
-                        .h(px(26.0))
-                        .px(px(10.0))
-                        .rounded(px(6.0))
-                        .cursor(CursorStyle::PointingHand)
-                        .bg(if active {
-                            plate_bg
-                        } else {
-                            Hsla::transparent_black()
-                        })
-                        .border_1()
-                        .border_color(border_col)
-                        .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
-                        .flex()
-                        .items_center()
-                        .font_family(resolve_mono_font_family(fam))
-                        .text_size(px(11.3))
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(if active {
-                            tokens.text
-                        } else {
-                            tokens.text_muted
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.mutate_settings(|s| s.font_family = fam.to_string(), cx);
-                            let next = cx.global::<AppThemeState>().settings.clone();
-                            this.settings_controls.sync_from_settings(&next, window, cx);
-                        }))
-                        .child(fam)
-                })),
-        )
-        .into_any_element();
+    let font_family_block =
+        render_font_family_picker(shell, settings, &defaults, tokens, "term-font", cx);
 
     let typography_section = section_group(
         "Typography",

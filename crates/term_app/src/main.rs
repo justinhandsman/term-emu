@@ -11,6 +11,7 @@ mod file_preview_pane;
 mod files_panel;
 mod frame_pace;
 mod git_panel;
+mod macos_menubar;
 mod macos_notifications;
 mod mcp_marketplace;
 mod memory_pane;
@@ -63,14 +64,60 @@ use term_core::{
     classify_notification_kind, default_automations_path, default_browser_socket_path,
     default_daemon_socket_path, default_notify_socket_path, default_settings_path,
     default_workspace_socket_path, load_automations_store, load_settings, normalize_agent_label,
-    parse_agent_hook_payload, post_event_to_local_webhook, run_browser_mcp_stdio,
+    parse_agent_hook_payload, post_event_to_local_webhook, run_browser_mcp_stdio_with_caller,
     run_memory_mcp_stdio, run_render_prompt_cli, run_session_daemon, run_workspace_mcp_stdio,
     sample_webhook_payload, send_browser_command, send_hook_notification, send_shell_command,
     send_workspace_command, truncate_chars,
 };
 use theme::AppThemeState;
 
+fn install_crash_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("<unnamed>");
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<non-string panic payload>".to_string()
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = format!(
+            "=== TermEmu v{CURRENT_VERSION} panic (unix={ts}, thread={thread_name}) ===\nlocation: {location}\nmessage: {payload}\nbacktrace:\n{bt}\n\n"
+        );
+        eprintln!("{entry}");
+        if let Some(dir) = dirs::data_dir().map(|b| b.join("term-emu")) {
+            let _ = std::fs::create_dir_all(&dir);
+            let log_path = dir.join("crash.log");
+            if let Ok(meta) = std::fs::metadata(&log_path)
+                && meta.len() > 512 * 1024
+            {
+                let _ = std::fs::rename(&log_path, dir.join("crash.log.prev"));
+            }
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+            {
+                let _ = std::io::Write::write_all(&mut file, entry.as_bytes());
+            }
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() {
+    install_crash_panic_hook();
     startup::launch_mark("main");
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -128,7 +175,35 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("browser-mcp") {
         let sock = default_browser_socket_path()
             .unwrap_or_else(|| PathBuf::from("/tmp/termemu-browser.sock"));
-        run_browser_mcp_stdio(sock);
+        let mut caller_pane_id: Option<String> = None;
+        let mut caller_tab_id: Option<String> = None;
+        let mut i = 2usize;
+        while i < args.len() {
+            let a = &args[i];
+            if a == "--caller-pane-id" {
+                if let Some(val) = args.get(i + 1) {
+                    caller_pane_id = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(val) = a.strip_prefix("--caller-pane-id=") {
+                caller_pane_id = Some(val.to_string());
+                i += 1;
+                continue;
+            } else if a == "--caller-tab-id" {
+                if let Some(val) = args.get(i + 1) {
+                    caller_tab_id = Some(val.clone());
+                    i += 2;
+                    continue;
+                }
+            } else if let Some(val) = a.strip_prefix("--caller-tab-id=") {
+                caller_tab_id = Some(val.to_string());
+                i += 1;
+                continue;
+            }
+            i += 1;
+        }
+        run_browser_mcp_stdio_with_caller(sock, caller_pane_id, caller_tab_id);
         return;
     }
     if args.get(1).map(String::as_str) == Some("memory-mcp") {
@@ -420,6 +495,69 @@ fn run_workspace_ctl_cli(args: &[String]) {
     }
 }
 
+fn parse_browser_cli_command(args: &[String]) -> BrowserCommand {
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let mut pane_id: Option<String> = None;
+    let mut pip_flag = false;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--pip" {
+            pip_flag = true;
+            i += 1;
+        } else if a == "--pane-id" {
+            if let Some(val) = args.get(i + 1) {
+                pane_id = Some(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if let Some(val) = a.strip_prefix("--pane-id=") {
+            pane_id = Some(val.to_string());
+            i += 1;
+        } else {
+            positional.push(a.clone());
+            i += 1;
+        }
+    }
+    match sub {
+        "open" => BrowserCommand::Open {
+            url: positional.first().cloned().unwrap_or_default(),
+            mode: if pip_flag {
+                BrowserPlacement::Pip
+            } else {
+                BrowserPlacement::Pane
+            },
+            pane_id,
+        },
+        "pip" => BrowserCommand::Open {
+            url: positional.first().cloned().unwrap_or_default(),
+            mode: BrowserPlacement::Pip,
+            pane_id,
+        },
+        "navigate" | "goto" => BrowserCommand::Navigate {
+            url: positional.first().cloned().unwrap_or_default(),
+            pane_id,
+        },
+        "snapshot" => BrowserCommand::Snapshot {
+            pane_id,
+            max_chars: None,
+        },
+        "eval" => BrowserCommand::Eval {
+            script: positional.join(" "),
+            pane_id,
+        },
+        "click" => BrowserCommand::Click {
+            selector: positional.first().cloned(),
+            text: None,
+            pane_id,
+        },
+        "close" => BrowserCommand::Close { pane_id },
+        _ => BrowserCommand::List,
+    }
+}
+
 fn run_browser_cli(args: &[String]) {
     let sock = match default_browser_socket_path() {
         Some(p) => p,
@@ -428,42 +566,7 @@ fn run_browser_cli(args: &[String]) {
             std::process::exit(1);
         }
     };
-    let sub = args.first().map(String::as_str).unwrap_or("list");
-    let cmd = match sub {
-        "open" => BrowserCommand::Open {
-            url: args.get(1).cloned().unwrap_or_default(),
-            mode: if args.iter().any(|a| a == "--pip") {
-                BrowserPlacement::Pip
-            } else {
-                BrowserPlacement::Pane
-            },
-            pane_id: None,
-        },
-        "pip" => BrowserCommand::Open {
-            url: args.get(1).cloned().unwrap_or_default(),
-            mode: BrowserPlacement::Pip,
-            pane_id: None,
-        },
-        "navigate" | "goto" => BrowserCommand::Navigate {
-            url: args.get(1).cloned().unwrap_or_default(),
-            pane_id: None,
-        },
-        "snapshot" => BrowserCommand::Snapshot {
-            pane_id: None,
-            max_chars: None,
-        },
-        "eval" => BrowserCommand::Eval {
-            script: args[1..].join(" "),
-            pane_id: None,
-        },
-        "click" => BrowserCommand::Click {
-            selector: args.get(1).cloned(),
-            text: None,
-            pane_id: None,
-        },
-        "close" => BrowserCommand::Close { pane_id: None },
-        _ => BrowserCommand::List,
-    };
+    let cmd = parse_browser_cli_command(args);
     match send_browser_command(&sock, &cmd) {
         Ok(resp) => {
             if let Ok(json) = serde_json::to_string_pretty(&resp) {
@@ -1013,5 +1116,63 @@ fn run_trigger_cli(args: &[String]) {
             eprintln!("term-emu trigger error: {err}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod browser_cli_tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_eval_with_separate_and_equals_pane_id() {
+        let cmd = parse_browser_cli_command(&s(&[
+            "eval",
+            "--pane-id",
+            "11111111-1111-1111-1111-111111111111",
+            "document.body.innerText.slice(-450)",
+        ]));
+        assert_eq!(
+            cmd,
+            BrowserCommand::Eval {
+                script: "document.body.innerText.slice(-450)".to_string(),
+                pane_id: Some("11111111-1111-1111-1111-111111111111".to_string()),
+            }
+        );
+
+        let cmd_eq = parse_browser_cli_command(&s(&[
+            "eval",
+            "--pane-id=22222222-2222-2222-2222-222222222222",
+            "document.title",
+        ]));
+        assert_eq!(
+            cmd_eq,
+            BrowserCommand::Eval {
+                script: "document.title".to_string(),
+                pane_id: Some("22222222-2222-2222-2222-222222222222".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_open_with_pip_and_pane_id() {
+        let cmd = parse_browser_cli_command(&s(&[
+            "open",
+            "--pip",
+            "--pane-id",
+            "abc",
+            "https://example.com",
+        ]));
+        assert_eq!(
+            cmd,
+            BrowserCommand::Open {
+                url: "https://example.com".to_string(),
+                mode: BrowserPlacement::Pip,
+                pane_id: Some("abc".to_string()),
+            }
+        );
     }
 }

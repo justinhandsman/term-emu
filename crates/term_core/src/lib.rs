@@ -81,8 +81,9 @@ pub use automations::{
 pub use browser_ipc::{
     BROWSER_MCP_SERVER_NAME, BrowserCommand, BrowserIpcGuard, BrowserIpcRequest,
     BrowserPaneSummary, BrowserPlacement, BrowserResponse, build_builtin_browser_mcp_server,
-    default_browser_socket_path, display_label_for_url, normalize_browser_url,
-    run_browser_mcp_stdio, send_browser_command, start_browser_ipc_server,
+    build_builtin_browser_mcp_server_for_pane, default_browser_socket_path, display_label_for_url,
+    normalize_browser_url, run_browser_mcp_stdio, run_browser_mcp_stdio_with_caller,
+    send_browser_command, send_browser_command_with_caller, start_browser_ipc_server,
 };
 pub use files::{
     FileEntry, FileViewerContent, GitDiffLine, GitDiffLineKind, GitFileDiff, GitFileStatus,

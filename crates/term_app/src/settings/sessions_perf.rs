@@ -374,12 +374,67 @@ pub fn render(
         )
         .into_any_element();
 
+    let auto_daemon_modified = settings.auto_start_daemon != defaults.auto_start_daemon;
+    let default_auto_daemon = defaults.auto_start_daemon;
+    let auto_daemon_row = setting_row_ex(
+        "Auto-start daemon on launch",
+        Some("Automatically keep the per-user PTY session daemon running when TermEmu opens."),
+        auto_daemon_modified,
+        auto_daemon_modified.then(|| {
+            inline_reset_button(
+                "sw-auto-daemon-reset",
+                move |this, _, cx| {
+                    this.mutate_settings(|s| s.auto_start_daemon = default_auto_daemon, cx);
+                },
+                cx,
+            )
+        }),
+        tokens,
+        Switch::new("sw-auto-daemon")
+            .checked(settings.auto_start_daemon)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                let val = *checked;
+                this.mutate_settings(|s| s.auto_start_daemon = val, cx);
+                if val && !this.settings_ui.daemon_running {
+                    this.start_session_daemon_async(cx);
+                }
+            }))
+            .into_any_element(),
+    );
+
+    let menubar_modified = settings.show_menubar_icon != defaults.show_menubar_icon;
+    let default_menubar = defaults.show_menubar_icon;
+    let menubar_row = setting_row_ex(
+        "Show macOS menu bar icon",
+        Some("Display a TermEmu icon in the macOS top bar with live daemon status and quick actions."),
+        menubar_modified,
+        menubar_modified.then(|| {
+            inline_reset_button(
+                "sw-menubar-icon-reset",
+                move |this, _, cx| {
+                    this.mutate_settings(|s| s.show_menubar_icon = default_menubar, cx);
+                },
+                cx,
+            )
+        }),
+        tokens,
+        Switch::new("sw-menubar-icon")
+            .checked(settings.show_menubar_icon)
+            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                let val = *checked;
+                this.mutate_settings(|s| s.show_menubar_icon = val, cx);
+            }))
+            .into_any_element(),
+    );
+
     let daemon_section = section_group(
         "Session Daemon (v0.2.0)",
         Some("Per-user background PTY daemon for instant reattach and crash-resilient sessions."),
         Some(daemon_refresh_btn),
         vec![
             daemon_status_row,
+            auto_daemon_row,
+            menubar_row,
             daemon_socket_row,
             daemon_launch_agent_row,
         ],

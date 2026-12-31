@@ -356,6 +356,7 @@ pub struct ShellView {
 
     horizontal_tab_scroll: gpui_kit::ScrollHandle,
     _macos_notif_click_task: Task<()>,
+    _macos_menubar_task: Task<()>,
     resizing_side_panel: Option<ActiveSidePanelResize>,
     live_rail_width: Option<f32>,
     resizing_rail: Option<ActiveRailResize>,
@@ -579,6 +580,74 @@ impl ShellView {
                             view.workspace.focus_pane(pid);
                             view.notifications.mark_pane_read(pid);
                             view.focus_active_pane(window, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        });
+        let (macos_menubar_tx, macos_menubar_rx) = smol::channel::unbounded::<()>();
+        if !is_driver {
+            crate::macos_menubar::set_visible(settings.show_menubar_icon);
+            crate::macos_menubar::set_wake_callback(move || {
+                let _ = macos_menubar_tx.try_send(());
+            });
+        }
+        let auto_start_daemon_at_launch = !is_driver && settings.auto_start_daemon;
+        let macos_menubar_task = cx.spawn_in(window, async move |this, cx| {
+            // Kick off startup daemon auto-start or status probe off the main thread.
+            if !is_driver {
+                let _ = this.update(cx, |view, cx| {
+                    view.sync_menubar_status(cx);
+                    if auto_start_daemon_at_launch {
+                        view.ensure_daemon_on_launch_async(cx);
+                    } else {
+                        view.probe_session_daemon_async(cx);
+                    }
+                });
+            }
+            while macos_menubar_rx.recv().await.is_ok() {
+                let actions = crate::macos_menubar::drain_actions();
+                if actions.is_empty() {
+                    continue;
+                }
+                let res = this.update_in(cx, |view, window, cx| {
+                    for action in actions {
+                        match action {
+                            crate::macos_menubar::MenuBarAction::ShowWindow => {
+                                window.activate_window();
+                            }
+                            crate::macos_menubar::MenuBarAction::NewTab => {
+                                window.activate_window();
+                                view.new_tab(window, cx);
+                            }
+                            crate::macos_menubar::MenuBarAction::OpenSettings => {
+                                window.activate_window();
+                                view.select_settings_category(
+                                    SettingsCategory::SessionsAndPerf,
+                                    window,
+                                    cx,
+                                );
+                                view.open_settings_pane(window, cx);
+                            }
+                            crate::macos_menubar::MenuBarAction::StartDaemon => {
+                                view.start_session_daemon_async(cx);
+                            }
+                            crate::macos_menubar::MenuBarAction::StopDaemon => {
+                                view.stop_session_daemon_async(cx);
+                            }
+                            crate::macos_menubar::MenuBarAction::InstallLaunchAgent => {
+                                view.install_daemon_launch_agent(cx);
+                            }
+                            crate::macos_menubar::MenuBarAction::RemoveLaunchAgent => {
+                                view.uninstall_daemon_launch_agent(cx);
+                            }
+                            crate::macos_menubar::MenuBarAction::RefreshStatus => {
+                                view.probe_session_daemon_async(cx);
+                            }
                         }
                     }
                     cx.notify();
@@ -824,6 +893,7 @@ impl ShellView {
 
             horizontal_tab_scroll: gpui_kit::ScrollHandle::new(),
             _macos_notif_click_task: macos_notif_click_task,
+            _macos_menubar_task: macos_menubar_task,
             resizing_side_panel: None,
             live_rail_width: None,
             resizing_rail: None,
@@ -1514,6 +1584,7 @@ impl ShellView {
                 }
                 AgentPaneEvent::ActivityChanged => {
                     this.sync_sidebar_activity_clock(cx);
+                    this.sync_menubar_status(cx);
                     cx.notify();
                 }
                 AgentPaneEvent::OpenFile { path } => {
@@ -1998,6 +2069,9 @@ impl ShellView {
         });
         self.browser_subs.insert(pane_id, sub);
         self.browser_panes.insert(pane_id, entity.clone());
+        // Immediately enforce native WKWebView visibility so spawning a browser pane
+        // inside a background/inactive tab never bleeds onto the currently viewed tab.
+        self.sync_browser_webview_visibility(cx);
         entity
     }
 
@@ -2078,10 +2152,31 @@ impl ShellView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> PaneId {
-        self.dock_plus_menu_open = false;
-        self.pane_menu = None;
-        self.tab_menu = None;
-        self.overlay = ActiveOverlay::None;
+        self.open_browser_pane_for_caller(raw_url, placement, None, None, window, cx)
+    }
+
+    fn open_browser_pane_for_caller(
+        &mut self,
+        raw_url: String,
+        placement: BrowserPlacement,
+        caller_tab_id: Option<TabId>,
+        caller_pane_id: Option<PaneId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PaneId {
+        let is_background_tab = caller_tab_id
+            .is_some_and(|tid| tid != self.workspace.active_tab_id)
+            || caller_pane_id.is_some_and(|pid| {
+                self.workspace
+                    .find_tab_for_pane(pid)
+                    .is_some_and(|tid| tid != self.workspace.active_tab_id)
+            });
+        if !is_background_tab {
+            self.dock_plus_menu_open = false;
+            self.pane_menu = None;
+            self.tab_menu = None;
+            self.overlay = ActiveOverlay::None;
+        }
 
         let url = normalize_browser_url(&raw_url);
         if placement == BrowserPlacement::Pip {
@@ -2117,13 +2212,22 @@ impl ShellView {
                 height: 330.0,
                 minimized: false,
             });
+            self.sync_browser_webview_visibility(cx);
             cx.notify();
             return pid;
         }
 
-        if let Some(pid) = self.workspace.open_browser_pane(url.clone(), SplitAxis::Horizontal) {
+        if let Some((opened_tab, pid)) = self.workspace.open_browser_pane_in_tab(
+            caller_tab_id,
+            caller_pane_id,
+            url.clone(),
+            SplitAxis::Horizontal,
+        ) {
             self.ensure_browser_spawned(pid, url, false, window, cx);
-            self.focus_active_pane(window, cx);
+            if opened_tab == self.workspace.active_tab_id {
+                self.focus_active_pane(window, cx);
+            }
+            self.sync_browser_webview_visibility(cx);
             self.schedule_session_save(cx);
             cx.notify();
             pid
@@ -2386,29 +2490,79 @@ impl ShellView {
         cx.notify();
     }
 
-    fn resolve_target_browser_pane(&self, requested_id: Option<&str>) -> Option<PaneId> {
-        if let Some(raw) = requested_id
-            && let Ok(uuid) = uuid::Uuid::parse_str(raw.trim())
-        {
+    fn resolve_browser_caller_context(
+        &self,
+        caller_pane_id: Option<&str>,
+        caller_tab_id: Option<&str>,
+    ) -> (Option<TabId>, Option<PaneId>) {
+        let pane_id = caller_pane_id
+            .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
+            .map(PaneId);
+        let tab_id = caller_tab_id
+            .and_then(|raw| uuid::Uuid::parse_str(raw.trim()).ok())
+            .map(TabId)
+            .filter(|tid| self.workspace.tabs.iter().any(|t| t.id == *tid))
+            .or_else(|| pane_id.and_then(|pid| self.workspace.find_tab_for_pane(pid)));
+        (tab_id, pane_id)
+    }
+
+    /// Resolves the target browser pane for an IPC/MCP command.
+    /// - If `requested_id` (`--pane-id`) is explicitly provided, it MUST match that exact pane
+    ///   (lazily spawning it if it lives in an inactive/restored tab without switching tabs or
+    ///   bleeding its WKWebView onto the active tab). It NEVER silently falls back to another tab.
+    /// - If `requested_id` is omitted, prefers a browser pane in the calling agent's own tab
+    ///   (`caller_tab_id`), then PiP, then the active tab, then any open browser pane.
+    fn resolve_target_browser_pane(
+        &mut self,
+        requested_id: Option<&str>,
+        caller_tab_id: Option<TabId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<PaneId>, String> {
+        if let Some(raw) = requested_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let uuid = uuid::Uuid::parse_str(raw)
+                .map_err(|_| format!("Invalid browser pane_id '{raw}'"))?;
             let pid = PaneId(uuid);
             if self.browser_panes.contains_key(&pid) {
-                return Some(pid);
+                return Ok(Some(pid));
             }
+            if let Some((_, url)) = self.workspace.find_browser_pane_url(pid) {
+                self.ensure_browser_spawned(pid, url, false, window, cx);
+                return Ok(Some(pid));
+            }
+            return Err(format!("Browser pane '{raw}' not found"));
         }
+
+        if let Some(tid) = caller_tab_id
+            && let Some((pid, url)) = self.workspace.find_browser_pane_in_tab(tid)
+        {
+            if !self.browser_panes.contains_key(&pid) {
+                self.ensure_browser_spawned(pid, url, false, window, cx);
+            }
+            return Ok(Some(pid));
+        }
+
         if let Some(pip) = &self.pip_pane
             && self.browser_panes.contains_key(&pip.pane_id)
         {
-            return Some(pip.pane_id);
+            return Ok(Some(pip.pane_id));
         }
+
+        // If the command originated from a background tab that has no browser pane of its own
+        // (and no PiP), do NOT silently hijack a browser pane belonging to the user's active tab.
+        if caller_tab_id.is_some_and(|tid| tid != self.workspace.active_tab_id) {
+            return Ok(None);
+        }
+
         if let Some(tab) = self.workspace.active_tab()
             && let Some((&pid, _)) = tab
                 .panes
                 .iter()
                 .find(|(id, _)| self.browser_panes.contains_key(id))
         {
-            return Some(pid);
+            return Ok(Some(pid));
         }
-        self.browser_panes.keys().next().copied()
+        Ok(self.browser_panes.keys().next().copied())
     }
 
     fn resolve_ipc_cwd(&self, raw: Option<&str>, fallback: PathBuf) -> Result<PathBuf, String> {
@@ -2926,24 +3080,43 @@ impl ShellView {
         cx: &mut Context<Self>,
     ) {
         let reply_tx = req.reply_tx;
+        let (caller_tab, caller_pane) = self.resolve_browser_caller_context(
+            req.caller_pane_id.as_deref(),
+            req.caller_tab_id.as_deref(),
+        );
         match req.command {
             BrowserCommand::Open { url, mode, pane_id } => {
-                if let Some(existing_pid) = self.resolve_target_browser_pane(pane_id.as_deref())
-                    && pane_id.is_some()
-                {
-                    if let Some(ent) = self.browser_panes.get(&existing_pid).cloned() {
-                        ent.update(cx, |v, cx| {
-                            v.mark_agent_action("Navigating", cx);
-                            v.navigate(&url, window, cx);
-                        });
-                        let summary = ent.read(cx).summary();
-                        let _ = reply_tx.send(BrowserResponse::ok(
-                            serde_json::to_value(summary).unwrap_or_default(),
-                        ));
-                        return;
+                if pane_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx)
+                    {
+                        Ok(Some(existing_pid)) => {
+                            if let Some(ent) = self.browser_panes.get(&existing_pid).cloned() {
+                                ent.update(cx, |v, cx| {
+                                    v.mark_agent_action("Navigating", cx);
+                                    v.navigate(&url, window, cx);
+                                });
+                                let summary = ent.read(cx).summary();
+                                let _ = reply_tx.send(BrowserResponse::ok(
+                                    serde_json::to_value(summary).unwrap_or_default(),
+                                ));
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = reply_tx.send(BrowserResponse::err(err));
+                            return;
+                        }
+                        Ok(None) => {}
                     }
                 }
-                let pid = self.open_browser_pane(url, mode, window, cx);
+                let pid = self.open_browser_pane_for_caller(
+                    url,
+                    mode,
+                    caller_tab,
+                    caller_pane,
+                    window,
+                    cx,
+                );
                 if let Some(ent) = self.browser_panes.get(&pid).cloned() {
                     ent.update(cx, |v, cx| v.mark_agent_action("Agent opened", cx));
                     let summary = ent.read(cx).summary();
@@ -2955,12 +3128,24 @@ impl ShellView {
                 }
             }
             BrowserCommand::Navigate { url, pane_id } => {
-                let pid = self
-                    .resolve_target_browser_pane(pane_id.as_deref())
-                    .unwrap_or_else(|| {
-                        self.open_browser_pane(url.clone(), BrowserPlacement::Pane, window, cx)
-                    });
-                if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                let resolved =
+                    match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx)
+                    {
+                        Ok(Some(pid)) => pid,
+                        Ok(None) => self.open_browser_pane_for_caller(
+                            url.clone(),
+                            BrowserPlacement::Pane,
+                            caller_tab,
+                            caller_pane,
+                            window,
+                            cx,
+                        ),
+                        Err(err) => {
+                            let _ = reply_tx.send(BrowserResponse::err(err));
+                            return;
+                        }
+                    };
+                if let Some(ent) = self.browser_panes.get(&resolved).cloned() {
                     ent.update(cx, |v, cx| {
                         v.mark_agent_action("Navigating", cx);
                         v.navigate(&url, window, cx);
@@ -2974,16 +3159,24 @@ impl ShellView {
                 }
             }
             BrowserCommand::Snapshot { pane_id, max_chars } => {
-                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
-                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
-                {
-                    ent.update(cx, |v, cx| {
-                        v.rpc_snapshot(max_chars.unwrap_or(4000), reply_tx, cx)
-                    });
-                } else {
-                    let _ = reply_tx.send(BrowserResponse::err(
-                        "No browser pane open. Call browser_open first.",
-                    ));
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| {
+                                v.rpc_snapshot(max_chars.unwrap_or(4000), reply_tx, cx)
+                            });
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err(
+                            "No browser pane open. Call browser_open first.",
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
                 }
             }
             BrowserCommand::Click {
@@ -2991,12 +3184,20 @@ impl ShellView {
                 text,
                 pane_id,
             } => {
-                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
-                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
-                {
-                    ent.update(cx, |v, cx| v.rpc_click(selector, text, reply_tx, cx));
-                } else {
-                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| v.rpc_click(selector, text, reply_tx, cx));
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
                 }
             }
             BrowserCommand::Type {
@@ -3006,21 +3207,29 @@ impl ShellView {
                 submit,
                 pane_id,
             } => {
-                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
-                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
-                {
-                    ent.update(cx, |v, cx| {
-                        v.rpc_type(
-                            &selector,
-                            &text,
-                            clear.unwrap_or(true),
-                            submit.unwrap_or(false),
-                            reply_tx,
-                            cx,
-                        )
-                    });
-                } else {
-                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| {
+                                v.rpc_type(
+                                    &selector,
+                                    &text,
+                                    clear.unwrap_or(true),
+                                    submit.unwrap_or(false),
+                                    reply_tx,
+                                    cx,
+                                )
+                            });
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
                 }
             }
             BrowserCommand::Scroll {
@@ -3029,104 +3238,183 @@ impl ShellView {
                 selector,
                 pane_id,
             } => {
-                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
-                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
-                {
-                    ent.update(cx, |v, cx| {
-                        v.rpc_scroll(
-                            dx.unwrap_or(0.0),
-                            dy.unwrap_or(400.0),
-                            selector,
-                            reply_tx,
-                            cx,
-                        )
-                    });
-                } else {
-                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| {
+                                v.rpc_scroll(
+                                    dx.unwrap_or(0.0),
+                                    dy.unwrap_or(400.0),
+                                    selector,
+                                    reply_tx,
+                                    cx,
+                                )
+                            });
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
                 }
             }
             BrowserCommand::Eval { script, pane_id } => {
-                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
-                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
-                {
-                    ent.update(cx, |v, cx| v.rpc_eval(&script, reply_tx, cx));
-                } else {
-                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| v.rpc_eval(&script, reply_tx, cx));
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
                 }
             }
             BrowserCommand::Back { pane_id } => {
-                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
-                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
-                {
-                    ent.update(cx, |v, cx| {
-                        v.mark_agent_action("Back", cx);
-                        v.go_back(cx);
-                    });
-                    let _ = reply_tx.send(BrowserResponse::ok(serde_json::json!({"ok": true})));
-                } else {
-                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| {
+                                v.mark_agent_action("Back", cx);
+                                v.go_back(cx);
+                            });
+                            let _ =
+                                reply_tx.send(BrowserResponse::ok(serde_json::json!({"ok": true})));
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
                 }
             }
             BrowserCommand::Forward { pane_id } => {
-                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
-                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
-                {
-                    ent.update(cx, |v, cx| {
-                        v.mark_agent_action("Forward", cx);
-                        v.go_forward(cx);
-                    });
-                    let _ = reply_tx.send(BrowserResponse::ok(serde_json::json!({"ok": true})));
-                } else {
-                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| {
+                                v.mark_agent_action("Forward", cx);
+                                v.go_forward(cx);
+                            });
+                            let _ =
+                                reply_tx.send(BrowserResponse::ok(serde_json::json!({"ok": true})));
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
                 }
             }
             BrowserCommand::Reload { pane_id } => {
-                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref())
-                    && let Some(ent) = self.browser_panes.get(&pid).cloned()
-                {
-                    ent.update(cx, |v, cx| {
-                        v.mark_agent_action("Reloading", cx);
-                        v.reload(cx);
-                    });
-                    let _ = reply_tx.send(BrowserResponse::ok(serde_json::json!({"ok": true})));
-                } else {
-                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| {
+                                v.mark_agent_action("Reloading", cx);
+                                v.reload(cx);
+                            });
+                            let _ =
+                                reply_tx.send(BrowserResponse::ok(serde_json::json!({"ok": true})));
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
                 }
             }
             BrowserCommand::SetMode { mode, pane_id } => {
-                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref()) {
-                    if mode.eq_ignore_ascii_case("pip") {
-                        self.pop_out_pane_to_pip(pid, window, cx);
-                    } else if self.pip_pane.as_ref().is_some_and(|p| p.pane_id == pid) {
-                        self.dock_pip_to_split(window, cx);
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if mode.eq_ignore_ascii_case("pip") {
+                            self.pop_out_pane_to_pip(pid, window, cx);
+                        } else if self.pip_pane.as_ref().is_some_and(|p| p.pane_id == pid) {
+                            self.dock_pip_to_split(window, cx);
+                        }
+                        let _ = reply_tx.send(BrowserResponse::ok(
+                            serde_json::json!({"pane_id": pid.0.to_string(), "mode": mode}),
+                        ));
                     }
-                    let _ = reply_tx.send(BrowserResponse::ok(
-                        serde_json::json!({"pane_id": pid.0.to_string(), "mode": mode}),
-                    ));
-                } else {
-                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
                 }
             }
             BrowserCommand::Close { pane_id } => {
-                if let Some(pid) = self.resolve_target_browser_pane(pane_id.as_deref()) {
-                    if self.pip_pane.as_ref().is_some_and(|p| p.pane_id == pid) {
-                        self.close_pip_pane(cx);
-                    } else {
-                        self.close_pane_by_id(pid, window, cx);
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if self.pip_pane.as_ref().is_some_and(|p| p.pane_id == pid) {
+                            self.close_pip_pane(cx);
+                        } else {
+                            self.close_pane_by_id(pid, window, cx);
+                        }
+                        let _ = reply_tx.send(BrowserResponse::ok(
+                            serde_json::json!({"closed": pid.0.to_string()}),
+                        ));
                     }
-                    let _ = reply_tx.send(BrowserResponse::ok(
-                        serde_json::json!({"closed": pid.0.to_string()}),
-                    ));
-                } else {
-                    let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
                 }
             }
             BrowserCommand::List => {
-                let panes: Vec<BrowserPaneSummary> = self
+                let mut seen: HashSet<PaneId> = HashSet::new();
+                let mut panes: Vec<BrowserPaneSummary> = self
                     .browser_panes
-                    .values()
-                    .map(|e| e.read(cx).summary())
+                    .iter()
+                    .map(|(&pid, e)| {
+                        seen.insert(pid);
+                        e.read(cx).summary()
+                    })
                     .collect();
+                for tab in &self.workspace.tabs {
+                    for (&pid, info) in &tab.panes {
+                        if seen.contains(&pid) {
+                            continue;
+                        }
+                        if let PaneKind::Browser { url } = &info.kind {
+                            seen.insert(pid);
+                            panes.push(BrowserPaneSummary {
+                                pane_id: pid.0.to_string(),
+                                url: url.clone(),
+                                title: info
+                                    .title
+                                    .clone()
+                                    .unwrap_or_else(|| term_core::display_label_for_url(url)),
+                                mode: BrowserPlacement::Pane,
+                                loading: false,
+                            });
+                        }
+                    }
+                }
                 let _ = reply_tx.send(BrowserResponse::ok(
                     serde_json::json!({"panes": panes}),
                 ));
@@ -5703,10 +5991,17 @@ impl ShellView {
             || prev.accent_preset != next.accent_preset
             || prev.color_adjustments != next.color_adjustments;
         let wallpaper_path_changed = prev.background_image.path != next.background_image.path;
+        let menubar_vis_changed = prev.show_menubar_icon != next.show_menubar_icon;
         let pty_opts_changed = prev.cursor_shape != next.cursor_shape
             || prev.cursor_blink != next.cursor_blink
             || prev.scrollback_lines != next.scrollback_lines
             || prev.semantic_escape_chars != next.semantic_escape_chars;
+        if menubar_vis_changed {
+            crate::macos_menubar::set_visible(next.show_menubar_icon);
+            if next.show_menubar_icon {
+                self.sync_menubar_status(cx);
+            }
+        }
         if theme_or_chrome_changed {
             sync_kit_theme_with_override(&next, self.preview_theme_id.as_deref(), true, cx);
         }
@@ -6961,6 +7256,76 @@ impl ShellView {
             let _ = this.update(cx, |view, cx| {
                 view.settings_ui.daemon_running = running;
                 view.settings_ui.daemon_status_text = Some(msg);
+                view.sync_menubar_status(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn sync_menubar_status(&self, cx: &App) {
+        let launch_agent_installed =
+            term_core::macos_launch_agent_path().is_some_and(|p| p.exists());
+        let active_agents = self
+            .agent_panes
+            .values()
+            .filter(|p| p.read(cx).activity_state() == AgentPaneActivity::Working)
+            .count();
+        let summary = self
+            .settings_ui
+            .daemon_status_text
+            .clone()
+            .unwrap_or_else(|| {
+                if self.settings_ui.daemon_running {
+                    "Running".to_string()
+                } else {
+                    "Stopped".to_string()
+                }
+            });
+        crate::macos_menubar::update_status(crate::macos_menubar::MenuBarStatus {
+            daemon_running: self.settings_ui.daemon_running,
+            daemon_summary: summary,
+            launch_agent_installed,
+            active_agents,
+        });
+    }
+
+    fn ensure_daemon_on_launch_async(&mut self, cx: &mut Context<Self>) {
+        let bg = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let (running, msg) = bg
+                .spawn(async move {
+                    let Some(sock) = term_core::default_daemon_socket_path() else {
+                        return (false, "Socket path unavailable".to_string());
+                    };
+                    let Ok(bin) = std::env::current_exe() else {
+                        return (false, "Binary path unavailable".to_string());
+                    };
+                    match term_core::ensure_daemon_running(&sock, &bin) {
+                        Ok(mut client) => match client.ping() {
+                            Ok(pong) => {
+                                let pane_cnt = client.list_panes().map(|p| p.len()).unwrap_or(0);
+                                (
+                                    true,
+                                    format!(
+                                        "Running · PID {} · {} pane{} · up {}s",
+                                        pong.pid,
+                                        pane_cnt,
+                                        if pane_cnt == 1 { "" } else { "s" },
+                                        pong.uptime_secs
+                                    ),
+                                )
+                            }
+                            Err(_) => (false, "Not responding".to_string()),
+                        },
+                        Err(e) => (false, format!("Stopped ({e})")),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.settings_ui.daemon_running = running;
+                view.settings_ui.daemon_status_text = Some(msg);
+                view.sync_menubar_status(cx);
                 cx.notify();
             });
         })
@@ -6997,6 +7362,7 @@ impl ShellView {
                         view.show_toast(err, cx);
                     }
                 }
+                view.sync_menubar_status(cx);
                 cx.notify();
             });
         })
@@ -7029,6 +7395,7 @@ impl ShellView {
                         view.show_toast(err, cx);
                     }
                 }
+                view.sync_menubar_status(cx);
                 cx.notify();
             });
         })
@@ -7053,11 +7420,32 @@ impl ShellView {
             let _ = std::fs::create_dir_all(parent);
         }
         match std::fs::write(&plist_path, plist) {
-            Ok(()) => self.show_toast(
-                format!("Installed LaunchAgent at {}", plist_path.display()),
-                cx,
-            ),
+            Ok(()) => {
+                self.sync_menubar_status(cx);
+                self.show_toast(
+                    format!("Installed LaunchAgent at {}", plist_path.display()),
+                    cx,
+                );
+            }
             Err(err) => self.show_toast(format!("Failed to write LaunchAgent: {err}"), cx),
+        }
+    }
+
+    pub fn uninstall_daemon_launch_agent(&mut self, cx: &mut Context<Self>) {
+        let Some(plist_path) = term_core::macos_launch_agent_path() else {
+            self.show_toast("LaunchAgent path unavailable".to_string(), cx);
+            return;
+        };
+        if !plist_path.exists() {
+            self.sync_menubar_status(cx);
+            return;
+        }
+        match std::fs::remove_file(&plist_path) {
+            Ok(()) => {
+                self.sync_menubar_status(cx);
+                self.show_toast("Removed login LaunchAgent".to_string(), cx);
+            }
+            Err(err) => self.show_toast(format!("Failed to remove LaunchAgent: {err}"), cx),
         }
     }
 

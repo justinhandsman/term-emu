@@ -25,7 +25,7 @@ pub mod terminal;
 
 use crate::motion::sample_enter;
 use crate::shell::ShellView;
-use crate::theme::{AppThemeState, ThemeCategory, px};
+use crate::theme::{AppThemeState, FontPickerFilter, ThemeCategory, px};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -248,6 +248,9 @@ pub struct SettingsUiState {
     pub confirm_reset_shortcuts: bool,
     pub daemon_status_text: Option<String>,
     pub daemon_running: bool,
+    pub font_picker_open: bool,
+    pub font_picker_filter: FontPickerFilter,
+    pub font_search_query: String,
 }
 
 impl Default for SettingsUiState {
@@ -262,6 +265,9 @@ impl Default for SettingsUiState {
             confirm_reset_shortcuts: false,
             daemon_status_text: None,
             daemon_running: false,
+            font_picker_open: false,
+            font_picker_filter: FontPickerFilter::Monospace,
+            font_search_query: String::new(),
         }
     }
 }
@@ -282,7 +288,7 @@ impl SettingsUiState {
 pub struct SettingsControls {
     pub content_scroll: ScrollHandle,
     pub search_input: Entity<InputState>,
-    pub font_family_input: Entity<InputState>,
+    pub font_search_input: Entity<InputState>,
     pub default_shell_input: Entity<InputState>,
     pub startup_dir_input: Entity<InputState>,
     pub semantic_chars_input: Entity<InputState>,
@@ -363,8 +369,7 @@ fn make_input(
 impl SettingsControls {
     pub fn new(initial: &AppSettings, window: &mut Window, cx: &mut Context<ShellView>) -> Self {
         let search_input = make_input("Search settings…", "", window, cx);
-        let font_family_input =
-            make_input("Font family (e.g. JetBrains Mono)", &initial.font_family, window, cx);
+        let font_search_input = make_input("Search installed & coding fonts…", "", window, cx);
         let default_shell_input = make_input(
             "Auto ($SHELL / /bin/zsh)",
             initial.default_shell.as_deref().unwrap_or(""),
@@ -479,14 +484,12 @@ impl SettingsControls {
                 }
             }
         }));
-        subs.push(cx.subscribe(&font_family_input, |this, state, ev: &InputEvent, cx| {
-            if this.settings_controls.syncing {
-                return;
-            }
-            if matches!(ev, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                let val = state.read(cx).value().trim().to_string();
-                if !val.is_empty() && cx.global::<AppThemeState>().settings.font_family != val {
-                    this.mutate_settings(|s| s.font_family = val, cx);
+        subs.push(cx.subscribe(&font_search_input, |this, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let q = state.read(cx).value().to_string();
+                if this.settings_ui.font_search_query != q {
+                    this.settings_ui.font_search_query = q;
+                    cx.notify();
                 }
             }
         }));
@@ -765,7 +768,7 @@ impl SettingsControls {
         Self {
             content_scroll: ScrollHandle::new(),
             search_input,
-            font_family_input,
+            font_search_input,
             default_shell_input,
             startup_dir_input,
             semantic_chars_input,
@@ -861,7 +864,6 @@ impl SettingsControls {
         set_val!(self.viewer_font_size, settings.viewer_font_size);
         set_val!(self.app_zoom, settings.app_zoom);
         set_val!(self.agent_font_size, settings.agent_font_size);
-        set_text!(self.font_family_input, &settings.font_family);
         set_text!(
             self.default_shell_input,
             settings.default_shell.as_deref().unwrap_or("")

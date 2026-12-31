@@ -1804,16 +1804,24 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
     ),
 
     // ── Terminal ─────────────────────────────────────────────────────────────
-    input_desc!(
-        "font_family",
-        "Font family",
-        "Monospace typeface used in terminal grids.",
-        "font family typeface typography mono geist jetbrains menlo",
-        SettingsCategory::Terminal,
-        font_family_input,
-        |s, d| s.font_family.trim() != d.font_family.trim(),
-        |s: &mut AppSettings| s.font_family = AppSettings::default().font_family
-    ),
+    SettingDescriptor {
+        id: "font_family",
+        label: "Font family",
+        description: "Choose from installed monospace, 50+ coding & Nerd Fonts, or any macOS font.",
+        keywords: "font family typeface typography mono geist jetbrains menlo fira cascadia iosevka nerd dropdown",
+        category: SettingsCategory::Terminal,
+        is_modified: |s, d| !s.font_family.trim().eq_ignore_ascii_case(d.font_family.trim()),
+        render_row: |shell, s, d, tokens, cx| {
+            crate::settings::terminal::render_font_family_picker(
+                shell,
+                s,
+                d,
+                tokens,
+                "search-font",
+                cx,
+            )
+        },
+    },
     slider_desc!(
         "font_size",
         "Font size",
@@ -2906,6 +2914,24 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         is_modified: |s, d| s.restore_session_on_launch != d.restore_session_on_launch,
         render_row: render_restore_session_row,
     },
+    bool_desc!(
+        "auto_start_daemon",
+        "Auto-start daemon on launch",
+        "Automatically keep the per-user PTY session daemon running when TermEmu opens.",
+        "daemon background pty session auto start launchagent",
+        SettingsCategory::SessionsAndPerf,
+        |s: &AppSettings| s.auto_start_daemon,
+        |s: &mut AppSettings, v| s.auto_start_daemon = v
+    ),
+    bool_desc!(
+        "show_menubar_icon",
+        "Show macOS menu bar icon",
+        "Display a TermEmu icon in the macOS top bar with live daemon status and quick actions.",
+        "menubar menu bar top bar status item icon tray macos daemon",
+        SettingsCategory::SessionsAndPerf,
+        |s: &AppSettings| s.show_menubar_icon,
+        |s: &mut AppSettings, v| s.show_menubar_icon = v
+    ),
     bool_desc!(
         "auto_check_updates",
         "Auto-check updates",

@@ -64,9 +64,9 @@ use term_core::{
     ContextSliceRole, CustomMcpServer, EPHEMERAL_SANDBOX_INSTALL_CMD, GitDiffScope,
     InstalledSkill, IsolationInfraStatus, LAYERFS_INSTALL_CMD, LayerFsWorkspaceInfo,
     MAX_AGENT_FONT_SIZE, MIN_AGENT_FONT_SIZE, McpServerEntry, OmpSessionSummary, PaneId,
-    PathIndex, SessionCheckpointStore, agent_api_key_status, build_builtin_browser_mcp_server,
-    build_builtin_memory_mcp_server, build_builtin_workspace_mcp_server,
-    build_isolation_mcp_servers, clear_agent_api_key, collect_git_modified_paths,
+    PathIndex, SessionCheckpointStore, agent_api_key_status,
+    build_builtin_browser_mcp_server_for_pane, build_builtin_memory_mcp_server,
+    build_builtin_workspace_mcp_server, build_isolation_mcp_servers, clear_agent_api_key, collect_git_modified_paths,
     collect_git_modified_paths_cached, compute_context_breakdown, compute_word_diff,
     default_notify_socket_path, default_plan_save_path, detect_git_context,
     detect_isolation_infra, discover_mcp_servers_with_enabled, ensure_ephemeral_sandbox_gateway,
@@ -718,7 +718,8 @@ impl AgentPaneView {
         let git_ctx = detect_git_context(&cwd);
         let git_branch = git_ctx.as_ref().and_then(|g| g.branch.clone());
         let git_dirty_count = 0usize;
-        let (binary_override, mcp_servers) = collect_effective_mcp_servers(agent_kind, &cwd, cx);
+        let (binary_override, mcp_servers) =
+            collect_effective_mcp_servers(agent_kind, pane_id, &cwd, cx);
         let omp_override_for_cfg = cx
             .global::<AppThemeState>()
             .settings
@@ -834,8 +835,12 @@ impl AgentPaneView {
                         let mount_path = ws.mount_path.clone();
                         view.layerfs_workspace = Some(ws);
                         view.cwd = mount_path.clone();
-                        let (_, servers) =
-                            collect_effective_mcp_servers(view.agent_kind, &mount_path, cx);
+                        let (_, servers) = collect_effective_mcp_servers(
+                            view.agent_kind,
+                            view.pane_id,
+                            &mount_path,
+                            cx,
+                        );
                         if let Some(sess) = &view.session {
                             sess.reset_with_workspace(mount_path, servers);
                         }
@@ -1421,7 +1426,7 @@ impl AgentPaneView {
         self.transcript_list_state.set_follow_mode(FollowMode::Tail);
         self.transcript_list_state.scroll_to_end();
         let (binary_override, servers) =
-            collect_effective_mcp_servers(self.agent_kind, &self.cwd, cx);
+            collect_effective_mcp_servers(self.agent_kind, self.pane_id, &self.cwd, cx);
 
         if let Some(sess) = &self.session
             && sess.agent_kind() == AgentKind::Omp
@@ -1473,7 +1478,8 @@ impl AgentPaneView {
     }
 
     pub fn sync_mcp_servers_from_settings(&mut self, reconnect: bool, cx: &mut Context<Self>) {
-        let (_, servers) = collect_effective_mcp_servers(self.agent_kind, &self.cwd, cx);
+        let (_, servers) =
+            collect_effective_mcp_servers(self.agent_kind, self.pane_id, &self.cwd, cx);
         self.snapshot.active_mcp_servers = servers.clone();
         if reconnect && let Some(sess) = &self.session {
             sess.reset_with_mcp_servers(servers);
@@ -1546,7 +1552,8 @@ impl AgentPaneView {
     }
 
     fn respawn_session_with_policy(&mut self, resume_existing: bool, cx: &mut Context<Self>) {
-        let (binary_override, servers) = collect_effective_mcp_servers(self.agent_kind, &self.cwd, cx);
+        let (binary_override, servers) =
+            collect_effective_mcp_servers(self.agent_kind, self.pane_id, &self.cwd, cx);
         let policy = self.current_sandbox_policy(cx);
         let resume_sid = if resume_existing && self.has_conversation() {
             self.session_id()
@@ -3195,7 +3202,7 @@ impl AgentPaneView {
 
     fn restart_session(&mut self, cx: &mut Context<Self>) {
         let (binary_override, servers) =
-            collect_effective_mcp_servers(self.agent_kind, &self.cwd, cx);
+            collect_effective_mcp_servers(self.agent_kind, self.pane_id, &self.cwd, cx);
         let policy = self.current_sandbox_policy(cx);
         self.inspecting_worker_id = None;
         self.inspecting_bg_job_id = None;
@@ -3469,8 +3476,12 @@ impl AgentPaneView {
                         ));
                         view.layerfs_workspace = Some(info);
                         view.cwd = mount_path.clone();
-                        let (_, servers) =
-                            collect_effective_mcp_servers(view.agent_kind, &mount_path, cx);
+                        let (_, servers) = collect_effective_mcp_servers(
+                            view.agent_kind,
+                            view.pane_id,
+                            &mount_path,
+                            cx,
+                        );
                         if let Some(sess) = &view.session {
                             sess.reset_with_workspace(mount_path, servers);
                         }
@@ -3607,8 +3618,12 @@ impl AgentPaneView {
                         view.layerfs_workspace = None;
                         let restore_cwd = view.origin_cwd.clone();
                         view.cwd = restore_cwd.clone();
-                        let (_, servers) =
-                            collect_effective_mcp_servers(view.agent_kind, &restore_cwd, cx);
+                        let (_, servers) = collect_effective_mcp_servers(
+                            view.agent_kind,
+                            view.pane_id,
+                            &restore_cwd,
+                            cx,
+                        );
                         if let Some(sess) = &view.session {
                             sess.reset_with_workspace(restore_cwd, servers);
                         }
@@ -5199,7 +5214,7 @@ impl AgentPaneView {
                     }
                 }
             }
-            TranscriptRowSpec::BottomPad => unreachable!(),
+            TranscriptRowSpec::BottomPad => div().into_any_element(),
         };
 
         self.rich_ui.end_row_render();
@@ -22678,6 +22693,7 @@ fn format_byte_size(bytes: usize) -> String {
 
 fn collect_effective_mcp_servers(
     agent_kind: AgentKind,
+    pane_id: PaneId,
     cwd: &PathBuf,
     cx: &App,
 ) -> (Option<String>, Vec<McpServerEntry>) {
@@ -22714,8 +22730,9 @@ fn collect_effective_mcp_servers(
             servers.push(entry);
         }
     }
+    let caller_pane_id = pane_id.0.to_string();
     for mut entry in [
-        build_builtin_browser_mcp_server(),
+        build_builtin_browser_mcp_server_for_pane(Some(&caller_pane_id)),
         build_builtin_memory_mcp_server(cwd.as_path()),
         build_builtin_workspace_mcp_server(),
     ]

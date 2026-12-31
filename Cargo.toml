@@ -3,7 +3,7 @@ members = ["crates/term_core", "crates/term_app"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 license = "MIT"
 
@@ -54,5 +54,6 @@ opt-level = 3
 opt-level = 3
 lto = "thin"
 codegen-units = 16
-strip = "symbols"
+debug = "line-tables-only"
+strip = "debuginfo"
 split-debuginfo = "packed"

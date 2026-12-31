@@ -2298,9 +2298,13 @@ pub struct AppSettings {
     #[serde(default)]
     pub agent_disabled_mcp_servers: Vec<String>,
 
-    // Sessions, Updates & Custom Keyboard Shortcuts
+    // Sessions, Daemon, Menu Bar, Updates & Custom Keyboard Shortcuts
     #[serde(default = "default_true")]
     pub restore_session_on_launch: bool,
+    #[serde(default = "default_true")]
+    pub auto_start_daemon: bool,
+    #[serde(default = "default_true")]
+    pub show_menubar_icon: bool,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default)]
@@ -2424,6 +2428,8 @@ impl Default for AppSettings {
             agent_enabled_mcp_servers: Vec::new(),
             agent_disabled_mcp_servers: Vec::new(),
             restore_session_on_launch: true,
+            auto_start_daemon: true,
+            show_menubar_icon: true,
             auto_check_updates: true,
             keybinding_overrides: HashMap::new(),
             notifications: NotificationSettings::default(),
@@ -2560,6 +2566,8 @@ impl AppSettings {
             agent_enabled_mcp_servers: _,
             agent_disabled_mcp_servers: _,
             restore_session_on_launch: _,
+            auto_start_daemon: _,
+            show_menubar_icon: _,
             auto_check_updates: _,
             keybinding_overrides: _,
             notifications: _,

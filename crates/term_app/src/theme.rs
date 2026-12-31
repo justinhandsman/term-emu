@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 use term_core::{
     AccentPreset, AppSettings, AppearanceMode, ColorAdjustments, DEFAULT_APP_ZOOM,
     DEFAULT_CHROME_CONTRAST, LayoutMode, MAX_APP_ZOOM, MAX_CHROME_CONTRAST, MIN_APP_ZOOM,
@@ -24,23 +24,183 @@ pub const UI_FONT_SANS: &str = ".SystemUIFont";
 pub const UI_FONT_MONO: &str = "Menlo";
 
 static APP_ZOOM_BITS: AtomicU32 = AtomicU32::new(DEFAULT_APP_ZOOM.to_bits());
-static SYSTEM_FONT_NAMES: OnceLock<Vec<String>> = OnceLock::new();
-static NERD_FONT_FALLBACKS: OnceLock<Option<FontFallbacks>> = OnceLock::new();
+static SYSTEM_FONT_NAMES: LazyLock<RwLock<Arc<Vec<String>>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(Vec::new())));
+static NERD_FONT_FALLBACKS: LazyLock<RwLock<Option<FontFallbacks>>> =
+    LazyLock::new(|| RwLock::new(None));
 
 /// Populates the process-wide system font family cache once during app startup.
 pub fn init_system_font_cache(cx: &App) {
-    let names = SYSTEM_FONT_NAMES.get_or_init(|| {
-        let mut all = cx.text_system().all_font_names();
-        all.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
-        all.dedup();
-        all
-    });
-    let _ = NERD_FONT_FALLBACKS.get_or_init(|| detected_nerd_font_fallbacks_in(names));
+    if !SYSTEM_FONT_NAMES.read().is_empty() {
+        return;
+    }
+    refresh_system_font_cache(cx);
+}
+
+/// Reloads installed system font families (e.g., after installing a font via Homebrew or Font Book).
+pub fn refresh_system_font_cache(cx: &App) {
+    let mut all = cx.text_system().all_font_names();
+    all.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    all.dedup();
+    let fallbacks = detected_nerd_font_fallbacks_in(&all);
+    *SYSTEM_FONT_NAMES.write() = Arc::new(all);
+    *NERD_FONT_FALLBACKS.write() = fallbacks;
 }
 
 /// Returns the cached list of installed system font family names.
-pub fn cached_system_font_names() -> &'static [String] {
-    SYSTEM_FONT_NAMES.get().map(Vec::as_slice).unwrap_or(&[])
+pub fn cached_system_font_names() -> Arc<Vec<String>> {
+    Arc::clone(&SYSTEM_FONT_NAMES.read())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FontPickerFilter {
+    #[default]
+    Monospace,
+    AllInstalled,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CuratedFontSpec {
+    pub family: &'static str,
+    pub note: &'static str,
+    pub brew_cask: Option<&'static str>,
+}
+
+/// Rich catalog of monospace, ligature, Nerd Font, and Apple system coding fonts.
+pub const CURATED_CODING_FONTS: &[CuratedFontSpec] = &[
+    // Apple built-ins
+    CuratedFontSpec { family: "SF Mono", note: "Apple built-in", brew_cask: None },
+    CuratedFontSpec { family: "Menlo", note: "Apple built-in", brew_cask: None },
+    CuratedFontSpec { family: "Monaco", note: "Apple built-in", brew_cask: None },
+    CuratedFontSpec { family: "PT Mono", note: "Apple built-in", brew_cask: None },
+    CuratedFontSpec { family: "Andale Mono", note: "Apple built-in", brew_cask: None },
+    CuratedFontSpec { family: "Courier New", note: "Apple built-in", brew_cask: None },
+    CuratedFontSpec { family: "Courier", note: "Apple built-in", brew_cask: None },
+    // Popular modern & ligature coding fonts
+    CuratedFontSpec { family: "Geist Mono", note: "Vercel · crisp", brew_cask: Some("font-geist-mono") },
+    CuratedFontSpec { family: "JetBrains Mono", note: "Ligatures", brew_cask: Some("font-jetbrains-mono") },
+    CuratedFontSpec { family: "Fira Code", note: "Ligatures", brew_cask: Some("font-fira-code") },
+    CuratedFontSpec { family: "Cascadia Code", note: "Microsoft · ligatures", brew_cask: Some("font-cascadia-code") },
+    CuratedFontSpec { family: "Cascadia Mono", note: "Microsoft · clean", brew_cask: Some("font-cascadia-mono") },
+    CuratedFontSpec { family: "Iosevka", note: "Compact · ligatures", brew_cask: Some("font-iosevka") },
+    CuratedFontSpec { family: "IBM Plex Mono", note: "Editorial mono", brew_cask: Some("font-ibm-plex-mono") },
+    CuratedFontSpec { family: "Source Code Pro", note: "Adobe · balanced", brew_cask: Some("font-source-code-pro") },
+    CuratedFontSpec { family: "Hack", note: "High legibility", brew_cask: Some("font-hack") },
+    CuratedFontSpec { family: "Monaspace Neon", note: "GitHub · neo-grotesque", brew_cask: Some("font-monaspace") },
+    CuratedFontSpec { family: "Monaspace Argon", note: "GitHub · humanist", brew_cask: Some("font-monaspace") },
+    CuratedFontSpec { family: "Monaspace Xenon", note: "GitHub · slab serif", brew_cask: Some("font-monaspace") },
+    CuratedFontSpec { family: "Monaspace Radon", note: "GitHub · handwriting", brew_cask: Some("font-monaspace") },
+    CuratedFontSpec { family: "Monaspace Krypton", note: "GitHub · mechanical", brew_cask: Some("font-monaspace") },
+    CuratedFontSpec { family: "Maple Mono", note: "Rounded · ligatures", brew_cask: Some("font-maple-mono") },
+    CuratedFontSpec { family: "Commit Mono", note: "Neutral · smart kerning", brew_cask: Some("font-commit-mono") },
+    CuratedFontSpec { family: "Victor Mono", note: "Cursive italics", brew_cask: Some("font-victor-mono") },
+    CuratedFontSpec { family: "Zed Mono", note: "Zed · Iosevka-based", brew_cask: Some("font-zed-mono") },
+    CuratedFontSpec { family: "Berkeley Mono", note: "Commercial · retro-tech", brew_cask: None },
+    CuratedFontSpec { family: "Intel One Mono", note: "Accessible · clear", brew_cask: Some("font-intel-one-mono") },
+    CuratedFontSpec { family: "0xProto", note: "Crisp · code-first", brew_cask: Some("font-0xproto") },
+    CuratedFontSpec { family: "Departure Mono", note: "Pixel · lo-fi", brew_cask: Some("font-departure-mono") },
+    CuratedFontSpec { family: "Lilex", note: "IBM Plex · ligatures", brew_cask: Some("font-lilex") },
+    CuratedFontSpec { family: "Martian Mono", note: "Dense · geometric", brew_cask: Some("font-martian-mono") },
+    CuratedFontSpec { family: "Recursive", note: "Variable · expressive", brew_cask: Some("font-recursive-code") },
+    CuratedFontSpec { family: "Inconsolata", note: "Classic humanist", brew_cask: Some("font-inconsolata") },
+    CuratedFontSpec { family: "Roboto Mono", note: "Google · geometric", brew_cask: Some("font-roboto-mono") },
+    CuratedFontSpec { family: "Space Mono", note: "Editorial geometric", brew_cask: Some("font-space-mono") },
+    CuratedFontSpec { family: "Ubuntu Mono", note: "Compact · friendly", brew_cask: Some("font-ubuntu-mono") },
+    CuratedFontSpec { family: "DejaVu Sans Mono", note: "Wide Unicode", brew_cask: Some("font-dejavu-sans-mono-nerd-font") },
+    CuratedFontSpec { family: "Liberation Mono", note: "Classic Linux", brew_cask: Some("font-liberation") },
+    CuratedFontSpec { family: "Noto Sans Mono", note: "Google · global", brew_cask: Some("font-noto-sans-mono") },
+    CuratedFontSpec { family: "Anonymous Pro", note: "Classic coding", brew_cask: Some("font-anonymous-pro") },
+    CuratedFontSpec { family: "Fantasque Sans Mono", note: "Playful · ligatures", brew_cask: Some("font-fantasque-sans-mono") },
+    CuratedFontSpec { family: "Mononoki", note: "Soft · readable", brew_cask: Some("font-mononoki") },
+    CuratedFontSpec { family: "JuliaMono", note: "Math & Unicode", brew_cask: Some("font-juliamono") },
+    CuratedFontSpec { family: "DM Mono", note: "Clean geometric", brew_cask: Some("font-dm-mono") },
+    CuratedFontSpec { family: "Fragment Mono", note: "Helvetica-inspired", brew_cask: Some("font-fragment-mono") },
+    CuratedFontSpec { family: "Red Hat Mono", note: "Modern · open", brew_cask: Some("font-red-hat-mono") },
+    CuratedFontSpec { family: "Azeret Mono", note: "Swiss brutalist", brew_cask: Some("font-azeret-mono") },
+    CuratedFontSpec { family: "Chivo Mono", note: "Grotesque mono", brew_cask: Some("font-chivo-mono") },
+    CuratedFontSpec { family: "Overpass Mono", note: "Highway gothic", brew_cask: Some("font-overpass-mono") },
+    // Popular Nerd Fonts
+    CuratedFontSpec { family: "MesloLGS NF", note: "Nerd Font · Powerlevel10k", brew_cask: Some("font-meslo-lg-nerd-font") },
+    CuratedFontSpec { family: "JetBrainsMono Nerd Font", note: "Nerd Font · icons", brew_cask: Some("font-jetbrains-mono-nerd-font") },
+    CuratedFontSpec { family: "FiraCode Nerd Font", note: "Nerd Font · ligatures", brew_cask: Some("font-fira-code-nerd-font") },
+    CuratedFontSpec { family: "Hack Nerd Font", note: "Nerd Font · icons", brew_cask: Some("font-hack-nerd-font") },
+    CuratedFontSpec { family: "CaskaydiaMono Nerd Font", note: "Nerd Font · Cascadia", brew_cask: Some("font-caskaydia-mono-nerd-font") },
+    CuratedFontSpec { family: "Iosevka Nerd Font", note: "Nerd Font · compact", brew_cask: Some("font-iosevka-nerd-font") },
+    CuratedFontSpec { family: "GeistMono Nerd Font", note: "Nerd Font · Geist", brew_cask: Some("font-geist-mono-nerd-font") },
+    CuratedFontSpec { family: "BlexMono Nerd Font", note: "Nerd Font · IBM Plex", brew_cask: Some("font-blex-mono-nerd-font") },
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontPickerEntry {
+    pub family: String,
+    pub note: String,
+    pub installed: bool,
+    pub brew_cask: Option<&'static str>,
+}
+
+/// Returns true if a system font family name should be shown to users (hides macOS
+/// internal dot-prefixed aliases like `.Aqua Kana` or `.LastResort`).
+pub fn is_user_visible_font_name(name: &str) -> bool {
+    let t = name.trim();
+    !t.is_empty() && !t.starts_with('.')
+}
+
+/// Heuristic identifying installed monospace, coding, and Nerd Font families.
+pub fn is_likely_monospace_font(name: &str) -> bool {
+    if !is_user_visible_font_name(name) {
+        return false;
+    }
+    if CURATED_CODING_FONTS
+        .iter()
+        .any(|c| c.family.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    const KEYWORDS: &[&str] = &[
+        "mono",
+        "code",
+        "nerd font",
+        " nf",
+        "nfm",
+        "console",
+        "courier",
+        "menlo",
+        "monaco",
+        "iosevka",
+        "inconsolata",
+        "meslo",
+        "hack",
+        "fixed",
+        "terminal",
+        "typewriter",
+        "pragmata",
+        "berkeley",
+        "monaspace",
+        "fantasque",
+        "mononoki",
+        "hasklig",
+        "hermit",
+        "lilex",
+        "profont",
+        "terminus",
+        "caskaydia",
+        "blex",
+        "saucecode",
+        "shuretech",
+        "0xproto",
+        "departure",
+        "dank",
+        "operator",
+        "ocr",
+        "proggy",
+        "agave",
+        "gohu",
+        "lekton",
+        "pt mono",
+        "andale",
+    ];
+    KEYWORDS.iter().any(|kw| lower.contains(kw))
 }
 
 fn find_installed_font_in<'a>(installed: &'a [String], name: &str) -> Option<&'a str> {
@@ -48,6 +208,139 @@ fn find_installed_font_in<'a>(installed: &'a [String], name: &str) -> Option<&'a
         .iter()
         .find(|f| f.eq_ignore_ascii_case(name))
         .map(String::as_str)
+}
+
+pub fn is_font_installed(name: &str) -> bool {
+    let installed = cached_system_font_names();
+    find_installed_font_in(&installed, name.trim()).is_some()
+}
+
+pub fn installed_visible_font_count() -> usize {
+    let installed = cached_system_font_names();
+    installed
+        .iter()
+        .filter(|f| is_user_visible_font_name(f))
+        .count()
+}
+
+fn matches_font_query(family: &str, note: &str, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let hay = format!("{} {}", family.to_ascii_lowercase(), note.to_ascii_lowercase());
+    q.split_whitespace()
+        .all(|tok| hay.contains(&tok.to_ascii_lowercase()))
+}
+
+pub fn font_picker_entries(filter: FontPickerFilter, query: &str) -> Vec<FontPickerEntry> {
+    let installed = cached_system_font_names();
+    font_picker_entries_in(&installed, filter, query)
+}
+
+fn font_picker_entries_in(
+    installed: &[String],
+    filter: FontPickerFilter,
+    query: &str,
+) -> Vec<FontPickerEntry> {
+    let mut out: Vec<FontPickerEntry> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let push_if_new = |out: &mut Vec<FontPickerEntry>,
+                       seen: &mut Vec<String>,
+                       entry: FontPickerEntry| {
+        let key = entry.family.to_ascii_lowercase();
+        if !seen.contains(&key) {
+            seen.push(key);
+            if matches_font_query(&entry.family, &entry.note, query) {
+                out.push(entry);
+            }
+        }
+    };
+
+    match filter {
+        FontPickerFilter::Monospace => {
+            // 1. Installed curated coding fonts first (preserving curated priority order).
+            for spec in CURATED_CODING_FONTS {
+                if let Some(actual) = find_installed_font_in(installed, spec.family) {
+                    push_if_new(
+                        &mut out,
+                        &mut seen,
+                        FontPickerEntry {
+                            family: actual.to_string(),
+                            note: spec.note.to_string(),
+                            installed: true,
+                            brew_cask: spec.brew_cask,
+                        },
+                    );
+                }
+            }
+            // 2. Any other installed monospace / Nerd / coding fonts discovered on the machine.
+            for fam in installed {
+                if is_likely_monospace_font(fam) {
+                    let note = if fam.to_ascii_lowercase().contains("nerd") {
+                        "Installed · Nerd Font"
+                    } else {
+                        "Installed · Monospace"
+                    };
+                    push_if_new(
+                        &mut out,
+                        &mut seen,
+                        FontPickerEntry {
+                            family: fam.clone(),
+                            note: note.to_string(),
+                            installed: true,
+                            brew_cask: None,
+                        },
+                    );
+                }
+            }
+            // 3. Remaining popular coding fonts (available to install via Homebrew).
+            for spec in CURATED_CODING_FONTS {
+                if find_installed_font_in(installed, spec.family).is_none() {
+                    push_if_new(
+                        &mut out,
+                        &mut seen,
+                        FontPickerEntry {
+                            family: spec.family.to_string(),
+                            note: spec.note.to_string(),
+                            installed: false,
+                            brew_cask: spec.brew_cask,
+                        },
+                    );
+                }
+            }
+        }
+        FontPickerFilter::AllInstalled => {
+            for fam in installed {
+                if !is_user_visible_font_name(fam) {
+                    continue;
+                }
+                let curated_note = CURATED_CODING_FONTS
+                    .iter()
+                    .find(|c| c.family.eq_ignore_ascii_case(fam))
+                    .map(|c| c.note);
+                let note = curated_note.unwrap_or_else(|| {
+                    if is_likely_monospace_font(fam) {
+                        "Monospace"
+                    } else {
+                        "System font"
+                    }
+                });
+                push_if_new(
+                    &mut out,
+                    &mut seen,
+                    FontPickerEntry {
+                        family: fam.clone(),
+                        note: note.to_string(),
+                        installed: true,
+                        brew_cask: None,
+                    },
+                );
+            }
+        }
+    }
+
+    out
 }
 
 fn resolve_mono_font_family_in(requested: &str, installed: &[String]) -> SharedString {
@@ -75,7 +368,8 @@ fn resolve_mono_font_family_in(requested: &str, installed: &[String]) -> SharedS
 /// honoring the requested font whenever installed (including Geist Mono) and
 /// falling back cleanly to installed monospace faces (never proportional Helvetica).
 pub fn resolve_mono_font_family(requested: &str) -> SharedString {
-    resolve_mono_font_family_in(requested, cached_system_font_names())
+    let installed = cached_system_font_names();
+    resolve_mono_font_family_in(requested, &installed)
 }
 
 fn detected_nerd_font_fallbacks_in(installed: &[String]) -> Option<FontFallbacks> {
@@ -119,10 +413,11 @@ fn detected_nerd_font_fallbacks_in(installed: &[String]) -> Option<FontFallbacks
 
 /// Returns auto-detected Nerd Font / symbol fallback faces installed on this machine.
 pub fn detected_nerd_font_fallbacks() -> Option<FontFallbacks> {
-    if let Some(cached) = NERD_FONT_FALLBACKS.get() {
-        return cached.clone();
+    if let Some(cached) = NERD_FONT_FALLBACKS.read().clone() {
+        return Some(cached);
     }
-    detected_nerd_font_fallbacks_in(cached_system_font_names())
+    let installed = cached_system_font_names();
+    detected_nerd_font_fallbacks_in(&installed)
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -3888,6 +4183,50 @@ mod tests {
             fallbacks.fallback_list(),
             &["JetBrainsMono Nerd Font Mono", "Apple Symbols"]
         );
+    }
+
+    #[test]
+    fn font_picker_catalog_lists_installed_mono_curated_and_all_system_fonts() {
+        let installed: Vec<String> = vec![
+            ".Aqua Kana",
+            "Avenir Next",
+            "CustomCodePro Mono",
+            "Inter",
+            "Menlo",
+            "SF Mono",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        // Monospace filter: installed mono fonts first (including custom auto-detected ones),
+        // then popular curated coding fonts (50+ total entries).
+        let mono = font_picker_entries_in(&installed, FontPickerFilter::Monospace, "");
+        assert!(mono.len() >= 50, "expected >= 50 coding fonts, got {}", mono.len());
+        assert_eq!(mono[0].family, "SF Mono");
+        assert!(mono[0].installed);
+        assert_eq!(mono[1].family, "Menlo");
+        assert!(mono[1].installed);
+        assert_eq!(mono[2].family, "CustomCodePro Mono");
+        assert!(mono[2].installed);
+        // Uninstalled curated fonts include Homebrew cask hints.
+        let jb = mono.iter().find(|e| e.family == "JetBrains Mono").unwrap();
+        assert!(!jb.installed);
+        assert_eq!(jb.brew_cask, Some("font-jetbrains-mono"));
+
+        // Search filters across both family and note.
+        let nerd = font_picker_entries_in(&installed, FontPickerFilter::Monospace, "nerd");
+        assert!(nerd.len() >= 6);
+        assert!(nerd.iter().all(|e| {
+            e.family.to_ascii_lowercase().contains("nerd")
+                || e.note.to_ascii_lowercase().contains("nerd")
+        }));
+
+        // AllInstalled hides dot-prefixed macOS internal fonts and shows proportional fonts too.
+        let all = font_picker_entries_in(&installed, FontPickerFilter::AllInstalled, "");
+        assert!(!all.iter().any(|e| e.family.starts_with('.')));
+        assert!(all.iter().any(|e| e.family == "Avenir Next"));
+        assert!(all.iter().any(|e| e.family == "Inter"));
     }
 
     #[test]

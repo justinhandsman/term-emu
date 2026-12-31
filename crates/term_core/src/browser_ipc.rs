@@ -140,6 +140,8 @@ pub struct BrowserPaneSummary {
 
 pub struct BrowserIpcRequest {
     pub command: BrowserCommand,
+    pub caller_pane_id: Option<String>,
+    pub caller_tab_id: Option<String>,
     pub reply_tx: mpsc::Sender<BrowserResponse>,
 }
 
@@ -244,14 +246,28 @@ pub fn display_label_for_url(url: &str) -> String {
 
 /// Builds the built-in `termemu-browser` stdio MCP server entry that launches `term-emu browser-mcp`.
 pub fn build_builtin_browser_mcp_server() -> Option<McpServerEntry> {
+    build_builtin_browser_mcp_server_for_pane(None)
+}
+
+/// Builds the built-in `termemu-browser` stdio MCP server entry bound to a specific agent pane
+/// via `--caller-pane-id` so background agents always target their own tab even if an agent host
+/// scrubs `TERMEMU_PANE_ID` from child MCP server environments.
+pub fn build_builtin_browser_mcp_server_for_pane(
+    caller_pane_id: Option<&str>,
+) -> Option<McpServerEntry> {
     let exe = std::env::current_exe().ok()?;
+    let mut args = vec!["browser-mcp".to_string()];
+    if let Some(pid) = caller_pane_id.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--caller-pane-id".to_string());
+        args.push(pid.to_string());
+    }
     Some(McpServerEntry {
         name: BROWSER_MCP_SERVER_NAME.to_string(),
         source: "TermEmu Built-in Browser".to_string(),
         scope: McpConfigScope::Custom,
         transport: McpTransport::Stdio {
             command: exe.to_string_lossy().into_owned(),
-            args: vec!["browser-mcp".to_string()],
+            args,
         },
         enabled: true,
     })
@@ -315,11 +331,13 @@ where
         }
     }
 
-    let response = match serde_json::from_str::<BrowserCommand>(line.trim()) {
-        Ok(command) => {
+    let response = match parse_browser_ipc_line(line.trim()) {
+        Ok((command, caller_pane_id, caller_tab_id)) => {
             let (tx, rx) = mpsc::channel();
             on_request(BrowserIpcRequest {
                 command,
+                caller_pane_id,
+                caller_tab_id,
                 reply_tx: tx,
             });
             match rx.recv_timeout(Duration::from_secs(15)) {
@@ -337,8 +355,57 @@ where
     }
 }
 
+fn encode_browser_ipc_line(
+    command: &BrowserCommand,
+    caller_pane_id: Option<&str>,
+    caller_tab_id: Option<&str>,
+) -> Result<String> {
+    let mut val = serde_json::to_value(command)?;
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(pid) = caller_pane_id.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("_caller_pane_id".into(), Value::String(pid.to_string()));
+        }
+        if let Some(tid) = caller_tab_id.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("_caller_tab_id".into(), Value::String(tid.to_string()));
+        }
+    }
+    Ok(serde_json::to_string(&val)?)
+}
+
+fn parse_browser_ipc_line(
+    raw: &str,
+) -> Result<(BrowserCommand, Option<String>, Option<String>), serde_json::Error> {
+    let mut val: Value = serde_json::from_str(raw)?;
+    let (caller_pane_id, caller_tab_id) = if let Some(obj) = val.as_object_mut() {
+        let pid = obj
+            .remove("_caller_pane_id")
+            .and_then(|v| v.as_str().map(str::to_string));
+        let tid = obj
+            .remove("_caller_tab_id")
+            .and_then(|v| v.as_str().map(str::to_string));
+        (pid, tid)
+    } else {
+        (None, None)
+    };
+    let command: BrowserCommand = serde_json::from_value(val)?;
+    Ok((command, caller_pane_id, caller_tab_id))
+}
+
 /// Sends a single `BrowserCommand` to a running TermEmu instance and awaits its `BrowserResponse`.
+/// Automatically attaches `TERMEMU_PANE_ID` / `TERMEMU_TAB_ID` from the caller's environment so
+/// background agents target their own tab instead of whichever tab the user is currently viewing.
 pub fn send_browser_command(socket_path: &Path, command: &BrowserCommand) -> Result<BrowserResponse> {
+    send_browser_command_with_caller(socket_path, command, None, None)
+}
+
+/// Sends a single `BrowserCommand` with optional explicit caller pane/tab IDs (falling back to
+/// `TERMEMU_PANE_ID` / `TERMEMU_TAB_ID` from the environment when omitted).
+pub fn send_browser_command_with_caller(
+    socket_path: &Path,
+    command: &BrowserCommand,
+    explicit_caller_pane_id: Option<&str>,
+    explicit_caller_tab_id: Option<&str>,
+) -> Result<BrowserResponse> {
     let mut stream = UnixStream::connect(socket_path).with_context(|| {
         format!(
             "TermEmu browser socket not reachable at {} (is TermEmu running?)",
@@ -348,7 +415,17 @@ pub fn send_browser_command(socket_path: &Path, command: &BrowserCommand) -> Res
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let encoded = serde_json::to_string(command)?;
+    let env_pane = std::env::var("TERMEMU_PANE_ID").ok();
+    let env_tab = std::env::var("TERMEMU_TAB_ID").ok();
+    let caller_pane = explicit_caller_pane_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(env_pane.as_deref());
+    let caller_tab = explicit_caller_tab_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(env_tab.as_deref());
+    let encoded = encode_browser_ipc_line(command, caller_pane, caller_tab)?;
     stream.write_all(encoded.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;
@@ -595,6 +672,15 @@ pub fn parse_mcp_tool_call(name: &str, args: &Value) -> Result<BrowserCommand, S
 
 /// Runs the built-in MCP JSON-RPC 2.0 stdio server (`term-emu browser-mcp`).
 pub fn run_browser_mcp_stdio(socket_path: PathBuf) {
+    run_browser_mcp_stdio_with_caller(socket_path, None, None);
+}
+
+/// Runs the built-in MCP JSON-RPC 2.0 stdio server bound to optional caller pane/tab IDs.
+pub fn run_browser_mcp_stdio_with_caller(
+    socket_path: PathBuf,
+    caller_pane_id: Option<String>,
+    caller_tab_id: Option<String>,
+) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
 
@@ -655,7 +741,12 @@ pub fn run_browser_mcp_stdio(socket_path: PathBuf) {
                 let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
                 let call_res = match parse_mcp_tool_call(tool_name, &tool_args) {
-                    Ok(cmd) => match send_browser_command(&socket_path, &cmd) {
+                    Ok(cmd) => match send_browser_command_with_caller(
+                        &socket_path,
+                        &cmd,
+                        caller_pane_id.as_deref(),
+                        caller_tab_id.as_deref(),
+                    ) {
                         Ok(resp) if resp.ok => {
                             let body = resp
                                 .data
@@ -769,5 +860,47 @@ mod tests {
         let resp = send_browser_command(&sock, &BrowserCommand::List).unwrap();
         assert!(resp.ok);
         assert_eq!(resp.data, Some(json!({"panes": []})));
+    }
+
+    #[test]
+    fn browser_ipc_line_preserves_caller_context_and_legacy_compat() {
+        let cmd = BrowserCommand::Eval {
+            script: "document.title".to_string(),
+            pane_id: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        };
+        let encoded = encode_browser_ipc_line(
+            &cmd,
+            Some("22222222-2222-2222-2222-222222222222"),
+            Some("33333333-3333-3333-3333-333333333333"),
+        )
+        .unwrap();
+        let (decoded, caller_pane, caller_tab) = parse_browser_ipc_line(&encoded).unwrap();
+        assert_eq!(decoded, cmd);
+        assert_eq!(
+            caller_pane.as_deref(),
+            Some("22222222-2222-2222-2222-222222222222")
+        );
+        assert_eq!(
+            caller_tab.as_deref(),
+            Some("33333333-3333-3333-3333-333333333333")
+        );
+
+        // Legacy payloads without caller metadata still deserialize cleanly.
+        let legacy = serde_json::to_string(&cmd).unwrap();
+        let (decoded_legacy, p, t) = parse_browser_ipc_line(&legacy).unwrap();
+        assert_eq!(decoded_legacy, cmd);
+        assert!(p.is_none());
+        assert!(t.is_none());
+    }
+
+    #[test]
+    fn builtin_browser_mcp_server_binds_caller_pane_id_arg() {
+        let entry = build_builtin_browser_mcp_server_for_pane(Some("pane-abc")).unwrap();
+        match entry.transport {
+            McpTransport::Stdio { args, .. } => {
+                assert_eq!(args, vec!["browser-mcp", "--caller-pane-id", "pane-abc"]);
+            }
+            other => panic!("expected stdio transport, got {other:?}"),
+        }
     }
 }

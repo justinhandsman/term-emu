@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub const LAYERFS_CALLER: &str = "term-emu";
 
-pub const LAYERFS_INSTALL_CMD: &str = "git clone https://github.com/Ephemeral-AI-Lab/layerfs /tmp/layerfs 2>/dev/null || (cd /tmp/layerfs && git pull --ff-only); cd /tmp/layerfs && cargo build --release --locked -p layerfs-cli -p layerfs-daemon && mkdir -p ~/.local/bin && cp target/release/layerfs target/release/layerfs-daemon ~/.local/bin/ && ~/.local/bin/layerfs home init --caller term-emu";
+pub const LAYERFS_INSTALL_CMD: &str = "(dir=\"$HOME/.cache/term-emu/layerfs\"; if git -C \"$dir\" rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ -f \"$dir/Cargo.toml\" ]; then git -C \"$dir\" pull --ff-only; else rm -rf \"$dir\" && mkdir -p \"$HOME/.cache/term-emu\" && git clone https://github.com/Ephemeral-AI-Lab/layerfs \"$dir\"; fi && cd \"$dir\" && cargo build --release --locked -p layerfs-cli -p layerfs-daemon && mkdir -p ~/.local/bin && cp target/release/layerfs target/release/layerfs-daemon ~/.local/bin/ && ~/.local/bin/layerfs home init --caller term-emu)";
 
 pub const EPHEMERAL_SANDBOX_INSTALL_CMD: &str = "mkdir -p ~/.local/ephemeral-sandbox && cd ~/.local/ephemeral-sandbox && curl -fsSLO https://github.com/Ephemeral-AI-Lab/ephemeral-sandbox/releases/latest/download/ephemeral-sandbox-macos-arm64.tar.gz && tar -xzf ephemeral-sandbox-macos-arm64.tar.gz && echo 'Installed to ~/.local/ephemeral-sandbox/ephemeral-sandbox-macos-arm64'";
 

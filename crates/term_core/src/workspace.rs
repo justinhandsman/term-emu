@@ -530,10 +530,34 @@ impl WorkspaceState {
 
     /// Opens a built-in Browser pane split beside the focused pane in the active tab.
     pub fn open_browser_pane(&mut self, url: String, axis: SplitAxis) -> Option<PaneId> {
-        let tab = self.active_tab_mut()?;
-        let cwd = tab.focused_cwd();
+        self.open_browser_pane_in_tab(None, None, url, axis)
+            .map(|(_, pid)| pid)
+    }
+
+    /// Opens a built-in browser pane inside a specific tab (or the tab owning `split_anchor`),
+    /// falling back to the active tab only when neither is specified. Never switches `active_tab_id`.
+    pub fn open_browser_pane_in_tab(
+        &mut self,
+        target_tab_id: Option<TabId>,
+        split_anchor: Option<PaneId>,
+        url: String,
+        axis: SplitAxis,
+    ) -> Option<(TabId, PaneId)> {
+        let resolved_tab_id = target_tab_id
+            .filter(|tid| self.tabs.iter().any(|t| t.id == *tid))
+            .or_else(|| split_anchor.and_then(|pid| self.find_tab_for_pane(pid)))
+            .unwrap_or(self.active_tab_id);
+        let tab = self.tabs.iter_mut().find(|t| t.id == resolved_tab_id)?;
+        let anchor = split_anchor
+            .filter(|pid| tab.panes.contains_key(pid))
+            .unwrap_or(tab.focused_pane);
+        let cwd = tab
+            .panes
+            .get(&anchor)
+            .map(|p| p.cwd.clone())
+            .unwrap_or_else(|| tab.focused_cwd());
         let new_pane = PaneId::new();
-        if tab.root.split_pane(tab.focused_pane, axis, new_pane) {
+        if tab.root.split_pane(anchor, axis, new_pane) {
             tab.panes.insert(
                 new_pane,
                 PaneInfo {
@@ -543,12 +567,42 @@ impl WorkspaceState {
                     kind: PaneKind::Browser { url },
                 },
             );
-            tab.focused_pane = new_pane;
-            tab.maximized_pane = None;
-            Some(new_pane)
+            if resolved_tab_id == self.active_tab_id {
+                tab.focused_pane = new_pane;
+                tab.maximized_pane = None;
+            }
+            Some((resolved_tab_id, new_pane))
         } else {
             None
         }
+    }
+
+    pub fn find_tab_for_pane(&self, pane_id: PaneId) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|t| t.panes.contains_key(&pane_id))
+            .map(|t| t.id)
+    }
+
+    pub fn find_browser_pane_url(&self, pane_id: PaneId) -> Option<(TabId, String)> {
+        for tab in &self.tabs {
+            if let Some(info) = tab.panes.get(&pane_id)
+                && let PaneKind::Browser { url } = &info.kind
+            {
+                return Some((tab.id, url.clone()));
+            }
+        }
+        None
+    }
+
+    pub fn find_browser_pane_in_tab(&self, tab_id: TabId) -> Option<(PaneId, String)> {
+        let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
+        for (&pid, info) in &tab.panes {
+            if let PaneKind::Browser { url } = &info.kind {
+                return Some((pid, url.clone()));
+            }
+        }
+        None
     }
 
     /// Updates a `Browser` pane's stored URL and optional page title.
@@ -1638,5 +1692,39 @@ mod tests {
         let tab = ws.active_tab().unwrap();
         assert_eq!(tab.focused_pane, settings_pane_2);
         assert_eq!(tab.maximized_pane, None);
+    }
+
+    #[test]
+    fn open_browser_pane_in_tab_targets_background_tab_without_stealing_focus() {
+        let mut ws = WorkspaceState::new(PathBuf::from("/tmp"));
+        let tab_a = ws.active_tab_id;
+        let pane_a = ws.focused_pane_id().unwrap();
+        let (tab_b, pane_b) = ws.create_tab(PathBuf::from("/tmp"));
+        // Active tab is now tab_b.
+        assert_eq!(ws.active_tab_id, tab_b);
+
+        // Background agent in tab_a opens a browser pane: must split tab_a, leave tab_b untouched.
+        let (opened_tab, browser_pid) = ws
+            .open_browser_pane_in_tab(
+                Some(tab_a),
+                Some(pane_a),
+                "https://example.com".to_string(),
+                SplitAxis::Horizontal,
+            )
+            .unwrap();
+        assert_eq!(opened_tab, tab_a);
+        assert_eq!(ws.active_tab_id, tab_b);
+        assert_eq!(ws.tabs.iter().find(|t| t.id == tab_b).unwrap().panes.len(), 1);
+        assert_eq!(ws.tabs.iter().find(|t| t.id == tab_b).unwrap().focused_pane, pane_b);
+        assert_eq!(ws.find_tab_for_pane(browser_pid), Some(tab_a));
+        assert_eq!(
+            ws.find_browser_pane_in_tab(tab_a),
+            Some((browser_pid, "https://example.com".to_string()))
+        );
+        assert_eq!(ws.find_browser_pane_in_tab(tab_b), None);
+        assert_eq!(
+            ws.find_browser_pane_url(browser_pid),
+            Some((tab_a, "https://example.com".to_string()))
+        );
     }
 }
