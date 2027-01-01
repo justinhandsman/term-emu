@@ -44,7 +44,9 @@ pub fn provider_icon_path(provider_or_model: &str) -> &'static str {
         .map(|(prefix, _)| prefix.trim())
         .filter(|p| !p.is_empty())
         .unwrap_or(lower.as_str());
-    if target == "omp" || target == "oh-my-pi" || target.contains("oh-my-pi") {
+    if target == "emu" {
+        "icons/provider-emu.svg"
+    } else if target == "omp" || target == "oh-my-pi" || target.contains("oh-my-pi") {
         "icons/provider-omp.svg"
     } else if target == "antigravity" || target == "agy" || target.contains("antigravity") {
         "icons/provider-antigravity.svg"
@@ -112,6 +114,7 @@ pub fn render_brand_svg_path(asset_path: &'static str, size_px: f32, color: Hsla
 }
 
 const PROVIDER_SVG_PATHS: &[&str] = &[
+    "icons/provider-emu.svg",
     "icons/provider-omp.svg",
     "icons/provider-antigravity.svg",
     "icons/provider-anthropic.svg",
@@ -137,6 +140,7 @@ const PROVIDER_SVG_PATHS: &[&str] = &[
 
 fn load_provider_svg(path: &str) -> Option<&'static str> {
     match path {
+        "icons/provider-emu.svg" => Some(ICON_PROVIDER_EMU),
         "icons/provider-omp.svg" => Some(ICON_PROVIDER_OMP),
         "icons/provider-antigravity.svg" => Some(ICON_PROVIDER_ANTIGRAVITY),
         "icons/provider-anthropic.svg" => Some(ICON_PROVIDER_ANTHROPIC),
@@ -161,6 +165,9 @@ fn load_provider_svg(path: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+// TermEmu Emu first-party coding agent mark: crisp geometric stylized emu crest + terminal chevron
+const ICON_PROVIDER_EMU: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#000000" fill-rule="evenodd"><path d="M12 2.25c4.2 0 7.45 2.4 8.45 5.95.32 1.12-.52 2.15-1.68 2.15h-3.15c-.86 0-1.62.48-1.99 1.25l-.88 1.85a2.1 2.1 0 001.9 3.01h3.88c.98 0 1.66.96 1.32 1.88C18.58 21.1 15.55 22.5 12 22.5c-5.38 0-9.75-4.37-9.75-9.75S6.62 2.25 12 2.25zm-2.6 5.9a1.4 1.4 0 100 2.8 1.4 1.4 0 000-2.8zm-1.15 6.35l2.75 2.25-2.75 2.25 1.4 1.5 4.25-3.75-4.25-3.75-1.4 1.5z"/></svg>"##;
 
 // Oh My Pi (OMP) official icon: Pi symbol with 2-prong plugin connector
 // Source: github.com/can1357/oh-my-pi (assets/icon.svg, monochrome evenodd silhouette)
@@ -233,6 +240,7 @@ mod tests {
     #[test]
     fn all_provider_brand_svgs_load_cleanly() {
         let samples = [
+            "emu",
             "omp",
             "oh-my-pi",
             "antigravity",
@@ -263,6 +271,7 @@ mod tests {
                 "invalid svg for {sample} at {path}"
             );
         }
+        assert_eq!(provider_icon_path("emu"), "icons/provider-emu.svg");
         assert_eq!(provider_icon_path("omp"), "icons/provider-omp.svg");
         assert_eq!(provider_icon_path("oh-my-pi"), "icons/provider-omp.svg");
         assert_eq!(

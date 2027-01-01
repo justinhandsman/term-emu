@@ -671,9 +671,17 @@ impl Default for OmpProviderSnapshot {
 
 impl OmpProviderSnapshot {
     pub fn state_for(&self, spec: &OmpProviderSpec) -> OmpProviderConnectionState {
-        if self.connected_ids.contains(spec.id) || self.model_provider_ids.contains(spec.id) {
+        let aliases: &[&str] = match spec.id {
+            "vertex" => &["vertex", "google-vertex"],
+            "bedrock" => &["bedrock", "amazon-bedrock"],
+            other => &[other],
+        };
+        if aliases
+            .iter()
+            .any(|id| self.connected_ids.contains(*id) || self.model_provider_ids.contains(*id))
+        {
             OmpProviderConnectionState::Connected
-        } else if self.env_detected_ids.contains(spec.id) {
+        } else if aliases.iter().any(|id| self.env_detected_ids.contains(*id)) {
             OmpProviderConnectionState::EnvSet
         } else {
             OmpProviderConnectionState::NotConfigured
@@ -746,24 +754,49 @@ pub fn detect_provider_snapshot(omp_override: Option<&str>) -> OmpProviderSnapsh
         }
     }
 
-    let Some(bin) = resolve_omp_binary(omp_override) else {
-        return snap;
-    };
+    if let Some(bin) = resolve_omp_binary(omp_override) {
+        if let Ok(out) = Command::new(&bin)
+            .args(["usage", "--json", "--redact"])
+            .output()
+            && out.status.success()
+            && let Ok(raw) = String::from_utf8(out.stdout)
+        {
+            snap.connected_ids = parse_usage_connected_providers(&raw);
+        }
 
-    if let Ok(out) = Command::new(&bin)
-        .args(["usage", "--json", "--redact"])
-        .output()
-        && out.status.success()
-        && let Ok(raw) = String::from_utf8(out.stdout)
-    {
-        snap.connected_ids = parse_usage_connected_providers(&raw);
+        if let Ok(out) = Command::new(&bin).args(["models", "--json"]).output()
+            && out.status.success()
+            && let Ok(raw) = String::from_utf8(out.stdout)
+        {
+            snap.model_provider_ids = parse_models_providers(&raw);
+        }
     }
 
-    if let Ok(out) = Command::new(&bin).args(["models", "--json"]).output()
+    // Also merge connected providers discovered by first-party `emu models --json`.
+    if let Some(emu_bin) = crate::agent::resolve_agent_binary(crate::agent::AgentKind::Emu, None)
+        && let Ok(out) = Command::new(&emu_bin).args(["models", "--json"]).output()
         && out.status.success()
-        && let Ok(raw) = String::from_utf8(out.stdout)
+        && let Ok(Value::Array(arr)) = serde_json::from_slice::<Value>(&out.stdout)
     {
-        snap.model_provider_ids = parse_models_providers(&raw);
+        for m in arr {
+            if m.get("connected").and_then(Value::as_bool) == Some(true)
+                && let Some(p) = m.get("provider").and_then(Value::as_str)
+            {
+                snap.connected_ids.insert(p.to_string());
+                snap.model_provider_ids.insert(p.to_string());
+                match p {
+                    "google-vertex" => {
+                        snap.connected_ids.insert("vertex".to_string());
+                        snap.model_provider_ids.insert("vertex".to_string());
+                    }
+                    "amazon-bedrock" => {
+                        snap.connected_ids.insert("bedrock".to_string());
+                        snap.model_provider_ids.insert("bedrock".to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     snap

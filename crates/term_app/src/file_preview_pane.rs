@@ -459,6 +459,33 @@ impl FilePreviewPaneView {
         self.editor.is_some() && !self.is_truncated
     }
 
+    pub fn buffer_text(&self, cx: &App) -> Option<String> {
+        if let Some(ed) = &self.editor {
+            Some(ed.read(cx).value().to_string())
+        } else {
+            std::fs::read_to_string(&self.path).ok()
+        }
+    }
+
+    pub fn jump_to_line_col(
+        &mut self,
+        line_1based: usize,
+        col_1based: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ed) = &self.editor {
+            let pos = Position::new(
+                line_1based.saturating_sub(1) as u32,
+                col_1based.unwrap_or(1).saturating_sub(1) as u32,
+            );
+            ed.update(cx, |st, cx| {
+                st.set_cursor_position(pos, window, cx);
+            });
+            cx.notify();
+        }
+    }
+
     pub fn copy_contents(&mut self, cx: &mut Context<Self>) {
         let text = if let Some(ed) = &self.editor {
             Some(ed.read(cx).value().to_string())

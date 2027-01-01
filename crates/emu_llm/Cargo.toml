@@ -1,0 +1,35 @@
+[package]
+name = "emu_llm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Multi-provider LLM engine for Emu: models.dev catalog, 6 canonical wire protocols, and 6 auth strategies."
+
+[dependencies]
+emu_protocol = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+url = { workspace = true }
+dirs = { workspace = true }
+toml = { workspace = true }
+serde-saphyr = { workspace = true }
+rusqlite = { workspace = true }
+chrono = { workspace = true }
+crc32fast = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+base64 = { workspace = true }
+rand = { workspace = true }
+parking_lot = { workspace = true }
+term_core = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

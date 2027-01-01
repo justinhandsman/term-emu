@@ -60,13 +60,14 @@ use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use term_core::{
     AppSettings, BrowserCommand, BrowserPlacement, CURRENT_VERSION, CreateTabSpec, EventSource,
-    IncomingHookPayload, NotificationKind, OscUrgency, ShellCommand, WorkspaceCommand,
-    classify_notification_kind, default_automations_path, default_browser_socket_path,
-    default_daemon_socket_path, default_notify_socket_path, default_settings_path,
-    default_workspace_socket_path, load_automations_store, load_settings, normalize_agent_label,
-    parse_agent_hook_payload, post_event_to_local_webhook, run_browser_mcp_stdio_with_caller,
-    run_memory_mcp_stdio, run_render_prompt_cli, run_session_daemon, run_workspace_mcp_stdio,
-    sample_webhook_payload, send_browser_command, send_hook_notification, send_shell_command,
+    ExtendedAppCommand, IncomingHookPayload, NotificationKind, OscUrgency, ShellCommand,
+    WorkspaceCommand, classify_notification_kind, default_automations_path,
+    default_browser_socket_path, default_daemon_socket_path, default_notify_socket_path,
+    default_settings_path, default_workspace_socket_path, load_automations_store, load_settings,
+    normalize_agent_label, parse_agent_hook_payload, post_event_to_local_webhook,
+    run_browser_mcp_stdio_with_caller, run_memory_mcp_stdio, run_render_prompt_cli,
+    run_session_daemon, run_workspace_mcp_stdio, sample_webhook_payload, send_browser_command,
+    send_extended_workspace_command, send_hook_notification, send_shell_command,
     send_workspace_command, truncate_chars,
 };
 use theme::AppThemeState;
@@ -472,6 +473,109 @@ fn run_workspace_ctl_cli(args: &[String]) {
                 focus: if focus { Some(true) } else { None },
             }
         }
+        "split-pane" | "split" => {
+            let mut tab_id = None;
+            let mut axis = None;
+            let mut kind = None;
+            let mut agent = None;
+            let mut cwd = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--tab-id" => {
+                        tab_id = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    "--axis" => {
+                        axis = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    "--kind" => {
+                        kind = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    "--agent" => {
+                        agent = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    "--cwd" => {
+                        cwd = rest.get(i + 1).cloned();
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            WorkspaceCommand::SplitPane {
+                tab_id,
+                axis,
+                kind,
+                agent,
+                cwd,
+            }
+        }
+        "open-pane" | "editor" | "terminal" | "diff" | "vault-status" => {
+            let ext = match sub {
+                "open-pane" => ExtendedAppCommand::OpenPane {
+                    kind: rest.first().cloned().unwrap_or_else(|| "terminal".into()),
+                    tab_id: None,
+                    path: rest.get(1).cloned(),
+                    url: rest.get(1).cloned(),
+                    cwd: None,
+                    split: rest.iter().any(|a| a == "--split"),
+                },
+                "editor" => match rest.first().map(String::as_str) {
+                    Some("open") => ExtendedAppCommand::EditorOpen {
+                        path: rest.get(1).cloned().unwrap_or_default(),
+                        line: rest.get(2).and_then(|s| s.parse().ok()),
+                        col: None,
+                        split: false,
+                    },
+                    Some("save") => ExtendedAppCommand::EditorSave {
+                        path: rest.get(1).cloned().unwrap_or_default(),
+                    },
+                    Some("buffer") => ExtendedAppCommand::EditorGetBuffer {
+                        path: rest.get(1).cloned().unwrap_or_default(),
+                    },
+                    _ => ExtendedAppCommand::EditorList,
+                },
+                "terminal" => match rest.first().map(String::as_str) {
+                    Some("read") => ExtendedAppCommand::TerminalRead {
+                        pane_id: rest.get(1).cloned(),
+                        lines: Some(100),
+                        include_scrollback: false,
+                    },
+                    Some("run") => ExtendedAppCommand::TerminalRun {
+                        command: rest[1..].join(" "),
+                        pane_id: None,
+                        new_tab: false,
+                        cwd: None,
+                    },
+                    _ => ExtendedAppCommand::TerminalList,
+                },
+                "diff" => ExtendedAppCommand::DiffOpen {
+                    mode: rest.first().cloned(),
+                    path: rest.get(1).cloned(),
+                    agent_pane_id: None,
+                },
+                _ => ExtendedAppCommand::VaultStatus,
+            };
+            match send_extended_workspace_command(&sock, &ext) {
+                Ok(resp) => {
+                    if let Ok(json) = serde_json::to_string_pretty(&resp) {
+                        println!("{json}");
+                    }
+                    if !resp.ok {
+                        std::process::exit(1);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         other => {
             eprintln!("Unknown `term-emu ctl` subcommand: {other}");
             print_cli_help();
@@ -551,6 +655,54 @@ fn parse_browser_cli_command(args: &[String]) -> BrowserCommand {
         "click" => BrowserCommand::Click {
             selector: positional.first().cloned(),
             text: None,
+            pane_id,
+        },
+        "type" => BrowserCommand::Type {
+            selector: positional.first().cloned().unwrap_or_default(),
+            text: positional.get(1).cloned().unwrap_or_default(),
+            clear: Some(true),
+            submit: Some(false),
+            pane_id,
+        },
+        "press" => BrowserCommand::Press {
+            key: positional.first().cloned().unwrap_or_else(|| "Enter".into()),
+            modifiers: Vec::new(),
+            selector: positional.get(1).cloned(),
+            pane_id,
+        },
+        "select" => BrowserCommand::SelectOption {
+            selector: positional.first().cloned().unwrap_or_default(),
+            value: positional.get(1).cloned(),
+            label: None,
+            index: None,
+            pane_id,
+        },
+        "wait" => BrowserCommand::WaitForSelector {
+            selector: positional.first().cloned().unwrap_or_default(),
+            state: positional.get(1).cloned(),
+            timeout_ms: positional.get(2).and_then(|s| s.parse().ok()),
+            pane_id,
+        },
+        "screenshot" => BrowserCommand::Screenshot {
+            pane_id,
+            full_page: Some(false),
+        },
+        "console" => BrowserCommand::Console {
+            pane_id,
+            clear: Some(false),
+            level: positional.first().cloned(),
+        },
+        "scroll" => BrowserCommand::Scroll {
+            dx: Some(0.0),
+            dy: positional.first().and_then(|s| s.parse().ok()).or(Some(400.0)),
+            selector: positional.get(1).cloned(),
+            pane_id,
+        },
+        "back" => BrowserCommand::Back { pane_id },
+        "forward" => BrowserCommand::Forward { pane_id },
+        "reload" => BrowserCommand::Reload { pane_id },
+        "mode" => BrowserCommand::SetMode {
+            mode: positional.first().cloned().unwrap_or_else(|| "pane".into()),
             pane_id,
         },
         "close" => BrowserCommand::Close { pane_id },

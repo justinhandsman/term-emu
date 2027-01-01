@@ -17,8 +17,8 @@ use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use term_core::{
-    BrowserPaneSummary, BrowserPlacement, BrowserResponse, PaneId, display_label_for_url,
-    normalize_browser_url,
+    BrowserBatchStep, BrowserPaneSummary, BrowserPlacement, BrowserResponse,
+    BrowserScreenshotResult, PaneId, display_label_for_url, normalize_browser_url,
 };
 
 #[derive(Debug, Clone)]
@@ -157,6 +157,55 @@ mod native_webview {
                 let yes = NSNumber::new_bool(true);
                 let key = NSString::from_str("developerExtrasEnabled");
                 prefs.setValue_forKey(Some(&yes), &key);
+
+                // Inject document-start console/error ring buffer capture (200 entries).
+                const CONSOLE_HOOK_JS: &str = r#"(function(){
+if(window.__termemu_console_installed)return;
+window.__termemu_console_installed=true;
+var buf=window.__termemu_console=[];
+function push(level,args,source){
+  try{
+    var msg=Array.prototype.slice.call(args).map(function(a){
+      if(typeof a==='string')return a;
+      try{return JSON.stringify(a);}catch(_){return String(a);}
+    }).join(' ');
+    buf.push({level:level,message:msg.slice(0,2000),timestamp_ms:Date.now(),source:source||null});
+    if(buf.length>200)buf.splice(0,buf.length-200);
+  }catch(_){}
+}
+['log','info','warn','error'].forEach(function(lv){
+  var orig=console[lv];
+  console[lv]=function(){
+    push(lv,arguments,null);
+    if(orig)return orig.apply(console,arguments);
+  };
+});
+window.addEventListener('error',function(ev){
+  push('error',[ev.message||'Script error'],(ev.filename||'')+':'+(ev.lineno||0));
+});
+window.addEventListener('unhandledrejection',function(ev){
+  var r=ev.reason;
+  push('error',['Unhandled rejection: '+(r&&(r.message||r.stack)?(r.message||r.stack):String(r))],'promise');
+});
+})();"#;
+                let src = NSString::from_str(CONSOLE_HOOK_JS);
+                let script_alloc: *mut AnyObject = msg_send![class!(WKUserScript), alloc];
+                if !script_alloc.is_null() {
+                    let injection_time: isize = 0; // WKUserScriptInjectionTimeAtDocumentStart
+                    let script: *mut AnyObject = msg_send![
+                        script_alloc,
+                        initWithSource: &*src,
+                        injectionTime: injection_time,
+                        forMainFrameOnly: Bool::NO
+                    ];
+                    if !script.is_null() {
+                        let ucc: *mut AnyObject = msg_send![&*config, userContentController];
+                        if !ucc.is_null() {
+                            let _: () = msg_send![ucc, addUserScript: script];
+                        }
+                        let _: () = msg_send![script, release];
+                    }
+                }
             }
 
             // Use a real desktop default size and start hidden until GPUI layout assigns
@@ -263,6 +312,84 @@ mod native_webview {
             }
         }
 
+        pub fn take_screenshot_png(
+            &self,
+            pane_id: String,
+            on_done: impl FnOnce(Result<term_core::BrowserScreenshotResult, String>) + Send + 'static,
+        ) {
+            let cb_slot = Mutex::new(Some(on_done));
+            let block = RcBlock::new(move |image: *mut AnyObject, err: *mut NSError| {
+                let Some(cb) = cb_slot.lock().ok().and_then(|mut g| g.take()) else {
+                    return;
+                };
+                if !err.is_null() {
+                    let msg = unsafe { (*err).localizedDescription().to_string() };
+                    cb(Err(format!("WKWebView snapshot failed: {msg}")));
+                    return;
+                }
+                if image.is_null() {
+                    cb(Err("WKWebView snapshot returned empty image".to_string()));
+                    return;
+                }
+                let result = unsafe {
+                    let sz: CGSize = msg_send![image, size];
+                    let tiff: *mut AnyObject = msg_send![image, TIFFRepresentation];
+                    if tiff.is_null() {
+                        Err("Failed to extract TIFFRepresentation from snapshot".to_string())
+                    } else {
+                        let rep: *mut AnyObject =
+                            msg_send![class!(NSBitmapImageRep), imageRepWithData: tiff];
+                        if rep.is_null() {
+                            Err("Failed to construct NSBitmapImageRep".to_string())
+                        } else {
+                            let empty_dict: *mut AnyObject =
+                                msg_send![class!(NSDictionary), dictionary];
+                            // NSBitmapImageFileTypePNG == 4
+                            let png_data: *mut AnyObject = msg_send![
+                                rep,
+                                representationUsingType: 4usize,
+                                properties: empty_dict
+                            ];
+                            if png_data.is_null() {
+                                Err("Failed to encode PNG snapshot".to_string())
+                            } else {
+                                let len: usize = msg_send![png_data, length];
+                                let ptr: *const u8 = msg_send![png_data, bytes];
+                                if ptr.is_null() || len == 0 {
+                                    Err("Encoded PNG snapshot was empty".to_string())
+                                } else {
+                                    let bytes = std::slice::from_raw_parts(ptr, len);
+                                    let temp_path = std::env::temp_dir()
+                                        .join(format!("termemu-shot-{}.png", uuid::Uuid::new_v4()));
+                                    let saved_path = if std::fs::write(&temp_path, bytes).is_ok() {
+                                        Some(temp_path.to_string_lossy().into_owned())
+                                    } else {
+                                        None
+                                    };
+                                    Ok(term_core::BrowserScreenshotResult {
+                                        pane_id: pane_id.clone(),
+                                        mime_type: "image/png".to_string(),
+                                        width: sz.width.max(0.0).round() as u32,
+                                        height: sz.height.max(0.0).round() as u32,
+                                        png_base64: term_core::encode_base64(bytes),
+                                        temp_path: saved_path,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                };
+                cb(result);
+            });
+            unsafe {
+                let _: () = msg_send![
+                    &*self.webview,
+                    takeSnapshotWithConfiguration: std::ptr::null::<AnyObject>(),
+                    completionHandler: &*block
+                ];
+            }
+        }
+
         pub fn eval_json(
             &self,
             js_async_body: &str,
@@ -355,6 +482,13 @@ mod native_webview {
         }
         pub fn set_zoom(&self, _zoom: f64) {}
         pub fn open_devtools(&self) {}
+        pub fn take_screenshot_png(
+            &self,
+            _pane_id: String,
+            on_done: impl FnOnce(Result<term_core::BrowserScreenshotResult, String>) + Send + 'static,
+        ) {
+            on_done(Err("WebView screenshots are only supported on macOS".to_string()));
+        }
         pub fn eval_json(
             &self,
             _js: &str,
@@ -945,6 +1079,284 @@ impl BrowserPaneView {
     ) {
         let body = build_browser_eval_body(script);
         self.run_js_rpc("Running JS", &body, reply_tx, cx);
+    }
+
+    pub fn rpc_screenshot(
+        &mut self,
+        _full_page: bool,
+        reply_tx: mpsc::Sender<BrowserResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark_agent_action("Capturing screenshot", cx);
+        let Some(wv) = &self.webview else {
+            let _ = reply_tx.send(BrowserResponse::err(
+                self.webview_error
+                    .clone()
+                    .unwrap_or_else(|| "Browser WebView is still initializing".to_string()),
+            ));
+            return;
+        };
+        let pid = self.pane_id.0.to_string();
+        wv.take_screenshot_png(pid, move |res: Result<BrowserScreenshotResult, String>| {
+            let resp = match res {
+                Ok(shot) => BrowserResponse::ok(serde_json::to_value(shot).unwrap_or_default()),
+                Err(err) => BrowserResponse::err(err),
+            };
+            let _ = reply_tx.send(resp);
+        });
+    }
+
+    pub fn rpc_press(
+        &mut self,
+        key: &str,
+        modifiers: &[String],
+        selector: Option<String>,
+        reply_tx: mpsc::Sender<BrowserResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        let key_json = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".into());
+        let sel_json = serde_json::to_string(&selector).unwrap_or_else(|_| "null".into());
+        let shift = modifiers.iter().any(|m| m.eq_ignore_ascii_case("shift"));
+        let ctrl = modifiers
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("control") || m.eq_ignore_ascii_case("ctrl"));
+        let alt = modifiers
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("alt") || m.eq_ignore_ascii_case("option"));
+        let meta = modifiers
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case("meta") || m.eq_ignore_ascii_case("cmd") || m.eq_ignore_ascii_case("command"));
+        let js = format!(
+            r#"
+            const sel = {sel_json};
+            let el = sel ? document.querySelector(sel) : (document.activeElement || document.body);
+            if (!el) throw new Error('Press target not found: ' + sel);
+            if (typeof el.focus === 'function') el.focus();
+            const key = {key_json};
+            const opts = {{ key, code: key, bubbles: true, cancelable: true, shiftKey: {shift}, ctrlKey: {ctrl}, altKey: {alt}, metaKey: {meta} }};
+            el.dispatchEvent(new KeyboardEvent('keydown', opts));
+            if (key.length === 1) el.dispatchEvent(new KeyboardEvent('keypress', opts));
+            el.dispatchEvent(new KeyboardEvent('keyup', opts));
+            if (key === 'Enter' && el.form && typeof el.form.requestSubmit === 'function') {{
+              el.form.requestSubmit();
+            }}
+            return {{ pressed: true, key, target: el.tagName ? el.tagName.toLowerCase() : 'document' }};
+            "#
+        );
+        self.run_js_rpc(&format!("Pressing {key}"), &js, reply_tx, cx);
+    }
+
+    pub fn rpc_select_option(
+        &mut self,
+        selector: &str,
+        value: Option<String>,
+        label: Option<String>,
+        index: Option<usize>,
+        reply_tx: mpsc::Sender<BrowserResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+        let val_json = serde_json::to_string(&value).unwrap_or_else(|_| "null".into());
+        let lbl_json = serde_json::to_string(&label).unwrap_or_else(|_| "null".into());
+        let idx_json = serde_json::to_string(&index).unwrap_or_else(|_| "null".into());
+        let js = format!(
+            r#"
+            const el = document.querySelector({sel_json});
+            if (!el || el.tagName !== 'SELECT') throw new Error('Select element not found: ' + {sel_json});
+            const wantVal = {val_json};
+            const wantLbl = {lbl_json};
+            const wantIdx = {idx_json};
+            let matched = -1;
+            for (let i = 0; i < el.options.length; i++) {{
+              const opt = el.options[i];
+              if (wantVal !== null && opt.value === wantVal) {{ matched = i; break; }}
+              if (wantLbl !== null && (opt.text || '').trim() === wantLbl.trim()) {{ matched = i; break; }}
+              if (wantIdx !== null && i === wantIdx) {{ matched = i; break; }}
+            }}
+            if (matched < 0) throw new Error('No matching option in ' + {sel_json});
+            el.selectedIndex = matched;
+            el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            return {{ selected: true, index: matched, value: el.options[matched].value, label: el.options[matched].text }};
+            "#
+        );
+        self.run_js_rpc("Selecting option", &js, reply_tx, cx);
+    }
+
+    pub fn rpc_wait_for_selector(
+        &mut self,
+        selector: &str,
+        state: Option<String>,
+        timeout_ms: u64,
+        reply_tx: mpsc::Sender<BrowserResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        let sel_json = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
+        let state_str = state
+            .as_deref()
+            .unwrap_or("visible")
+            .to_ascii_lowercase();
+        let state_json = serde_json::to_string(&state_str).unwrap_or_else(|_| "\"visible\"".into());
+        let cap_ms = timeout_ms.clamp(100, 25_000);
+        let js = format!(
+            r#"
+            const sel = {sel_json};
+            const want = {state_json};
+            const deadline = Date.now() + {cap_ms};
+            const check = () => {{
+              const el = document.querySelector(sel);
+              if (want === 'attached') return !!el;
+              if (want === 'hidden') {{
+                if (!el) return true;
+                const r = el.getBoundingClientRect();
+                const cs = getComputedStyle(el);
+                return r.width === 0 || r.height === 0 || cs.visibility === 'hidden' || cs.display === 'none';
+              }}
+              if (!el) return false;
+              const r = el.getBoundingClientRect();
+              const cs = getComputedStyle(el);
+              return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+            }};
+            while (!check()) {{
+              if (Date.now() >= deadline) {{
+                throw new Error('Timed out after {cap_ms}ms waiting for selector ' + sel + ' (' + want + ')');
+              }}
+              await new Promise(r => setTimeout(r, 80));
+            }}
+            const el = document.querySelector(sel);
+            return {{ matched: true, selector: sel, state: want, text: el ? (el.innerText || el.value || '').trim().slice(0, 120) : '' }};
+            "#
+        );
+        self.run_js_rpc("Waiting for selector", &js, reply_tx, cx);
+    }
+
+    pub fn rpc_console(
+        &mut self,
+        clear: bool,
+        level: Option<String>,
+        reply_tx: mpsc::Sender<BrowserResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        let lvl_json = serde_json::to_string(&level.unwrap_or_else(|| "all".into()))
+            .unwrap_or_else(|_| "\"all\"".into());
+        let js = format!(
+            r#"
+            const buf = Array.isArray(window.__termemu_console) ? window.__termemu_console : [];
+            const want = {lvl_json}.toLowerCase();
+            const entries = (want === 'all' || !want) ? buf.slice() : buf.filter(e => (e.level || '').toLowerCase() === want);
+            if ({clear} && Array.isArray(window.__termemu_console)) {{
+              window.__termemu_console.length = 0;
+            }}
+            return {{ count: entries.length, entries }};
+            "#
+        );
+        self.run_js_rpc("Reading console", &js, reply_tx, cx);
+    }
+
+    pub fn rpc_batch(
+        &mut self,
+        steps: Vec<BrowserBatchStep>,
+        reply_tx: mpsc::Sender<BrowserResponse>,
+        cx: &mut Context<Self>,
+    ) {
+        let steps_json = serde_json::to_string(&steps).unwrap_or_else(|_| "[]".into());
+        let js = format!(
+            r#"
+            const steps = {steps_json};
+            const results = [];
+            for (let idx = 0; idx < steps.length; idx++) {{
+              const s = steps[idx];
+              const op = s.op;
+              if (op === 'navigate') {{
+                location.href = s.url;
+                results.push({{ index: idx, op, ok: true, url: s.url }});
+              }} else if (op === 'click') {{
+                let t = s.selector ? document.querySelector(s.selector) : null;
+                if (!t && s.text) {{
+                  const needle = s.text.trim().toLowerCase();
+                  t = Array.from(document.querySelectorAll('button,a,[role="button"],[role="link"],input[type="submit"],label'))
+                    .find(el => (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase().includes(needle));
+                }}
+                if (!t) throw new Error('Step ' + idx + ' click: element not found');
+                t.scrollIntoView({{ block: 'center', inline: 'center' }});
+                if (typeof t.focus === 'function') t.focus();
+                t.click();
+                results.push({{ index: idx, op, ok: true }});
+              }} else if (op === 'type') {{
+                const el = document.querySelector(s.selector);
+                if (!el) throw new Error('Step ' + idx + ' type: input not found: ' + s.selector);
+                el.focus();
+                const nextVal = (s.clear !== false) ? s.text : ((el.value || '') + s.text);
+                if (el.isContentEditable) el.textContent = nextVal;
+                else {{
+                  const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                  if (setter) setter.call(el, nextVal); else el.value = nextVal;
+                }}
+                el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                if (s.submit && el.form && typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+                results.push({{ index: idx, op, ok: true, length: nextVal.length }});
+              }} else if (op === 'press') {{
+                const el = s.selector ? document.querySelector(s.selector) : (document.activeElement || document.body);
+                if (!el) throw new Error('Step ' + idx + ' press: target not found');
+                if (typeof el.focus === 'function') el.focus();
+                const mods = (s.modifiers || []).map(m => m.toLowerCase());
+                const opts = {{ key: s.key, code: s.key, bubbles: true, cancelable: true, shiftKey: mods.includes('shift'), ctrlKey: mods.includes('control')||mods.includes('ctrl'), altKey: mods.includes('alt'), metaKey: mods.includes('meta')||mods.includes('cmd') }};
+                el.dispatchEvent(new KeyboardEvent('keydown', opts));
+                el.dispatchEvent(new KeyboardEvent('keyup', opts));
+                results.push({{ index: idx, op, ok: true, key: s.key }});
+              }} else if (op === 'select_option') {{
+                const el = document.querySelector(s.selector);
+                if (!el || el.tagName !== 'SELECT') throw new Error('Step ' + idx + ' select_option: select not found');
+                let matched = -1;
+                for (let i = 0; i < el.options.length; i++) {{
+                  const o = el.options[i];
+                  if (s.value != null && o.value === s.value) {{ matched = i; break; }}
+                  if (s.label != null && (o.text || '').trim() === s.label.trim()) {{ matched = i; break; }}
+                  if (s.index != null && i === s.index) {{ matched = i; break; }}
+                }}
+                if (matched < 0) throw new Error('Step ' + idx + ' select_option: option not found');
+                el.selectedIndex = matched;
+                el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                results.push({{ index: idx, op, ok: true, value: el.options[matched].value }});
+              }} else if (op === 'scroll') {{
+                const dx = s.dx || 0, dy = (s.dy != null ? s.dy : 400);
+                if (s.selector) {{
+                  const el = document.querySelector(s.selector);
+                  if (!el) throw new Error('Step ' + idx + ' scroll: target not found');
+                  el.scrollBy(dx, dy);
+                }} else window.scrollBy(dx, dy);
+                results.push({{ index: idx, op, ok: true }});
+              }} else if (op === 'wait_for_selector') {{
+                const want = (s.state || 'visible').toLowerCase();
+                const deadline = Date.now() + Math.min(Math.max(s.timeout_ms || 5000, 100), 25000);
+                const ready = () => {{
+                  const el = document.querySelector(s.selector);
+                  if (want === 'attached') return !!el;
+                  if (want === 'hidden') return !el || el.getBoundingClientRect().width === 0;
+                  return !!el && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
+                }};
+                while (!ready()) {{
+                  if (Date.now() >= deadline) throw new Error('Step ' + idx + ' wait_for_selector timed out: ' + s.selector);
+                  await new Promise(r => setTimeout(r, 80));
+                }}
+                results.push({{ index: idx, op, ok: true }});
+              }} else if (op === 'snapshot') {{
+                const cap = Math.min(Math.max(s.max_chars || 2000, 256), 16000);
+                results.push({{ index: idx, op, ok: true, title: document.title || '', url: location.href, text: ((document.body && document.body.innerText) || '').trim().slice(0, cap) }});
+              }} else if (op === 'eval') {{
+                const fn = new Function('return (async () => {{ ' + s.script + ' }})()');
+                const val = await fn();
+                results.push({{ index: idx, op, ok: true, value: val === undefined ? null : val }});
+              }} else if (op === 'screenshot') {{
+                results.push({{ index: idx, op, ok: true, note: 'Call browser screenshot op directly for PNG capture' }});
+              }}
+            }}
+            return {{ completed: results.length, results }};
+            "#
+        );
+        self.run_js_rpc("Running browser batch", &js, reply_tx, cx);
     }
 
     pub fn autofill_credentials(

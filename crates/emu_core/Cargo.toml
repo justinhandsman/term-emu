@@ -1,0 +1,30 @@
+[package]
+name = "emu_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless agent runtime, SQLite WAL tree sessions, Git shadow snapshots, policy, role routing, compaction, subagents, and IRC."
+
+[dependencies]
+emu_protocol = { workspace = true }
+emu_llm = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+rusqlite = { workspace = true }
+dirs = { workspace = true }
+toml = { workspace = true }
+globset = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+parking_lot = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

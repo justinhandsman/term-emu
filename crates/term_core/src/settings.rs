@@ -2282,6 +2282,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub agent_default_kind: crate::agent::AgentKind,
     #[serde(default)]
+    pub agent_emu_binary: Option<String>,
+    #[serde(default)]
     pub agent_omp_binary: Option<String>,
     #[serde(default)]
     pub agent_claude_binary: Option<String>,
@@ -2418,7 +2420,8 @@ impl Default for AppSettings {
             agent_attach_sandbox_mgmt_mcp: false,
             agent_attach_sandbox_runtime_mcp: false,
             agent_attach_sandbox_obs_mcp: false,
-            agent_default_kind: crate::agent::AgentKind::Omp,
+            agent_default_kind: crate::agent::AgentKind::Emu,
+            agent_emu_binary: None,
             agent_omp_binary: None,
             agent_claude_binary: None,
             agent_antigravity_binary: None,
@@ -2557,6 +2560,7 @@ impl AppSettings {
             agent_attach_sandbox_runtime_mcp: _,
             agent_attach_sandbox_obs_mcp: _,
             agent_default_kind: _,
+            agent_emu_binary: _,
             agent_omp_binary: _,
             agent_claude_binary: _,
             agent_antigravity_binary: _,
@@ -2674,6 +2678,7 @@ impl AppSettings {
 
     pub fn agent_binary_override(&self, kind: crate::agent::AgentKind) -> Option<&str> {
         let slot = match kind {
+            crate::agent::AgentKind::Emu => &self.agent_emu_binary,
             crate::agent::AgentKind::Omp => &self.agent_omp_binary,
             crate::agent::AgentKind::ClaudeCode => &self.agent_claude_binary,
             crate::agent::AgentKind::Antigravity => &self.agent_antigravity_binary,
@@ -2692,6 +2697,7 @@ impl AppSettings {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         match kind {
+            crate::agent::AgentKind::Emu => self.agent_emu_binary = normalized,
             crate::agent::AgentKind::Omp => self.agent_omp_binary = normalized,
             crate::agent::AgentKind::ClaudeCode => self.agent_claude_binary = normalized,
             crate::agent::AgentKind::Antigravity => self.agent_antigravity_binary = normalized,

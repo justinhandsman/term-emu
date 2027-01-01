@@ -1901,6 +1901,37 @@ impl TerminalEngine {
         Some(out)
     }
 
+    /// Reads up to `max_lines` of terminal text (viewport only, or including scrollback history)
+    /// in chronological top-to-bottom order, trimming trailing whitespace on each line.
+    pub fn read_text_lines(&self, max_lines: usize, include_scrollback: bool) -> Vec<String> {
+        let term = self.pipeline.term.lock();
+        let grid = term.grid();
+        let rows = term.screen_lines();
+        let cols = term.columns();
+        let history = if include_scrollback {
+            grid.history_size()
+        } else {
+            0
+        };
+        let total = history + rows;
+        let cap = max_lines.clamp(1, 2000).min(total);
+        let start_line = (rows as i32) - (cap as i32);
+        let mut lines = Vec::with_capacity(cap);
+        for line_idx in start_line..(rows as i32) {
+            let row = &grid[Line(line_idx)];
+            let mut buf = String::with_capacity(cols);
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                buf.push(cell.c);
+            }
+            lines.push(buf.trim_end().to_string());
+        }
+        lines
+    }
+
     pub fn extract_selection_trimmed(&self, trim_trailing: bool) -> Option<String> {
         let raw = self.selected_text()?;
         if !trim_trailing {

@@ -259,19 +259,19 @@ impl UsageInsightsView {
         };
 
         let meta_subtitle: SharedString = if self.loading && self.dataset.is_none() {
-            "Scanning OMP sessions…".into()
+            "Scanning Emu & OMP sessions…".into()
         } else if let Some(ds) = &self.dataset {
-            if ds.scanned_files == 0 {
-                format!("OMP sessions · {}", ds.sessions_dir.display()).into()
+            if ds.scanned_files == 0 && ds.events.is_empty() {
+                format!("Emu & OMP sessions · {}", ds.sessions_dir.display()).into()
             } else {
                 format!(
-                    "{} OMP session files · refreshed in {}ms",
+                    "{} session files + Emu DB · refreshed in {}ms",
                     ds.scanned_files, ds.scan_ms
                 )
                 .into()
             }
         } else {
-            "OMP session analytics".into()
+            "Agent session analytics".into()
         };
 
         let seg_bg = if is_dark {
@@ -441,7 +441,7 @@ impl UsageInsightsView {
                             .ghost()
                             .small()
                             .icon(IconName::RefreshCw)
-                            .tooltip("Refresh OMP sessions (⌘R)")
+                            .tooltip("Refresh Emu & OMP sessions (⌘R)")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_async(cx);
                             })),
@@ -2196,15 +2196,15 @@ impl UsageInsightsView {
 
         let (title, body) = if has_any_events {
             (
-                "No OMP usage in this filter",
+                "No agent usage in this filter",
                 "Try expanding the time range to All or clearing the active project filter."
                     .to_string(),
             )
         } else {
             (
-                "No OMP usage recorded yet",
+                "No agent usage recorded yet",
                 format!(
-                    "Start an OMP Agent session and your token and spend insights will appear here from {dir_hint}."
+                    "Start an Emu or OMP Agent session and your token and spend insights will appear here ({dir_hint})."
                 ),
             )
         };
@@ -2269,7 +2269,7 @@ impl UsageInsightsView {
                                 .primary()
                                 .small()
                                 .icon(IconName::Sparkles)
-                                .label("Open OMP Agent")
+                                .label("Open Emu Agent")
                                 .on_click(cx.listener(|_, _, _, cx| {
                                     cx.emit(UsageInsightsEvent::OpenOmpAgent);
                                 })),
@@ -2309,7 +2309,7 @@ impl Render for UsageInsightsView {
                         .font_family(tokens.ui_sans.clone())
                         .text_size(px(12.5))
                         .text_color(tokens.text_muted)
-                        .child("Loading OMP session usage…"),
+                        .child("Loading Emu & OMP session usage…"),
                 )
                 .into_any_element()
         } else if let Some(report) = self.report.clone() {

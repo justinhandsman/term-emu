@@ -317,6 +317,7 @@ pub struct SettingsControls {
     pub viewer_font_size: Entity<SliderState>,
     pub app_zoom: Entity<SliderState>,
     pub agent_font_size: Entity<SliderState>,
+    pub agent_emu_binary_input: Entity<InputState>,
     pub agent_omp_binary_input: Entity<InputState>,
     pub agent_claude_binary_input: Entity<InputState>,
     pub agent_antigravity_binary_input: Entity<InputState>,
@@ -391,6 +392,12 @@ impl SettingsControls {
         let prompt_glyph_input =
             make_input("Default (❯)", &initial.prompt.custom_prompt_glyph, window, cx);
         let shortcut_search_input = make_input("Filter shortcuts by command or key…", "", window, cx);
+        let agent_emu_binary_input = make_input(
+            "Auto-detect bundled `emu` or on PATH",
+            initial.agent_emu_binary.as_deref().unwrap_or(""),
+            window,
+            cx,
+        );
         let agent_omp_binary_input = make_input(
             "Auto-detect `omp` on PATH",
             initial.agent_omp_binary.as_deref().unwrap_or(""),
@@ -535,6 +542,18 @@ impl SettingsControls {
                 let val = state.read(cx).value().trim().chars().take(8).collect::<String>();
                 if cx.global::<AppThemeState>().settings.prompt.custom_prompt_glyph != val {
                     this.mutate_settings(|s| s.prompt.custom_prompt_glyph = val, cx);
+                }
+            }
+        }));
+        subs.push(cx.subscribe(&agent_emu_binary_input, |this, state, ev: &InputEvent, cx| {
+            if this.settings_controls.syncing {
+                return;
+            }
+            if matches!(ev, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                let raw = state.read(cx).value().trim().to_string();
+                let next = (!raw.is_empty()).then_some(raw);
+                if cx.global::<AppThemeState>().settings.agent_emu_binary != next {
+                    this.mutate_settings(|s| s.agent_emu_binary = next, cx);
                 }
             }
         }));
@@ -797,6 +816,7 @@ impl SettingsControls {
             viewer_font_size,
             app_zoom,
             agent_font_size,
+            agent_emu_binary_input,
             agent_omp_binary_input,
             agent_claude_binary_input,
             agent_antigravity_binary_input,
@@ -871,6 +891,10 @@ impl SettingsControls {
         set_text!(self.startup_dir_input, &settings.startup_directory);
         set_text!(self.semantic_chars_input, &settings.semantic_escape_chars);
         set_text!(self.prompt_glyph_input, &settings.prompt.custom_prompt_glyph);
+        set_text!(
+            self.agent_emu_binary_input,
+            settings.agent_emu_binary.as_deref().unwrap_or("")
+        );
         set_text!(
             self.agent_omp_binary_input,
             settings.agent_omp_binary.as_deref().unwrap_or("")

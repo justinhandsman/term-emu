@@ -53,8 +53,9 @@ pub use agent::{
     derive_session_title_from_prompt, detect_image_mime_type, discover_mcp_servers,
     discover_mcp_servers_with_enabled, encode_acp_mcp_servers, encode_acp_mcp_servers_filtered,
     encode_base64, extract_irc_and_task_results, extract_subagent_workers,
-    image_attachment_from_bytes, is_generic_agent_title, is_plan_file_path, list_omp_sessions,
-    list_omp_sessions_in_dir, load_image_attachment_from_path, lookup_agent_session_title,
+    image_attachment_from_bytes, is_generic_agent_title, is_plan_file_path, list_emu_sessions,
+    list_omp_sessions, list_omp_sessions_in_dir, load_image_attachment_from_path,
+    lookup_agent_session_title,
     parse_agent_shell_invocation, parse_mcp_config_json, parse_omp_subagent_jsonl_str,
     parse_skill_invocation_message, plan_filename_for_title, read_omp_subagent_live_activity,
     resolve_agent_binary, resolve_omp_binary, resolve_plan_disk_path,
@@ -80,10 +81,11 @@ pub use automations::{
 };
 pub use browser_ipc::{
     BROWSER_MCP_SERVER_NAME, BrowserCommand, BrowserIpcGuard, BrowserIpcRequest,
-    BrowserPaneSummary, BrowserPlacement, BrowserResponse, build_builtin_browser_mcp_server,
-    build_builtin_browser_mcp_server_for_pane, default_browser_socket_path, display_label_for_url,
-    normalize_browser_url, run_browser_mcp_stdio, run_browser_mcp_stdio_with_caller,
-    send_browser_command, send_browser_command_with_caller, start_browser_ipc_server,
+    BrowserPaneSummary, BrowserPlacement, BrowserResponse, DEFAULT_BROWSER_URL,
+    build_builtin_browser_mcp_server, build_builtin_browser_mcp_server_for_pane,
+    default_browser_socket_path, display_label_for_url, normalize_browser_url,
+    run_browser_mcp_stdio, run_browser_mcp_stdio_with_caller, send_browser_command,
+    send_browser_command_with_caller, start_browser_ipc_server,
 };
 pub use files::{
     FileEntry, FileViewerContent, GitDiffLine, GitDiffLineKind, GitFileDiff, GitFileStatus,
@@ -185,9 +187,9 @@ pub use scrollback_archive::{
     ScrollbackArchive,
 };
 pub use sandbox::{
-    AgentSandboxPolicy, MACOS_SANDBOX_EXEC_PATH, build_macos_seatbelt_profile,
-    build_omp_config_overlay_yaml, build_omp_launch_command, is_os_sandbox_supported,
-    resolve_git_worktree_dirs,
+    AgentSandboxPolicy, MACOS_SANDBOX_EXEC_PATH, build_emu_launch_command,
+    build_macos_seatbelt_profile, build_omp_config_overlay_yaml, build_omp_launch_command,
+    is_os_sandbox_supported, resolve_git_worktree_dirs,
 };
 pub use secrets::{
     AGENT_API_KEY_ENV_VARS, AgentApiKeyStatus, SecretCategory, SecretEntry, SecretsVault,
@@ -286,9 +288,13 @@ pub use daemon::{
     default_daemon_socket_path, default_hibernation_dir, ensure_daemon_running,
     format_macos_launch_agent_plist, macos_launch_agent_path, run_session_daemon,
 };
+pub use emu_protocol::termemu_ipc::{
+    BrowserBatchStep, BrowserConsoleEntry, BrowserScreenshotResult, ExtendedAppCommand,
+};
 pub use workspace_ipc::{
     CreateTabSpec, WORKSPACE_MCP_SERVER_NAME, WorkspaceCommand, WorkspaceIpcGuard,
-    WorkspaceIpcRequest, WorkspaceResponse, build_builtin_workspace_mcp_server,
-    default_workspace_socket_path, parse_workspace_mcp_tool_call, run_workspace_mcp_stdio,
+    WorkspaceIpcRequest, WorkspaceResponse, WorkspaceWireCommand,
+    build_builtin_workspace_mcp_server, default_workspace_socket_path,
+    parse_workspace_mcp_tool_call, run_workspace_mcp_stdio, send_extended_workspace_command,
     send_workspace_command, start_workspace_ipc_server, workspace_mcp_tools_manifest,
 };

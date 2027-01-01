@@ -2658,6 +2658,16 @@ pub const SETTING_REGISTRY: &[SettingDescriptor] = &[
         |s: &mut AppSettings, v| s.agent_show_heading_hashes = v
     ),
     input_desc!(
+        "agent_emu_binary",
+        "Emu binary path",
+        "Custom path to the first-party `emu` CLI binary (empty auto-detects bundled binary or PATH).",
+        "emu binary executable path cli override agent first-party",
+        SettingsCategory::AgentsAndChat,
+        agent_emu_binary_input,
+        |s, d| s.agent_binary_override(AgentKind::Emu) != d.agent_binary_override(AgentKind::Emu),
+        |s: &mut AppSettings| s.agent_emu_binary = None
+    ),
+    input_desc!(
         "agent_omp_binary",
         "OMP binary path",
         "Custom path to the `omp` CLI binary (empty auto-detects on PATH).",

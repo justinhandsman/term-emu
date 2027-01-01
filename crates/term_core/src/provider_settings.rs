@@ -64,6 +64,11 @@ pub fn normalize_permission_for_provider(
     mode: AgentPermissionMode,
 ) -> (String, ProviderSupportLevel, Option<&'static str>) {
     match kind {
+        AgentKind::Emu => (
+            format!("--permission-mode {} (live hot-reload via _emu/policy/update)", mode.wire_str()),
+            ProviderSupportLevel::Native,
+            None,
+        ),
         AgentKind::Omp => {
             let flag = format!("--approval-mode={}", mode.omp_approval_mode());
             match mode {
@@ -167,6 +172,31 @@ pub fn normalize_sandbox_for_provider(
     network_access: bool,
 ) -> (String, ProviderSupportLevel, Option<&'static str>) {
     match kind {
+        AgentKind::Emu => match mode {
+            AgentSandboxMode::Off => (
+                "--sandbox-mode off".to_string(),
+                ProviderSupportLevel::Native,
+                None,
+            ),
+            AgentSandboxMode::WorkspaceWrite => (
+                if cfg!(target_os = "macos") {
+                    "macOS Seatbelt + --sandbox-mode workspace_write (live _emu/policy/update)".to_string()
+                } else {
+                    "--sandbox-mode workspace_write (in-process path & policy guard)".to_string()
+                },
+                ProviderSupportLevel::Native,
+                None,
+            ),
+            AgentSandboxMode::ReadOnly => (
+                if cfg!(target_os = "macos") {
+                    "macOS Seatbelt + --sandbox-mode read_only (live _emu/policy/update)".to_string()
+                } else {
+                    "--sandbox-mode read_only (in-process write/shell deny)".to_string()
+                },
+                ProviderSupportLevel::Native,
+                None,
+            ),
+        },
         AgentKind::Omp => match mode {
             AgentSandboxMode::Off => (
                 "No sandbox wrapper".to_string(),
@@ -343,6 +373,16 @@ pub fn normalize_thinking_for_provider(
 ) -> (&'static str, String, ProviderSupportLevel) {
     let raw = canonical_effort.trim().to_ascii_lowercase();
     let (level, support) = match kind {
+        AgentKind::Emu => match raw.as_str() {
+            "off" | "none" => ("off", ProviderSupportLevel::Native),
+            "minimal" => ("minimal", ProviderSupportLevel::Native),
+            "low" => ("low", ProviderSupportLevel::Native),
+            "medium" => ("medium", ProviderSupportLevel::Native),
+            "high" => ("high", ProviderSupportLevel::Native),
+            "xhigh" => ("xhigh", ProviderSupportLevel::Native),
+            "max" => ("max", ProviderSupportLevel::Native),
+            _ => ("high", ProviderSupportLevel::Native),
+        },
         AgentKind::Omp | AgentKind::Antigravity => match raw.as_str() {
             "off" => ("off", ProviderSupportLevel::Native),
             "none" => ("off", ProviderSupportLevel::Emulated),
@@ -387,6 +427,9 @@ pub fn normalize_thinking_for_provider(
     };
 
     let mechanism = match kind {
+        AgentKind::Emu => {
+            format!("ACP session/set_config_option (thought_level={level}, instant native)")
+        }
         AgentKind::Omp | AgentKind::Antigravity => {
             format!("ACP session/set_config_option (thought_level={level})")
         }
@@ -417,6 +460,21 @@ fn map_network_for_provider(
     };
 
     let (provider_mechanism, support, note) = match kind {
+        AgentKind::Emu => {
+            if restrict_net {
+                (
+                    "In-process network policy + TERMEMU_SANDBOX_NETWORK=restricted (live hot-reload)".to_string(),
+                    ProviderSupportLevel::Native,
+                    None,
+                )
+            } else {
+                (
+                    "TERMEMU_SANDBOX_NETWORK=allow".to_string(),
+                    ProviderSupportLevel::Native,
+                    None,
+                )
+            }
+        }
         AgentKind::Omp => {
             if restrict_net {
                 (
@@ -531,6 +589,10 @@ fn map_network_for_provider(
 
 fn map_model_for_provider(kind: AgentKind) -> ProviderSettingMapping {
     let (provider_mechanism, note) = match kind {
+        AgentKind::Emu => (
+            "ACP session/set_config_option (model) + _meta.contextWindow + role routing".to_string(),
+            None,
+        ),
         AgentKind::Omp => (
             "ACP session/set_config_option (model)".to_string(),
             Some("Context windows are queried from `omp models --json`."),
@@ -564,6 +626,11 @@ fn map_model_for_provider(kind: AgentKind) -> ProviderSettingMapping {
 
 fn map_mcp_for_provider(kind: AgentKind) -> ProviderSettingMapping {
     let (provider_mechanism, support, note) = match kind {
+        AgentKind::Emu => (
+            "ACP session/new mcpServers + live _emu/mcp/reload (stdio, HTTP, SSE)".to_string(),
+            ProviderSupportLevel::Native,
+            None,
+        ),
         AgentKind::Omp => (
             "ACP session/new mcpServers + --only-mcp".to_string(),
             ProviderSupportLevel::Native,
@@ -671,6 +738,9 @@ pub fn map_provider_settings(kind: AgentKind, settings: &AppSettings) -> Provide
                     Some("Choices come from `model/list` supportedReasoningEfforts.")
                 }
                 AgentKind::Pi => Some("Choices come from `get_available_thinking_levels`."),
+                AgentKind::Emu => {
+                    Some("First-party Emu harness: supports full off..max effort spectrum & model role routing.")
+                }
                 AgentKind::Omp | AgentKind::Antigravity => {
                     Some("Choices are advertised by the ACP session config options.")
                 }

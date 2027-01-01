@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 pub const LAYERFS_CALLER: &str = "term-emu";
 
-pub const LAYERFS_INSTALL_CMD: &str = "(dir=\"$HOME/.cache/term-emu/layerfs\"; if git -C \"$dir\" rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ -f \"$dir/Cargo.toml\" ]; then git -C \"$dir\" pull --ff-only; else rm -rf \"$dir\" && mkdir -p \"$HOME/.cache/term-emu\" && git clone https://github.com/Ephemeral-AI-Lab/layerfs \"$dir\"; fi && cd \"$dir\" && cargo build --release --locked -p layerfs-cli -p layerfs-daemon && mkdir -p ~/.local/bin && cp target/release/layerfs target/release/layerfs-daemon ~/.local/bin/ && ~/.local/bin/layerfs home init --caller term-emu)";
+pub const LAYERFS_INSTALL_CMD: &str = "curl -fsSL https://raw.githubusercontent.com/Ephemeral-AI-Lab/layerfs/main/install.sh | sh && \"$HOME/.local/bin/layerfs\" home init --caller term-emu";
 
 pub const EPHEMERAL_SANDBOX_INSTALL_CMD: &str = "mkdir -p ~/.local/ephemeral-sandbox && cd ~/.local/ephemeral-sandbox && curl -fsSLO https://github.com/Ephemeral-AI-Lab/ephemeral-sandbox/releases/latest/download/ephemeral-sandbox-macos-arm64.tar.gz && tar -xzf ephemeral-sandbox-macos-arm64.tar.gz && echo 'Installed to ~/.local/ephemeral-sandbox/ephemeral-sandbox-macos-arm64'";
 
@@ -180,8 +180,16 @@ fn detect_isolation_infra_uncached() -> IsolationInfraStatus {
     let layerfs_binary = find_binary(&["layerfs"], &extra);
     let layerfs_daemon_binary = layerfs_binary
         .as_ref()
-        .map(|b| b.with_file_name("layerfs-daemon"))
-        .filter(|p| p.is_file())
+        .and_then(|b| {
+            let direct = b.with_file_name("layerfs-daemon");
+            if direct.is_file() {
+                return Some(direct);
+            }
+            std::fs::canonicalize(b)
+                .ok()
+                .map(|c| c.with_file_name("layerfs-daemon"))
+                .filter(|p| p.is_file())
+        })
         .or_else(|| find_binary(&["layerfs-daemon"], &extra));
 
     let layerfs_home_ready = layerfs_binary
@@ -196,7 +204,7 @@ fn detect_isolation_infra_uncached() -> IsolationInfraStatus {
         .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
         .is_some_and(|v| v.get("state").and_then(Value::as_str) == Some("ready"));
 
-    let layerfs_mcp_available = find_binary(&["layerfs-mcp", "npx"], &extra).is_some();
+    let layerfs_mcp_available = find_binary(&["layerfs-mcp"], &extra).is_some();
     let sandbox_manager_binary = find_binary(&["sandbox-manager-cli"], &extra);
     let sandbox_mcp_binary = find_binary(&["sandbox-mcp"], &extra);
     let sandbox_gateway_script = find_binary(
@@ -339,28 +347,23 @@ pub fn build_isolation_mcp_servers(
 
     if attach_layerfs {
         let extra = common_extra_dirs();
-        let (cmd, args) = if let Some(bin) = find_binary(&["layerfs-mcp"], &extra) {
+        if let Some(bin) = find_binary(&["layerfs-mcp"], &extra) {
             let mut a = Vec::new();
             if layerfs_admin_profile {
                 a.push("--profile".to_string());
                 a.push("admin".to_string());
             }
-            (bin.to_string_lossy().into_owned(), a)
-        } else {
-            let mut a = vec!["-y".to_string(), "@layerfs/mcp".to_string()];
-            if layerfs_admin_profile {
-                a.push("--profile".to_string());
-                a.push("admin".to_string());
-            }
-            ("npx".to_string(), a)
-        };
-        out.push(McpServerEntry {
-            name: "layerfs".to_string(),
-            source: "Ephemeral-AI-Lab/layerfs".to_string(),
-            scope: McpConfigScope::Custom,
-            transport: McpTransport::Stdio { command: cmd, args },
-            enabled: true,
-        });
+            out.push(McpServerEntry {
+                name: "layerfs".to_string(),
+                source: "Ephemeral-AI-Lab/layerfs".to_string(),
+                scope: McpConfigScope::Custom,
+                transport: McpTransport::Stdio {
+                    command: bin.to_string_lossy().into_owned(),
+                    args: a,
+                },
+                enabled: true,
+            });
+        }
     }
 
     if let Some(mcp_bin) = infra.sandbox_mcp_binary {

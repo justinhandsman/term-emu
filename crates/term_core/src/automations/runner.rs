@@ -818,13 +818,138 @@ where
                 prev_output,
                 step_outputs,
             );
+            let session_id = Uuid::new_v4().to_string();
+
+            // Prefer first-party `emu ask --json` when available; fall back to `omp` if absent.
+            if let Some(emu_bin) =
+                crate::agent::resolve_agent_binary(crate::agent::AgentKind::Emu, None)
+            {
+                let mut emu_args: Vec<String> = vec![
+                    "ask".to_string(),
+                    "--json".to_string(),
+                    "--cwd".to_string(),
+                    cwd.to_string_lossy().into_owned(),
+                    "--session".to_string(),
+                    session_id.clone(),
+                ];
+                if !model.trim().is_empty() {
+                    emu_args.push("--model".to_string());
+                    emu_args.push(model.trim().to_string());
+                }
+                if !thinking.trim().is_empty() {
+                    emu_args.push("--effort".to_string());
+                    emu_args.push(thinking.trim().to_string());
+                }
+                let perm = if *read_only {
+                    "supervised"
+                } else {
+                    match approval_mode.trim().to_ascii_lowercase().as_str() {
+                        "yolo" | "full_access" | "full" => "full_access",
+                        "write" | "auto_accept_edits" => "auto_accept_edits",
+                        "auto" => "auto",
+                        _ => "supervised",
+                    }
+                };
+                emu_args.push("--permission-mode".to_string());
+                emu_args.push(perm.to_string());
+                if *read_only {
+                    emu_args.push("--sandbox-mode".to_string());
+                    emu_args.push("read_only".to_string());
+                }
+                let cmd_preview = format!("{} {}", emu_bin.display(), emu_args.join(" "));
+                let mut cmd = Command::new(&emu_bin);
+                cmd.args(&emu_args)
+                    .arg(&rendered_prompt)
+                    .current_dir(cwd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                for (k, v) in crate::secrets::collect_agent_env_vars() {
+                    cmd.env(k, v);
+                }
+                let timeout = Duration::from_secs((*timeout_secs).max(10));
+                return match run_command_with_cancel(cmd, timeout, cancel) {
+                    Ok(res) => {
+                        let parsed = serde_json::from_str::<serde_json::Value>(
+                            res.combined_output.trim(),
+                        )
+                        .ok();
+                        let cost_usd = parsed
+                            .as_ref()
+                            .and_then(|v| v.pointer("/usage/costUsd").and_then(|c| c.as_f64()))
+                            .unwrap_or(0.0);
+                        let tokens_total = parsed
+                            .as_ref()
+                            .and_then(|v| {
+                                v.pointer("/usage/totalTokens").and_then(|t| t.as_u64())
+                            })
+                            .unwrap_or(0);
+                        let out_text = parsed
+                            .as_ref()
+                            .and_then(|v| v.get("text").and_then(|t| t.as_str()))
+                            .map(str::to_string)
+                            .unwrap_or(res.combined_output);
+                        let status = if res.cancelled {
+                            StepRunStatus::Cancelled
+                        } else if res.exit_code == 0 {
+                            StepRunStatus::Succeeded
+                        } else {
+                            StepRunStatus::Failed
+                        };
+                        let summary = if res.cancelled {
+                            "Cancelled".to_string()
+                        } else if res.timed_out {
+                            format!("Timed out after {}s", timeout_secs)
+                        } else if res.exit_code == 0 {
+                            if cost_usd > 0.0 {
+                                format!(
+                                    "Emu completed · ${cost_usd:.3} · {}",
+                                    format_duration_compact(res.duration_ms)
+                                )
+                            } else {
+                                format!(
+                                    "Emu completed · {}",
+                                    format_duration_compact(res.duration_ms)
+                                )
+                            }
+                        } else {
+                            format!("Emu exited with code {}", res.exit_code)
+                        };
+                        StepOutcome {
+                            status,
+                            summary,
+                            command_preview: cmd_preview,
+                            resolved_prompt: rendered_prompt,
+                            output: out_text,
+                            warnings: Vec::new(),
+                            exit_code: Some(res.exit_code),
+                            omp_session_id: Some(session_id),
+                            cost_usd,
+                            tokens_total,
+                        }
+                    }
+                    Err(err) => StepOutcome {
+                        status: StepRunStatus::Failed,
+                        summary: "Failed to spawn Emu".to_string(),
+                        command_preview: cmd_preview,
+                        resolved_prompt: rendered_prompt,
+                        output: err,
+                        warnings: Vec::new(),
+                        exit_code: Some(1),
+                        omp_session_id: None,
+                        cost_usd: 0.0,
+                        tokens_total: 0,
+                    },
+                };
+            }
+
             let Some(omp_bin) = resolve_omp_binary(opts.omp_binary_override.as_deref()) else {
                 return StepOutcome {
                     status: StepRunStatus::Failed,
-                    summary: "OMP binary not found".to_string(),
-                    command_preview: "omp -p ...".to_string(),
+                    summary: "Emu / OMP binary not found".to_string(),
+                    command_preview: "emu ask ...".to_string(),
                     resolved_prompt: rendered_prompt,
-                    output: "Could not locate `omp` binary. Install OMP or configure its path in Settings → Agent.".to_string(),
+                    output: "Could not locate `emu` or `omp` binary. Configure paths in Settings → Agent.".to_string(),
                     warnings: Vec::new(),
                     exit_code: Some(127),
                     omp_session_id: None,
@@ -833,7 +958,6 @@ where
                 };
             };
 
-            let session_id = Uuid::new_v4().to_string();
             let argv = build_omp_argv(
                 Some(&omp_bin),
                 cwd,

@@ -42,6 +42,7 @@ pub fn detect_agent_name(title: &str, command_hint: Option<&str>) -> Option<&'st
     };
 
     const AGENT_MAP: &[(&str, &str)] = &[
+        ("emu", "Emu"),
         ("antigravity", "Antigravity"),
         ("agy", "Antigravity"),
         ("claude", "Claude Code"),
@@ -457,6 +458,7 @@ mod tests {
 
     #[test]
     fn detects_known_coding_agents() {
+        assert_eq!(detect_agent_name("emu — term-emu", None), Some("Emu"));
         assert_eq!(detect_agent_name("claude — term-emu", None), Some("Claude Code"));
         assert_eq!(detect_agent_name("omp", None), Some("OMP"));
         assert_eq!(detect_agent_name("agy session", None), Some("Antigravity"));

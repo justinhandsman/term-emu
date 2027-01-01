@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+emu_protocol.workspace = true
 alacritty_terminal.workspace = true
 portable-pty.workspace = true
 parking_lot.workspace = true

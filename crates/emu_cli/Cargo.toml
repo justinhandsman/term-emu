@@ -1,0 +1,33 @@
+[package]
+name = "emu_cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone `emu` coding agent CLI (scrollback-first default, optional --tui, headless ask, and ACP server)."
+
+[[bin]]
+name = "emu"
+path = "src/main.rs"
+
+[dependencies]
+emu_protocol = { workspace = true }
+emu_llm = { workspace = true }
+emu_core = { workspace = true }
+emu_tools = { workspace = true }
+emu_ide = { workspace = true }
+emu_acp = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+clap = { workspace = true }
+crossterm = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+pulldown-cmark = { workspace = true }
+syntect = { workspace = true }
+dirs = { workspace = true }
+parking_lot = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

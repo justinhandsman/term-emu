@@ -18,13 +18,14 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use term_core::{
-    AppSettings, GitBranchInfo, GitChangeEntry, GitChangeGroup, GitCommitSummary, GitDiffScope,
-    GitFileStatus, GitRepoSnapshot, GitStashEntry, GitWorktreeInfo, SessionCheckpointStore,
-    build_ai_commit_prompt, git_add_worktree, git_checkout_branch, git_commit, git_create_branch,
-    git_delete_branch, git_discard_path, git_fetch, git_list_branches, git_list_commits,
-    git_list_stashes, git_list_worktrees, git_prune_worktrees, git_pull, git_push,
-    git_remove_worktree, git_repo_root, git_stage_all, git_stage_paths, git_stash_pop,
-    git_stash_push, git_unstage_all, git_unstage_paths, global_git_service, resolve_omp_binary,
+    AgentKind, AppSettings, GitBranchInfo, GitChangeEntry, GitChangeGroup, GitCommitSummary,
+    GitDiffScope, GitFileStatus, GitRepoSnapshot, GitStashEntry, GitWorktreeInfo,
+    SessionCheckpointStore, build_ai_commit_prompt, git_add_worktree, git_checkout_branch,
+    git_commit, git_create_branch, git_delete_branch, git_discard_path, git_fetch,
+    git_list_branches, git_list_commits, git_list_stashes, git_list_worktrees, git_prune_worktrees,
+    git_pull, git_push, git_remove_worktree, git_repo_root, git_stage_all, git_stage_paths,
+    git_stash_pop, git_stash_push, git_unstage_all, git_unstage_paths, global_git_service,
+    resolve_agent_binary, resolve_omp_binary,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_secs(8);
@@ -703,6 +704,7 @@ impl GitPanelView {
             return;
         }
 
+        let emu_override = self.settings.agent_emu_binary.clone();
         let omp_override = self.settings.agent_omp_binary.clone();
         self.ai_generating = true;
         self.status_banner = None;
@@ -713,6 +715,19 @@ impl GitPanelView {
             let outcome = bg
                 .spawn(async move {
                     let prompt = build_ai_commit_prompt(&root)?;
+                    if let Some(emu_bin) =
+                        resolve_agent_binary(AgentKind::Emu, emu_override.as_deref())
+                        && let Ok(output) = Command::new(&emu_bin)
+                            .args(["ask", "--role", "smol", "--no-tools", "--no-session", &prompt])
+                            .current_dir(&root)
+                            .output()
+                        && output.status.success()
+                    {
+                        let raw = String::from_utf8_lossy(&output.stdout);
+                        if let Some(cleaned) = clean_generated_commit_subject(&raw) {
+                            return Ok((cleaned, false));
+                        }
+                    }
                     if let Some(omp_bin) = resolve_omp_binary(omp_override.as_deref())
                         && let Ok(output) = Command::new(&omp_bin)
                             .args(["--print", "--no-session", &prompt])

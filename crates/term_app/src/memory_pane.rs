@@ -292,6 +292,7 @@ impl Render for MemoryPaneView {
             .and_then(|k| self.memory_set.documents.iter().find(|d| d.key == k).cloned());
 
         let shared_agents = [
+            AgentKind::Emu,
             AgentKind::Omp,
             AgentKind::ClaudeCode,
             AgentKind::Antigravity,

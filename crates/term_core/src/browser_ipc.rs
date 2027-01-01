@@ -100,6 +100,54 @@ pub enum BrowserCommand {
         #[serde(default)]
         pane_id: Option<String>,
     },
+    Screenshot {
+        #[serde(default)]
+        pane_id: Option<String>,
+        #[serde(default)]
+        full_page: Option<bool>,
+    },
+    Press {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
+    SelectOption {
+        selector: String,
+        #[serde(default)]
+        value: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        index: Option<usize>,
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
+    WaitForSelector {
+        selector: String,
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
+    Console {
+        #[serde(default)]
+        pane_id: Option<String>,
+        #[serde(default)]
+        clear: Option<bool>,
+        #[serde(default)]
+        level: Option<String>,
+    },
+    Batch {
+        steps: Vec<emu_protocol::termemu_ipc::BrowserBatchStep>,
+        #[serde(default)]
+        pane_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -340,9 +388,9 @@ where
                 caller_tab_id,
                 reply_tx: tx,
             });
-            match rx.recv_timeout(Duration::from_secs(15)) {
+            match rx.recv_timeout(Duration::from_secs(30)) {
                 Ok(resp) => resp,
-                Err(_) => BrowserResponse::err("Browser command timed out after 15s"),
+                Err(_) => BrowserResponse::err("Browser command timed out after 30s"),
             }
         }
         Err(err) => BrowserResponse::err(format!("Invalid browser command: {err}")),
@@ -412,7 +460,7 @@ pub fn send_browser_command_with_caller(
             socket_path.display()
         )
     })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(35)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let env_pane = std::env::var("TERMEMU_PANE_ID").ok();
@@ -566,6 +614,84 @@ pub fn browser_mcp_tools_manifest() -> Value {
                 "type": "object",
                 "properties": {}
             }
+        },
+        {
+            "name": "browser_screenshot",
+            "description": "Capture a PNG screenshot of TermEmu's native WKWebView browser pane (returns dimensions, temp file path, and base64 PNG).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": { "type": "string", "description": "Optional browser pane ID" },
+                    "full_page": { "type": "boolean", "description": "Capture full page if supported (default false)" }
+                }
+            }
+        },
+        {
+            "name": "browser_press",
+            "description": "Dispatch a keyboard key press (Enter, Escape, Tab, ArrowDown, etc.) with optional modifiers (Shift, Control, Alt, Meta) to the active element or a selector.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "description": "KeyboardEvent.key value (e.g. Enter, Escape, Tab, ArrowDown, a)" },
+                    "modifiers": { "type": "array", "items": { "type": "string" }, "description": "Optional modifiers: Shift, Control, Alt, Meta" },
+                    "selector": { "type": "string", "description": "Optional CSS selector to focus before dispatching key" },
+                    "pane_id": { "type": "string", "description": "Optional browser pane ID" }
+                },
+                "required": ["key"]
+            }
+        },
+        {
+            "name": "browser_select_option",
+            "description": "Select an option in an HTML <select> element by value, visible label, or 0-based index.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string", "description": "CSS selector for the <select> element" },
+                    "value": { "type": "string", "description": "Option value attribute" },
+                    "label": { "type": "string", "description": "Option visible text label" },
+                    "index": { "type": "integer", "description": "0-based option index" },
+                    "pane_id": { "type": "string", "description": "Optional browser pane ID" }
+                },
+                "required": ["selector"]
+            }
+        },
+        {
+            "name": "browser_wait_for_selector",
+            "description": "Poll the DOM until a CSS selector reaches a target state ('attached', 'visible', or 'hidden') within timeout_ms (default 5000, max 25000).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string", "description": "CSS selector to wait for" },
+                    "state": { "type": "string", "enum": ["attached", "visible", "hidden"], "description": "Desired state (default 'visible')" },
+                    "timeout_ms": { "type": "integer", "description": "Timeout in milliseconds (default 5000, max 25000)" },
+                    "pane_id": { "type": "string", "description": "Optional browser pane ID" }
+                },
+                "required": ["selector"]
+            }
+        },
+        {
+            "name": "browser_console",
+            "description": "Read captured console logs (log, info, warn, error) and uncaught page exceptions from TermEmu's built-in browser.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pane_id": { "type": "string", "description": "Optional browser pane ID" },
+                    "clear": { "type": "boolean", "description": "Clear the ring buffer after reading (default false)" },
+                    "level": { "type": "string", "enum": ["all", "log", "info", "warn", "error"], "description": "Optional level filter" }
+                }
+            }
+        },
+        {
+            "name": "browser_batch",
+            "description": "Execute a sequence of browser steps (click, type, press, select_option, scroll, wait_for_selector, snapshot, eval) in one round-trip, stopping on first error.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "steps": { "type": "array", "description": "Ordered list of browser step objects with an 'op' field" },
+                    "pane_id": { "type": "string", "description": "Optional browser pane ID" }
+                },
+                "required": ["steps"]
+            }
         }
     ])
 }
@@ -666,6 +792,64 @@ pub fn parse_mcp_tool_call(name: &str, args: &Value) -> Result<BrowserCommand, S
             }
         }
         "browser_list" => Ok(BrowserCommand::List),
+        "browser_screenshot" => Ok(BrowserCommand::Screenshot {
+            pane_id,
+            full_page: args.get("full_page").and_then(Value::as_bool),
+        }),
+        "browser_press" => {
+            let key = opt_str("key").ok_or_else(|| "missing required argument 'key'".to_string())?;
+            let modifiers = args
+                .get("modifiers")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(BrowserCommand::Press {
+                key,
+                modifiers,
+                selector: opt_str("selector"),
+                pane_id,
+            })
+        }
+        "browser_select_option" => {
+            let selector = opt_str("selector")
+                .ok_or_else(|| "missing required argument 'selector'".to_string())?;
+            Ok(BrowserCommand::SelectOption {
+                selector,
+                value: opt_str("value"),
+                label: opt_str("label"),
+                index: args.get("index").and_then(Value::as_u64).map(|v| v as usize),
+                pane_id,
+            })
+        }
+        "browser_wait_for_selector" => {
+            let selector = opt_str("selector")
+                .ok_or_else(|| "missing required argument 'selector'".to_string())?;
+            Ok(BrowserCommand::WaitForSelector {
+                selector,
+                state: opt_str("state"),
+                timeout_ms: args.get("timeout_ms").and_then(Value::as_u64),
+                pane_id,
+            })
+        }
+        "browser_console" => Ok(BrowserCommand::Console {
+            pane_id,
+            clear: args.get("clear").and_then(Value::as_bool),
+            level: opt_str("level"),
+        }),
+        "browser_batch" => {
+            let steps_val = args
+                .get("steps")
+                .ok_or_else(|| "missing required argument 'steps'".to_string())?;
+            let steps: Vec<emu_protocol::termemu_ipc::BrowserBatchStep> =
+                serde_json::from_value(steps_val.clone())
+                    .map_err(|e| format!("invalid 'steps' array: {e}"))?;
+            Ok(BrowserCommand::Batch { steps, pane_id })
+        }
         other => Err(format!("unknown browser tool '{other}'")),
     }
 }
@@ -817,7 +1001,7 @@ mod tests {
     fn mcp_tool_manifest_and_parsing_roundtrip() {
         let manifest = browser_mcp_tools_manifest();
         let tools = manifest.as_array().expect("manifest array");
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 16);
 
         let open = parse_mcp_tool_call(
             "browser_open",
@@ -842,6 +1026,36 @@ mod tests {
                 pane_id: None
             }
         );
+
+        let wait = parse_mcp_tool_call(
+            "browser_wait_for_selector",
+            &json!({"selector": "#ready", "state": "visible", "timeout_ms": 2500}),
+        )
+        .unwrap();
+        assert_eq!(
+            wait,
+            BrowserCommand::WaitForSelector {
+                selector: "#ready".to_string(),
+                state: Some("visible".to_string()),
+                timeout_ms: Some(2500),
+                pane_id: None,
+            }
+        );
+
+        let batch = parse_mcp_tool_call(
+            "browser_batch",
+            &json!({
+                "steps": [
+                    {"op": "press", "key": "Enter", "modifiers": ["Meta"]},
+                    {"op": "screenshot", "full_page": false}
+                ]
+            }),
+        )
+        .unwrap();
+        match batch {
+            BrowserCommand::Batch { steps, .. } => assert_eq!(steps.len(), 2),
+            other => panic!("expected batch, got {other:?}"),
+        }
     }
 
     #[test]

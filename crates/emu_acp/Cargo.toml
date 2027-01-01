@@ -1,0 +1,23 @@
+[package]
+name = "emu_acp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Agent Client Protocol (ACP) v1 + _emu/* NDJSON stdio server."
+
+[dependencies]
+emu_protocol = { workspace = true }
+emu_llm = { workspace = true }
+emu_core = { workspace = true }
+emu_tools = { workspace = true }
+emu_ide = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+parking_lot = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+futures = { workspace = true }

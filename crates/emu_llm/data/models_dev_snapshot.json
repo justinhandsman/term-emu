@@ -1,0 +1,660 @@
+{
+  "anthropic": {
+    "id": "anthropic",
+    "name": "Anthropic",
+    "api": "https://api.anthropic.com/v1",
+    "npm": "@ai-sdk/anthropic",
+    "env": ["ANTHROPIC_API_KEY"],
+    "models": {
+      "claude-sonnet-4-5": {
+        "id": "claude-sonnet-4-5",
+        "name": "Claude Sonnet 4.5",
+        "family": "claude-sonnet",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 200000, "output": 64000 },
+        "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.30, "cache_write": 3.75 },
+        "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] }
+      },
+      "claude-opus-4-5": {
+        "id": "claude-opus-4-5",
+        "name": "Claude Opus 4.5",
+        "family": "claude-opus",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 200000, "output": 64000 },
+        "cost": { "input": 15.0, "output": 75.0, "cache_read": 1.50, "cache_write": 18.75 },
+        "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] }
+      },
+      "claude-haiku-4-5": {
+        "id": "claude-haiku-4-5",
+        "name": "Claude Haiku 4.5",
+        "family": "claude-haiku",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 200000, "output": 64000 },
+        "cost": { "input": 0.80, "output": 4.0, "cache_read": 0.08, "cache_write": 1.0 },
+        "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] }
+      }
+    }
+  },
+  "openai": {
+    "id": "openai",
+    "name": "OpenAI",
+    "api": "https://api.openai.com/v1",
+    "npm": "@ai-sdk/openai",
+    "env": ["OPENAI_API_KEY"],
+    "models": {
+      "gpt-5.2": {
+        "id": "gpt-5.2",
+        "name": "GPT-5.2",
+        "family": "gpt-5",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 400000, "output": 128000 },
+        "cost": { "input": 2.5, "output": 10.0, "cache_read": 0.25 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      },
+      "gpt-5-codex": {
+        "id": "gpt-5-codex",
+        "name": "GPT-5 Codex",
+        "family": "gpt-5-codex",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 400000, "output": 128000 },
+        "cost": { "input": 2.0, "output": 8.0, "cache_read": 0.20 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      },
+      "gpt-5-mini": {
+        "id": "gpt-5-mini",
+        "name": "GPT-5 Mini",
+        "family": "gpt-5-mini",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 400000, "output": 64000 },
+        "cost": { "input": 0.25, "output": 2.0, "cache_read": 0.025 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      },
+      "o3": {
+        "id": "o3",
+        "name": "OpenAI o3",
+        "family": "o3",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 200000, "output": 100000 },
+        "cost": { "input": 2.0, "output": 8.0, "cache_read": 0.50 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      },
+      "o4-mini": {
+        "id": "o4-mini",
+        "name": "OpenAI o4-mini",
+        "family": "o4-mini",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 200000, "output": 100000 },
+        "cost": { "input": 1.10, "output": 4.40, "cache_read": 0.275 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      }
+    }
+  },
+  "google": {
+    "id": "google",
+    "name": "Google Gemini",
+    "api": "https://generativelanguage.googleapis.com/v1beta",
+    "npm": "@ai-sdk/google",
+    "env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    "models": {
+      "gemini-2.5-pro": {
+        "id": "gemini-2.5-pro",
+        "name": "Gemini 2.5 Pro",
+        "family": "gemini-2.5",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 1048576, "output": 65536 },
+        "cost": { "input": 1.25, "output": 10.0, "cache_read": 0.3125 },
+        "modalities": { "input": ["text", "image", "audio", "video", "pdf"], "output": ["text"] }
+      },
+      "gemini-2.5-flash": {
+        "id": "gemini-2.5-flash",
+        "name": "Gemini 2.5 Flash",
+        "family": "gemini-2.5",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 1048576, "output": 65536 },
+        "cost": { "input": 0.15, "output": 0.60, "cache_read": 0.0375 },
+        "modalities": { "input": ["text", "image", "audio", "video", "pdf"], "output": ["text"] }
+      }
+    }
+  },
+  "google-vertex": {
+    "id": "google-vertex",
+    "name": "Google Vertex AI",
+    "api": "https://us-central1-aiplatform.googleapis.com/v1",
+    "npm": "@ai-sdk/google-vertex",
+    "env": ["GOOGLE_CLOUD_PROJECT"],
+    "models": {
+      "gemini-2.5-pro": {
+        "id": "gemini-2.5-pro",
+        "name": "Gemini 2.5 Pro (Vertex)",
+        "family": "gemini-2.5",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 1048576, "output": 65536 },
+        "cost": { "input": 1.25, "output": 10.0, "cache_read": 0.3125 },
+        "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] }
+      },
+      "gemini-2.5-flash": {
+        "id": "gemini-2.5-flash",
+        "name": "Gemini 2.5 Flash (Vertex)",
+        "family": "gemini-2.5",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 1048576, "output": 65536 },
+        "cost": { "input": 0.15, "output": 0.60, "cache_read": 0.0375 },
+        "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] }
+      }
+    }
+  },
+  "amazon-bedrock": {
+    "id": "amazon-bedrock",
+    "name": "Amazon Bedrock",
+    "api": "https://bedrock-runtime.us-east-1.amazonaws.com",
+    "npm": "@ai-sdk/amazon-bedrock",
+    "env": ["AWS_ACCESS_KEY_ID", "AWS_PROFILE"],
+    "models": {
+      "us.anthropic.claude-sonnet-4-5-v1:0": {
+        "id": "us.anthropic.claude-sonnet-4-5-v1:0",
+        "name": "Claude Sonnet 4.5 (Bedrock)",
+        "family": "claude-sonnet",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 200000, "output": 64000 },
+        "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.30, "cache_write": 3.75 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      },
+      "us.amazon.nova-pro-v1:0": {
+        "id": "us.amazon.nova-pro-v1:0",
+        "name": "Amazon Nova Pro",
+        "family": "nova",
+        "tool_call": true,
+        "reasoning": false,
+        "limit": { "context": 300000, "output": 5000 },
+        "cost": { "input": 0.80, "output": 3.20 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      }
+    }
+  },
+  "azure": {
+    "id": "azure",
+    "name": "Azure OpenAI / Foundry",
+    "api": "https://YOUR_RESOURCE.openai.azure.com",
+    "npm": "@ai-sdk/azure",
+    "env": ["AZURE_OPENAI_API_KEY", "AZURE_OPENAI_ENDPOINT"],
+    "models": {
+      "gpt-5.2": {
+        "id": "gpt-5.2",
+        "name": "GPT-5.2 (Azure)",
+        "family": "gpt-5",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 400000, "output": 128000 },
+        "cost": { "input": 2.5, "output": 10.0, "cache_read": 0.25 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      }
+    }
+  },
+  "openrouter": {
+    "id": "openrouter",
+    "name": "OpenRouter",
+    "api": "https://openrouter.ai/api/v1",
+    "npm": "@openrouter/ai-sdk-provider",
+    "env": ["OPENROUTER_API_KEY"],
+    "models": {
+      "anthropic/claude-sonnet-4.5": {
+        "id": "anthropic/claude-sonnet-4.5",
+        "name": "Claude Sonnet 4.5 (OpenRouter)",
+        "family": "claude",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 200000, "output": 64000 },
+        "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.30, "cache_write": 3.75 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      },
+      "openai/gpt-5.2": {
+        "id": "openai/gpt-5.2",
+        "name": "GPT-5.2 (OpenRouter)",
+        "family": "gpt-5",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 400000, "output": 128000 },
+        "cost": { "input": 2.5, "output": 10.0 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      },
+      "deepseek/deepseek-r1": {
+        "id": "deepseek/deepseek-r1",
+        "name": "DeepSeek R1 (OpenRouter)",
+        "family": "deepseek",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 163840, "output": 32768 },
+        "cost": { "input": 0.55, "output": 2.19 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "xai": {
+    "id": "xai",
+    "name": "xAI (Grok)",
+    "api": "https://api.x.ai/v1",
+    "npm": "@ai-sdk/xai",
+    "env": ["XAI_API_KEY"],
+    "models": {
+      "grok-4": {
+        "id": "grok-4",
+        "name": "Grok 4",
+        "family": "grok",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 256000, "output": 64000 },
+        "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.75 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      },
+      "grok-code-fast-1": {
+        "id": "grok-code-fast-1",
+        "name": "Grok Code Fast 1",
+        "family": "grok-code",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 256000, "output": 32768 },
+        "cost": { "input": 0.20, "output": 1.50, "cache_read": 0.02 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "deepseek": {
+    "id": "deepseek",
+    "name": "DeepSeek",
+    "api": "https://api.deepseek.com/v1",
+    "npm": "@ai-sdk/deepseek",
+    "env": ["DEEPSEEK_API_KEY"],
+    "models": {
+      "deepseek-chat": {
+        "id": "deepseek-chat",
+        "name": "DeepSeek V3.2",
+        "family": "deepseek",
+        "tool_call": true,
+        "reasoning": false,
+        "limit": { "context": 128000, "output": 8192 },
+        "cost": { "input": 0.27, "output": 1.10, "cache_read": 0.07 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      },
+      "deepseek-reasoner": {
+        "id": "deepseek-reasoner",
+        "name": "DeepSeek R1",
+        "family": "deepseek-r1",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 128000, "output": 64000 },
+        "cost": { "input": 0.55, "output": 2.19, "cache_read": 0.14 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "groq": {
+    "id": "groq",
+    "name": "Groq",
+    "api": "https://api.groq.com/openai/v1",
+    "npm": "@ai-sdk/groq",
+    "env": ["GROQ_API_KEY"],
+    "models": {
+      "llama-3.3-70b-versatile": {
+        "id": "llama-3.3-70b-versatile",
+        "name": "Llama 3.3 70B Versatile",
+        "family": "llama",
+        "tool_call": true,
+        "reasoning": false,
+        "limit": { "context": 131072, "output": 32768 },
+        "cost": { "input": 0.59, "output": 0.79 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      },
+      "qwen-qwq-32b": {
+        "id": "qwen-qwq-32b",
+        "name": "Qwen QwQ 32B",
+        "family": "qwen",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 131072, "output": 16384 },
+        "cost": { "input": 0.29, "output": 0.39 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "cerebras": {
+    "id": "cerebras",
+    "name": "Cerebras",
+    "api": "https://api.cerebras.ai/v1",
+    "npm": "@ai-sdk/cerebras",
+    "env": ["CEREBRAS_API_KEY"],
+    "models": {
+      "qwen-3-coder-480b": {
+        "id": "qwen-3-coder-480b",
+        "name": "Qwen 3 Coder 480B (Cerebras)",
+        "family": "qwen",
+        "tool_call": true,
+        "reasoning": false,
+        "limit": { "context": 131072, "output": 32768 },
+        "cost": { "input": 0.60, "output": 1.20 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "mistral": {
+    "id": "mistral",
+    "name": "Mistral AI",
+    "api": "https://api.mistral.ai/v1",
+    "npm": "@ai-sdk/mistral",
+    "env": ["MISTRAL_API_KEY"],
+    "models": {
+      "codestral-latest": {
+        "id": "codestral-latest",
+        "name": "Codestral",
+        "family": "codestral",
+        "tool_call": true,
+        "reasoning": false,
+        "limit": { "context": 256000, "output": 32768 },
+        "cost": { "input": 0.30, "output": 0.90 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      },
+      "devstral-medium-latest": {
+        "id": "devstral-medium-latest",
+        "name": "Devstral Medium",
+        "family": "devstral",
+        "tool_call": true,
+        "reasoning": false,
+        "limit": { "context": 131072, "output": 32768 },
+        "cost": { "input": 0.40, "output": 2.0 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "github-copilot": {
+    "id": "github-copilot",
+    "name": "GitHub Copilot",
+    "api": "https://api.githubcopilot.com",
+    "npm": "@ai-sdk/openai-compatible",
+    "env": ["GITHUB_TOKEN", "GH_TOKEN"],
+    "models": {
+      "claude-sonnet-4.5": {
+        "id": "claude-sonnet-4.5",
+        "name": "Claude Sonnet 4.5 (Copilot)",
+        "family": "claude",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 200000, "output": 64000 },
+        "cost": { "input": 0.0, "output": 0.0 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      },
+      "gpt-5": {
+        "id": "gpt-5",
+        "name": "GPT-5 (Copilot)",
+        "family": "gpt-5",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 200000, "output": 64000 },
+        "cost": { "input": 0.0, "output": 0.0 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      }
+    }
+  },
+  "vercel": {
+    "id": "vercel",
+    "name": "Vercel AI Gateway",
+    "api": "https://ai-gateway.vercel.sh/v1",
+    "npm": "@ai-sdk/openai-compatible",
+    "env": ["AI_GATEWAY_API_KEY", "VERCEL_OIDC_TOKEN"],
+    "models": {
+      "anthropic/claude-sonnet-4.5": {
+        "id": "anthropic/claude-sonnet-4.5",
+        "name": "Claude Sonnet 4.5 (Vercel Gateway)",
+        "family": "claude",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 200000, "output": 64000 },
+        "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.30 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      },
+      "openai/gpt-5.2": {
+        "id": "openai/gpt-5.2",
+        "name": "GPT-5.2 (Vercel Gateway)",
+        "family": "gpt-5",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 400000, "output": 128000 },
+        "cost": { "input": 2.5, "output": 10.0 },
+        "modalities": { "input": ["text", "image"], "output": ["text"] }
+      }
+    }
+  },
+  "togetherai": {
+    "id": "togetherai",
+    "name": "Together AI",
+    "api": "https://api.together.xyz/v1",
+    "npm": "@ai-sdk/togetherai",
+    "env": ["TOGETHER_API_KEY"],
+    "models": {
+      "deepseek-ai/DeepSeek-V3": {
+        "id": "deepseek-ai/DeepSeek-V3",
+        "name": "DeepSeek V3 (Together)",
+        "family": "deepseek",
+        "tool_call": true,
+        "reasoning": false,
+        "limit": { "context": 131072, "output": 16384 },
+        "cost": { "input": 0.60, "output": 1.25 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "fireworks-ai": {
+    "id": "fireworks-ai",
+    "name": "Fireworks AI",
+    "api": "https://api.fireworks.ai/inference/v1",
+    "npm": "@ai-sdk/fireworks",
+    "env": ["FIREWORKS_API_KEY"],
+    "models": {
+      "accounts/fireworks/models/deepseek-v3p1": {
+        "id": "accounts/fireworks/models/deepseek-v3p1",
+        "name": "DeepSeek V3.1 (Fireworks)",
+        "family": "deepseek",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 163840, "output": 32768 },
+        "cost": { "input": 0.56, "output": 1.68 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "perplexity": {
+    "id": "perplexity",
+    "name": "Perplexity",
+    "api": "https://api.perplexity.ai",
+    "npm": "@ai-sdk/perplexity",
+    "env": ["PERPLEXITY_API_KEY"],
+    "models": {
+      "sonar-pro": {
+        "id": "sonar-pro",
+        "name": "Sonar Pro",
+        "family": "sonar",
+        "tool_call": false,
+        "reasoning": false,
+        "limit": { "context": 200000, "output": 8192 },
+        "cost": { "input": 3.0, "output": 15.0 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "moonshotai": {
+    "id": "moonshotai",
+    "name": "Moonshot AI (Kimi)",
+    "api": "https://api.moonshot.ai/v1",
+    "npm": "@ai-sdk/openai-compatible",
+    "env": ["MOONSHOT_API_KEY"],
+    "models": {
+      "kimi-k2-0905-preview": {
+        "id": "kimi-k2-0905-preview",
+        "name": "Kimi K2",
+        "family": "kimi",
+        "tool_call": true,
+        "reasoning": false,
+        "limit": { "context": 262144, "output": 32768 },
+        "cost": { "input": 0.60, "output": 2.50, "cache_read": 0.15 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "alibaba": {
+    "id": "alibaba",
+    "name": "Alibaba Qwen (DashScope)",
+    "api": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    "npm": "@ai-sdk/openai-compatible",
+    "env": ["DASHSCOPE_API_KEY"],
+    "models": {
+      "qwen3-coder-plus": {
+        "id": "qwen3-coder-plus",
+        "name": "Qwen 3 Coder Plus",
+        "family": "qwen",
+        "tool_call": true,
+        "reasoning": false,
+        "limit": { "context": 1000000, "output": 65536 },
+        "cost": { "input": 1.0, "output": 5.0 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "zai": {
+    "id": "zai",
+    "name": "Z.AI (GLM)",
+    "api": "https://api.z.ai/api/paas/v4",
+    "npm": "@ai-sdk/openai-compatible",
+    "env": ["ZAI_API_KEY", "ZHIPU_API_KEY"],
+    "models": {
+      "glm-4.6": {
+        "id": "glm-4.6",
+        "name": "GLM-4.6",
+        "family": "glm",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 200000, "output": 65536 },
+        "cost": { "input": 0.60, "output": 2.20 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "minimax": {
+    "id": "minimax",
+    "name": "MiniMax",
+    "api": "https://api.minimax.io/anthropic/v1",
+    "npm": "@ai-sdk/anthropic",
+    "env": ["MINIMAX_API_KEY"],
+    "models": {
+      "MiniMax-M2": {
+        "id": "MiniMax-M2",
+        "name": "MiniMax M2",
+        "family": "minimax",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 204800, "output": 64000 },
+        "cost": { "input": 0.30, "output": 1.20 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "deepinfra": {
+    "id": "deepinfra",
+    "name": "DeepInfra",
+    "api": "https://api.deepinfra.com/v1/openai",
+    "npm": "@ai-sdk/deepinfra",
+    "env": ["DEEPINFRA_API_KEY"],
+    "models": {
+      "Qwen/Qwen3-Coder-480B-A35B-Instruct": {
+        "id": "Qwen/Qwen3-Coder-480B-A35B-Instruct",
+        "name": "Qwen3 Coder 480B (DeepInfra)",
+        "family": "qwen",
+        "tool_call": true,
+        "reasoning": false,
+        "limit": { "context": 262144, "output": 32768 },
+        "cost": { "input": 0.40, "output": 1.60 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "sambanova": {
+    "id": "sambanova",
+    "name": "SambaNova",
+    "api": "https://api.sambanova.ai/v1",
+    "npm": "@ai-sdk/openai-compatible",
+    "env": ["SAMBANOVA_API_KEY"],
+    "models": {
+      "DeepSeek-R1": {
+        "id": "DeepSeek-R1",
+        "name": "DeepSeek R1 (SambaNova)",
+        "family": "deepseek",
+        "tool_call": true,
+        "reasoning": true,
+        "limit": { "context": 131072, "output": 16384 },
+        "cost": { "input": 5.0, "output": 7.0 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "huggingface": {
+    "id": "huggingface",
+    "name": "Hugging Face Inference",
+    "api": "https://router.huggingface.co/v1",
+    "npm": "@ai-sdk/openai-compatible",
+    "env": ["HF_TOKEN", "HUGGINGFACE_API_KEY"],
+    "models": {
+      "Qwen/Qwen2.5-Coder-32B-Instruct": {
+        "id": "Qwen/Qwen2.5-Coder-32B-Instruct",
+        "name": "Qwen2.5 Coder 32B (HF)",
+        "family": "qwen",
+        "tool_call": true,
+        "reasoning": false,
+        "limit": { "context": 131072, "output": 16384 },
+        "cost": { "input": 0.20, "output": 0.60 },
+        "modalities": { "input": ["text"], "output": ["text"] }
+      }
+    }
+  },
+  "ollama": {
+    "id": "ollama",
+    "name": "Ollama (Local)",
+    "api": "http://127.0.0.1:11434/v1",
+    "npm": "@ai-sdk/openai-compatible",
+    "env": [],
+    "models": {}
+  },
+  "lmstudio": {
+    "id": "lmstudio",
+    "name": "LM Studio (Local)",
+    "api": "http://127.0.0.1:1234/v1",
+    "npm": "@ai-sdk/openai-compatible",
+    "env": [],
+    "models": {}
+  },
+  "llamacpp": {
+    "id": "llamacpp",
+    "name": "llama.cpp / MLX (Local)",
+    "api": "http://127.0.0.1:8080/v1",
+    "npm": "@ai-sdk/openai-compatible",
+    "env": [],
+    "models": {}
+  },
+  "vllm": {
+    "id": "vllm",
+    "name": "vLLM (Local)",
+    "api": "http://127.0.0.1:8000/v1",
+    "npm": "@ai-sdk/openai-compatible",
+    "env": [],
+    "models": {}
+  }
+}

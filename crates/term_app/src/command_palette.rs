@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use term_core::{
     AgentBackdropStyle, AgentInterfaceMode, AgentKind, AppearanceMode, Direction, EditorKeymap,
     LayoutMode, OmpSessionSummary, RailSide, TabId, WindowMaterial, format_relative_time,
-    list_omp_sessions, now_unix_ms, resolve_agent_binary,
+    list_emu_sessions, list_omp_sessions, now_unix_ms, resolve_agent_binary,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -228,9 +228,14 @@ impl CommandPaletteState {
         self.selected = 0;
         self.scroll.scroll_to_item(0);
         self.cached_files = collect_workspace_files(root_dir, show_hidden, 4, 240);
-        let bg_sessions = cx
-            .background_executor()
-            .spawn(async move { list_omp_sessions(None, false, 120) });
+        let emu_override = cx.global::<AppThemeState>().settings.agent_emu_binary.clone();
+        let bg_sessions = cx.background_executor().spawn(async move {
+            let mut merged = list_emu_sessions(emu_override.as_deref(), None, 80);
+            merged.extend(list_omp_sessions(None, false, 80));
+            merged.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+            merged.truncate(120);
+            merged
+        });
         cx.spawn(async move |this, cx| {
             let loaded = bg_sessions.await;
             let _ = this.update(cx, |shell, cx| {

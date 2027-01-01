@@ -1,0 +1,28 @@
+[package]
+name = "emu_ide"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native IDE engine for Emu: LSP client (14 ops), Tree-sitter AST search/rewrite, DAP debugger (28 ops), and persistent Python/JS REPL."
+
+[dependencies]
+emu_protocol = { workspace = true }
+emu_core = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-rust = { workspace = true }
+tree-sitter-typescript = { workspace = true }
+tree-sitter-javascript = { workspace = true }
+tree-sitter-python = { workspace = true }
+tree-sitter-c = { workspace = true }
+url = { workspace = true }
+ignore = { workspace = true }
+parking_lot = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio-util = { workspace = true }

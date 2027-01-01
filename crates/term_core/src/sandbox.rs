@@ -331,6 +331,7 @@ pub fn build_macos_seatbelt_profile(cwd: &Path, policy: &AgentSandboxPolicy) -> 
         push_with_canonical(&mut writable_subpaths, &omp_dir);
     }
     if let Some(home) = dirs::home_dir() {
+        push_with_canonical(&mut writable_subpaths, &home.join(".emu"));
         push_with_canonical(&mut writable_subpaths, &home.join(".omp"));
         push_with_canonical(&mut writable_subpaths, &home.join(".o2"));
         push_with_canonical(&mut writable_subpaths, &home.join(".gemini"));
@@ -469,6 +470,60 @@ pub fn build_omp_launch_command(
     let mut cmd = Command::new(omp_bin);
 
     cmd.args(&omp_args)
+        .current_dir(cwd)
+        .env("PATH", enriched_agent_path())
+        .env("TERMEMU_PERMISSION_MODE", policy.permission_mode.wire_str())
+        .env("TERMEMU_SANDBOX_MODE", policy.sandbox_mode.wire_str())
+        .env(
+            "TERMEMU_SANDBOX_NETWORK",
+            if !policy.is_sandboxed() || policy.network_access {
+                "allow"
+            } else {
+                "restricted"
+            },
+        );
+    if !policy.allowed_hosts.is_empty() {
+        cmd.env("TERMEMU_SANDBOX_ALLOWED_HOSTS", policy.allowed_hosts.join(","));
+    }
+    for (k, v) in crate::secrets::collect_agent_env_vars() {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// Constructs the `Command` used to spawn TermEmu's first-party `emu acp` server,
+/// wrapping it in macOS `sandbox-exec` when sandboxing is active and passing
+/// `--cwd`, `--permission-mode`, `--sandbox-mode`, and Vault API keys.
+pub fn build_emu_launch_command(
+    emu_bin: &Path,
+    cwd: &Path,
+    policy: &AgentSandboxPolicy,
+) -> Command {
+    let emu_args: Vec<String> = vec![
+        "acp".to_string(),
+        "--cwd".to_string(),
+        cwd.to_string_lossy().into_owned(),
+        "--permission-mode".to_string(),
+        policy.permission_mode.wire_str().to_string(),
+        "--sandbox-mode".to_string(),
+        policy.sandbox_mode.wire_str().to_string(),
+    ];
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = if let Some(profile) = build_macos_seatbelt_profile(cwd, policy)
+        && Path::new(MACOS_SANDBOX_EXEC_PATH).is_file()
+    {
+        let mut c = Command::new(MACOS_SANDBOX_EXEC_PATH);
+        c.arg("-p").arg(profile).arg(emu_bin);
+        c
+    } else {
+        Command::new(emu_bin)
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let mut cmd = Command::new(emu_bin);
+
+    cmd.args(&emu_args)
         .current_dir(cwd)
         .env("PATH", enriched_agent_path())
         .env("TERMEMU_PERMISSION_MODE", policy.permission_mode.wire_str())

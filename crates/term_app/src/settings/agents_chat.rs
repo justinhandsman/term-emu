@@ -283,7 +283,7 @@ fn render_default_agent_row(
 
     setting_row_ex(
         "Default coding agent",
-        Some("Launched via ⇧⌘A or the toolbar. All 5 backends share TermEmu's visual surface."),
+        Some("Launched via ⇧⌘A or the toolbar. All 6 backends share TermEmu's visual surface."),
         modified,
         modified.then(|| {
             inline_reset_button(
@@ -1982,6 +1982,7 @@ fn render_binary_paths_body(
 ) -> AnyElement {
     let c = &shell.settings_controls;
     let agent_inputs = [
+        (AgentKind::Emu, &c.agent_emu_binary_input),
         (AgentKind::Omp, &c.agent_omp_binary_input),
         (AgentKind::ClaudeCode, &c.agent_claude_binary_input),
         (AgentKind::Antigravity, &c.agent_antigravity_binary_input),

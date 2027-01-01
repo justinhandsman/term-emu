@@ -70,27 +70,30 @@ use gpui_kit::{
     canvas, div, img, relative,
 };
 use term_core::{
-    AgentHookKind, AgentHookStatus, AgentInterfaceMode, AgentKind, AgentOpenPlacement, AppSettings,
-    AppearanceMode, BackgroundFit, BellBehavior, BrowserCommand, BrowserIpcGuard,
-    BrowserIpcRequest, BrowserPaneSummary, BrowserPlacement, BrowserResponse, CURRENT_VERSION,
-    CloseOnExit, CreateTabSpec, DEFAULT_TOAST_DURATION_MS, Direction, GitDiffScope,
-    IncomingHookPayload, IncomingSocketMessage, IsolationInfraStatus, LayoutMode, MAX_RAIL_WIDTH,
-    MAX_SPLIT_RATIO, MIN_RAIL_WIDTH, MIN_SPLIT_RATIO, NotificationCenter, NotificationFilter,
-    NotificationId, NotificationKind, NotificationOrigin, NotifySocketGuard, OmpLiveConfig,
-    OmpProviderCategory, OmpProviderSnapshot, OmpValueType, OscUrgency, PaneDropZone, PaneId,
-    PaneInfo, PaneKind, RailSide, ReleaseInfo, ShellCommand, SplitAxis, SplitId, SplitNode, TabId,
-    TerminalTab, WorkspaceCommand, WorkspaceIpcGuard, WorkspaceIpcRequest, WorkspaceResponse,
-    WorkspaceState, build_agent_cli_command_with_mcp, check_for_update, classify_notification_kind,
+    AGENT_API_KEY_ENV_VARS, AgentApiKeyStatus, AgentHookKind, AgentHookStatus, AgentInterfaceMode,
+    AgentKind, AgentOpenPlacement, AppSettings, AppearanceMode, BackgroundFit, BellBehavior,
+    BrowserCommand, BrowserIpcGuard, BrowserIpcRequest, BrowserPaneSummary, BrowserPlacement,
+    BrowserResponse, CURRENT_VERSION, CloseOnExit, CreateTabSpec, DEFAULT_TOAST_DURATION_MS,
+    Direction, ExtendedAppCommand, GitChangeGroup, GitDiffScope, IncomingHookPayload,
+    IncomingSocketMessage, IsolationInfraStatus, LayoutMode, MAX_RAIL_WIDTH, MAX_SPLIT_RATIO,
+    MIN_RAIL_WIDTH, MIN_SPLIT_RATIO, NotificationCenter, NotificationFilter, NotificationId,
+    NotificationKind, NotificationOrigin, NotifySocketGuard, OmpLiveConfig, OmpProviderCategory,
+    OmpProviderSnapshot, OmpValueType, OscUrgency, PaneDropZone, PaneId, PaneInfo, PaneKind,
+    RailSide, ReleaseInfo, RunMode, RunTriggerKind, ShellCommand, SplitAxis, SplitId, SplitNode,
+    TabId, TerminalTab, WorkspaceCommand, WorkspaceIpcGuard, WorkspaceIpcRequest,
+    WorkspaceResponse, WorkspaceState, WorkspaceWireCommand, agent_api_key_status,
+    build_agent_cli_command_with_mcp, check_for_update, classify_notification_kind,
     default_automations_path, default_browser_socket_path, default_notify_socket_path,
     default_session_path, default_settings_path, default_workspace_socket_path, detect_agent_name,
     detect_all_agent_hooks, detect_isolation_infra, detect_provider_snapshot,
-    discover_mcp_servers_with_enabled, download_and_install_update, git_repo_root,
-    install_agent_hook, is_generic_agent_title, load_omp_live_config, load_session,
-    lookup_agent_session_title, normalize_browser_url, now_unix_ms, play_notification_sound,
-    probe_omp_enum_options, reset_omp_config_value, resolve_agent_binary,
-    resolve_notify_binary_path, resolve_omp_binary, save_session, save_settings, schedule_relaunch,
-    set_omp_config_value, start_browser_ipc_server, start_ipc_listener, start_workspace_ipc_server,
-    truncate_chars, uninstall_agent_hook, write_native_prompt_config, write_native_prompt_env,
+    discover_mcp_servers_with_enabled, download_and_install_update, git_list_worktrees,
+    git_repo_root, git_status_snapshot, install_agent_hook, is_generic_agent_title,
+    load_omp_live_config, load_session, lookup_agent_session_title, normalize_browser_url,
+    now_unix_ms, play_notification_sound, probe_omp_enum_options, reset_omp_config_value,
+    resolve_agent_binary, resolve_notify_binary_path, resolve_omp_binary, save_session,
+    save_settings, schedule_relaunch, set_omp_config_value, start_browser_ipc_server,
+    start_ipc_listener, start_workspace_ipc_server, truncate_chars, uninstall_agent_hook,
+    write_native_prompt_config, write_native_prompt_env,
     write_zero_fork_zsh_prompt_script_with_theme,
 };
 use std::cell::{Cell, RefCell};
@@ -1468,14 +1471,28 @@ impl ShellView {
         } else {
             self.workspace.focused_cwd()
         };
+        let preferred_agent = if session_id.is_some()
+            && resolve_agent_binary(
+                AgentKind::Emu,
+                cx.global::<AppThemeState>()
+                    .settings
+                    .agent_emu_binary
+                    .as_deref(),
+            )
+            .is_some()
+        {
+            AgentKind::Emu
+        } else {
+            cx.global::<AppThemeState>().settings.agent_default_kind
+        };
         let (_tid, new_id) = self.workspace.create_tab(target_cwd.clone());
         if let Some((converted, agent_cwd)) = self
             .workspace
-            .convert_pane_to_agent(new_id, AgentKind::Omp, session_id.clone())
+            .convert_pane_to_agent(new_id, preferred_agent, session_id.clone())
         {
             self.ensure_agent_spawned(
                 converted,
-                AgentKind::Omp,
+                preferred_agent,
                 agent_cwd,
                 session_id,
                 false,
@@ -2092,7 +2109,12 @@ impl ShellView {
                         cx.notify();
                     }
                 }
-                SecretsVaultEvent::Toast(msg) => this.show_toast(msg.clone(), cx),
+                SecretsVaultEvent::Toast(msg) => {
+                    for ap in this.agent_panes.values() {
+                        ap.read(cx).hot_reload_auth_if_supported();
+                    }
+                    this.show_toast(msg.clone(), cx);
+                }
                 SecretsVaultEvent::OpenAndFillInBrowser {
                     url,
                     username,
@@ -2597,6 +2619,7 @@ impl ShellView {
             .map(str::to_ascii_lowercase)
             .as_deref()
         {
+            Some("emu") => AgentKind::Emu,
             Some("omp") => AgentKind::Omp,
             Some("claude" | "claude-code" | "claudecode") => AgentKind::ClaudeCode,
             Some("antigravity" | "agy") => AgentKind::Antigravity,
@@ -2720,6 +2743,12 @@ impl ShellView {
         let default_cwd = self.workspace.focused_cwd();
 
         let response = match req.command {
+            WorkspaceWireCommand::Extended(ext) => {
+                let resp = self.handle_extended_app_command(ext, default_cwd, default_agent, window, cx);
+                let _ = reply_tx.send(resp);
+                return;
+            }
+            WorkspaceWireCommand::Legacy(legacy_cmd) => match legacy_cmd {
             WorkspaceCommand::List => {
                 let active_id = self.workspace.active_tab_id;
                 let tabs_json: Vec<serde_json::Value> = self
@@ -3068,9 +3097,864 @@ impl ShellView {
                     }
                 }
             }
+            }
         };
 
         let _ = reply_tx.send(response);
+    }
+
+    fn resolve_ipc_pane_id(&self, raw: &str) -> Option<PaneId> {
+        let q = raw.trim();
+        let uuid = uuid::Uuid::parse_str(q).ok()?;
+        let pid = PaneId(uuid);
+        if self.workspace.find_tab_for_pane(pid).is_some()
+            || self.pip_pane.as_ref().is_some_and(|p| p.pane_id == pid)
+        {
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    fn handle_extended_app_command(
+        &mut self,
+        cmd: ExtendedAppCommand,
+        default_cwd: PathBuf,
+        default_agent: AgentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> WorkspaceResponse {
+        match cmd {
+            ExtendedAppCommand::ClosePane { pane_id } => {
+                let Some(pid) = self.resolve_ipc_pane_id(&pane_id) else {
+                    return WorkspaceResponse::err(format!("Pane not found: {pane_id}"));
+                };
+                if self.pip_pane.as_ref().is_some_and(|p| p.pane_id == pid) {
+                    self.close_pip_pane(cx);
+                } else {
+                    self.close_pane_by_id(pid, window, cx);
+                }
+                WorkspaceResponse::ok(serde_json::json!({ "closed_pane_id": pid.0.to_string() }))
+            }
+            ExtendedAppCommand::FocusPane { pane_id } => {
+                let Some(pid) = self.resolve_ipc_pane_id(&pane_id) else {
+                    return WorkspaceResponse::err(format!("Pane not found: {pane_id}"));
+                };
+                if let Some(tid) = self.workspace.find_tab_for_pane(pid) {
+                    self.select_tab(tid, window, cx);
+                }
+                self.workspace.focus_pane(pid);
+                self.focus_active_pane(window, cx);
+                cx.notify();
+                WorkspaceResponse::ok(serde_json::json!({ "focused_pane_id": pid.0.to_string() }))
+            }
+            ExtendedAppCommand::SwapPane { pane_a, pane_b } => {
+                let (Some(a), Some(b)) = (
+                    self.resolve_ipc_pane_id(&pane_a),
+                    self.resolve_ipc_pane_id(&pane_b),
+                ) else {
+                    return WorkspaceResponse::err("One or both pane IDs not found");
+                };
+                let swapped = self
+                    .workspace
+                    .active_tab_mut()
+                    .is_some_and(|tab| tab.root.swap_panes(a, b));
+                if swapped {
+                    self.schedule_session_save(cx);
+                    cx.notify();
+                    WorkspaceResponse::ok(serde_json::json!({ "swapped": true }))
+                } else {
+                    WorkspaceResponse::err("Panes must belong to the active tab to swap")
+                }
+            }
+            ExtendedAppCommand::Rebalance { tab_id } => {
+                if let Some(raw_tid) = tab_id.as_deref() {
+                    if let Some(tid) = self.resolve_ipc_tab_id(raw_tid) {
+                        self.workspace.select_tab(tid);
+                    } else {
+                        return WorkspaceResponse::err(format!("Tab not found: {raw_tid}"));
+                    }
+                }
+                let ok = self.workspace.rebalance_active_tab();
+                self.schedule_session_save(cx);
+                cx.notify();
+                WorkspaceResponse::ok(serde_json::json!({ "rebalanced": ok }))
+            }
+            ExtendedAppCommand::ToggleMaximize { pane_id } => {
+                if let Some(raw_pid) = pane_id.as_deref() {
+                    if let Some(pid) = self.resolve_ipc_pane_id(raw_pid) {
+                        self.workspace.focus_pane(pid);
+                    } else {
+                        return WorkspaceResponse::err(format!("Pane not found: {raw_pid}"));
+                    }
+                }
+                let state = self.workspace.toggle_maximize_focused();
+                cx.notify();
+                WorkspaceResponse::ok(serde_json::json!({ "maximized": state.unwrap_or(false) }))
+            }
+            ExtendedAppCommand::OpenPane {
+                kind,
+                tab_id,
+                path,
+                url,
+                cwd,
+                split,
+            } => {
+                if let Some(raw_tid) = tab_id.as_deref()
+                    && let Some(tid) = self.resolve_ipc_tab_id(raw_tid)
+                {
+                    self.select_tab(tid, window, cx);
+                }
+                let resolved_cwd = match self.resolve_ipc_cwd(cwd.as_deref(), default_cwd) {
+                    Ok(p) => p,
+                    Err(e) => return WorkspaceResponse::err(e),
+                };
+                match kind.trim().to_ascii_lowercase().as_str() {
+                    "terminal" => {
+                        let res = if split {
+                            self.workspace.split_focused(SplitAxis::Horizontal).map(|(p, _)| p)
+                        } else {
+                            Some(self.workspace.create_tab(resolved_cwd.clone()).1)
+                        };
+                        if let Some(pid) = res {
+                            self.ensure_pane_spawned(pid, window, cx);
+                            self.schedule_session_save(cx);
+                            cx.notify();
+                            WorkspaceResponse::ok(serde_json::json!({ "pane_id": pid.0.to_string(), "kind": "terminal" }))
+                        } else {
+                            WorkspaceResponse::err("Failed to open terminal pane")
+                        }
+                    }
+                    "agent" => {
+                        if let Some((pid, _)) =
+                            self.workspace.open_agent_pane(SplitAxis::Horizontal, default_agent, None)
+                        {
+                            self.ensure_agent_spawned(pid, default_agent, resolved_cwd, None, false, None, window, cx);
+                            self.schedule_session_save(cx);
+                            cx.notify();
+                            WorkspaceResponse::ok(serde_json::json!({ "pane_id": pid.0.to_string(), "kind": "agent" }))
+                        } else {
+                            WorkspaceResponse::err("Failed to open agent pane")
+                        }
+                    }
+                    "browser" => {
+                        let target_url = url.unwrap_or_else(|| term_core::DEFAULT_BROWSER_URL.to_string());
+                        let pid = self.open_browser_pane_for_caller(
+                            target_url,
+                            BrowserPlacement::Pane,
+                            Some(self.workspace.active_tab_id),
+                            self.workspace.focused_pane_id(),
+                            window,
+                            cx,
+                        );
+                        WorkspaceResponse::ok(serde_json::json!({ "pane_id": pid.0.to_string(), "kind": "browser" }))
+                    }
+                    "file_preview" | "editor" => {
+                        let Some(p) = path else {
+                            return WorkspaceResponse::err("open_pane kind='file_preview' requires 'path'");
+                        };
+                        let resolved = self.resolve_ipc_file_path(&p, &resolved_cwd);
+                        self.open_file_in_viewer(resolved.clone(), window, cx);
+                        WorkspaceResponse::ok(serde_json::json!({
+                            "kind": "file_preview",
+                            "path": resolved.to_string_lossy(),
+                            "pane_id": self.workspace.focused_pane_id().map(|id| id.0.to_string()),
+                        }))
+                    }
+                    "diff_review" | "diff" => {
+                        self.open_diff_review_pane(
+                            resolved_cwd,
+                            path,
+                            DiffReviewMode::Git(GitDiffScope::WorkingTree),
+                            None,
+                            window,
+                            cx,
+                        );
+                        WorkspaceResponse::ok(serde_json::json!({
+                            "kind": "diff_review",
+                            "pane_id": self.workspace.focused_pane_id().map(|id| id.0.to_string()),
+                        }))
+                    }
+                    "settings" => {
+                        self.open_settings_pane(window, cx);
+                        WorkspaceResponse::ok(serde_json::json!({ "kind": "settings", "opened": true }))
+                    }
+                    "usage_insights" | "usage" => {
+                        self.open_usage_insights_pane(window, cx);
+                        WorkspaceResponse::ok(serde_json::json!({ "kind": "usage_insights", "opened": true }))
+                    }
+                    "automations" => {
+                        self.open_automations_pane(window, cx);
+                        WorkspaceResponse::ok(serde_json::json!({ "kind": "automations", "opened": true }))
+                    }
+                    "secrets" | "secrets_vault" => {
+                        self.open_secrets_vault_pane(window, cx);
+                        WorkspaceResponse::ok(serde_json::json!({ "kind": "secrets_vault", "opened": true }))
+                    }
+                    "memory" => {
+                        self.open_memory_pane(window, cx);
+                        WorkspaceResponse::ok(serde_json::json!({ "kind": "memory", "opened": true }))
+                    }
+                    other => WorkspaceResponse::err(format!("Unknown pane kind: {other}")),
+                }
+            }
+            ExtendedAppCommand::TogglePip { pane_id } => {
+                if let Some(pip) = &self.pip_pane {
+                    let pip_id = pip.pane_id;
+                    if pane_id.is_none()
+                        || pane_id.as_deref() == Some(pip_id.0.to_string().as_str())
+                    {
+                        self.dock_pip_to_split(window, cx);
+                        return WorkspaceResponse::ok(serde_json::json!({ "pip": false, "pane_id": pip_id.0.to_string() }));
+                    }
+                }
+                let target = pane_id
+                    .as_deref()
+                    .and_then(|s| self.resolve_ipc_pane_id(s))
+                    .or_else(|| self.workspace.focused_pane_id());
+                let Some(pid) = target else {
+                    return WorkspaceResponse::err("No pane available for PiP");
+                };
+                self.pop_out_pane_to_pip(pid, window, cx);
+                WorkspaceResponse::ok(serde_json::json!({ "pip": true, "pane_id": pid.0.to_string() }))
+            }
+            ExtendedAppCommand::SetLayout { layout } => {
+                let mode = match layout.trim().to_ascii_lowercase().as_str() {
+                    "rail" | "edge" => LayoutMode::Rail,
+                    "float" => LayoutMode::Float,
+                    "studio" | "deck" => LayoutMode::Studio,
+                    "dock" => LayoutMode::Dock,
+                    "focus" | "zen" => LayoutMode::Focus,
+                    other => return WorkspaceResponse::err(format!("Unknown layout mode: {other}")),
+                };
+                self.set_layout_mode(mode, cx);
+                WorkspaceResponse::ok(serde_json::json!({ "layout": layout }))
+            }
+            ExtendedAppCommand::TogglePanel { panel, open } => {
+                match panel.trim().to_ascii_lowercase().as_str() {
+                    "files" | "explorer" => {
+                        let target = open.unwrap_or(!self.files_open);
+                        if self.files_open != target {
+                            self.toggle_files_panel(cx);
+                        }
+                        WorkspaceResponse::ok(serde_json::json!({ "panel": "files", "open": self.files_open }))
+                    }
+                    "git" | "companion" => {
+                        let target = open.unwrap_or(!self.companion_open);
+                        if target {
+                            self.set_companion_tab(CompanionPanelTab::Git, cx);
+                        } else {
+                            self.close_companion_panel(cx);
+                        }
+                        WorkspaceResponse::ok(serde_json::json!({ "panel": "git", "open": self.companion_open }))
+                    }
+                    "changes" => {
+                        let target = open.unwrap_or(!self.companion_open || self.companion_tab != CompanionPanelTab::Changes);
+                        if target {
+                            self.set_companion_tab(CompanionPanelTab::Changes, cx);
+                        } else {
+                            self.close_companion_panel(cx);
+                        }
+                        WorkspaceResponse::ok(serde_json::json!({ "panel": "changes", "open": self.companion_open }))
+                    }
+                    other => WorkspaceResponse::err(format!("Unknown panel: {other}")),
+                }
+            }
+            ExtendedAppCommand::EditorOpen {
+                path,
+                line,
+                col,
+                split: _,
+            } => {
+                let resolved = self.resolve_ipc_file_path(&path, &default_cwd);
+                self.open_file_in_viewer(resolved.clone(), window, cx);
+                if let Some(l) = line
+                    && let Some(pid) = self.workspace.focused_pane_id()
+                    && let Some(ed) = self.preview_panes.get(&pid).cloned()
+                {
+                    ed.update(cx, |v, cx| v.jump_to_line_col(l, col, window, cx));
+                }
+                WorkspaceResponse::ok(serde_json::json!({
+                    "path": resolved.to_string_lossy(),
+                    "line": line,
+                    "col": col,
+                    "pane_id": self.workspace.focused_pane_id().map(|id| id.0.to_string()),
+                }))
+            }
+            ExtendedAppCommand::EditorList => {
+                let editors: Vec<serde_json::Value> = self
+                    .preview_panes
+                    .iter()
+                    .map(|(&pid, ent)| {
+                        let v = ent.read(cx);
+                        serde_json::json!({
+                            "pane_id": pid.0.to_string(),
+                            "path": v.path.to_string_lossy(),
+                            "is_dirty": v.is_dirty,
+                            "can_edit": v.can_edit(),
+                        })
+                    })
+                    .collect();
+                WorkspaceResponse::ok(serde_json::json!({ "editors": editors }))
+            }
+            ExtendedAppCommand::EditorGetBuffer { path } => {
+                let resolved = self.resolve_ipc_file_path(&path, &default_cwd);
+                if let Some((&pid, ent)) = self
+                    .preview_panes
+                    .iter()
+                    .find(|(_, e)| e.read(cx).path == resolved)
+                {
+                    let view = ent.read(cx);
+                    let content = view.buffer_text(cx).unwrap_or_default();
+                    WorkspaceResponse::ok(serde_json::json!({
+                        "pane_id": pid.0.to_string(),
+                        "path": resolved.to_string_lossy(),
+                        "is_dirty": view.is_dirty,
+                        "open_in_editor": true,
+                        "content": content,
+                    }))
+                } else {
+                    match std::fs::read_to_string(&resolved) {
+                        Ok(content) => WorkspaceResponse::ok(serde_json::json!({
+                            "path": resolved.to_string_lossy(),
+                            "is_dirty": false,
+                            "open_in_editor": false,
+                            "content": content,
+                        })),
+                        Err(e) => WorkspaceResponse::err(format!("Cannot read {}: {e}", resolved.display())),
+                    }
+                }
+            }
+            ExtendedAppCommand::EditorSave { path } => {
+                let resolved = self.resolve_ipc_file_path(&path, &default_cwd);
+                if let Some((_, ent)) = self
+                    .preview_panes
+                    .iter()
+                    .find(|(_, e)| e.read(cx).path == resolved)
+                {
+                    ent.clone().update(cx, |v, cx| v.save_to_disk(cx));
+                    WorkspaceResponse::ok(serde_json::json!({ "saved": true, "path": resolved.to_string_lossy() }))
+                } else {
+                    WorkspaceResponse::err(format!("No open editor for {}", resolved.display()))
+                }
+            }
+            ExtendedAppCommand::EditorReveal { path } => {
+                let resolved = self.resolve_ipc_file_path(&path, &default_cwd);
+                self.files.selected_path = Some(resolved.clone());
+                if !self.files_open {
+                    self.toggle_files_panel(cx);
+                }
+                cx.notify();
+                WorkspaceResponse::ok(serde_json::json!({ "revealed": resolved.to_string_lossy() }))
+            }
+            ExtendedAppCommand::DiffOpen {
+                mode,
+                path,
+                agent_pane_id,
+            } => {
+                let linked_agent = agent_pane_id
+                    .as_deref()
+                    .and_then(|s| self.resolve_ipc_pane_id(s))
+                    .or_else(|| self.active_agent_pane_id());
+                let diff_mode = match mode.as_deref().map(str::to_ascii_lowercase).as_deref() {
+                    Some("staged") => DiffReviewMode::Git(GitDiffScope::Staged),
+                    Some("agent" | "agent_review") => {
+                        if let Some(aid) = linked_agent {
+                            DiffReviewMode::AgentReview { agent_pane_id: aid }
+                        } else {
+                            DiffReviewMode::Git(GitDiffScope::WorkingTree)
+                        }
+                    }
+                    _ => DiffReviewMode::Git(GitDiffScope::WorkingTree),
+                };
+                self.open_diff_review_pane(default_cwd, path, diff_mode, linked_agent, window, cx);
+                WorkspaceResponse::ok(serde_json::json!({
+                    "opened": true,
+                    "pane_id": self.workspace.focused_pane_id().map(|id| id.0.to_string()),
+                }))
+            }
+            ExtendedAppCommand::CheckpointList { agent_pane_id } => {
+                let Some(aid) = self.resolve_ipc_pane_id(&agent_pane_id) else {
+                    return WorkspaceResponse::err(format!("Agent pane not found: {agent_pane_id}"));
+                };
+                let Some(ap) = self.agent_panes.get(&aid) else {
+                    return WorkspaceResponse::err("Agent pane is not spawned");
+                };
+                let store = ap.read(cx).checkpoints_snapshot();
+                let list: Vec<serde_json::Value> = store
+                    .checkpoints
+                    .iter()
+                    .map(|cp| {
+                        serde_json::json!({
+                            "turn_idx": cp.turn_idx,
+                            "label": cp.label,
+                            "created_ms": cp.created_ms,
+                            "files": cp.files.keys().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                WorkspaceResponse::ok(serde_json::json!({ "agent_pane_id": aid.0.to_string(), "checkpoints": list }))
+            }
+            ExtendedAppCommand::CheckpointRestore {
+                agent_pane_id,
+                turn_idx,
+            } => {
+                let Some(aid) = self.resolve_ipc_pane_id(&agent_pane_id) else {
+                    return WorkspaceResponse::err(format!("Agent pane not found: {agent_pane_id}"));
+                };
+                let Some(ap) = self.agent_panes.get(&aid) else {
+                    return WorkspaceResponse::err("Agent pane is not spawned");
+                };
+                let Some(handle) = ap.read(cx).checkpoint_handle() else {
+                    return WorkspaceResponse::err("Checkpoint store unavailable");
+                };
+                match handle.with_checkpoints_mut(|store, cwd| store.restore_turn(cwd, turn_idx)) {
+                    Ok(restored) => {
+                        let restored_strs: Vec<String> = restored
+                            .into_iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+                        self.refresh_all_diff_review_panes(cx);
+                        self.git_panel.update(cx, |g, cx| g.refresh(cx));
+                        self.refresh_files_panel(cx);
+                        WorkspaceResponse::ok(serde_json::json!({ "restored_files": restored_strs }))
+                    }
+                    Err(e) => WorkspaceResponse::err(format!("Checkpoint restore failed: {e}")),
+                }
+            }
+            ExtendedAppCommand::GitStatus { cwd } => {
+                let dir = match self.resolve_ipc_cwd(cwd.as_deref(), default_cwd) {
+                    Ok(d) => d,
+                    Err(e) => return WorkspaceResponse::err(e),
+                };
+                let root = git_repo_root(&dir).unwrap_or(dir);
+                match git_status_snapshot(&root) {
+                    Ok(snap) => {
+                        let staged: Vec<&str> = snap
+                            .changes
+                            .iter()
+                            .filter(|c| c.group == GitChangeGroup::Staged)
+                            .map(|c| c.path.as_str())
+                            .collect();
+                        let unstaged: Vec<&str> = snap
+                            .changes
+                            .iter()
+                            .filter(|c| c.group == GitChangeGroup::Unstaged)
+                            .map(|c| c.path.as_str())
+                            .collect();
+                        let untracked: Vec<&str> = snap
+                            .changes
+                            .iter()
+                            .filter(|c| c.group == GitChangeGroup::Untracked)
+                            .map(|c| c.path.as_str())
+                            .collect();
+                        WorkspaceResponse::ok(serde_json::json!({
+                            "repo_root": snap.repo_root.to_string_lossy(),
+                            "branch": snap.branch,
+                            "ahead": snap.ahead,
+                            "behind": snap.behind,
+                            "staged_count": staged.len(),
+                            "unstaged_count": unstaged.len(),
+                            "untracked_count": untracked.len(),
+                            "staged": staged,
+                            "unstaged": unstaged,
+                            "untracked": untracked,
+                        }))
+                    }
+                    Err(e) => WorkspaceResponse::err(e),
+                }
+            }
+            ExtendedAppCommand::GitWorktrees { cwd } => {
+                let dir = match self.resolve_ipc_cwd(cwd.as_deref(), default_cwd) {
+                    Ok(d) => d,
+                    Err(e) => return WorkspaceResponse::err(e),
+                };
+                let root = git_repo_root(&dir).unwrap_or(dir);
+                match git_list_worktrees(&root) {
+                    Ok(wts) => {
+                        let list: Vec<serde_json::Value> = wts
+                            .into_iter()
+                            .map(|w| {
+                                serde_json::json!({
+                                    "path": w.path.to_string_lossy(),
+                                    "branch": w.branch,
+                                    "head": w.head_sha,
+                                    "is_main": w.is_main,
+                                })
+                            })
+                            .collect();
+                        WorkspaceResponse::ok(serde_json::json!({ "worktrees": list }))
+                    }
+                    Err(e) => WorkspaceResponse::err(e),
+                }
+            }
+            ExtendedAppCommand::GitOpenWorktreeTab { path, kind, agent } => {
+                let spec = CreateTabSpec {
+                    kind,
+                    agent,
+                    cwd: Some(path),
+                    focus: Some(true),
+                    ..Default::default()
+                };
+                match self.create_tab_from_ipc_spec(spec, default_cwd, default_agent, window, cx) {
+                    Ok(v) => {
+                        self.schedule_session_save(cx);
+                        cx.notify();
+                        WorkspaceResponse::ok(v)
+                    }
+                    Err(e) => WorkspaceResponse::err(e),
+                }
+            }
+            ExtendedAppCommand::TerminalList => {
+                let mut terms = Vec::new();
+                for tab in &self.workspace.tabs {
+                    for (&pid, info) in &tab.panes {
+                        if matches!(info.kind, PaneKind::Terminal) {
+                            let (running, exited, title, cwd) = self
+                                .panes
+                                .get(&pid)
+                                .map(|tp| {
+                                    let eng = &tp.read(cx).engine;
+                                    (
+                                        eng.is_running(),
+                                        eng.is_exited(),
+                                        eng.title(),
+                                        eng.cwd().to_string_lossy().into_owned(),
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    (
+                                        false,
+                                        false,
+                                        info.title.clone(),
+                                        info.cwd.to_string_lossy().into_owned(),
+                                    )
+                                });
+                            terms.push(serde_json::json!({
+                                "pane_id": pid.0.to_string(),
+                                "tab_id": tab.id.0.to_string(),
+                                "title": title,
+                                "cwd": cwd,
+                                "running": running,
+                                "exited": exited,
+                            }));
+                        }
+                    }
+                }
+                WorkspaceResponse::ok(serde_json::json!({ "terminals": terms }))
+            }
+            ExtendedAppCommand::TerminalRead {
+                pane_id,
+                lines,
+                include_scrollback,
+            } => {
+                let target = pane_id
+                    .as_deref()
+                    .and_then(|s| self.resolve_ipc_pane_id(s))
+                    .or_else(|| {
+                        self.workspace
+                            .focused_pane_id()
+                            .filter(|p| self.panes.contains_key(p))
+                    })
+                    .or_else(|| self.panes.keys().next().copied());
+                let Some(pid) = target else {
+                    return WorkspaceResponse::err("No live terminal pane found");
+                };
+                let Some(tp) = self.panes.get(&pid) else {
+                    return WorkspaceResponse::err("Terminal pane is not spawned");
+                };
+                let eng = &tp.read(cx).engine;
+                let text_lines = eng.read_text_lines(lines.unwrap_or(100), include_scrollback);
+                WorkspaceResponse::ok(serde_json::json!({
+                    "pane_id": pid.0.to_string(),
+                    "cwd": eng.cwd().to_string_lossy(),
+                    "running": eng.is_running(),
+                    "lines": text_lines,
+                    "text": text_lines.join("\n"),
+                }))
+            }
+            ExtendedAppCommand::TerminalRun {
+                command,
+                pane_id,
+                new_tab,
+                cwd,
+            } => {
+                let pid = if new_tab {
+                    let dir = match self.resolve_ipc_cwd(cwd.as_deref(), default_cwd) {
+                        Ok(d) => d,
+                        Err(e) => return WorkspaceResponse::err(e),
+                    };
+                    let (_, new_pid) = self.workspace.create_tab(dir);
+                    self.ensure_pane_spawned(new_pid, window, cx);
+                    new_pid
+                } else {
+                    let target = pane_id
+                        .as_deref()
+                        .and_then(|s| self.resolve_ipc_pane_id(s))
+                        .or_else(|| {
+                            self.workspace
+                                .focused_pane_id()
+                                .filter(|p| self.panes.contains_key(p))
+                        })
+                        .or_else(|| self.panes.keys().next().copied());
+                    match target {
+                        Some(p) => p,
+                        None => {
+                            let dir = match self.resolve_ipc_cwd(cwd.as_deref(), default_cwd) {
+                                Ok(d) => d,
+                                Err(e) => return WorkspaceResponse::err(e),
+                            };
+                            let (_, new_pid) = self.workspace.create_tab(dir);
+                            self.ensure_pane_spawned(new_pid, window, cx);
+                            new_pid
+                        }
+                    }
+                };
+                let Some(tp) = self.panes.get(&pid) else {
+                    return WorkspaceResponse::err("Terminal pane unavailable");
+                };
+                let mut bytes = command.as_bytes().to_vec();
+                if !bytes.ends_with(b"\r") && !bytes.ends_with(b"\n") {
+                    bytes.push(b'\r');
+                }
+                tp.read(cx).engine.write_bytes(&bytes);
+                WorkspaceResponse::ok(serde_json::json!({
+                    "pane_id": pid.0.to_string(),
+                    "sent": true,
+                }))
+            }
+            ExtendedAppCommand::TerminalStatus { pane_id } => {
+                let target = pane_id
+                    .as_deref()
+                    .and_then(|s| self.resolve_ipc_pane_id(s))
+                    .or_else(|| {
+                        self.workspace
+                            .focused_pane_id()
+                            .filter(|p| self.panes.contains_key(p))
+                    })
+                    .or_else(|| self.panes.keys().next().copied());
+                let Some(pid) = target else {
+                    return WorkspaceResponse::err("No live terminal pane found");
+                };
+                let Some(tp) = self.panes.get(&pid) else {
+                    return WorkspaceResponse::err("Terminal pane is not spawned");
+                };
+                let eng = &tp.read(cx).engine;
+                WorkspaceResponse::ok(serde_json::json!({
+                    "pane_id": pid.0.to_string(),
+                    "cwd": eng.cwd().to_string_lossy(),
+                    "title": eng.title(),
+                    "running": eng.is_running(),
+                    "exited": eng.is_exited(),
+                    "alt_screen": eng.is_alt_screen(),
+                    "idle_prompt": eng.is_at_idle_prompt(),
+                }))
+            }
+            ExtendedAppCommand::AutomationsList => {
+                let snap = self.automation_runtime.snapshot();
+                let list: Vec<serde_json::Value> = snap
+                    .workflows
+                    .iter()
+                    .map(|w| {
+                        serde_json::json!({
+                            "id": w.id.to_string(),
+                            "name": w.name,
+                            "description": w.description,
+                            "enabled": w.enabled,
+                            "cwd": w.cwd,
+                            "node_count": w.nodes.len(),
+                        })
+                    })
+                    .collect();
+                WorkspaceResponse::ok(serde_json::json!({ "workflows": list }))
+            }
+            ExtendedAppCommand::AutomationsTrigger {
+                workflow_id,
+                simulate,
+                payload: _,
+            } => {
+                let Ok(wf_uuid) = uuid::Uuid::parse_str(workflow_id.trim()) else {
+                    return WorkspaceResponse::err(format!("Invalid workflow UUID: {workflow_id}"));
+                };
+                let mode = if simulate {
+                    RunMode::Simulation
+                } else {
+                    RunMode::Live
+                };
+                match self.automation_runtime.launch_workflow_run(
+                    wf_uuid,
+                    mode,
+                    RunTriggerKind::Manual,
+                    "Triggered via Emu IPC".to_string(),
+                    None,
+                    false,
+                ) {
+                    Some(run_id) => WorkspaceResponse::ok(serde_json::json!({
+                        "workflow_id": wf_uuid.to_string(),
+                        "run_id": run_id.to_string(),
+                        "mode": if simulate { "simulation" } else { "live" },
+                    })),
+                    None => WorkspaceResponse::err(format!("Workflow not found: {workflow_id}")),
+                }
+            }
+            ExtendedAppCommand::AutomationsRuns { workflow_id } => {
+                let snap = self.automation_runtime.snapshot();
+                let filter_id = workflow_id
+                    .as_deref()
+                    .and_then(|s| uuid::Uuid::parse_str(s.trim()).ok());
+                let runs: Vec<serde_json::Value> = snap
+                    .runs
+                    .iter()
+                    .filter(|r| filter_id.is_none_or(|fid| r.workflow_id == fid))
+                    .take(25)
+                    .map(|r| {
+                        serde_json::json!({
+                            "run_id": r.id.to_string(),
+                            "workflow_id": r.workflow_id.to_string(),
+                            "workflow_name": r.workflow_name,
+                            "status": format!("{:?}", r.status),
+                            "started_at_ms": r.started_at_ms,
+                            "finished_at_ms": r.finished_at_ms,
+                            "total_cost_usd": r.total_cost_usd,
+                            "steps": r.steps.len(),
+                        })
+                    })
+                    .collect();
+                WorkspaceResponse::ok(serde_json::json!({ "runs": runs }))
+            }
+            ExtendedAppCommand::NotificationsList { unread_only } => {
+                let items: Vec<serde_json::Value> = self
+                    .notifications
+                    .items()
+                    .iter()
+                    .filter(|n| !unread_only || !n.read)
+                    .map(|n| {
+                        serde_json::json!({
+                            "id": n.id.0,
+                            "title": n.title,
+                            "body": n.body,
+                            "kind": n.kind.label(),
+                            "read": n.read,
+                            "created_at_ms": n.created_at_ms,
+                        })
+                    })
+                    .collect();
+                WorkspaceResponse::ok(serde_json::json!({
+                    "unread_count": self.notifications.unread_count(),
+                    "notifications": items,
+                }))
+            }
+            ExtendedAppCommand::NotificationsMarkRead { id } => {
+                let changed = if let Some(raw_id) = id {
+                    raw_id
+                        .parse::<u64>()
+                        .ok()
+                        .is_some_and(|n| self.notifications.mark_read(NotificationId(n)))
+                } else {
+                    self.notifications.mark_all_read()
+                };
+                cx.notify();
+                WorkspaceResponse::ok(serde_json::json!({ "updated": changed }))
+            }
+            ExtendedAppCommand::NotificationsPush { title, body, kind } => {
+                let k = kind
+                    .as_deref()
+                    .and_then(NotificationKind::parse_loose)
+                    .unwrap_or(NotificationKind::Info);
+                self.notifications.push(
+                    self.workspace.focused_pane_id(),
+                    Some(self.workspace.active_tab_id),
+                    self.workspace.active_tab().map(|t| t.display_title()),
+                    Some("Emu".to_string()),
+                    k,
+                    NotificationOrigin::AgentHook,
+                    title,
+                    body,
+                    Some(default_cwd.to_string_lossy().into_owned()),
+                    false,
+                    false,
+                    now_unix_ms(),
+                );
+                cx.notify();
+                WorkspaceResponse::ok(serde_json::json!({ "pushed": true }))
+            }
+            ExtendedAppCommand::MarketplaceSearchSkills { query } => {
+                self.open_skills_marketplace(Some(query.clone()), None, Some(default_cwd), window, cx);
+                WorkspaceResponse::ok(serde_json::json!({ "opened": "skills_marketplace", "query": query }))
+            }
+            ExtendedAppCommand::MarketplaceInstallSkill { source, global: _ } => {
+                self.open_skills_marketplace(None, Some(source.clone()), Some(default_cwd), window, cx);
+                WorkspaceResponse::ok(serde_json::json!({ "opened": "skills_marketplace", "source": source }))
+            }
+            ExtendedAppCommand::MarketplaceSearchMcp { query } => {
+                self.open_mcp_marketplace(Some(query.clone()), None, Some(default_cwd), window, cx);
+                WorkspaceResponse::ok(serde_json::json!({ "opened": "mcp_marketplace", "query": query }))
+            }
+            ExtendedAppCommand::MarketplaceInstallMcp { name, global: _ } => {
+                self.open_mcp_marketplace(Some(name.clone()), None, Some(default_cwd), window, cx);
+                WorkspaceResponse::ok(serde_json::json!({ "opened": "mcp_marketplace", "name": name }))
+            }
+            ExtendedAppCommand::SettingsGet { keys } => {
+                let s = &cx.global::<AppThemeState>().settings;
+                let mut map = serde_json::Map::new();
+                let all = serde_json::json!({
+                    "theme_id": s.theme_id,
+                    "layout_mode": format!("{:?}", s.layout),
+                    "agent_default_kind": s.agent_default_kind.short_name(),
+                    "agent_permission_mode": format!("{:?}", s.agent_permission_mode),
+                    "agent_sandbox_mode": format!("{:?}", s.agent_sandbox_mode),
+                    "agent_isolation_mode": format!("{:?}", s.agent_isolation_mode),
+                    "agent_thinking_style": format!("{:?}", s.agent_thinking_style),
+                    "font_family": s.font_family,
+                    "font_size": s.font_size,
+                });
+                if keys.is_empty() {
+                    WorkspaceResponse::ok(all)
+                } else {
+                    if let Some(obj) = all.as_object() {
+                        for k in keys {
+                            if let Some(v) = obj.get(&k) {
+                                map.insert(k, v.clone());
+                            }
+                        }
+                    }
+                    WorkspaceResponse::ok(serde_json::Value::Object(map))
+                }
+            }
+            ExtendedAppCommand::VaultStatus => {
+                // Strictly non-secret booleans only — never returns key material!
+                let providers: Vec<serde_json::Value> = AGENT_API_KEY_ENV_VARS
+                    .iter()
+                    .map(|&env_var| {
+                        let status = agent_api_key_status(env_var);
+                        let in_vault = matches!(status, AgentApiKeyStatus::SavedInVault);
+                        let in_env = matches!(status, AgentApiKeyStatus::FromEnvironment);
+                        serde_json::json!({
+                            "env_var": env_var,
+                            "in_vault": in_vault,
+                            "in_env": in_env,
+                            "configured": in_vault || in_env,
+                        })
+                    })
+                    .collect();
+                WorkspaceResponse::ok(serde_json::json!({ "providers": providers }))
+            }
+        }
+    }
+
+    fn resolve_ipc_file_path(&self, raw: &str, base_cwd: &PathBuf) -> PathBuf {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("~/")
+            && let Some(home) = dirs::home_dir()
+        {
+            return home.join(rest);
+        }
+        let p = PathBuf::from(trimmed);
+        if p.is_relative() {
+            base_cwd.join(p)
+        } else {
+            p
+        }
     }
 
     fn handle_browser_ipc_request(
@@ -3418,6 +4302,144 @@ impl ShellView {
                 let _ = reply_tx.send(BrowserResponse::ok(
                     serde_json::json!({"panes": panes}),
                 ));
+            }
+            BrowserCommand::Screenshot { pane_id, full_page } => {
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| {
+                                v.rpc_screenshot(full_page.unwrap_or(false), reply_tx, cx)
+                            });
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
+                }
+            }
+            BrowserCommand::Press {
+                key,
+                modifiers,
+                selector,
+                pane_id,
+            } => {
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| {
+                                v.rpc_press(&key, &modifiers, selector, reply_tx, cx)
+                            });
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
+                }
+            }
+            BrowserCommand::SelectOption {
+                selector,
+                value,
+                label,
+                index,
+                pane_id,
+            } => {
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| {
+                                v.rpc_select_option(&selector, value, label, index, reply_tx, cx)
+                            });
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
+                }
+            }
+            BrowserCommand::WaitForSelector {
+                selector,
+                state,
+                timeout_ms,
+                pane_id,
+            } => {
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| {
+                                v.rpc_wait_for_selector(
+                                    &selector,
+                                    state,
+                                    timeout_ms.unwrap_or(5000),
+                                    reply_tx,
+                                    cx,
+                                )
+                            });
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
+                }
+            }
+            BrowserCommand::Console {
+                pane_id,
+                clear,
+                level,
+            } => {
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| {
+                                v.rpc_console(clear.unwrap_or(false), level, reply_tx, cx)
+                            });
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
+                }
+            }
+            BrowserCommand::Batch { steps, pane_id } => {
+                match self.resolve_target_browser_pane(pane_id.as_deref(), caller_tab, window, cx) {
+                    Ok(Some(pid)) => {
+                        if let Some(ent) = self.browser_panes.get(&pid).cloned() {
+                            ent.update(cx, |v, cx| v.rpc_batch(steps, reply_tx, cx));
+                        } else {
+                            let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_tx.send(BrowserResponse::err("No browser pane open"));
+                    }
+                    Err(err) => {
+                        let _ = reply_tx.send(BrowserResponse::err(err));
+                    }
+                }
             }
         }
     }

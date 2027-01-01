@@ -74,7 +74,7 @@ use term_core::{
     git_unified_patch, global_git_service, image_attachment_from_bytes,
     invalidate_isolation_infra_cache, is_os_sandbox_supported, isolation_env_vars,
     layerfs_mount_isolated_workspace, layerfs_publish_and_export, layerfs_workspace_cleanup,
-    layerfs_workspace_commit, layerfs_workspace_status, list_omp_sessions,
+    layerfs_workspace_commit, layerfs_workspace_status, list_emu_sessions, list_omp_sessions,
     load_image_attachment_from_path, load_omp_live_config, now_unix_ms,
     parse_skill_invocation_message, resolve_agent_binary, resolve_plan_disk_path,
     sanitize_user_message_for_display, save_agent_api_key, save_plan_markdown,
@@ -1346,9 +1346,19 @@ impl AgentPaneView {
 
     pub fn refresh_history_sessions(&mut self, cx: &mut Context<Self>) {
         self.history_loading = true;
-        let task = cx
-            .background_executor()
-            .spawn(async move { list_omp_sessions(None, false, 120) });
+        let kind = self.agent_kind;
+        let emu_override = cx.global::<AppThemeState>().settings.agent_emu_binary.clone();
+        let task = cx.background_executor().spawn(async move {
+            let mut merged = if kind == AgentKind::Emu {
+                list_emu_sessions(emu_override.as_deref(), None, 120)
+            } else {
+                list_omp_sessions(None, false, 120)
+            };
+            if merged.is_empty() && kind == AgentKind::Emu {
+                merged = list_omp_sessions(None, false, 120);
+            }
+            merged
+        });
         cx.spawn(async move |this, cx| {
             let loaded = task.await;
             let _ = this.update(cx, |view, cx| {
@@ -1407,9 +1417,20 @@ impl AgentPaneView {
         let target_title = summary.display_title();
         self.overlay = ActiveOverlay::None;
 
-        if self.agent_kind != AgentKind::Omp {
+        let target_agent = if summary
+            .jsonl_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            == Some("emu.db")
+        {
+            AgentKind::Emu
+        } else {
+            AgentKind::Omp
+        };
+
+        if self.agent_kind != target_agent {
             cx.emit(AgentPaneEvent::OpenHistoryInSplit {
-                agent: AgentKind::Omp,
+                agent: target_agent,
                 cwd: target_cwd,
                 session_id: target_sid,
             });
@@ -1429,7 +1450,7 @@ impl AgentPaneView {
             collect_effective_mcp_servers(self.agent_kind, self.pane_id, &self.cwd, cx);
 
         if let Some(sess) = &self.session
-            && sess.agent_kind() == AgentKind::Omp
+            && sess.agent_kind() == target_agent
             && sess.load_session(&target_sid, target_cwd.clone(), Some(target_title), servers.clone())
         {
             self.poll_session(cx);
@@ -1448,7 +1469,7 @@ impl AgentPaneView {
         }
         env_extra.extend(isolation_env_vars());
         match AgentSession::start(
-            AgentKind::Omp,
+            target_agent,
             target_cwd,
             Some(target_sid),
             false,
@@ -1468,7 +1489,7 @@ impl AgentPaneView {
             Err(err) => {
                 self.start_error = Some(err.to_string());
                 let mut snap =
-                    AgentTranscriptState::new(AgentKind::Omp, self.cwd.clone(), servers);
+                    AgentTranscriptState::new(target_agent, self.cwd.clone(), servers);
                 snap.status = AgentRunStatus::Error(err.to_string());
                 self.snapshot = snap;
                 self.reset_transcript_caches();
@@ -1482,7 +1503,10 @@ impl AgentPaneView {
             collect_effective_mcp_servers(self.agent_kind, self.pane_id, &self.cwd, cx);
         self.snapshot.active_mcp_servers = servers.clone();
         if reconnect && let Some(sess) = &self.session {
-            sess.reset_with_mcp_servers(servers);
+            // First-party Emu hot-reloads MCP servers live without respawning!
+            if !sess.hot_reload_mcp(&servers) {
+                sess.reset_with_mcp_servers(servers);
+            }
             self.poll_session(cx);
         }
         cx.notify();
@@ -1506,12 +1530,28 @@ impl AgentPaneView {
         self.permission_mode = perm;
         self.sandbox_mode = sb;
         self.sandbox_network_access = net;
+        let policy = self.current_sandbox_policy(cx);
+        // First-party Emu hot-reloads policy live over `_emu/policy/update` without respawn!
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.hot_reload_policy(&policy))
+        {
+            cx.notify();
+            return;
+        }
         if self.snapshot.status.is_busy() {
             self.pending_policy_restart = true;
         } else {
             self.respawn_session_with_policy(true, cx);
         }
         cx.notify();
+    }
+
+    pub fn hot_reload_auth_if_supported(&self) {
+        if let Some(sess) = &self.session {
+            let _ = sess.hot_reload_auth(&[]);
+        }
     }
 
     fn current_sandbox_policy(&self, cx: &App) -> AgentSandboxPolicy {
@@ -15157,6 +15197,7 @@ impl AgentPaneView {
         let ws_open = self.overlay == ActiveOverlay::WorkspacePopover;
         let mcp_open = self.overlay == ActiveOverlay::McpDrawer;
         let mcp_count = self.snapshot.enabled_mcp_count();
+        let mcp_warn_count = self.snapshot.startup_warnings.len();
         let active_agent = self.agent_kind;
         let agent_accent = rgb_hex(active_agent.accent_hex());
         let perm_icon = permission_mode_icon(self.permission_mode);
@@ -15401,7 +15442,17 @@ impl AgentPaneView {
                     } else {
                         tokens.text_muted
                     })
-                    .tooltip(|window, cx| Tooltip::new("Manage MCP servers").build(window, cx))
+                    .tooltip(move |window, cx| {
+                        let tip = if mcp_warn_count > 0 {
+                            format!(
+                                "Manage MCP servers ({mcp_warn_count} {})",
+                                if mcp_warn_count == 1 { "warning" } else { "warnings" }
+                            )
+                        } else {
+                            "Manage MCP servers".to_string()
+                        };
+                        Tooltip::new(tip).build(window, cx)
+                    })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.overlay = if this.overlay == ActiveOverlay::McpDrawer {
@@ -15424,6 +15475,9 @@ impl AgentPaneView {
                         format!("MCP · {mcp_count}")
                     } else {
                         "MCP".to_string()
+                    })
+                    .when(mcp_warn_count > 0, |d| {
+                        d.child(div().w(px(5.5)).h(px(5.5)).rounded_full().bg(tokens.warning))
                     }),
             )
             // Session history drawer trigger
@@ -16581,6 +16635,7 @@ impl AgentPaneView {
         let mcp_open = self.overlay == ActiveOverlay::McpDrawer;
         let hist_open = self.overlay == ActiveOverlay::SessionHistory;
         let mcp_count = self.snapshot.enabled_mcp_count();
+        let mcp_warn_count = self.snapshot.startup_warnings.len();
         let perm_icon = permission_mode_icon(self.permission_mode);
         let policy_summary = self.current_sandbox_policy(cx).summary();
         let (diff_add, diff_del) = self.session_diff_totals();
@@ -16873,7 +16928,17 @@ impl AgentPaneView {
                             .font_family(tokens.ui_mono.clone())
                             .text_size(px(10.3))
                             .text_color(tokens.text_muted)
-                            .tooltip(|w, cx| Tooltip::new("Manage MCP servers").build(w, cx))
+                            .tooltip(move |w, cx| {
+                                let tip = if mcp_warn_count > 0 {
+                                    format!(
+                                        "Manage MCP servers ({mcp_warn_count} {})",
+                                        if mcp_warn_count == 1 { "warning" } else { "warnings" }
+                                    )
+                                } else {
+                                    "Manage MCP servers".to_string()
+                                };
+                                Tooltip::new(tip).build(w, cx)
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.overlay = if this.overlay == ActiveOverlay::McpDrawer {
@@ -16888,6 +16953,15 @@ impl AgentPaneView {
                                 format!("{mcp_count}")
                             } else {
                                 "MCP".to_string()
+                            })
+                            .when(mcp_warn_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .w(px(5.5))
+                                        .h(px(5.5))
+                                        .rounded_full()
+                                        .bg(tokens.warning),
+                                )
                             }),
                     )
                     // History
@@ -17798,6 +17872,7 @@ impl AgentPaneView {
         let pop_bg = translucent_theme_surface(tokens, 0.04, 0.94);
         let hover_bg = tokens.hover_bg;
         let agents = [
+            AgentKind::Emu,
             AgentKind::Omp,
             AgentKind::ClaudeCode,
             AgentKind::Codex,
@@ -21489,7 +21564,22 @@ impl AgentPaneView {
     ) -> AnyElement {
         let pop_bg = translucent_theme_surface(tokens, 0.03, 0.78);
         let servers: Vec<McpServerEntry> = self.snapshot.active_mcp_servers.clone();
-        let mcp_warn_count = self.snapshot.startup_warnings.len();
+        let startup_warnings = self.snapshot.startup_warnings.clone();
+        let mut server_warnings: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut general_warnings: Vec<String> = Vec::new();
+        for w in &startup_warnings {
+            if let Some((srv_name, reason)) = w.split_once(':')
+                && servers.iter().any(|s| s.name.eq_ignore_ascii_case(srv_name.trim()))
+            {
+                server_warnings.insert(
+                    srv_name.trim().to_ascii_lowercase(),
+                    reason.trim().to_string(),
+                );
+            } else {
+                general_warnings.push(w.clone());
+            }
+        }
         let pane_key = self.pane_id.0.as_u128() as u64;
         let add_form_reveal = smooth_reveal(
             ("agent-mcp-add-reveal", pane_key),
@@ -21626,23 +21716,24 @@ impl AgentPaneView {
                             ),
                     ),
             )
-            .when(mcp_warn_count > 0, |el| {
-                let first = self
-                    .snapshot
-                    .startup_warnings
-                    .first()
-                    .cloned()
-                    .unwrap_or_default();
+            .when(!general_warnings.is_empty(), |el| {
                 el.child(
                     div()
                         .p(px(8.0))
                         .rounded(px(8.0))
-                        .bg(tokens.warning.opacity(0.14))
+                        .bg(tokens.warning.opacity(0.12))
                         .border_1()
-                        .border_color(tokens.warning.opacity(0.35))
-                        .text_size(px(10.5))
-                        .text_color(tokens.warning)
-                        .child(first),
+                        .border_color(tokens.warning.opacity(0.32))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .children(general_warnings.into_iter().map(|msg| {
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(tokens.warning)
+                                .truncate()
+                                .child(msg)
+                        })),
                 )
             })
             .when_some(add_form_reveal, |el, form| el.child(form))
@@ -21669,6 +21760,9 @@ impl AgentPaneView {
                         let name_toggle = srv.name.clone();
                         let name_del = srv.name.clone();
                         let is_custom = srv.source == "TermEmu settings";
+                        let srv_warn = server_warnings
+                            .get(&srv.name.to_ascii_lowercase())
+                            .cloned();
                         div()
                             .id(SharedString::from(format!("mcp-item-{}", srv.name)))
                             .px(px(9.0))
@@ -21695,6 +21789,16 @@ impl AgentPaneView {
                                             .flex()
                                             .items_center()
                                             .gap(px(6.0))
+                                            .when(srv_warn.is_some(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .w(px(6.0))
+                                                        .h(px(6.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .bg(tokens.warning),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .text_size(px(11.5))
@@ -21714,9 +21818,13 @@ impl AgentPaneView {
                                         div()
                                             .font_family("Menlo")
                                             .text_size(px(10.0))
-                                            .text_color(tokens.text_muted)
+                                            .text_color(if srv_warn.is_some() {
+                                                tokens.warning
+                                            } else {
+                                                tokens.text_muted
+                                            })
                                             .truncate()
-                                            .child(srv.source.clone()),
+                                            .child(srv_warn.unwrap_or_else(|| srv.source.clone())),
                                     ),
                             )
                             .child(
@@ -25049,6 +25157,7 @@ fn parse_local_slash_command(input: &str) -> Option<LocalSlashAction> {
                 })
             }
         }
+        "emu" => Some(LocalSlashAction::SwitchAgent(AgentKind::Emu)),
         "omp" => Some(LocalSlashAction::SwitchAgent(AgentKind::Omp)),
         "claude" => Some(LocalSlashAction::SwitchAgent(AgentKind::ClaudeCode)),
         "agy" | "antigravity" => Some(LocalSlashAction::SwitchAgent(AgentKind::Antigravity)),
@@ -25067,6 +25176,7 @@ fn parse_local_slash_command(input: &str) -> Option<LocalSlashAction> {
         "diff" | "changes" => Some(LocalSlashAction::OpenDiff),
         "handoff" => {
             let target = tail.and_then(|t| match t.to_ascii_lowercase().as_str() {
+                "emu" => Some(AgentKind::Emu),
                 "omp" => Some(AgentKind::Omp),
                 "claude" | "claudecode" => Some(AgentKind::ClaudeCode),
                 "codex" => Some(AgentKind::Codex),

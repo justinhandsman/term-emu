@@ -5,7 +5,8 @@ use crate::agent_backends::{
 };
 use crate::omp_usage::{parse_iso8601_unix_secs, resolve_omp_sessions_dir};
 use crate::sandbox::{
-    AgentSandboxPolicy, build_omp_config_overlay_yaml, build_omp_launch_command,
+    AgentSandboxPolicy, build_emu_launch_command, build_omp_config_overlay_yaml,
+    build_omp_launch_command,
 };
 use crate::settings::{AgentPermissionMode, AgentSandboxMode, CustomMcpServer};
 use crate::terminal::now_unix_ms;
@@ -26,12 +27,13 @@ use uuid::Uuid;
 // ── Supported Coding Agent Backends ──────────────────────────────────────────
 
 /// Coding agent backends supported inside TermEmu's unified visual agent surface.
-/// All five agents share the exact same `AgentTranscriptState` and GPUI rendering
-/// pipeline so visual improvements automatically stay in sync across every agent.
+/// First-party `Emu` plus secondary backends all share the exact same
+/// `AgentTranscriptState` and GPUI rendering pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentKind {
     #[default]
+    Emu,
     Omp,
     ClaudeCode,
     Antigravity,
@@ -41,6 +43,7 @@ pub enum AgentKind {
 
 impl AgentKind {
     pub const ALL: &[Self] = &[
+        Self::Emu,
         Self::Omp,
         Self::ClaudeCode,
         Self::Antigravity,
@@ -50,6 +53,7 @@ impl AgentKind {
 
     pub fn display_name(self) -> &'static str {
         match self {
+            Self::Emu => "Emu",
             Self::Omp => "OMP",
             Self::ClaudeCode => "Claude Code",
             Self::Antigravity => "Antigravity",
@@ -60,6 +64,7 @@ impl AgentKind {
 
     pub fn short_name(self) -> &'static str {
         match self {
+            Self::Emu => "emu",
             Self::Omp => "omp",
             Self::ClaudeCode => "claude",
             Self::Antigravity => "agy",
@@ -70,6 +75,7 @@ impl AgentKind {
 
     pub fn pane_title(self) -> &'static str {
         match self {
+            Self::Emu => "Emu Agent",
             Self::Omp => "OMP Agent",
             Self::ClaudeCode => "Claude Code",
             Self::Antigravity => "Antigravity",
@@ -80,6 +86,7 @@ impl AgentKind {
 
     pub fn cli_binary_name(self) -> &'static str {
         match self {
+            Self::Emu => "emu",
             Self::Omp => "omp",
             Self::ClaudeCode => "claude",
             Self::Antigravity => "agy",
@@ -90,6 +97,7 @@ impl AgentKind {
 
     pub fn protocol_label(self) -> &'static str {
         match self {
+            Self::Emu => "ACP",
             Self::Omp => "ACP",
             Self::ClaudeCode => "Stream",
             Self::Antigravity => "ACP",
@@ -101,6 +109,7 @@ impl AgentKind {
     /// Key matched by `term_app::provider_assets::provider_icon_path`.
     pub fn brand_icon_key(self) -> &'static str {
         match self {
+            Self::Emu => "emu",
             Self::Omp => "omp",
             Self::ClaudeCode => "anthropic",
             Self::Antigravity => "antigravity",
@@ -111,6 +120,7 @@ impl AgentKind {
 
     pub fn accent_hex(self) -> u32 {
         match self {
+            Self::Emu => 0x38BDF8,
             Self::Omp => 0x8AC5BD,
             Self::ClaudeCode => 0xE89B6C,
             Self::Antigravity => 0x60A5FA,
@@ -123,6 +133,7 @@ impl AgentKind {
     /// completing its startup handshake before reporting its active model.
     pub fn default_model_placeholder(self) -> (&'static str, &'static str) {
         match self {
+            Self::Emu => ("anthropic/claude-sonnet-4-5", "Emu Default"),
             Self::Omp => ("google-ai-ultra/gemini-4-neon", "OMP Default"),
             Self::ClaudeCode => ("anthropic/claude", "Claude"),
             Self::Antigravity => ("google/gemini", "Antigravity"),
@@ -133,6 +144,7 @@ impl AgentKind {
 
     pub fn install_hint(self) -> &'static str {
         match self {
+            Self::Emu => "Emu is bundled inside TermEmu.app or built via `cargo build -p emu_cli`; configure its path in Settings → Agent.",
             Self::Omp => "Install OMP or configure its path in Settings → Agent.",
             Self::ClaudeCode => "Install Claude Code (`claude`) or configure its path in Settings → Agent.",
             Self::Antigravity => "Install Antigravity CLI (`agy`) or configure its path in Settings → Agent.",
@@ -144,6 +156,7 @@ impl AgentKind {
     /// Interactive terminal command that performs browser/OAuth sign-in for this agent.
     pub fn login_command(self) -> &'static str {
         match self {
+            Self::Emu => "emu login",
             Self::ClaudeCode => "claude auth login",
             Self::Codex => "codex login",
             Self::Omp => "omp login",
@@ -155,6 +168,7 @@ impl AgentKind {
     /// Primary API key environment variable for this agent.
     pub fn primary_api_key_env(self) -> &'static str {
         match self {
+            Self::Emu => "ANTHROPIC_API_KEY",
             Self::ClaudeCode => "ANTHROPIC_API_KEY",
             Self::Codex => "OPENAI_API_KEY",
             Self::Omp => "ANTHROPIC_API_KEY",
@@ -166,6 +180,16 @@ impl AgentKind {
     /// Selectable `(ENV_VAR, display_label)` options shown in the agent's Auth & API Key popover.
     pub fn supported_api_key_envs(self) -> &'static [(&'static str, &'static str)] {
         match self {
+            Self::Emu => &[
+                ("ANTHROPIC_API_KEY", "Anthropic"),
+                ("OPENAI_API_KEY", "OpenAI"),
+                ("GEMINI_API_KEY", "Gemini"),
+                ("OPENROUTER_API_KEY", "OpenRouter"),
+                ("XAI_API_KEY", "xAI"),
+                ("DEEPSEEK_API_KEY", "DeepSeek"),
+                ("GROQ_API_KEY", "Groq"),
+                ("MISTRAL_API_KEY", "Mistral"),
+            ],
             Self::ClaudeCode => &[("ANTHROPIC_API_KEY", "Anthropic")],
             Self::Codex => &[("OPENAI_API_KEY", "OpenAI")],
             Self::Antigravity => &[("GEMINI_API_KEY", "Gemini")],
@@ -194,6 +218,7 @@ impl AgentKind {
     /// Maps an OSC/process-detected agent label (from `osc::detect_agent_name`) to `AgentKind`.
     pub fn from_detected_name(label: &str) -> Option<Self> {
         match label.trim().to_ascii_lowercase().as_str() {
+            "emu" => Some(Self::Emu),
             "omp" | "oh-my-pi" => Some(Self::Omp),
             "claude" | "claude code" | "claude-code" => Some(Self::ClaudeCode),
             "agy" | "antigravity" | "antigravity-cli" => Some(Self::Antigravity),
@@ -572,7 +597,25 @@ pub fn resolve_agent_binary(kind: AgentKind, override_path: Option<&str>) -> Opt
         }
     }
 
+    // First-party `emu` prefers the sibling binary bundled beside `term-emu`
+    // (inside `TermEmu.app/Contents/MacOS/emu` or Cargo `target/{debug,release}/emu`).
+    if kind == AgentKind::Emu {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let sibling = dir.join("emu");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+        let app_bundle = PathBuf::from("/Applications/TermEmu.app/Contents/MacOS/emu");
+        if app_bundle.is_file() {
+            return Some(app_bundle);
+        }
+    }
+
     let names: &[&str] = match kind {
+        AgentKind::Emu => &["emu"],
         AgentKind::Omp => &["omp"],
         AgentKind::ClaudeCode => &["claude"],
         AgentKind::Antigravity => &["agy", "antigravity"],
@@ -594,6 +637,9 @@ pub fn resolve_agent_binary(kind: AgentKind, override_path: Option<&str>) -> Opt
     let mut fallback_dirs: Vec<PathBuf> = Vec::new();
     if let Some(home) = dirs::home_dir() {
         match kind {
+            AgentKind::Emu => {
+                fallback_dirs.push(home.join(".cargo").join("bin"));
+            }
             AgentKind::Omp => {
                 fallback_dirs.push(
                     home.join("Library")
@@ -677,6 +723,7 @@ pub fn parse_agent_shell_invocation(raw_line: &str) -> Option<AgentShellLaunch> 
     let cmd = parts.next()?;
     let basename = cmd.rsplit('/').next().unwrap_or(cmd);
     let agent = match basename {
+        "emu" => AgentKind::Emu,
         "omp" => AgentKind::Omp,
         "claude" => AgentKind::ClaudeCode,
         "agy" | "antigravity" => AgentKind::Antigravity,
@@ -697,6 +744,12 @@ pub fn parse_agent_shell_invocation(raw_line: &str) -> Option<AgentShellLaunch> 
 
     let first = rest[0];
     let is_utility_subcmd = match agent {
+        AgentKind::Emu => matches!(
+            first,
+            "ask" | "acp" | "login" | "logout" | "auth" | "models" | "session" | "sessions"
+                | "config" | "mcp" | "skills" | "doctor" | "usage" | "help" | "-h" | "--help"
+                | "-v" | "-V" | "--version" | "--tui" | "-p" | "--print"
+        ),
         AgentKind::Omp => matches!(
             first,
             "agents" | "auth" | "login" | "logout" | "config" | "update" | "upgrade" | "mcp"
@@ -851,6 +904,9 @@ pub fn build_agent_cli_command_with_mcp(
     if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
         let q = shell_quote(sid);
         match kind {
+            AgentKind::Emu => {
+                cmd.push_str(&format!(" --session {q}"));
+            }
             AgentKind::Omp | AgentKind::ClaudeCode | AgentKind::Antigravity => {
                 cmd.push_str(&format!(" --resume {q}"));
             }
@@ -3397,7 +3453,10 @@ impl AcpWire {
                     "fs": { "readTextFile": false, "writeTextFile": false },
                     "terminal": false,
                     "elicitation": { "form": {} },
-                    "_meta": { "terminal_output_delta": true }
+                    "_meta": {
+                        "terminal_output_delta": true,
+                        "emu_protocol": emu_protocol::EMU_PROTOCOL_VERSION
+                    }
                 },
                 "clientInfo": {
                     "name": "TermEmu",
@@ -3484,6 +3543,18 @@ impl AcpWire {
         }
         let id = self.alloc_id();
         let queue = if is_steering { "steering" } else { "followUp" };
+        if self.agent_kind == AgentKind::Emu {
+            return self.send_json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": emu_protocol::emu_ext::METHOD_EMU_STEERING,
+                "params": {
+                    "sessionId": session_id,
+                    "queue": queue,
+                    "prompt": blocks
+                }
+            }));
+        }
         self.send_json(&json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -3494,6 +3565,27 @@ impl AcpWire {
                 "_meta": {
                     "steering": { "queue": queue }
                 }
+            }
+        }))
+    }
+
+    fn send_emu_request(&mut self, method: &str, params: Value) -> bool {
+        let id = self.alloc_id();
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }))
+    }
+
+    fn send_method_not_found(&mut self, rpc_id: Value, method: &str) -> bool {
+        self.send_json(&json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": {
+                "code": -32601,
+                "message": format!("Method not found: {method}")
             }
         }))
     }
@@ -3722,7 +3814,7 @@ fn sync_transcript_state_incremental(src: &AgentTranscriptState, dest: &mut Agen
     }
     dest.cancelling_turn = src.cancelling_turn;
     dest.replaying_history = src.replaying_history;
-    if dest.startup_warnings.len() != src.startup_warnings.len() {
+    if dest.startup_warnings != src.startup_warnings {
         dest.startup_warnings.clone_from(&src.startup_warnings);
     }
     if dest.active_mcp_servers.len() != src.active_mcp_servers.len() {
@@ -4042,6 +4134,16 @@ impl AgentSession {
         let mut temp_files = Vec::new();
 
         let child = match agent_kind {
+            AgentKind::Emu => spawn_emu_acp_session(
+                &binary_path,
+                cwd,
+                resume_session_id,
+                mcp_servers,
+                &env_extra,
+                &sandbox_policy,
+                Arc::clone(&state),
+                Arc::clone(&backend),
+            )?,
             AgentKind::Omp => spawn_omp_acp_session(
                 &binary_path,
                 cwd,
@@ -4258,7 +4360,7 @@ impl AgentSession {
             let busy = matches!(st.status, AgentRunStatus::Streaming);
             let supports_mid_turn_steer = matches!(
                 self.agent_kind,
-                AgentKind::Omp | AgentKind::Codex | AgentKind::Pi
+                AgentKind::Emu | AgentKind::Omp | AgentKind::Codex | AgentKind::Pi
             );
             if busy {
                 if supports_mid_turn_steer {
@@ -4737,7 +4839,7 @@ impl AgentSession {
         if let Some(backend) = guard.as_mut() {
             match backend {
                 SessionBackend::Acp(wire) => {
-                    if wire.agent_kind == AgentKind::Omp
+                    if matches!(wire.agent_kind, AgentKind::Emu | AgentKind::Omp)
                         && let Some(sid) = sid
                     {
                         let _ = wire.send_steering(&sid, wire_text, &images, is_steering);
@@ -4866,6 +4968,162 @@ impl AgentSession {
                 }
             }
         }
+    }
+
+    /// Hot-reloads permission/sandbox/network policy on a live first-party `AgentKind::Emu`
+    /// session without respawning the subprocess. Returns `true` if sent live.
+    pub fn hot_reload_policy(&self, policy: &AgentSandboxPolicy) -> bool {
+        if self.agent_kind != AgentKind::Emu {
+            return false;
+        }
+        let sid = self.state.lock().session_id.clone();
+        let Some(sid) = sid else {
+            return false;
+        };
+        let mut guard = self.backend.lock();
+        if let Some(SessionBackend::Acp(wire)) = guard.as_mut() {
+            let params = json!({
+                "sessionId": sid,
+                "permissionMode": policy.permission_mode.wire_str(),
+                "sandboxMode": policy.sandbox_mode.wire_str(),
+                "networkAccess": !policy.is_sandboxed() || policy.network_access,
+            });
+            return wire.send_emu_request(emu_protocol::emu_ext::METHOD_EMU_POLICY_UPDATE, params);
+        }
+        false
+    }
+
+    /// Hot-reloads MCP servers on a live `AgentKind::Emu` session without respawn.
+    pub fn hot_reload_mcp(&self, servers: &[McpServerEntry]) -> bool {
+        if self.agent_kind != AgentKind::Emu {
+            return false;
+        }
+        let sid = {
+            let mut st = self.state.lock();
+            st.startup_warnings.clear();
+            st.bump();
+            st.session_id.clone()
+        };
+        let Some(sid) = sid else {
+            return false;
+        };
+        let mut guard = self.backend.lock();
+        if let Some(SessionBackend::Acp(wire)) = guard.as_mut() {
+            let mcp = encode_acp_mcp_servers_filtered(servers, true, true);
+            let params = json!({
+                "sessionId": sid,
+                "mcpServers": mcp,
+            });
+            return wire.send_emu_request(emu_protocol::emu_ext::METHOD_EMU_MCP_RELOAD, params);
+        }
+        false
+    }
+
+    /// Hot-reloads skills on a live `AgentKind::Emu` session.
+    pub fn hot_reload_skills(&self) -> bool {
+        if self.agent_kind != AgentKind::Emu {
+            return false;
+        }
+        let sid = self.state.lock().session_id.clone();
+        let mut guard = self.backend.lock();
+        if let Some(SessionBackend::Acp(wire)) = guard.as_mut() {
+            return wire.send_emu_request(
+                emu_protocol::emu_ext::METHOD_EMU_SKILLS_RELOAD,
+                json!({ "sessionId": sid }),
+            );
+        }
+        false
+    }
+
+    /// Hot-reloads Vault/OAuth credentials on a live `AgentKind::Emu` session.
+    pub fn hot_reload_auth(&self, providers: &[String]) -> bool {
+        if self.agent_kind != AgentKind::Emu {
+            return false;
+        }
+        let mut guard = self.backend.lock();
+        if let Some(SessionBackend::Acp(wire)) = guard.as_mut() {
+            return wire.send_emu_request(
+                emu_protocol::emu_ext::METHOD_EMU_AUTH_UPDATE,
+                json!({ "providers": providers }),
+            );
+        }
+        false
+    }
+
+    /// Hot-reloads a single Emu config key on a live `AgentKind::Emu` session.
+    pub fn hot_reload_config(&self, key: &str, value: Value) -> bool {
+        if self.agent_kind != AgentKind::Emu {
+            return false;
+        }
+        let mut guard = self.backend.lock();
+        if let Some(SessionBackend::Acp(wire)) = guard.as_mut() {
+            return wire.send_emu_request(
+                emu_protocol::emu_ext::METHOD_EMU_CONFIG_UPDATE,
+                json!({ "key": key, "value": value }),
+            );
+        }
+        false
+    }
+
+    /// Sends a live steering message directly to a running Emu subagent worker.
+    pub fn steer_subagent(&self, subagent_id: &str, message: &str) -> bool {
+        if self.agent_kind != AgentKind::Emu {
+            return false;
+        }
+        let sid = self.state.lock().session_id.clone();
+        let Some(sid) = sid else {
+            return false;
+        };
+        let mut guard = self.backend.lock();
+        if let Some(SessionBackend::Acp(wire)) = guard.as_mut() {
+            return wire.send_emu_request(
+                emu_protocol::emu_ext::METHOD_EMU_SUBAGENT_STEER,
+                json!({
+                    "sessionId": sid,
+                    "subagentId": subagent_id,
+                    "message": message,
+                }),
+            );
+        }
+        false
+    }
+
+    /// Reverts the last turn via Emu's Git shadow snapshot (`_emu/undo`).
+    pub fn undo_turn(&self) -> bool {
+        if self.agent_kind != AgentKind::Emu {
+            return false;
+        }
+        let sid = self.state.lock().session_id.clone();
+        let Some(sid) = sid else {
+            return false;
+        };
+        let mut guard = self.backend.lock();
+        if let Some(SessionBackend::Acp(wire)) = guard.as_mut() {
+            return wire.send_emu_request(
+                emu_protocol::emu_ext::METHOD_EMU_UNDO,
+                json!({ "sessionId": sid }),
+            );
+        }
+        false
+    }
+
+    /// Re-applies the last undone turn via Emu's Git shadow snapshot (`_emu/redo`).
+    pub fn redo_turn(&self) -> bool {
+        if self.agent_kind != AgentKind::Emu {
+            return false;
+        }
+        let sid = self.state.lock().session_id.clone();
+        let Some(sid) = sid else {
+            return false;
+        };
+        let mut guard = self.backend.lock();
+        if let Some(SessionBackend::Acp(wire)) = guard.as_mut() {
+            return wire.send_emu_request(
+                emu_protocol::emu_ext::METHOD_EMU_REDO,
+                json!({ "sessionId": sid }),
+            );
+        }
+        false
     }
 
     pub fn checkpoint_handle(&self) -> AgentCheckpointHandle {
@@ -5075,6 +5333,27 @@ impl AgentSession {
                 let _ = fs::remove_file(p);
             }
             match self.agent_kind {
+                AgentKind::Emu => {
+                    match spawn_emu_acp_session(
+                        &self.binary_path,
+                        cwd,
+                        None,
+                        mcp_servers,
+                        &self.env_extra,
+                        &self.sandbox_policy,
+                        Arc::clone(&self.state),
+                        Arc::clone(&self.backend),
+                    ) {
+                        Ok(ch) => {
+                            *self.child.lock() = Some(ch);
+                        }
+                        Err(err) => {
+                            let mut st = self.state.lock();
+                            st.status = AgentRunStatus::Error(err.to_string());
+                            st.bump();
+                        }
+                    }
+                }
                 AgentKind::Omp => {
                     let mut temp_files = Vec::new();
                     match spawn_omp_acp_session(
@@ -5592,6 +5871,67 @@ pub fn spawn_local_bash_into_state(
 }
 
 // ── Per-Backend Spawners & Reader Threads ────────────────────────────────────
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_emu_acp_session(
+    emu_bin: &Path,
+    cwd: PathBuf,
+    resume_session_id: Option<String>,
+    mcp_servers: Vec<McpServerEntry>,
+    env_extra: &[(String, String)],
+    sandbox_policy: &AgentSandboxPolicy,
+    state: Arc<Mutex<AgentTranscriptState>>,
+    backend: Arc<Mutex<Option<SessionBackend>>>,
+) -> Result<Child> {
+    let mut cmd = build_emu_launch_command(emu_bin, &cwd, sandbox_policy);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in env_extra {
+        cmd.env(k, v);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("failed to spawn {} acp", emu_bin.display()))?;
+    let stdin = child.stdin.take().context("emu ACP stdin unavailable")?;
+    let stdout = child.stdout.take().context("emu ACP stdout unavailable")?;
+    if let Some(err_stream) = child.stderr.take() {
+        spawn_stderr_watcher(err_stream, Arc::clone(&state), "Emu");
+    }
+
+    let mut wire = AcpWire {
+        agent_kind: AgentKind::Emu,
+        stdin,
+        next_id: 1,
+        init_req_id: None,
+        session_req_id: None,
+        tried_load_session: false,
+        active_prompt_id: None,
+        cancelling_prompt_id: None,
+        active_prompt_payload: None,
+        cancel_retry_active: false,
+        cancel_retry_attempts: 0,
+        pending_prompts: VecDeque::new(),
+        pending_config_reqs: HashMap::new(),
+        latest_config_req_by_key: HashMap::new(),
+        allow_http_mcp: true,
+        allow_sse_mcp: true,
+        cwd,
+        mcp_servers,
+        resume_session_id,
+    };
+    if !wire.send_initialize() {
+        let _ = child.kill();
+        bail!("Failed to send ACP initialize handshake to emu");
+    }
+    *backend.lock() = Some(SessionBackend::Acp(wire));
+
+    // Zero workarounds: no 750ms JSONL polling thread, no `omp models --json` probe,
+    // and no subagent disk tailing — Emu pushes exact structured `_emu/*` events directly.
+    spawn_acp_reader(stdout, AgentKind::Emu, Arc::clone(&state), Arc::clone(&backend));
+    Ok(child)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_omp_acp_session(
@@ -6237,8 +6577,17 @@ fn process_acp_line(
     // 1. Incoming notifications & server->client requests (`method` present).
     if let Some(method) = json.get("method").and_then(Value::as_str) {
         let params = json.get("params").unwrap_or(&Value::Null);
-        let mut st = state_lock.lock();
-        apply_acp_method(&mut st, method, params, json.get("id"));
+        let rpc_id = json.get("id");
+        let handled = {
+            let mut st = state_lock.lock();
+            apply_acp_method_checked(&mut st, method, params, rpc_id)
+        };
+        if !handled
+            && let Some(id_val) = rpc_id
+            && let Some(SessionBackend::Acp(wire)) = backend_lock.lock().as_mut()
+        {
+            let _ = wire.send_method_not_found(id_val.clone(), method);
+        }
         return;
     }
 
@@ -6313,7 +6662,8 @@ fn process_acp_line(
             .and_then(Value::as_str)
             .map(str::to_string)
             .or_else(|| wire.resume_session_id.clone());
-        let mut parsed_opts = parse_config_options(result.get("configOptions"));
+        let (mut parsed_opts, meta_windows) =
+            parse_config_options_with_windows(result.get("configOptions"));
 
         // ACP servers like Antigravity may also populate top-level `models` / `modes`.
         if !parsed_opts.iter().any(|c| c.id == "model" || c.category == "model")
@@ -6423,6 +6773,9 @@ fn process_acp_line(
                 if st.agent_kind == AgentKind::Omp && !st.subagents.is_empty() {
                     reconcile_omp_subagents_on_disk(&mut st);
                 }
+            }
+            if !meta_windows.is_empty() {
+                st.model_context_windows.extend(meta_windows);
             }
             if !parsed_opts.is_empty() {
                 for opt in &parsed_opts {
@@ -6674,9 +7027,12 @@ fn process_acp_line(
     }
 
     if let Some(opts_val) = json.pointer("/result/configOptions") {
-        let parsed = parse_config_options(Some(opts_val));
+        let (parsed, meta_windows) = parse_config_options_with_windows(Some(opts_val));
         if !parsed.is_empty() {
             let mut st = state_lock.lock();
+            if !meta_windows.is_empty() {
+                st.model_context_windows.extend(meta_windows);
+            }
             st.config_options = parsed;
             st.sync_context_window_from_model();
             st.bump();
@@ -6690,8 +7046,179 @@ pub fn apply_acp_method(
     params: &Value,
     rpc_id: Option<&Value>,
 ) {
+    let _ = apply_acp_method_checked(st, method, params, rpc_id);
+}
+
+fn apply_acp_method_checked(
+    st: &mut AgentTranscriptState,
+    method: &str,
+    params: &Value,
+    rpc_id: Option<&Value>,
+) -> bool {
     match method {
-        "_omp/compaction/start" => {
+        "_emu/usage" => {
+            if let Ok(u) = serde_json::from_value::<emu_protocol::emu_ext::EmuUsageNotification>(
+                params.clone(),
+            ) {
+                let c = &u.cumulative;
+                st.usage.input_tokens = c.input_tokens;
+                st.usage.output_tokens = c.output_tokens;
+                st.usage.cache_read_tokens = c.cache_read_tokens;
+                st.usage.cache_write_tokens = c.cache_write_tokens;
+                st.usage.reasoning_tokens = c.reasoning_tokens;
+                if c.context_tokens > 0 {
+                    st.usage.context_tokens = c.context_tokens;
+                }
+                if c.context_window > 0 {
+                    st.usage.context_window = c.context_window;
+                }
+                st.usage.cost_usd = c.cost_usd;
+                st.bump();
+            }
+            return true;
+        }
+        "_emu/subagent/progress" => {
+            if let Ok(p) = serde_json::from_value::<
+                emu_protocol::emu_ext::SubagentProgressNotification,
+            >(params.clone())
+            {
+                let status = match p.status {
+                    emu_protocol::emu_ext::SubagentStatus::Queued
+                    | emu_protocol::emu_ext::SubagentStatus::Running => AgentToolStatus::Running,
+                    emu_protocol::emu_ext::SubagentStatus::Completed => AgentToolStatus::Completed,
+                    emu_protocol::emu_ext::SubagentStatus::Failed
+                    | emu_protocol::emu_ext::SubagentStatus::Cancelled => AgentToolStatus::Failed,
+                };
+                let recent_tools: Vec<WorkerRecentTool> = p
+                    .recent_steps
+                    .iter()
+                    .map(|s| WorkerRecentTool {
+                        tool: s.tool_name.clone(),
+                        args: s.label.clone(),
+                        end_ms: s.duration_ms.unwrap_or(0),
+                    })
+                    .collect();
+                let recent_output: Vec<String> = p
+                    .output_preview
+                    .as_deref()
+                    .map(|t| {
+                        let mut v: Vec<String> =
+                            t.lines().rev().take(8).map(str::to_string).collect();
+                        v.reverse();
+                        v
+                    })
+                    .unwrap_or_default();
+                let tool_count = recent_tools.len() as u32;
+                let final_output = if matches!(status, AgentToolStatus::Completed) {
+                    p.output_preview.clone()
+                } else {
+                    None
+                };
+                if let Some(existing) = st.subagents.iter_mut().find(|w| w.id == p.subagent_id) {
+                    existing.status = status;
+                    existing.resolved_model = Some(p.model);
+                    existing.current_tool = p.current_tool;
+                    existing.recent_tools = recent_tools;
+                    existing.recent_output = recent_output;
+                    if final_output.is_some() {
+                        existing.final_output = final_output;
+                    }
+                    existing.error = p.error;
+                    existing.tool_count = existing.tool_count.max(tool_count);
+                    existing.tokens = p.usage.total_tokens;
+                    existing.context_tokens = p.usage.context_tokens;
+                    existing.context_window = p.usage.context_window;
+                    existing.cost_usd = p.usage.cost_usd;
+                } else {
+                    st.subagents.push(AgentSubagentWorker {
+                        id: p.subagent_id,
+                        parent_call_id: p.parent_tool_call_id.unwrap_or_default(),
+                        agent_role: p.role,
+                        status,
+                        description: p.title,
+                        task_prompt: String::new(),
+                        resolved_model: Some(p.model),
+                        resolved_thinking: None,
+                        stage: p.worktree_path,
+                        completion_percent: None,
+                        last_intent: None,
+                        current_tool: p.current_tool,
+                        current_tool_args: None,
+                        recent_tools,
+                        recent_output,
+                        final_output,
+                        error: p.error,
+                        tool_count,
+                        requests: 1,
+                        tokens: p.usage.total_tokens,
+                        context_tokens: p.usage.context_tokens,
+                        context_window: p.usage.context_window,
+                        cost_usd: p.usage.cost_usd,
+                        duration_ms: 0,
+                        is_async: p.is_background,
+                    });
+                }
+                st.bump();
+            }
+            return true;
+        }
+        "_emu/irc" => {
+            if let Ok(pkt) = serde_json::from_value::<emu_protocol::emu_ext::IrcPacketNotification>(
+                params.clone(),
+            ) {
+                let direction = if pkt.to.eq_ignore_ascii_case("parent")
+                    || pkt.to.eq_ignore_ascii_case("coordinator")
+                {
+                    AgentIrcDirection::PushForwardToMain
+                } else {
+                    AgentIrcDirection::PushbackToAgent
+                };
+                st.items.push(AgentTranscriptItem::Irc {
+                    id: pkt.message_id,
+                    direction,
+                    from: pkt.from,
+                    to: pkt.to,
+                    body: pkt.body,
+                    status: pkt.channel,
+                    timestamp_ms: pkt.timestamp_ms,
+                });
+                st.bump();
+            }
+            return true;
+        }
+        "_emu/checkpoint/recorded" => {
+            if let Ok(cp) = serde_json::from_value::<
+                emu_protocol::emu_ext::CheckpointRecordedNotification,
+            >(params.clone())
+                && !cp.files.is_empty()
+            {
+                st.bump();
+            }
+            return true;
+        }
+        "_emu/startup/notice" => {
+            if let Ok(n) = serde_json::from_value::<
+                emu_protocol::emu_ext::StartupNoticeNotification,
+            >(params.clone())
+            {
+                let is_err = matches!(n.severity, emu_protocol::emu_ext::NoticeSeverity::Error);
+                if n.source.eq_ignore_ascii_case("mcp") && !is_err {
+                    let msg = n.message.trim().to_string();
+                    if !msg.is_empty() && !st.startup_warnings.contains(&msg) {
+                        st.startup_warnings.push(msg);
+                    }
+                } else {
+                    st.items.push(AgentTranscriptItem::Notice {
+                        id: Uuid::new_v4().to_string(),
+                        text: format!("[{}] {}", n.source, n.message),
+                        is_error: is_err,
+                    });
+                }
+                st.bump();
+            }
+            return true;
+        }
+        "_omp/compaction/start" | "_emu/compaction/start" => {
             let tokens_before = params
                 .get("tokensBefore")
                 .and_then(Value::as_u64)
@@ -6713,8 +7240,9 @@ pub fn apply_acp_method(
                 error: None,
             });
             st.bump();
+            true
         }
-        "_omp/compaction/end" => {
+        "_omp/compaction/end" | "_emu/compaction/end" => {
             let tokens_before = params
                 .get("tokensBefore")
                 .or_else(|| params.pointer("/result/tokensBefore"))
@@ -6753,8 +7281,9 @@ pub fn apply_acp_method(
                 error,
             });
             st.bump();
+            true
         }
-        "_omp/retry/start" => {
+        "_omp/retry/start" | "_emu/retry/start" => {
             st.retry = Some(AgentRetryStatus {
                 active: true,
                 attempt: params.get("attempt").and_then(Value::as_u64).unwrap_or(1) as u32,
@@ -6769,8 +7298,9 @@ pub fn apply_acp_method(
                     .map(str::to_string),
             });
             st.bump();
+            true
         }
-        "_omp/retry/end" => {
+        "_omp/retry/end" | "_emu/retry/end" => {
             let success = params.get("success").and_then(Value::as_bool).unwrap_or(true);
             if success {
                 st.retry = None;
@@ -6787,6 +7317,7 @@ pub fn apply_acp_method(
                 });
             }
             st.bump();
+            true
         }
         "elicitation/create" => {
             let agent_name = st.agent_kind.display_name();
@@ -6811,6 +7342,7 @@ pub fn apply_acp_method(
                 needs_input: true,
             });
             st.bump();
+            true
         }
         "session/request_permission" => {
             let tc = params
@@ -6893,6 +7425,7 @@ pub fn apply_acp_method(
                 needs_input: true,
             });
             st.bump();
+            true
         }
         "session/update" => {
             if let Some(sid) = params
@@ -6903,7 +7436,7 @@ pub fn apply_acp_method(
                 st.session_id = Some(sid.to_string());
             }
             let Some(update) = params.get("update") else {
-                return;
+                return true;
             };
             let kind = update
                 .get("sessionUpdate")
@@ -7476,8 +8009,9 @@ pub fn apply_acp_method(
                 }
                 _ => {}
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -8943,10 +9477,18 @@ fn extract_chunk_image(update: &Value) -> Option<AgentImageAttachment> {
 }
 
 fn parse_config_options(val: Option<&Value>) -> Vec<AgentConfigOption> {
+    parse_config_options_with_windows(val).0
+}
+
+fn parse_config_options_with_windows(
+    val: Option<&Value>,
+) -> (Vec<AgentConfigOption>, HashMap<String, u64>) {
+    let mut windows = HashMap::new();
     let Some(arr) = val.and_then(Value::as_array) else {
-        return Vec::new();
+        return (Vec::new(), windows);
     };
-    arr.iter()
+    let opts = arr
+        .iter()
         .filter_map(|item| {
             let id = item.get("id").and_then(Value::as_str)?.to_string();
             let name = item
@@ -8971,6 +9513,13 @@ fn parse_config_options(val: Option<&Value>) -> Vec<AgentConfigOption> {
                     opts.iter()
                         .filter_map(|o| {
                             let value = o.get("value").and_then(Value::as_str)?.to_string();
+                            if let Some(cw) = o
+                                .pointer("/_meta/contextWindow")
+                                .and_then(Value::as_u64)
+                                .filter(|&w| w > 0)
+                            {
+                                windows.insert(value.clone(), cw);
+                            }
                             let name = o
                                 .get("name")
                                 .and_then(Value::as_str)
@@ -8997,7 +9546,8 @@ fn parse_config_options(val: Option<&Value>) -> Vec<AgentConfigOption> {
                 options,
             })
         })
-        .collect()
+        .collect();
+    (opts, windows)
 }
 
 /// Resolves exact MCP server & tool names from OMP's `rawOutput.details.serverName`
@@ -9846,6 +10396,64 @@ pub fn summarize_omp_session_jsonl(path: &Path) -> Option<OmpSessionSummary> {
         file_size,
         jsonl_path: path.to_path_buf(),
     })
+}
+
+/// Lists persisted Emu SQLite sessions via `emu session list --json`, sorted newest-first.
+pub fn list_emu_sessions(
+    override_path: Option<&str>,
+    workspace_filter: Option<&Path>,
+    limit: usize,
+) -> Vec<OmpSessionSummary> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let Some(emu_bin) = resolve_agent_binary(AgentKind::Emu, override_path) else {
+        return Vec::new();
+    };
+    let mut cmd = Command::new(&emu_bin);
+    cmd.args(["session", "list", "--json", "--limit", &limit.to_string()]);
+    if let Some(cwd) = workspace_filter {
+        cmd.args(["--cwd", &cwd.to_string_lossy()]);
+    }
+    let Ok(output) = cmd.stdin(Stdio::null()).stderr(Stdio::null()).output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let Ok(arr) = serde_json::from_slice::<Vec<Value>>(&output.stdout) else {
+        return Vec::new();
+    };
+    let db_path = dirs::home_dir()
+        .map(|h| h.join(".emu").join("emu.db"))
+        .unwrap_or_else(|| PathBuf::from("~/.emu/emu.db"));
+    arr.into_iter()
+        .filter_map(|v| {
+            let session_id = v.get("sessionId").and_then(Value::as_str)?.to_string();
+            let cwd = PathBuf::from(v.get("cwd").and_then(Value::as_str).unwrap_or("."));
+            let title = v
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let model = v.get("model").and_then(Value::as_str).map(str::to_string);
+            let message_count = v.get("messageCount").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let updated_at_ms = v.get("updatedAtMs").and_then(Value::as_u64).unwrap_or(0);
+            Some(OmpSessionSummary {
+                session_id,
+                cwd,
+                title,
+                first_user_prompt: None,
+                model,
+                user_turns: message_count / 2,
+                message_count,
+                updated_at_ms,
+                file_size: 0,
+                jsonl_path: db_path.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Lists persisted OMP sessions from the default sessions directory, sorted newest-first.
@@ -13859,5 +14467,118 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn emu_first_party_acp_extensions_and_context_windows() {
+        let mut st = AgentTranscriptState::new(AgentKind::Emu, PathBuf::from("/tmp"), vec![]);
+
+        // 1. `_meta.contextWindow` extracted directly from ACP configOptions without subprocess probe
+        let opts_json = json!([
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "currentValue": "anthropic/claude-sonnet-4-5",
+                "options": [
+                    {
+                        "value": "anthropic/claude-sonnet-4-5",
+                        "name": "Claude Sonnet 4.5",
+                        "_meta": { "contextWindow": 200000 }
+                    }
+                ]
+            }
+        ]);
+        let (parsed, windows) = parse_config_options_with_windows(Some(&opts_json));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(windows.get("anthropic/claude-sonnet-4-5"), Some(&200_000));
+
+        // 2. `_emu/usage` updates token + cost breakdown directly without JSONL polling
+        apply_acp_method(
+            &mut st,
+            "_emu/usage",
+            &json!({
+                "sessionId": "s1",
+                "step": {
+                    "inputTokens": 500,
+                    "outputTokens": 120,
+                    "cacheReadTokens": 1000,
+                    "cacheWriteTokens": 200,
+                    "reasoningTokens": 80,
+                    "totalTokens": 1900,
+                    "contextTokens": 1900,
+                    "contextWindow": 200000,
+                    "costUsd": 0.012
+                },
+                "cumulative": {
+                    "inputTokens": 500,
+                    "outputTokens": 120,
+                    "cacheReadTokens": 1000,
+                    "cacheWriteTokens": 200,
+                    "reasoningTokens": 80,
+                    "totalTokens": 1900,
+                    "contextTokens": 1900,
+                    "contextWindow": 200000,
+                    "costUsd": 0.012
+                }
+            }),
+            None,
+        );
+        assert_eq!(st.usage.input_tokens, 500);
+        assert_eq!(st.usage.cache_read_tokens, 1000);
+        assert_eq!(st.usage.context_window, 200_000);
+        assert!((st.usage.cost_usd - 0.012).abs() < 1e-6);
+
+        // 3. `_emu/subagent/progress` and `_emu/irc` push directly without disk tailing or XML scraping
+        apply_acp_method(
+            &mut st,
+            "_emu/subagent/progress",
+            &json!({
+                "sessionId": "s1",
+                "subagentId": "worker-1",
+                "title": "Audit tests",
+                "role": "task",
+                "model": "anthropic/claude-haiku-4-5",
+                "status": "running",
+                "isBackground": true,
+                "currentTool": "grep",
+                "recentSteps": [{ "callId": "c1", "toolName": "read", "label": "lib.rs", "status": "completed", "durationMs": 5 }],
+                "outputPreview": "line1\nline2"
+            }),
+            None,
+        );
+        assert_eq!(st.subagents.len(), 1);
+        assert_eq!(st.subagents[0].id, "worker-1");
+        assert_eq!(st.subagents[0].current_tool.as_deref(), Some("grep"));
+
+        apply_acp_method(
+            &mut st,
+            "_emu/irc",
+            &json!({
+                "sessionId": "s1",
+                "messageId": "m1",
+                "from": "worker-1",
+                "to": "parent",
+                "body": "Found 2 issues",
+                "timestampMs": 123456
+            }),
+            None,
+        );
+        assert!(st.items.iter().any(|it| matches!(
+            it,
+            AgentTranscriptItem::Irc { from, to, body, .. }
+            if from == "worker-1" && to == "parent" && body == "Found 2 issues"
+        )));
+
+        // 4. Shell interception + CLI handoff command for `emu`
+        let launch = parse_agent_shell_invocation("emu --resume sess-42").expect("parse emu");
+        assert_eq!(launch.agent, AgentKind::Emu);
+        assert_eq!(launch.resume_session_id.as_deref(), Some("sess-42"));
+        assert!(parse_agent_shell_invocation("emu doctor").is_none());
+        assert!(parse_agent_shell_invocation("emu --tui").is_none());
+        assert_eq!(
+            build_agent_cli_command(AgentKind::Emu, None, Some("sess-42")),
+            "emu --session sess-42"
+        );
     }
 }

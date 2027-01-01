@@ -51,6 +51,12 @@ if [[ ! -x "$BIN_PATH" ]]; then
   exit 1
 fi
 
+EMU_BIN_PATH="$ROOT_DIR/target/release/emu"
+if [[ ! -x "$EMU_BIN_PATH" ]]; then
+  echo "Release emu binary not found at $EMU_BIN_PATH" >&2
+  exit 1
+fi
+
 if [[ ! -f "$ICON_ICNS" || ( -f "$ICON_PNG" && "$ICON_PNG" -nt "$ICON_ICNS" ) ]]; then
   echo "Generating $ICON_ICNS from $ICON_PNG..."
   ICONSET_DIR="$(mktemp -d /tmp/TermEmu.XXXXXX.iconset)"
@@ -73,6 +79,8 @@ rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$BIN_NAME"
 chmod +x "$APP_BUNDLE/Contents/MacOS/$BIN_NAME"
+cp "$EMU_BIN_PATH" "$APP_BUNDLE/Contents/MacOS/emu"
+chmod +x "$APP_BUNDLE/Contents/MacOS/emu"
 cp "$INFO_PLIST" "$APP_BUNDLE/Contents/Info.plist"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 cp "$ICON_ICNS" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"

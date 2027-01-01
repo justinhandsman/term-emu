@@ -146,8 +146,15 @@ impl WorkspaceResponse {
 }
 
 /// Request delivered from the Unix socket listener thread into the GPUI `ShellView`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+pub enum WorkspaceWireCommand {
+    Legacy(WorkspaceCommand),
+    Extended(emu_protocol::termemu_ipc::ExtendedAppCommand),
+}
+
 pub struct WorkspaceIpcRequest {
-    pub command: WorkspaceCommand,
+    pub command: WorkspaceWireCommand,
     pub reply_tx: mpsc::Sender<WorkspaceResponse>,
 }
 
@@ -246,7 +253,7 @@ where
         }
     }
 
-    let response = match serde_json::from_str::<WorkspaceCommand>(line.trim()) {
+    let response = match serde_json::from_str::<WorkspaceWireCommand>(line.trim()) {
         Ok(command) => {
             let (tx, rx) = mpsc::channel();
             on_request(WorkspaceIpcRequest {
@@ -273,6 +280,18 @@ pub fn send_workspace_command(
     socket_path: &Path,
     command: &WorkspaceCommand,
 ) -> Result<WorkspaceResponse> {
+    send_workspace_wire_json(socket_path, &serde_json::to_string(command)?)
+}
+
+/// Sends an `ExtendedAppCommand` over `workspace.sock` to a running TermEmu instance.
+pub fn send_extended_workspace_command(
+    socket_path: &Path,
+    command: &emu_protocol::termemu_ipc::ExtendedAppCommand,
+) -> Result<WorkspaceResponse> {
+    send_workspace_wire_json(socket_path, &serde_json::to_string(command)?)
+}
+
+fn send_workspace_wire_json(socket_path: &Path, encoded: &str) -> Result<WorkspaceResponse> {
     let mut stream = UnixStream::connect(socket_path).with_context(|| {
         format!(
             "TermEmu workspace socket not reachable at {} (is TermEmu running?)",
@@ -282,7 +301,6 @@ pub fn send_workspace_command(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(25)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let encoded = serde_json::to_string(command)?;
     stream.write_all(encoded.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;
@@ -327,7 +345,7 @@ pub fn workspace_mcp_tools_manifest() -> Value {
                     },
                     "agent": {
                         "type": "string",
-                        "enum": ["omp", "claude", "codex", "antigravity", "pi"],
+                        "enum": ["emu", "omp", "claude", "codex", "antigravity", "pi"],
                         "description": "Agent backend when kind='agent' (defaults to user's configured default agent)."
                     },
                     "title": {
@@ -375,7 +393,7 @@ pub fn workspace_mcp_tools_manifest() -> Value {
                     },
                     "agent": {
                         "type": "string",
-                        "enum": ["omp", "claude", "codex", "antigravity", "pi"],
+                        "enum": ["emu", "omp", "claude", "codex", "antigravity", "pi"],
                         "description": "Default agent backend inherited by agent tabs in this group."
                     },
                     "tabs": {
@@ -386,7 +404,7 @@ pub fn workspace_mcp_tools_manifest() -> Value {
                             "properties": {
                                 "title": { "type": "string" },
                                 "kind": { "type": "string", "enum": ["agent", "terminal"] },
-                                "agent": { "type": "string", "enum": ["omp", "claude", "codex", "gemini", "opencode"] },
+                                "agent": { "type": "string", "enum": ["emu", "omp", "claude", "codex", "antigravity", "pi"] },
                                 "cwd": { "type": "string" },
                                 "prompt": { "type": "string" },
                                 "color_tag": { "type": "integer", "minimum": 0, "maximum": 7 }
@@ -476,6 +494,20 @@ pub fn workspace_mcp_tools_manifest() -> Value {
                 },
                 "required": ["tab_id", "prompt"]
             }
+        },
+        {
+            "name": "workspace_split_pane",
+            "description": "Split the active (or specified) tab horizontally or vertically with a new terminal or agent pane.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "string", "description": "Optional target tab ID" },
+                    "axis": { "type": "string", "enum": ["horizontal", "vertical"], "description": "Split direction (default 'horizontal')" },
+                    "kind": { "type": "string", "enum": ["terminal", "agent"], "description": "Pane kind (default 'terminal')" },
+                    "agent": { "type": "string", "enum": ["emu", "omp", "claude", "codex", "antigravity", "pi"] },
+                    "cwd": { "type": "string", "description": "Working directory for the new pane" }
+                }
+            }
         }
     ])
 }
@@ -552,6 +584,13 @@ pub fn parse_workspace_mcp_tool_call(name: &str, args: &Value) -> Result<Workspa
             tab_id: req_str("tab_id")?,
             prompt: req_str("prompt")?,
             focus: args.get("focus").and_then(Value::as_bool),
+        }),
+        "workspace_split_pane" => Ok(WorkspaceCommand::SplitPane {
+            tab_id: opt_str("tab_id"),
+            axis: opt_str("axis"),
+            kind: opt_str("kind"),
+            agent: opt_str("agent"),
+            cwd: opt_str("cwd"),
         }),
         other => Err(format!("unknown workspace tool '{other}'")),
     }
@@ -682,14 +721,14 @@ mod tests {
     fn workspace_mcp_manifest_and_tool_parsing() {
         let manifest = workspace_mcp_tools_manifest();
         let tools = manifest.as_array().expect("tools array");
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
 
         let create_group = parse_workspace_mcp_tool_call(
             "workspace_create_group",
             &json!({
                 "name": "Console V2",
                 "cwd": "/tmp",
-                "agent": "omp",
+                "agent": "emu",
                 "tabs": [
                     { "title": "AIR-1590 · Ask Aira" },
                     { "title": "AIR-1927 · Portal Bots", "kind": "agent", "prompt": "Start triage" }
@@ -708,13 +747,29 @@ mod tests {
             } => {
                 assert_eq!(name, "Console V2");
                 assert_eq!(cwd.as_deref(), Some("/tmp"));
-                assert_eq!(agent.as_deref(), Some("omp"));
+                assert_eq!(agent.as_deref(), Some("emu"));
                 assert_eq!(tabs.len(), 2);
                 assert_eq!(tabs[0].title.as_deref(), Some("AIR-1590 · Ask Aira"));
                 assert_eq!(tabs[1].prompt.as_deref(), Some("Start triage"));
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        let split = parse_workspace_mcp_tool_call(
+            "workspace_split_pane",
+            &json!({"axis": "vertical", "kind": "agent", "agent": "emu"}),
+        )
+        .expect("parse split_pane");
+        assert_eq!(
+            split,
+            WorkspaceCommand::SplitPane {
+                tab_id: None,
+                axis: Some("vertical".into()),
+                kind: Some("agent".into()),
+                agent: Some("emu".into()),
+                cwd: None,
+            }
+        );
     }
 
     #[test]
@@ -722,17 +777,24 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("workspace.sock");
         let _guard = start_workspace_ipc_server(sock.clone(), |req| match req.command {
-            WorkspaceCommand::CreateTab(spec) => {
+            WorkspaceWireCommand::Legacy(WorkspaceCommand::CreateTab(spec)) => {
                 let _ = req.reply_tx.send(WorkspaceResponse::ok(json!({
                     "tab_id": "tab-123",
                     "title": spec.title,
                     "group": spec.group,
                 })));
             }
-            WorkspaceCommand::List => {
+            WorkspaceWireCommand::Legacy(WorkspaceCommand::List) => {
                 let _ = req.reply_tx.send(WorkspaceResponse::ok(json!({
                     "tabs": [],
                     "groups": []
+                })));
+            }
+            WorkspaceWireCommand::Extended(
+                emu_protocol::termemu_ipc::ExtendedAppCommand::VaultStatus,
+            ) => {
+                let _ = req.reply_tx.send(WorkspaceResponse::ok(json!({
+                    "providers": [{"env": "ANTHROPIC_API_KEY", "configured": true}]
                 })));
             }
             _ => {
@@ -755,5 +817,13 @@ mod tests {
         assert_eq!(data["tab_id"], "tab-123");
         assert_eq!(data["title"], "AIR-1590");
         assert_eq!(data["group"], "Console V2");
+
+        let ext = send_extended_workspace_command(
+            &sock,
+            &emu_protocol::termemu_ipc::ExtendedAppCommand::VaultStatus,
+        )
+        .expect("send extended command");
+        assert!(ext.ok);
+        assert_eq!(ext.data.unwrap()["providers"][0]["configured"], true);
     }
 }

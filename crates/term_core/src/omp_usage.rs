@@ -270,7 +270,117 @@ pub fn resolve_omp_sessions_dir() -> PathBuf {
 
 /// Scans all OMP session `.jsonl` files under the default sessions directory.
 pub fn load_omp_usage_dataset() -> OmpUsageDataset {
-    load_omp_usage_dataset_from_dir(&resolve_omp_sessions_dir())
+    let offset_secs = local_utc_offset_seconds();
+    let today_day_epoch = current_local_day_epoch(offset_secs);
+    let mut ds = load_omp_usage_dataset_with_clock(
+        &resolve_omp_sessions_dir(),
+        offset_secs,
+        today_day_epoch,
+    );
+    let emu_events = load_emu_usage_events(offset_secs);
+    if !emu_events.is_empty() {
+        ds.sessions_dir_exists = true;
+        let mut proj_map: HashMap<String, String> = ds.projects.iter().cloned().collect();
+        for ev in emu_events {
+            proj_map
+                .entry(ev.project_key.clone())
+                .or_insert_with(|| ev.project_label.clone());
+            ds.events.push(ev);
+        }
+        let mut projects: Vec<(String, String)> = proj_map.into_iter().collect();
+        projects.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        ds.projects = projects;
+    }
+    ds
+}
+
+/// Queries TermEmu's first-party `emu usage --json` (if installed) and converts SQLite
+/// usage records into `OmpUsageEvent`s so Usage Insights merges Emu + OMP history natively.
+fn load_emu_usage_events(utc_offset_secs: i64) -> Vec<OmpUsageEvent> {
+    let Some(emu_bin) = crate::agent::resolve_agent_binary(crate::agent::AgentKind::Emu, None) else {
+        return Vec::new();
+    };
+    let Ok(output) = std::process::Command::new(&emu_bin)
+        .args(["usage", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        return Vec::new();
+    };
+    let Some(records) = val.get("records").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(records.len());
+    for rec in records {
+        let ts_ms = rec.get("created_at_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        let unix_secs = ts_ms / 1000;
+        let day_epoch = (unix_secs + utc_offset_secs).div_euclid(86_400);
+        let session_id = rec
+            .get("session_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("emu")
+            .to_string();
+        let cwd = rec
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .unwrap_or("emu")
+            .to_string();
+        let label = std::path::Path::new(&cwd)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("emu")
+            .to_string();
+        let provider = rec
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .unwrap_or("emu")
+            .to_string();
+        let model = rec
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let input_tokens = rec.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let output_tokens = rec.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read_tokens = rec
+            .get("cache_read_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_write_tokens = rec
+            .get("cache_write_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let reasoning_tokens = rec
+            .get("reasoning_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total_tokens = input_tokens + output_tokens + cache_read_tokens + cache_write_tokens;
+        let cost_total = rec.get("cost_usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        out.push(OmpUsageEvent {
+            day_epoch,
+            session_id,
+            project_key: cwd,
+            project_label: label,
+            model,
+            provider,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+            total_tokens,
+            cost_total,
+        });
+    }
+    out
 }
 
 /// Scans all OMP session `.jsonl` files under `sessions_dir`.
